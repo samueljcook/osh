@@ -5,12 +5,15 @@ import {
 	untrack,
 	type Accessor,
 } from "solid-js";
-import { compareSelection } from "../adapter-shared/client-state.ts";
+import {
+	COMPARED_DEPTH,
+	compareSelection,
+} from "../engine/adapter-shared/client-state.js";
 import {
 	getClientState,
 	subscribeToClientState,
 	type ClientState,
-} from "../index.ts";
+} from "../engine/index.js";
 
 /**
  * Returns an accessor of a selection of committed client state and releases
@@ -33,7 +36,7 @@ export function useClientState<Selected>(
 	const [state, setState] = createSignal(untrack(getClientState), {
 		ownedWrite: true,
 	});
-	onCleanup(subscribeToClientState((next) => setState(next)));
+	onCleanup(subscribeToClientState(({ state: next }) => setState(next)));
 	return createMemo(
 		() => {
 			const current = state();
@@ -45,8 +48,13 @@ export function useClientState<Selected>(
 			return selectFn(current);
 		},
 		{
-			equals: (previous, next) =>
-				compareSelection({ previous, next, remainingDepth: 3 }),
+			equals: (previous, next) => {
+				return compareSelection({
+					previous,
+					next,
+					remainingDepth: COMPARED_DEPTH,
+				});
+			},
 		},
 	);
 }

@@ -1,4 +1,4 @@
-//! The location of a published v10 installation's tables, derived from its configuration.
+//! The location of a Paranoid 0.0.0-pre.10 installation's tables, derived from its configuration.
 //!
 //! A v10 `BootstrapConfig` created its tables under the fixed names below in one schema. An
 //! application never names a Paranoid table, so these names are not public.
@@ -40,27 +40,27 @@ const BOOTSTRAP_QUEUE_DEAD_LETTER_TABLE_NAME: &str = "queue_dead_letters";
 /// The schema-local name of the Queue pause table that a v10 `BootstrapConfig` creates.
 const BOOTSTRAP_QUEUE_PAUSE_TABLE_NAME: &str = "queue_pauses";
 
-/// The configuration of a published v10 installation, as its `BootstrapConfig` stated it. A
-/// v10 `BootstrapConfig` always used the Fleet root `__paranoid_fleet`.
+/// The configuration of a Paranoid 0.0.0-pre.10 installation, as its `BootstrapConfig` stated it.
+/// A 0.0.0-pre.10 `BootstrapConfig` always used the Fleet root `__paranoid_fleet`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PgV10LocationFields {
-	/// The schema that holds every table of the v10 installation.
+	/// The schema that holds every table of the 0.0.0-pre.10 installation.
 	pub schema_name: PgSchemaName,
-	/// The root key that namespaces the v10 installation's Fleet records.
+	/// The root key that namespaces the 0.0.0-pre.10 installation's Fleet records.
 	pub fleet_root_key: RootKey,
 }
 
-/// The tables of a published v10 installation.
+/// The tables of a Paranoid 0.0.0-pre.10 installation.
 ///
 /// Building a location does no database work. Opening the installation checks that the
-/// tables exist and match a v10 release.
+/// tables exist and match Paranoid 0.0.0-pre.10.
 #[derive(Clone)]
 pub struct PgV10Location {
 	location: PgV10SourceLocation,
 }
 
 impl PgV10Location {
-	/// Locates the tables that a published v10 release created for this configuration. This
+	/// Locates the tables that Paranoid 0.0.0-pre.10 created for this configuration. This
 	/// performs no database work; opening the installation checks the tables.
 	pub fn new(fields: PgV10LocationFields) -> Self {
 		use PgV10SourceRole as Role;

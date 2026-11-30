@@ -1,5 +1,5 @@
 use super::*;
-use crate::installation::contract::{RepresentationPolicy, SchemaPolicy, StateStorageEnvelope};
+use crate::contract::{RepresentationPolicy, SchemaPolicy, StateStorageEnvelope};
 use crate::records::RecordNamespace;
 use crate::scope::{DocumentScopePolicy, ScopeIdentity, ScopeIdentityFields, ScopeOwner};
 

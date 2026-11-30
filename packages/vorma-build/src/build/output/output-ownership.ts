@@ -11,8 +11,8 @@ import {
 	tryAcquireProcessLock,
 	type ProcessLockError,
 } from "primitives-ts/processes/local-locks/node";
-import { describeCause } from "../issues.ts";
-import { ARTIFACT_PROTOCOL, getBuildDirPaths } from "./dist-dir.ts";
+import { describeCause } from "../issues.js";
+import { ARTIFACT_PROTOCOL, getBuildDirPaths } from "./dist-dir.js";
 
 /**
  * The owner record that a build or development session writes in its lock.
@@ -128,11 +128,16 @@ const VORMA_BUILD_DIR_ENTRY_NAMES: ReadonlySet<string> = new Set([
 	ARTIFACT_PROTOCOL.stagingDirName,
 ]);
 
-/** The entries that a build directory without build metadata may hold: those that a running build or session holds while it has published nothing. */
-const UNPUBLISHED_BUILD_DIR_ENTRY_NAMES: ReadonlySet<string> = new Set([
-	ARTIFACT_PROTOCOL.lockDirName,
-	ARTIFACT_PROTOCOL.stagingDirName,
-]);
+/** Vorma checks these metadata fields before taking ownership of published output. */
+const PublishedBuild = Schema.fromJsonString(
+	Schema.Struct({
+		formatVersion: Schema.Int,
+		clientBuildId: Schema.NonEmptyString,
+		declarationsHash: Schema.NonEmptyString,
+		staticPublicAssetsServeUrlPathPrefix: Schema.String,
+		runtimeMode: Schema.Literals(["prod", "dev"]),
+	}),
+);
 
 /** The entries that a build directory may hold beside a lock with a readable Vorma owner record: those that a session that ended without its cleanup leaves. */
 const LOCKED_BUILD_DIR_ENTRY_NAMES: ReadonlySet<string> = new Set([
@@ -155,17 +160,9 @@ function describeDirEntries(entries: ReadonlyArray<string>): string {
 }
 
 /**
- * Refuses a build directory that holds something other than Vorma's output,
- * which guards against a `core.distDir` in which `prod` or `dev` is already a
- * directory of the application. A directory belongs to Vorma when it does not
- * exist, when it is empty, when it holds Vorma build metadata, when it holds
- * nothing other than the lock and the staging directory, or when it holds
- * `public`, with or without the staging directory, beside a lock with a
- * readable Vorma owner record, whether its owner is alive or not. A
- * development session that ends without its cleanup before its first
- * metadata leaves the last of these: an owner removes its record when it
- * releases the lock, so the record remains only after an owner that ended
- * without releasing the lock, or while an owner runs.
+ * Before writing to a nonempty directory, check for Vorma metadata or a lock
+ * record from an interrupted build. An empty staging directory or a lock
+ * directory can also remain after a completed operation.
  */
 function checkBuildDirContents(input: {
 	readonly fileSystem: FileSystem.FileSystem;
@@ -174,27 +171,57 @@ function checkBuildDirContents(input: {
 }): Effect.Effect<void, OutputOwnershipIssue> {
 	const { fileSystem, path } = input;
 	return Effect.gen(function* () {
-		const entries = yield* fileSystem.readDirectory(input.dir).pipe(
-			Effect.catchReason("PlatformError", "NotFound", () => {
-				return Effect.succeed<ReadonlyArray<string>>([]);
-			}),
-		);
-		if (
-			entries.includes(ARTIFACT_PROTOCOL.buildMetadataFileName) ||
-			entries.every((entry) =>
-				UNPUBLISHED_BUILD_DIR_ENTRY_NAMES.has(entry),
-			)
-		) {
-			return;
+		const entries = yield* readDirIfPresent({ fileSystem, dir: input.dir });
+		if (entries.includes(ARTIFACT_PROTOCOL.buildMetadataFileName)) {
+			const filePath = path.join(
+				input.dir,
+				ARTIFACT_PROTOCOL.buildMetadataFileName,
+			);
+			yield* checkOutputPath({ filePath, rootDir: input.dir });
+			const stat = yield* fileSystem.stat(filePath);
+			// The Rust server accepts metadata files of at most 64 MiB.
+			if (
+				stat.type === "File" &&
+				stat.size <= 64n * 1024n * 1024n &&
+				Option.isSome(
+					Schema.decodeUnknownOption(PublishedBuild)(
+						yield* fileSystem.readFileString(filePath),
+					),
+				)
+			) {
+				return;
+			}
+			return yield* Effect.fail({
+				_tag: "OutputOwnershipIssue" as const,
+				dir: input.dir,
+				msg: `Vorma cannot identify ${filePath} as Vorma build metadata. Check core.distDir.`,
+			});
 		}
-		if (
-			entries.includes(ARTIFACT_PROTOCOL.lockDirName) &&
-			entries.every((entry) => LOCKED_BUILD_DIR_ENTRY_NAMES.has(entry)) &&
-			(yield* readLockOwner(
-				path.join(input.dir, ARTIFACT_PROTOCOL.lockDirName),
-			)) !== undefined
-		) {
-			return;
+		if (entries.every((entry) => LOCKED_BUILD_DIR_ENTRY_NAMES.has(entry))) {
+			if (
+				entries.includes(ARTIFACT_PROTOCOL.lockDirName) &&
+				(yield* readLockOwner(
+					path.join(input.dir, ARTIFACT_PROTOCOL.lockDirName),
+				)) !== undefined
+			) {
+				return;
+			}
+			if (!entries.includes(ARTIFACT_PROTOCOL.publicDirName)) {
+				if (!entries.includes(ARTIFACT_PROTOCOL.stagingDirName)) {
+					return;
+				}
+				const staged = yield* fileSystem.readDirectory(
+					path.join(input.dir, ARTIFACT_PROTOCOL.stagingDirName),
+				);
+				if (staged.length === 0) {
+					return;
+				}
+				return yield* Effect.fail({
+					_tag: "OutputOwnershipIssue" as const,
+					dir: input.dir,
+					msg: `Vorma cannot identify the contents of ${path.join(input.dir, ARTIFACT_PROTOCOL.stagingDirName)} as output from an interrupted build. Check core.distDir.`,
+				});
+			}
 		}
 		return yield* Effect.fail({
 			_tag: "OutputOwnershipIssue" as const,
@@ -545,18 +572,22 @@ export function createStagedBuildDir(input: {
 					stagedFileNames,
 					(fileName) => {
 						const target = path.join(published.publicDir, fileName);
-						return fileSystem
-							.makeDirectory(path.dirname(target), {
-								recursive: true,
-							})
-							.pipe(
-								Effect.andThen(
-									fileSystem.rename(
-										path.join(staged.publicDir, fileName),
-										target,
-									),
+						return checkOutputPath({
+							filePath: target,
+							rootDir: published.publicDir,
+						}).pipe(
+							Effect.andThen(
+								fileSystem.makeDirectory(path.dirname(target), {
+									recursive: true,
+								}),
+							),
+							Effect.andThen(
+								fileSystem.rename(
+									path.join(staged.publicDir, fileName),
+									target,
 								),
-							);
+							),
+						);
 					},
 					{ concurrency: 16, discard: true },
 				);
@@ -695,6 +726,16 @@ export function acquireOutputOwnership(input: {
 		const fileSystem = yield* FileSystem.FileSystem;
 		const path = yield* Path.Path;
 		const dir = yield* canonicalizeOutputPath(input.buildDir);
+		yield* Effect.forEach(
+			[ARTIFACT_PROTOCOL.lockDirName, ARTIFACT_PROTOCOL.stagingDirName],
+			(name) => {
+				return checkOutputPath({
+					filePath: path.join(dir, name),
+					rootDir: dir,
+				});
+			},
+			{ concurrency: 2, discard: true },
+		);
 		yield* checkBuildDirContents({ fileSystem, path, dir });
 		yield* fileSystem.makeDirectory(dir, { recursive: true });
 		const lockPath = path.join(dir, ARTIFACT_PROTOCOL.lockDirName);

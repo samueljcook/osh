@@ -71,9 +71,11 @@ impl PgNativeThrottler {
 							}
 						}
 						.await
-						.map_err(|error| NativeThrottlerPointError::Record {
-							identity: self.identity.record().clone(),
-							source: Box::new(error),
+						.map_err(|error| {
+							NativeThrottlerPointError::Record {
+								identity: self.identity.record().clone(),
+								source: Box::new(error),
+							}
 						});
 						result.map_err(NativeOperationError::Operation)
 					})

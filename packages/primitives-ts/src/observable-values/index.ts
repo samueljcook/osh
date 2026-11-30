@@ -51,6 +51,7 @@ export function createObservableValue<Value>(input: {
 			| { readonly kind: "removed" };
 	};
 	type Notification = {
+		next: Notification | undefined;
 		readonly change: ObservableValueChange<Value>;
 		readonly listeners: ReadonlyArray<Registration>;
 	};
@@ -58,54 +59,54 @@ export function createObservableValue<Value>(input: {
 		| { readonly kind: "idle" }
 		| {
 				readonly kind: "notifying";
-				readonly notifications: Array<Notification>;
+				tail: Notification;
 		  };
+	const { compareValuesForEqualityFn, onListenerErrorFn } = input;
 	let current = input.initialValue;
 	const listeners = new Set<Registration>();
 	let delivery: DeliveryState = { kind: "idle" };
 
 	function setValue(value: Value): void {
-		if (input.compareValuesForEqualityFn({ left: current, right: value })) {
+		if (compareValuesForEqualityFn({ left: current, right: value })) {
 			return;
 		}
-		const change = { value, previousValue: current };
+		const change = Object.freeze({ value, previousValue: current });
 		current = value;
-		const notification = { change, listeners: [...listeners] };
+		const notification: Notification = {
+			next: undefined,
+			change,
+			listeners: [...listeners],
+		};
 		if (delivery.kind === "notifying") {
-			delivery.notifications.push(notification);
+			delivery.tail.next = notification;
+			delivery.tail = notification;
 			return;
 		}
-		const notifying: Extract<DeliveryState, { kind: "notifying" }> = {
-			kind: "notifying",
-			notifications: [notification],
-		};
-		delivery = notifying;
+		delivery = { kind: "notifying", tail: notification };
 		const reportingErrors: Array<unknown> = [];
-		for (
-			let index = 0;
-			index < notifying.notifications.length;
-			index += 1
-		) {
-			const notification = notifying.notifications[index]!;
-			for (const registration of notification.listeners) {
+		let next: Notification | undefined = notification;
+		while (next !== undefined) {
+			const currentNotification: Notification = next;
+			for (const registration of currentNotification.listeners) {
 				if (registration.state.kind === "removed") {
 					continue;
 				}
 				const { listener } = registration.state;
 				const result = callWithResult(() =>
-					listener(notification.change),
+					listener(currentNotification.change),
 				);
 				if (result.kind === "error") {
 					const reported = callWithResult(() =>
-						input.onListenerErrorFn(result.error),
+						onListenerErrorFn(result.error),
 					);
 					if (reported.kind === "error") {
 						reportingErrors.push(reported.error);
 					}
 				}
 			}
+			next = currentNotification.next;
+			currentNotification.next = undefined;
 		}
-		notifying.notifications.length = 0;
 		delivery = { kind: "idle" };
 		if (reportingErrors.length > 0) {
 			throw new AggregateError(

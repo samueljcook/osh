@@ -1,13 +1,12 @@
 [package]
 name = "vorma-path-wire"
-description = "Vorma's canonical segment-preserving URL-path wire codec."
+version = "0.86.0-pre.9"
 edition = "2024"
+rust-version = "1.94"
 license = "MIT OR Apache-2.0"
-homepage = "https://vorma.dev"
 repository = "https://github.com/samueljcook/osh"
-version = "0.86.0-pre.8"
+description = "Vorma's canonical segment-preserving URL-path wire codec."
 publish = false
-
 include = ["/Cargo.toml", "/LICENSE", "/src/**/*.rs"]
 
 [package.metadata.release]

@@ -2,10 +2,10 @@
 
 use std::{fmt, sync::Arc};
 
-use crate::installation::contract::{ComponentPolicy, StateContractError};
+use crate::contract::CandidateComponentPolicy;
+use crate::contract::{ComponentPolicy, StateContractError};
+use crate::participant::ParticipantComponentSupport;
 use crate::records::RecordKey;
-use crate::runtime::participation::state::ParticipantComponentSupport;
-use crate::upgrade::policy::CandidateComponentPolicy;
 
 use super::cache::epoch_state::CacheEpochComponent;
 use super::once::state::OnceCompletionComponent;

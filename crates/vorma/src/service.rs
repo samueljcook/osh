@@ -15,6 +15,7 @@ use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Either, Empty, Limited};
 use primitives_rs::async_work::memoized_tasks::{TaskCtx, TaskRuntime};
+use primitives_rs::http::cross_origin_protection::CrossOriginProtection;
 use primitives_rs::http::range_requests::unsatisfied_content_range;
 use serde_json::Value;
 use tower_layer::Layer;
@@ -29,7 +30,9 @@ use crate::ctx::{
 	MatchedApiEndpoint, MatchedPage, PageRequestMode, PatternMatch, RequestFacts, RequestKind,
 	RequestedBuild,
 };
-use crate::declarations::{ApiEndpointInputSource, InputError, Invocation, input_failure_outcome};
+use crate::declarations::{
+	ApiEndpointInputSource, ApiEndpointKind, InputError, Invocation, input_failure_outcome,
+};
 use crate::execution::{Committed, FailedPosition, PhaseInvocation, PhaseResult, run_phase};
 use crate::finalize::{
 	ACCEPTS_CLIENT_REDIRECT_HEADER, CLIENT_BUILD_ID_HEADER, RedirectForm, ResolvedRedirect,
@@ -45,8 +48,9 @@ use crate::outcome::{
 };
 use crate::pattern::DecodedMatch;
 use crate::payload::{
-	CompiledPatternWire, DocumentInput, FailureWire, NavPayload, OrderedObject, RouteRecordWire,
-	SsrPayload, prepare_assets, render_document, to_document_attrs_wire, to_head_wire,
+	CompiledPatternWire, DocumentInput, FailureWire, NavPayload, OrderedObject, PageFailureWire,
+	PageWire, RouteRecordWire, SsrPayload, prepare_assets, render_document, to_document_attrs_wire,
+	to_head_wire,
 };
 use crate::plan::{
 	ApiEndpointInputPlan, ApiEndpointNode, ClassifiedRequest, CurrentPlan, Declarations, Plan,
@@ -134,6 +138,7 @@ pub(crate) struct AppServiceInner<State> {
 	pub(crate) max_request_body_size: usize,
 	pub(crate) tasks: TaskRuntime<State>,
 	pub(crate) skew_protection: SkewProtection,
+	pub(crate) cross_origin_protection: Arc<CrossOriginProtection>,
 }
 
 impl<State: Send + Sync + 'static> AppService<State> {
@@ -435,6 +440,27 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				node,
 				decoded_match,
 			} => {
+				if node.declaration.kind == ApiEndpointKind::Mutation
+					&& !node.declaration.allow_cross_origin
+					&& self
+						.cross_origin_protection
+						.verify_origin_headers(&parts.headers, &parts.uri)
+						.is_err()
+				{
+					let forbidden = Contribution {
+						status: Some(StatusCode::FORBIDDEN),
+						..Contribution::default()
+					};
+					return Handled::Response(finalize_api_endpoint_or_report(
+						finalize_api_endpoint_failure(
+							StatusCode::FORBIDDEN,
+							None,
+							&forbidden,
+							client_build_id,
+						),
+						client_build_id,
+					));
+				}
 				let Ok(requested_client_build_id) = read_requested_client_build_id(&parts.headers)
 				else {
 					return bad_request();
@@ -467,7 +493,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			target_resolver,
 			request_parts: Arc::new(parts),
 			latest_known_client_build_id: client_build_id.as_str().to_owned(),
-			static_public_assets: Arc::clone(&snapshot.static_public_assets),
+			static_public_assets: Arc::clone(&snapshot.metadata.static_public_asset_urls),
 			kind,
 		});
 		let session = RequestSession {
@@ -803,11 +829,14 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				loader_output: output,
 			});
 		}
-		let failure = input.failed_position.as_ref().map(|error| FailureWire {
-			index: Some(error.index),
-			status: error.status.as_u16(),
-			public_error: error.public_error.as_ref(),
+		let failure = input.failed_position.as_ref().map(|error| PageFailureWire {
+			index: error.index,
+			failure: FailureWire {
+				status: error.status.as_u16(),
+				public_error: error.public_error.as_ref(),
+			},
 		});
+		let page = PageWire { routes, failure };
 		let contribution = &input.contribution;
 		let document = &contribution.document;
 		let head = self.head_rules.deduplicate(document.head_changes());
@@ -815,8 +844,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		let response = match input.page_response {
 			PageResponse::NavPayload => {
 				let payload = NavPayload {
-					routes,
-					failure,
+					page,
 					head: to_head_wire(&head),
 					document_attrs: to_document_attrs_wire(document),
 					deps: &assets.nav_dep_urls,
@@ -830,12 +858,11 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			PageResponse::Document => {
 				let module_preload_urls: Vec<&str> =
 					std::iter::once(metadata.client_entry.import_url.as_str())
-						.chain(routes.iter().filter_map(|route| route.import_url))
+						.chain(page.routes.iter().filter_map(|route| route.import_url))
 						.chain(assets.document_dep_urls.iter().map(String::as_str))
 						.collect();
 				let payload = SsrPayload {
-					routes,
-					failure,
+					page,
 					client_build_id: client_build_id.as_str(),
 					document_attrs: to_document_attrs_wire(document),
 					is_dev: metadata.runtime_mode == RuntimeMode::Dev,
@@ -1105,6 +1132,7 @@ fn find_static_public_asset_file_name<'a>(
 		.ok()?
 		.join("/");
 	snapshot
+		.metadata
 		.static_public_asset_file_names
 		.get(&file_name)
 		.map(String::as_str)

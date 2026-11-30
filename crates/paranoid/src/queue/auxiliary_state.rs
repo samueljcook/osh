@@ -5,7 +5,7 @@
 
 use super::state::QueueStateError;
 use super::{DedupeKey, JobId, TaskName};
-use crate::installation::contract::{
+use crate::contract::{
 	BoundComponentContract, BoundStateSchema, ContractStateReadError, RepresentationPolicy,
 	SchemaPolicy, StateContractError, StateStorageEnvelope,
 };
@@ -164,7 +164,8 @@ impl QueueAuxiliarySchemas {
 		component: &'a BoundComponentContract<'_, '_, C>,
 		namespace: RecordNamespace,
 		dead_letter_id: JobId,
-	) -> Result<AuxiliarySchemaBinding<'a, NativeDeadLetterState>, AuxiliaryRepresentationError> {
+	) -> Result<AuxiliarySchemaBinding<'a, NativeDeadLetterState>, AuxiliaryRepresentationError>
+	{
 		self.bind(
 			component,
 			&self.dead_letter,
@@ -265,9 +266,7 @@ impl<T: AuxiliaryRecord> AuxiliarySchemaBinding<'_, T> {
 		}
 		self.check(state, metadata)?;
 		let body = self.schema.encode(state)?;
-		EncodedRecord::derive(body, metadata, |encoded, metadata| {
-			Ok(self.decode_stored(encoded, metadata)?.project())
-		})
+		Ok(EncodedRecord::new(body, metadata, state.project()))
 	}
 	fn decode_stored(
 		&self,

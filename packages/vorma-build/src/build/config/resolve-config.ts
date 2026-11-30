@@ -1,14 +1,14 @@
 import { Effect, Result } from "effect";
 import * as Path from "effect/Path";
 import { normalizePath } from "vite";
-import type { VormaConfig } from "../../config.ts";
-import { readConfigFilePath } from "../../vite/plugin-api.ts";
+import type { VormaConfig } from "../../config.js";
+import { readConfigFilePath } from "../../vite/plugin-api.js";
 import {
 	ARTIFACT_PROTOCOL,
 	getBuildDirPaths,
 	type BuildDirPaths,
-} from "../output/dist-dir.ts";
-import { parseUrlPathname } from "./url-pathname.ts";
+} from "../output/dist-dir.js";
+import { parseUrlPathname } from "./url-pathname.js";
 
 export type StaticPublicAssetsServeUrlPathPrefix = "/" | `/${string}/`;
 

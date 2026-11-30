@@ -1,15 +1,15 @@
 //! TopicEvent intrinsic metadata access and separately declared typed replacement.
 
 use super::{PayloadScopeError, PayloadScopeValueError, payload_policy, require_record_identity};
+use crate::contract::{
+	BoundComponentContract, BoundComponentReader, ComponentDeclaration, ComponentPolicy,
+	StateContractError, StateStorageEnvelope,
+};
 use crate::fleet::payload::identity::NativeFleetPayloadIdentity;
 use crate::fleet::payload::state::{FleetPayload, require_payload_policy};
 use crate::fleet::topic::event_state::{
 	NativeTopicEventState, NativeTopicEventStateFields, TopicEventComponent, TopicEventIdentity,
 	TopicEventReaderFields, TopicEventWriterFields,
-};
-use crate::installation::contract::{
-	BoundComponentContract, BoundComponentReader, ComponentDeclaration, ComponentPolicy,
-	StateContractError, StateStorageEnvelope,
 };
 use crate::records::{
 	EncodedRecord, RecordIdentity, RecordMetadata, StateTimestampMicros, StoredRecord,

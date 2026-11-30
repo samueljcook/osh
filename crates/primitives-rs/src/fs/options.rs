@@ -126,6 +126,14 @@ pub struct WriteOptions {
 	pub durability: Durability,
 }
 
+impl WriteOptions {
+	pub(crate) fn check_supported(self) -> std::io::Result<()> {
+		self.permissions.check_supported()?;
+		self.durability.check_supported()?;
+		self.mode.check_supported()
+	}
+}
+
 /// Size bound and file policy for atomic publication from a reader.
 pub struct WriteFromReaderOptions<'a> {
 	/// Maximum input size in bytes. Zero permits only an empty input.

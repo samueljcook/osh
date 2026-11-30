@@ -111,7 +111,7 @@ pub enum RequestMatch {
 /// The view pattern matches that Vorma found for a page request, outermost first.
 #[derive(Clone, Debug)]
 pub struct MatchedPage {
-	pub(crate) pattern_matches: Vec<PatternMatch>,
+	pub(crate) pattern_matches: Arc<[PatternMatch]>,
 }
 
 /// One matched view pattern: the pattern as written and the params and splat
@@ -146,7 +146,9 @@ impl MatchedPage {
 	/// Creates the matched page of a request from its pattern matches,
 	/// outermost first. A test uses it to build a handler context.
 	pub fn new(pattern_matches: Vec<PatternMatch>) -> Self {
-		Self { pattern_matches }
+		Self {
+			pattern_matches: pattern_matches.into(),
+		}
 	}
 
 	/// The params of the pattern match that has `Params`' pattern, or
@@ -266,6 +268,8 @@ pub struct ViewLoaderCtx<State, Params, Input> {
 	pub input: Input,
 	/// The loader's pattern as written.
 	pub pattern: &'static str,
+	/// All view patterns that matched this page, from the outermost view to the innermost.
+	pub matched_page: MatchedPage,
 	/// The request's method, URI, headers, and extensions.
 	///
 	/// The URI omits Vorma's transport parameters, `vorma-json` and, while
@@ -351,7 +355,16 @@ impl RequestFacts {
 		&self,
 		handler_facts: HandlerFacts<State, Params, Input>,
 	) -> ViewLoaderCtx<State, Params, Input> {
+		let RequestKind::Page {
+			matched,
+			csp_sources,
+			..
+		} = &self.kind
+		else {
+			unreachable!("only a page request invokes view loaders");
+		};
 		ViewLoaderCtx {
+			matched_page: matched.clone(),
 			state: handler_facts.state,
 			params: handler_facts.params,
 			input: handler_facts.input,
@@ -360,7 +373,7 @@ impl RequestFacts {
 			task_ctx: handler_facts.task_ctx,
 			static_public_assets: Arc::clone(&self.static_public_assets),
 			page_hrefs: self.to_page_hrefs(),
-			csp_sources: self.kind.to_csp_sources(),
+			csp_sources: Arc::clone(csp_sources),
 			latest_known_client_build_id: self.latest_known_client_build_id.clone(),
 		}
 	}

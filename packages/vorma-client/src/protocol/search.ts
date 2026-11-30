@@ -4,7 +4,7 @@ import {
 	createSuccessResult,
 	type Result,
 } from "primitives-ts/results";
-import { checkWellFormedUnicode } from "./path.ts";
+import { checkWellFormedUnicode } from "./path.js";
 
 /*
 The search-parameter grammar over plain JSON values. Dots in a key separate

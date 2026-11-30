@@ -10,10 +10,11 @@
 //! the typed documents of one declared document scope, keeps their index entries, and runs index
 //! queries.
 //!
-//! Every handle addresses a value by a [`RecordKey`] of bytes. While a namespace is still in v10
-//! storage, and always for `PgEncryptedRaw`, the key must be the text of a valid v10 key. [`Key`]
-//! builds that text from parts, and `RecordKey::from(&key)` is also the record key of a value
-//! that published v10 stored under that key. A [`KeyPrefix`] builds the prefix of such keys.
+//! Every handle addresses a value by a [`RecordKey`] of bytes. While a namespace is still in
+//! 0.0.0-pre.10 storage, and always for `PgEncryptedRaw`, the key must be the text of a valid
+//! 0.0.0-pre.10 key. [`Key`] builds that text from parts, and `RecordKey::from(&key)` is also the
+//! record key of a value that Paranoid 0.0.0-pre.10 stored under that key. A [`KeyPrefix`] builds
+//! the prefix of such keys.
 //!
 //! A [`Ttl`] counts from the database clock reading that a write takes after it locks its
 //! records, and every time in a result comes from the database clock. An operation on a pool

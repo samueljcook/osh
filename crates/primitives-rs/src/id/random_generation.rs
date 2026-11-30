@@ -2,10 +2,8 @@ use std::{fmt, num::NonZeroUsize};
 
 use zeroize::Zeroizing;
 
-use crate::{
-	english_words::ENGLISH_WORDS,
-	random::secure_bytes::{RandomError, fill_random_bytes, fill_random_bytes_with_source},
-};
+use crate::encoding::english_words::ENGLISH_WORDS;
+use crate::random::secure_bytes::{RandomError, fill_random_bytes, fill_random_bytes_with_source};
 
 /// A borrowed alphabet of 2–128 distinct ASCII characters.
 ///
@@ -97,7 +95,7 @@ impl fmt::Display for RandomTextIdAlphabetError {
 impl std::error::Error for RandomTextIdAlphabetError {}
 
 /// Explicit alphabet and output length for random text identifiers.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RandomTextIdOptions<'a> {
 	/// Distinct characters sampled with equal probability.
 	pub alphabet: RandomTextIdAlphabet<'a>,
@@ -106,7 +104,7 @@ pub struct RandomTextIdOptions<'a> {
 }
 
 /// Explicit word count for hyphen-separated English identifiers.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RandomWordIdOptions {
 	/// Exact number of independently sampled words.
 	pub word_count: NonZeroUsize,
@@ -169,12 +167,24 @@ fn generate_random_text_id_with_source(
 	let accepted_values = (256 / alphabet.len()) * alphabet.len();
 	let mut random = Zeroizing::new([0_u8; 256]);
 	while output.len() < length {
-		let count = (length - output.len()).min(random.len());
+		let remaining = length - output.len();
+		let count = if accepted_values == 256 {
+			remaining.min(random.len())
+		} else {
+			remaining
+				.saturating_mul(256)
+				.div_ceil(accepted_values)
+				.saturating_add(4)
+				.min(random.len())
+		};
 		fill_random_bytes_with_source(&mut random[..count], &mut random_fill_fn)
 			.map_err(RandomIdError::Random)?;
 		for &byte in &random[..count] {
 			if usize::from(byte) < accepted_values {
 				output.push(char::from(alphabet[usize::from(byte) % alphabet.len()]));
+				if output.len() == length {
+					break;
+				}
 			}
 		}
 	}

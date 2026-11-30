@@ -1,7 +1,7 @@
 //! The core Raw component: the installation's own Raw records, which hold the key-value items
 //! that a v10 installation moved into the native installation.
 
-use crate::installation::contract::{
+use crate::contract::{
 	ComponentDeclaration, ComponentDeclarationFields, ComponentPolicy, ComponentPolicyFields,
 	ComponentSettings, ComponentSettingsDeclaration, ComponentSettingsRequirement,
 	SemanticContractDef, StateContractError,

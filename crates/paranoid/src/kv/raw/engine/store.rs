@@ -10,14 +10,14 @@ mod point;
 use crate::records::metadata_mutation::{RecordMetadataMutationLock, RecordMetadataUpdateLock};
 use std::{convert::Infallible, num::NonZeroU32, sync::Arc};
 
+use crate::contract::{
+	ComponentDeclaration, ComponentDeclarationFields, ComponentSettingsDeclaration,
+	ComponentSettingsRequirement, SemanticContractDef,
+};
+use crate::db::ProtocolError;
 use crate::db::{
 	Database, DatabaseError, TransactionFailure, WriteDatabase, run_transaction_read,
 	run_transaction_write,
-};
-use crate::installation::ProtocolError;
-use crate::installation::contract::{
-	ComponentDeclaration, ComponentDeclarationFields, ComponentSettingsDeclaration,
-	ComponentSettingsRequirement, SemanticContractDef,
 };
 use crate::records::postgres::v10::relocating_point::{
 	PgRelocatingPointStorage, RelocatingPointBinding, RelocatingPointError,
@@ -335,7 +335,8 @@ impl PgNativeRawKvStore {
 		&self,
 		database: impl WriteDatabase,
 		request: crate::kv::raw::model::many::RawManySetRequest,
-	) -> Result<crate::kv::raw::model::many::RawManyWriteResult, super::many::NativeRawManyError> {
+	) -> Result<crate::kv::raw::model::many::RawManyWriteResult, super::many::NativeRawManyError>
+	{
 		super::many::write_core(&self.bindings, database, request).await
 	}
 
@@ -344,7 +345,8 @@ impl PgNativeRawKvStore {
 		&self,
 		database: impl Database,
 		request: &crate::kv::raw::model::many::RawManyReadRequest,
-	) -> Result<crate::kv::raw::model::many::RawManyReadResult, super::many::NativeRawManyError> {
+	) -> Result<crate::kv::raw::model::many::RawManyReadResult, super::many::NativeRawManyError>
+	{
 		super::many::read_core(&self.bindings, database, request).await
 	}
 

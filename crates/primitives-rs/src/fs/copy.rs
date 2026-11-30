@@ -1,8 +1,23 @@
+use std::collections::HashSet;
 use std::io;
 
 use cap_fs_ext::MetadataExt;
 
+use super::dir::finalize_deferred_dirs;
 use super::{CreateDirOptions, Dir, RelativePath, WriteError, WriteOptions, WriteOutcome};
+
+enum CopyEntry {
+	Dir(RelativePath),
+	File(RelativePath),
+}
+
+impl CopyEntry {
+	fn path(&self) -> &RelativePath {
+		match self {
+			Self::Dir(path) | Self::File(path) => path,
+		}
+	}
+}
 
 /// Source dir and relative file for a copy operation.
 pub struct FileCopySource<'a> {
@@ -112,8 +127,9 @@ impl Dir {
 			Err(error) if error.kind() == io::ErrorKind::NotFound => {}
 			Err(error) => return Err(error.into()),
 		}
-		self.copy_open_file_atomically(
-			destination,
+		Self::copy_open_file_in_parent(
+			&parent,
+			name,
 			&mut source_file,
 			options.max_size,
 			options.write,
@@ -141,7 +157,7 @@ impl Dir {
 			super::Durability::FileAndDir.check_supported()?;
 		}
 		let destination_id = self.inner.dir_metadata()?;
-		let source_id = source.inner.dir_metadata()?;
+		let mut source_dir_ids = HashSet::new();
 		let mut inventory = Vec::new();
 		let mut pending = vec![(std::path::PathBuf::new(), 0usize)];
 		while let Some((prefix, depth)) = pending.pop() {
@@ -160,6 +176,7 @@ impl Dir {
 				)
 				.into());
 			}
+			source_dir_ids.insert((metadata.dev(), metadata.ino()));
 			for entry in dir.entries()? {
 				let entry = entry?;
 				if inventory.len() == options.max_entries || depth >= options.max_depth {
@@ -174,19 +191,21 @@ impl Dir {
 				let metadata = dir.symlink_metadata(entry.file_name())?;
 				if metadata.is_dir() {
 					pending.push((path.as_path().to_owned(), depth + 1));
-				} else if !metadata.is_file() {
+					inventory.push(CopyEntry::Dir(path));
+				} else if metadata.is_file() {
+					inventory.push(CopyEntry::File(path));
+				} else {
 					return Err(super::invalid_entry().into());
 				}
-				inventory.push((path, metadata.is_dir()));
 			}
 		}
-		// Reject overlap that would overwrite source entries during the copy.
-		for (path, is_dir) in &inventory {
-			if *is_dir {
-				match self.open_dir(path) {
+		// Reject overlap or existing type conflicts before mutating the destination.
+		for entry in &inventory {
+			match entry {
+				CopyEntry::Dir(path) => match self.open_dir(path) {
 					Ok(dir) => {
 						let metadata = dir.inner.dir_metadata()?;
-						if metadata.dev() == source_id.dev() && metadata.ino() == source_id.ino() {
+						if source_dir_ids.contains(&(metadata.dev(), metadata.ino())) {
 							return Err(io::Error::new(
 								io::ErrorKind::InvalidInput,
 								"copy destination overlaps the source tree",
@@ -196,36 +215,53 @@ impl Dir {
 					}
 					Err(error) if error.kind() == io::ErrorKind::NotFound => {}
 					Err(error) => return Err(error.into()),
-				}
+				},
+				CopyEntry::File(path) => match self.open_parent_dir(path) {
+					Ok((parent, name)) => match parent.symlink_metadata(name) {
+						Ok(metadata) if !metadata.is_file() => {
+							return Err(super::invalid_entry().into());
+						}
+						Ok(_) => {}
+						Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+						Err(error) => return Err(error.into()),
+					},
+					Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+					Err(error) => return Err(error.into()),
+				},
 			}
 		}
-		inventory.sort_by(|a, b| a.0.as_path().cmp(b.0.as_path()));
+		inventory.sort_by(|a, b| a.path().as_path().cmp(b.path().as_path()));
+		let mut deferred_dirs = Vec::new();
 		let mut result = CopyDirOutcome {
 			files_published: 0,
 			files_unchanged: 0,
 		};
-		for (path, is_dir) in inventory {
-			if is_dir {
-				self.create_dir_all(&path, options.dir)?;
-			} else {
-				match self
-					.copy_file(
-						&path,
-						FileCopySource {
-							dir: source,
-							path: &path,
-						},
-						options.file,
-					)
-					.map_err(|source| CopyDirError::File {
-						path: path.clone(),
-						source,
-					})? {
-					WriteOutcome::Published => result.files_published += 1,
-					WriteOutcome::Unchanged => result.files_unchanged += 1,
+		for entry in inventory {
+			match entry {
+				CopyEntry::Dir(path) => {
+					self.create_dir_all_with_deferred(&path, options.dir, &mut deferred_dirs)?;
+				}
+				CopyEntry::File(path) => {
+					match self
+						.copy_file(
+							&path,
+							FileCopySource {
+								dir: source,
+								path: &path,
+							},
+							options.file,
+						)
+						.map_err(|source| CopyDirError::File {
+							path: path.clone(),
+							source,
+						})? {
+						WriteOutcome::Published => result.files_published += 1,
+						WriteOutcome::Unchanged => result.files_unchanged += 1,
+					}
 				}
 			}
 		}
+		finalize_deferred_dirs(deferred_dirs, options.dir)?;
 		Ok(result)
 	}
 }

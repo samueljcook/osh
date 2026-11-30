@@ -3,8 +3,8 @@ import {
 	createSharedResource,
 	type SharedResourceHold,
 } from "primitives-ts/shared-resources";
-import type { ClientOutputScope } from "../views.ts";
-import type { RouteEntry } from "./core-state.ts";
+import type { ClientOutputScope } from "../protocol/views.js";
+import type { RouteEntry } from "./core-state.js";
 
 /** The preparation, frame, and cache references to one client-loader output. */
 export type ClientOutputResources = {

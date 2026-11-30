@@ -15,9 +15,9 @@ use crate::records::{
 use std::collections::{BTreeMap, BTreeSet};
 
 mod acquire;
-pub(crate) mod apply;
+pub mod apply;
 
-pub(crate) enum RecordManyWriteLayout<'a> {
+pub enum RecordManyWriteLayout<'a> {
 	Native(&'a PgPointStorage),
 	Source(&'a PgSourcePointStorage),
 	Relocating(&'a PgRelocatingPointStorage),
@@ -38,12 +38,12 @@ impl RecordManyWriteLayout<'_> {
 		}
 	}
 }
-pub(crate) struct RecordManyWriteAcquisition<'a, 'tx> {
-	pub(crate) tx: &'a mut WriteTx<'tx>,
-	pub(crate) layout: RecordManyWriteLayout<'a>,
-	pub(crate) namespace: &'a RecordNamespace,
-	pub(crate) keys: Vec<RecordKey>,
-	pub(crate) source_texts: Option<Vec<String>>,
+pub struct RecordManyWriteAcquisition<'a, 'tx> {
+	pub tx: &'a mut WriteTx<'tx>,
+	pub layout: RecordManyWriteLayout<'a>,
+	pub namespace: &'a RecordNamespace,
+	pub keys: Vec<RecordKey>,
+	pub source_texts: Option<Vec<String>>,
 }
 struct RecordManyHeldSet<'a, 'tx> {
 	tx: &'a mut WriteTx<'tx>,
@@ -68,13 +68,13 @@ enum HeldManyRow {
 	/// to the native row and deletes the v10 row.
 	SourceValue(ReservationOwnership),
 }
-pub(crate) struct PgRecordManyWriteLock<'a, 'tx> {
+pub struct PgRecordManyWriteLock<'a, 'tx> {
 	held: RecordManyHeldSet<'a, 'tx>,
 	observed_at: StateTimestampMicros,
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum RecordManyWriteError {
+pub enum RecordManyWriteError {
 	#[error("record batch database work failed")]
 	Database(#[from] DatabaseError),
 	#[error("record batch native record is invalid")]
@@ -106,7 +106,7 @@ pub(crate) enum RecordManyWriteError {
 	},
 }
 impl RecordManyWriteError {
-	pub(crate) fn database_error(&self) -> Option<&DatabaseError> {
+	pub fn database_error(&self) -> Option<&DatabaseError> {
 		match self {
 			Self::Database(e) => Some(e),
 			Self::Native(e) => e.database_error(),
@@ -121,7 +121,7 @@ impl RecordManyWriteError {
 			_ => None,
 		}
 	}
-	pub(crate) fn identity(&self) -> Option<&RecordIdentity> {
+	pub fn identity(&self) -> Option<&RecordIdentity> {
 		match self {
 			Self::Record { identity, .. } => Some(identity),
 			Self::Cleanup {
@@ -133,7 +133,7 @@ impl RecordManyWriteError {
 			_ => None,
 		}
 	}
-	pub(crate) fn input_index(&self) -> Option<usize> {
+	pub fn input_index(&self) -> Option<usize> {
 		match self {
 			Self::Record { input_index, .. } => Some(*input_index),
 			Self::Cleanup {
@@ -145,7 +145,7 @@ impl RecordManyWriteError {
 			_ => None,
 		}
 	}
-	pub(crate) fn commit_outcome_is_unknown(&self) -> bool {
+	pub fn commit_outcome_is_unknown(&self) -> bool {
 		match self {
 			Self::Cleanup {
 				primary_error,
@@ -170,7 +170,7 @@ impl RecordManyWriteError {
 	}
 }
 impl<'a, 'tx> PgRecordManyWriteLock<'a, 'tx> {
-	pub(crate) async fn acquire(
+	pub async fn acquire(
 		fields: RecordManyWriteAcquisition<'a, 'tx>,
 	) -> Result<Self, RecordManyWriteError> {
 		let completion = fields.tx.track_state_mutation();
@@ -208,10 +208,10 @@ impl<'a, 'tx> PgRecordManyWriteLock<'a, 'tx> {
 		let observed_at = acquire::acquire(&mut held).await?;
 		Ok(Self { held, observed_at })
 	}
-	pub(crate) fn observed_at(&self) -> StateTimestampMicros {
+	pub fn observed_at(&self) -> StateTimestampMicros {
 		self.observed_at
 	}
-	pub(crate) async fn replace(
+	pub async fn replace(
 		mut self,
 		records: Vec<EncodedRecord>,
 	) -> Result<(), RecordManyWriteError> {
@@ -235,12 +235,12 @@ impl<'a, 'tx> PgRecordManyWriteLock<'a, 'tx> {
 		self.held.completion.complete();
 		Ok(())
 	}
-	pub(crate) async fn keep(mut self) -> Result<(), RecordManyWriteError> {
+	pub async fn keep(mut self) -> Result<(), RecordManyWriteError> {
 		apply::cleanup(&mut self.held).await?;
 		self.held.completion.complete();
 		Ok(())
 	}
-	pub(crate) async fn reject(self, primary: RecordManyWriteError) -> RecordManyWriteError {
+	pub async fn reject(self, primary: RecordManyWriteError) -> RecordManyWriteError {
 		match self.keep().await {
 			Ok(()) => primary,
 			Err(cleanup) => RecordManyWriteError::Cleanup {

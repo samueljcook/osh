@@ -1,8 +1,8 @@
 //! Actual-code Primitive payload writer stages without effective policy or coverage authority.
 
+use crate::contract::{RepresentationPolicy, SchemaPolicy, StateContractError};
 use crate::fleet::payload::scope::retained::RetainedPayloadError;
 use crate::fleet::primitive_scope::ManagedPrimitiveRegistration;
-use crate::installation::contract::{RepresentationPolicy, SchemaPolicy, StateContractError};
 use crate::scope::managed::{
 	ManagedScopeRegistration, ManagedScopeRegistry, ManagedScopeRegistryError,
 };

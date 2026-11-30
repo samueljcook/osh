@@ -69,7 +69,7 @@ pub use language::{
 	PatternLanguageError,
 };
 pub use pattern::{
-	FlatPattern, NestedPattern, Pattern, PatternComparison, PatternError, Segment,
+	FlatPattern, MatchTieKey, NestedPattern, Pattern, PatternComparison, PatternError, Segment,
 	compare_matching_patterns, patterns_can_match_one_path,
 };
 pub use tree::{

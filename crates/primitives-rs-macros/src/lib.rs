@@ -1,7 +1,6 @@
-//! `primitives-rs` procedural macros.
+//! Procedural derive macros for Rust-to-TypeScript type generation.
 //!
-//! Application code should use `primitives_rs::tsgen::TsGen`; this crate is an
-//! implementation detail.
+//! Consumers of `primitives-rs` should use `primitives_rs::tsgen::TsGen`.
 
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
@@ -201,9 +200,8 @@ use syn::parse_macro_input;
 /// - `HashMap` and `BTreeMap` fields with non-`String` keys, including maps
 ///   inside `Option`, `Vec`, `Box`, or a fixed-size array because
 ///   TypeScript object keys are strings.
-/// - `serde` attributes on the fields of tuple structs, newtype structs, and
-///   tuple or newtype variants. A `#[serde(transparent)]` struct's field
-///   accepts the attributes of a named-field struct's fields.
+/// - `serde` attributes on the fields of tuple structs, newtype structs,
+///   `#[serde(transparent)]` structs, and tuple or newtype variants.
 /// - A field with a generic associated-type projection.
 /// - `#[serde(tag = "...")]` on a struct.
 ///

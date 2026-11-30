@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use crate::contract::CandidateComponentPolicy;
+use crate::contract::StateContractError;
 use crate::fleet::counter::state::{CounterInitialPolicyError, CounterUpgradeSelection};
 use crate::fleet::lease::{LeaseBindingError, LeaseSourceInitialPolicyError};
 use crate::fleet::scalar::{
@@ -10,19 +12,17 @@ use crate::fleet::scalar::{
 use crate::installation::administration::{
 	NativeAdministrationError, PgInitialAdministrationPolicyFields, PgNativeAdministration,
 };
-use crate::installation::contract::StateContractError;
 use crate::queue::{
 	QueueGroupError, QueueInitialSourcePoliciesFields, QueueInitialSourcePolicyError,
 	QueueJobInitialPolicyFields, QueueRecoveryPolicy,
 };
 use crate::runtime::admission::bindings::PgInstallationAdmissionBinding;
 use crate::runtime::targets::NativeRuntimeTargetCode;
-use crate::scope::ScopePolicy;
-use crate::scope::selection::{ScopeSelectionError, ScopeSelections};
+use crate::scope::selection::ScopeSelections;
 use crate::upgrade::policy::scope::ScopeUpgradeCandidatePolicies;
 use crate::upgrade::policy::{
-	CandidateComponentPolicy, InstallationUpgradeCandidate, UpgradeCandidatePolicies,
-	UpgradeCandidatePoliciesFields, UpgradeCompatibilityError,
+	InstallationUpgradeCandidate, UpgradeCandidatePolicies, UpgradeCandidatePoliciesFields,
+	UpgradeCompatibilityError,
 };
 
 /// Whether the requested final target keeps the code that reads and writes v10 data.
@@ -62,10 +62,8 @@ pub(super) fn assemble_target(
 ) -> Result<InstallationUpgradeCandidate, UpgradeTargetSelectionError> {
 	let code = fields.code;
 	let core = fields.core;
-	let imported = matches!(
-		code.installation().as_ref(),
-		PgInstallationAdmissionBinding::Imported { .. }
-	);
+	let imported = code.installation().current_upgrade_origin()
+		== crate::upgrade::work::UpgradeSourceOrigin::Imported;
 	if !imported && core.source == CoreSourceRetention::RetainV10 {
 		return Err(UpgradeTargetSelectionError::ImportedSourceRequired);
 	}
@@ -74,7 +72,11 @@ pub(super) fn assemble_target(
 		CoreSourceRetention::NativeOnly => CounterUpgradeSelection::NativeOnly,
 	};
 
-	let scopes = assemble_scopes(code, fields.scopes)?;
+	let scopes = fields
+		.scopes
+		.map(|selections| ScopeUpgradeCandidatePolicies::new(selections.into_candidates()))
+		.transpose()
+		.map_err(UpgradeCompatibilityError::from)?;
 	let administration = code.administration();
 	let administrative_policy =
 		PgNativeAdministration::initial_policy_from_schemas(PgInitialAdministrationPolicyFields {
@@ -181,28 +183,6 @@ pub(super) fn assemble_target(
 	})
 }
 
-fn assemble_scopes(
-	code: &NativeRuntimeTargetCode,
-	explicit: Option<ScopeSelections>,
-) -> Result<Option<ScopeUpgradeCandidatePolicies>, UpgradeTargetSelectionError> {
-	let policies: Vec<ScopePolicy> = explicit
-		.map(ScopeSelections::into_upgrade_candidate_policies)
-		.transpose()?
-		.map(|scopes| scopes.targets().policies().to_vec())
-		.unwrap_or_else(Vec::new);
-	if policies.is_empty() {
-		return Ok(None);
-	}
-	let candidates = policies
-		.into_iter()
-		.map(|policy| code.scopes().bind_final_candidate(policy))
-		.collect::<Result<Vec<_>, _>>()?;
-	ScopeUpgradeCandidatePolicies::new(candidates)
-		.map(Some)
-		.map_err(UpgradeCompatibilityError::from)
-		.map_err(UpgradeTargetSelectionError::from)
-}
-
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum UpgradeTargetSelectionError {
 	#[error("upgrade physical source choices require an imported installation")]
@@ -225,10 +205,6 @@ pub(crate) enum UpgradeTargetSelectionError {
 	Queue(#[from] QueueGroupError),
 	#[error("upgrade Queue source policies do not bind the observed layout")]
 	QueueSourcePolicy(#[from] QueueInitialSourcePolicyError),
-	#[error("upgrade explicit scope selections are invalid")]
-	Scopes(#[from] ScopeSelectionError),
-	#[error("upgrade scope choices do not bind the Runtime's code")]
-	ScopeCode(#[from] crate::scope::managed::ManagedScopeRegistryError),
 	#[error("upgrade derived component policy does not bind its declaration")]
 	Contract(#[from] StateContractError),
 	#[error("upgrade complete target does not bind its code")]

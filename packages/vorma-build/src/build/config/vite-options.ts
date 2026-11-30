@@ -1,6 +1,6 @@
 import type { Server } from "node:http";
 import type { UserConfig } from "vite";
-import { ARTIFACT_PROTOCOL } from "../output/dist-dir.ts";
+import { ARTIFACT_PROTOCOL } from "../output/dist-dir.js";
 
 /*
 The Vite options that Vorma applies in its own Vite invocations, and the check

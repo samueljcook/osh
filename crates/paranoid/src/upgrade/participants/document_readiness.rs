@@ -224,7 +224,11 @@ impl PgNativeUpgradeParticipants {
 		let interruption = tx.statement_interruption_marker();
 		let (source_phase, mut physical) =
 			tokio::time::timeout_at(tokio_instant(pin_deadline), async {
-				let phase = self.config.installation_binding.pin_source(tx).await?;
+				let phase = self
+					.config
+					.installation_binding
+					.pin_source_if_present(tx)
+					.await?;
 				let physical = self
 					.config
 					.control_storage

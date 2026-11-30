@@ -2,17 +2,17 @@
 
 import type { JSX } from "@solidjs/web";
 import { flush, type Component } from "solid-js";
-import { createClientCore } from "../adapter-api.ts";
+import { createClientCore } from "../engine/adapter-api.js";
 import type {
 	CoreOptions,
 	ViewDeclaredErrorOf,
 	PageError,
 	ViewPattern,
 	VormaClient,
-} from "../index.ts";
-import { AdapterProvider, type ErrorComponent } from "./context.ts";
-import type { DefaultLinkProps } from "./link.tsx";
-import { RootViewOutlet } from "./outlet.tsx";
+} from "../engine/index.js";
+import { AdapterProvider, type ErrorComponent } from "./context.js";
+import type { DefaultLinkProps } from "./link.js";
+import { RootViewOutlet } from "./outlet.js";
 
 export type VormaClientOptions = CoreOptions & {
 	/**

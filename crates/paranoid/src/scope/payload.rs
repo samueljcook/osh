@@ -2,11 +2,11 @@
 
 use super::payload_policy::primitive_policy;
 use super::{ScopeError, ScopeIdentity, ScopePolicy};
+use crate::contract::role_binding::{BoundSchemaReader, bind_producer};
+use crate::contract::{BoundStateSchema, StateStorageEnvelope};
 use crate::fleet::payload::state::{
 	FleetPayload, FleetPayloadStateError, decode_payload, encode_payload,
 };
-use crate::installation::contract::role_binding::{BoundSchemaReader, bind_producer};
-use crate::installation::contract::{BoundStateSchema, StateStorageEnvelope};
 use crate::records::state_schema::{
 	StateRepresentationFormat, StateSchema, StateSchemaCapabilities,
 };
@@ -51,7 +51,7 @@ impl<'scope, 'code, T, C> PayloadSchemaDeclaration<'scope, 'code, T, C> {
 		&self,
 		actual_scope: &ScopeIdentity,
 		policy: &'a ScopePolicy,
-	) -> Result<&'a crate::installation::contract::SchemaPolicy, ScopeError> {
+	) -> Result<&'a crate::contract::SchemaPolicy, ScopeError> {
 		if !std::ptr::eq(self.scope, actual_scope) {
 			return Err(ScopeError::DifferentScopeDeclaration);
 		}
@@ -125,7 +125,7 @@ impl PayloadSchemaSupportDeclaration<'_, '_> {
 			{
 				return;
 			}
-			representations.push(crate::installation::contract::RepresentationPolicy {
+			representations.push(crate::contract::RepresentationPolicy {
 				version,
 				envelope: match capability.format {
 					StateRepresentationFormat::Bytes => StateStorageEnvelope::SourceBytes,
@@ -222,14 +222,14 @@ pub(crate) struct PayloadRoleSupport {
 	pub(super) scope: ScopeIdentity,
 	pub(super) schema_identifier: String,
 	pub(super) role: PayloadRole,
-	pub(super) representations: Vec<crate::installation::contract::RepresentationPolicy>,
+	pub(super) representations: Vec<crate::contract::RepresentationPolicy>,
 }
 impl PayloadRoleSupport {
 	pub(super) fn parse_parts(
 		scope: ScopeIdentity,
 		schema: String,
 		role: PayloadRole,
-		representations: Vec<crate::installation::contract::RepresentationPolicy>,
+		representations: Vec<crate::contract::RepresentationPolicy>,
 	) -> Result<Self, ScopeError> {
 		if schema.is_empty() || representations.is_empty() {
 			return Err(ScopeError::InvalidRoleSupport);

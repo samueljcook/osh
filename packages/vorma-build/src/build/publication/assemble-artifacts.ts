@@ -1,14 +1,14 @@
 import { Effect, Order, Result } from "effect";
-import type { ClientBundle } from "../bundling/bundle-client.ts";
-import type { ApplicationGeneration } from "../generation/generate-application.ts";
-import { toClientBuildId, toContentHash } from "../output/content-hash.ts";
-import { ARTIFACT_PROTOCOL } from "../output/dist-dir.ts";
-import { toPublishedFileUrl } from "../output/published-file-url.ts";
-import { projectBrowserContracts } from "./browser-contracts.ts";
+import type { ClientBundle } from "../bundling/bundle-client.js";
+import type { ApplicationGeneration } from "../generation/generate-application.js";
+import { toClientBuildId, toContentHash } from "../output/content-hash.js";
+import { ARTIFACT_PROTOCOL } from "../output/dist-dir.js";
+import { toPublishedFileUrl } from "../output/published-file-url.js";
+import { projectBrowserContracts } from "./browser-contracts.js";
 import {
 	BUILD_METADATA_FORMAT_VERSION,
 	type BuildMetadata,
-} from "./build-metadata.ts";
+} from "./build-metadata.js";
 
 export type ApplicationArtifact = {
 	/** Relative to the published public directory, with decoded filenames. */
@@ -116,14 +116,10 @@ export function assembleApplicationArtifacts(input: {
 			);
 		}
 		for (const output of client.outputs) {
-			const source =
-				typeof output.source === "string"
-					? new TextEncoder().encode(output.source)
-					: output.source;
 			yield* Effect.fromResult(
 				addFile({
 					fileName: output.fileName,
-					hash: toContentHash(source),
+					hash: toContentHash(output.source),
 					url: yield* Effect.fromResult(
 						toPublishedFileUrl({
 							staticPublicAssetsServeUrlPathPrefix:

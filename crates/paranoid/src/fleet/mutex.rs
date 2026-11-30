@@ -29,9 +29,9 @@ pub struct PgMutexFields {
 /// One mutex of the runtime's installation: at most one run holds it at a time.
 ///
 /// A run holds the mutex's lease while its task runs and renews the lease automatically. On an
-/// installation imported from v10, the mutex uses the lease key that published v10 uses for the
-/// same mutex key, so a run of this handle and a v10 holder of that key exclude each other while
-/// both releases run.
+/// installation imported from Paranoid 0.0.0-pre.10, the mutex uses the lease key that Paranoid
+/// 0.0.0-pre.10 uses for the same mutex key, so a run of this handle and a 0.0.0-pre.10 holder of
+/// that key exclude each other while both releases run.
 ///
 /// A run does not stop its task when its claim ends, for example after failed renewals, so
 /// another run can hold the mutex while the task still runs. Make the task safe to overlap with

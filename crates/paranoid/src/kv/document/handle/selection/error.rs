@@ -5,10 +5,8 @@ use crate::db::{DatabaseError, TransactionFailure};
 use crate::kv::document::postgres::index::{PgDocumentIndexError, PgDocumentIndexProjectionError};
 use crate::kv::document::postgres::selection::PgPhysicalDocumentSelectionError;
 use crate::kv::document::query::DocumentQueryInnerError;
-use crate::{
-	kv::document::schema::IndexContractIdentity, records::RecordIdentity,
-	records::state_schema::StateSchemaError, scope::ScopeIdentity,
-};
+use crate::records::{RecordIdentity, state_schema::StateSchemaError};
+use crate::{kv::document::schema::IndexContractIdentity, scope::ScopeIdentity};
 use std::{error::Error, fmt};
 
 pub(super) struct SelectionErrorFields<'a, C> {

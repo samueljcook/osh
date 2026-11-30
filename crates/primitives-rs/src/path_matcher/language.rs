@@ -55,12 +55,14 @@ impl NestedPatternLanguage {
 			dynamic_param_prefix: options.dynamic_param_prefix,
 			splat_segment_identifier: options.splat_segment_identifier,
 		})?;
+		let mut splat_buf = [0_u8; 4];
+		let splat = options.splat_segment_identifier.encode_utf8(&mut splat_buf);
 		let index = &options.explicit_index_segment_identifier;
 		if index.is_empty()
 			|| index.contains('/')
 			|| index.contains(is_javascript_whitespace)
 			|| index.starts_with(options.dynamic_param_prefix)
-			|| index == &options.splat_segment_identifier.to_string()
+			|| index == splat
 		{
 			return Err(PatternLanguageError::InvalidExplicitIndexSegmentIdentifier(
 				index.clone(),

@@ -108,9 +108,9 @@ impl JobExecutionCtx {
 
 	/// Records an execution heartbeat for the current job if this worker still owns it.
 	///
-	/// A heartbeat that finds the job no longer owned, or that meets an incompatible protocol,
-	/// requests the job's cancellation, and a heartbeat after that cancellation fails with
-	/// [`HeartbeatError::JobNotRunning`] without a database operation.
+	/// A heartbeat requests cancellation when ownership has ended or when its error precludes
+	/// retry. After cancellation, this method returns [`HeartbeatError::JobNotRunning`]
+	/// without a database operation.
 	pub async fn touch_execution_heartbeat(&self) -> Result<(), HeartbeatError> {
 		if self.job_cancellation_signal.is_cancellation_requested() {
 			return Err(HeartbeatError::JobNotRunning);
@@ -125,10 +125,7 @@ impl JobExecutionCtx {
 		.await;
 		match &result {
 			Ok(()) => self.newest_heartbeat.record(sent_at),
-			Err(error)
-				if matches!(error, HeartbeatError::JobNotRunning)
-					|| error.is_protocol_failure() =>
-			{
+			Err(error) if !error.permits_worker_retry() => {
 				self.job_cancellation_signal.request_cancellation();
 			}
 			Err(_) => {}
@@ -143,14 +140,13 @@ impl Default for RuntimeCancellationSignal {
 	}
 }
 
-#[doc(hidden)]
 impl RuntimeCancellationSignal {
-	pub fn new() -> Self {
+	pub(in crate::queue) fn new() -> Self {
 		let (state, _) = tokio::sync::watch::channel(CancellationState::Available);
 		Self { state }
 	}
 
-	pub fn request_cancellation(&self) -> bool {
+	pub(in crate::queue) fn request_cancellation(&self) -> bool {
 		self.state.send_if_modified(|state| match state {
 			CancellationState::Available => {
 				*state = CancellationState::Requested;
@@ -160,11 +156,11 @@ impl RuntimeCancellationSignal {
 		})
 	}
 
-	pub fn is_cancellation_requested(&self) -> bool {
+	pub(in crate::queue) fn is_cancellation_requested(&self) -> bool {
 		matches!(*self.state.borrow(), CancellationState::Requested)
 	}
 
-	pub async fn wait_until_cancellation_requested(&self) {
+	pub(in crate::queue) async fn wait_until_cancellation_requested(&self) {
 		self.state
 			.subscribe()
 			.wait_for(|state| matches!(state, CancellationState::Requested))
@@ -175,8 +171,6 @@ impl RuntimeCancellationSignal {
 
 impl TaskRegistry {
 	/// Creates an empty task registry.
-	#[cfg(feature = "__internal")]
-	#[doc(hidden)]
 	pub fn new() -> Self {
 		Self::default()
 	}
@@ -219,9 +213,7 @@ impl TaskRegistry {
 							serde_json::from_str::<T>(&payload_json).map_err(|source| {
 								TaskError::permanent(format!(
 									"queue payload could not be decoded: {}",
-									primitives_rs::serialization::json::JsonDecodeFailureSummary::from(
-										&source
-									)
+									primitives_rs::serialization::json::JsonDecodeFailureSummary::from(&source)
 								))
 							})?;
 						handler(ctx, payload).await

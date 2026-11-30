@@ -77,7 +77,6 @@ mod platform;
 mod readiness;
 
 pub use execute_cmd::{CmdExecutionOptions, CmdOutput, OutputHandling, execute_cmd};
-#[cfg(feature = "child-process-http")]
 pub use readiness::{LoopbackHttpProbe, LoopbackHttpProbeError};
 pub use readiness::{ReadinessError, ReadinessOptions, wait_for_readiness};
 
@@ -245,23 +244,32 @@ enum ChildLifecycle {
 	Running,
 	/// The direct child exited, and cleanup continues.
 	Exited(ExitStatus),
-	/// Supervision ended.
-	Completed {
+	/// Supervision completed after reaping the direct child and finishing cleanup.
+	Completed(ExitStatus),
+	/// Supervision failed before completion.
+	Failed {
 		/// The direct child's exit status, if supervision observed its exit.
 		exit: Option<ExitStatus>,
-		/// The exit status after complete cleanup, or the supervision failure.
-		result: Result<ExitStatus, ProcessError>,
+		/// The supervision failure.
+		error: ProcessError,
 	},
 }
 
 impl ChildLifecycle {
+	fn is_terminal(&self) -> bool {
+		matches!(self, Self::Completed(_) | Self::Failed { .. })
+	}
+
 	fn complete(&mut self, result: Result<ExitStatus, ProcessError>) {
 		let exit = match self {
 			Self::Running => None,
 			Self::Exited(status) => Some(*status),
-			Self::Completed { .. } => unreachable!("supervision completes once"),
+			Self::Completed(_) | Self::Failed { .. } => unreachable!("supervision completes once"),
 		};
-		*self = Self::Completed { exit, result };
+		*self = match result {
+			Ok(status) => Self::Completed(status),
+			Err(error) => Self::Failed { exit, error },
+		};
 	}
 }
 
@@ -282,7 +290,7 @@ impl LifecyclePublisher {
 impl Drop for LifecyclePublisher {
 	fn drop(&mut self) {
 		self.0.send_if_modified(|lifecycle| {
-			if matches!(lifecycle, ChildLifecycle::Completed { .. }) {
+			if lifecycle.is_terminal() {
 				false
 			} else {
 				lifecycle.complete(Err(ProcessError::SupervisorStopped));
@@ -374,16 +382,26 @@ impl ChildProcess {
                     #[cfg(unix)]
                     {
                         backend.request_termination()?;
+                        let grace_sleep = async {
+                            match tokio::time::Instant::now().checked_add(options.termination.grace_period) {
+                                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                                None => tokio::time::sleep(options.termination.grace_period).await,
+                            }
+                        };
                         tokio::select! {
                             biased;
                             request = requests.wait_for(|request| matches!(request, TerminationRequest::Immediate)) => { request.map_err(|_| ProcessError::SupervisorStopped)?; },
-                            _ = tokio::time::sleep(options.termination.grace_period) => {},
+                            _ = grace_sleep => {},
                             status = backend.wait_for_exit(), if options.termination_scope == TerminationScope::ChildOnly => { publisher.publish_exit(status?); },
                         }
                     }
                 }
                 backend.force_termination()?;
-                let status = tokio::time::timeout(options.termination.reap_timeout, backend.reap()).await.map_err(|_| ProcessError::ReapTimeout)??;
+                let reaped = match tokio::time::Instant::now().checked_add(options.termination.reap_timeout) {
+                    Some(deadline) => tokio::time::timeout_at(deadline, backend.reap()).await,
+                    None => tokio::time::timeout(options.termination.reap_timeout, backend.reap()).await,
+                };
+                let status = reaped.map_err(|_| ProcessError::ReapTimeout)??;
                 publisher.publish_exit(status);
                 Ok(status)
             }.await;
@@ -411,9 +429,10 @@ impl ChildProcess {
 	/// Returns the observed direct-child exit status, possibly before cleanup ends.
 	pub fn exit_status(&self) -> Option<ExitStatus> {
 		match &*self.lifecycle.borrow() {
-			ChildLifecycle::Running | ChildLifecycle::Completed { exit: None, .. } => None,
+			ChildLifecycle::Running | ChildLifecycle::Failed { exit: None, .. } => None,
 			ChildLifecycle::Exited(status)
-			| ChildLifecycle::Completed {
+			| ChildLifecycle::Completed(status)
+			| ChildLifecycle::Failed {
 				exit: Some(status), ..
 			} => Some(*status),
 		}
@@ -428,10 +447,11 @@ impl ChildProcess {
 			.map_err(|_| ProcessError::SupervisorStopped)?;
 		match &*observed {
 			ChildLifecycle::Exited(status)
-			| ChildLifecycle::Completed {
+			| ChildLifecycle::Completed(status)
+			| ChildLifecycle::Failed {
 				exit: Some(status), ..
 			} => Ok(*status),
-			ChildLifecycle::Completed { exit: None, result } => result.clone(),
+			ChildLifecycle::Failed { exit: None, error } => Err(error.clone()),
 			ChildLifecycle::Running => {
 				unreachable!("exit observation waits for an exit or a terminal result")
 			}
@@ -441,11 +461,12 @@ impl ChildProcess {
 	pub async fn wait_for_completion(&self) -> Result<ExitStatus, ProcessError> {
 		let mut lifecycle = self.lifecycle.clone();
 		let completed = lifecycle
-			.wait_for(|state| matches!(state, ChildLifecycle::Completed { .. }))
+			.wait_for(|state| state.is_terminal())
 			.await
 			.map_err(|_| ProcessError::SupervisorStopped)?;
 		match &*completed {
-			ChildLifecycle::Completed { result, .. } => result.clone(),
+			ChildLifecycle::Completed(status) => Ok(*status),
+			ChildLifecycle::Failed { error, .. } => Err(error.clone()),
 			ChildLifecycle::Running | ChildLifecycle::Exited(_) => {
 				unreachable!("completion observation waits for a terminal result")
 			}

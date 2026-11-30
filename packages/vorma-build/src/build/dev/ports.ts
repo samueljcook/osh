@@ -1,7 +1,7 @@
 import { NodeSocketServer } from "@effect/platform-node-shared";
 import { Effect, Result } from "effect";
-import { MODULE_SERVER_HOST } from "../config/vite-options.ts";
-import { describeCause } from "../issues.ts";
+import { MODULE_SERVER_HOST } from "../config/vite-options.js";
+import { describeCause } from "../issues.js";
 
 /** Where `vorma dev` starts looking for the application server's port when the configuration sets no `dev.server.preferredPort`. */
 export const APPLICATION_PREFERRED_PORT = 8080;

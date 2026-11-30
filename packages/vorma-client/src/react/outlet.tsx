@@ -15,16 +15,16 @@ import {
 	toBrowserPageError,
 	type Frame,
 	type RouteEntry,
-} from "../adapter-api.ts";
+} from "../engine/adapter-api.js";
 import {
 	attributeRenderFailure,
 	createAttributedFailure,
 	getDestinationDepth,
 	selectErrorComponents,
 	type RenderFailure,
-} from "../adapter-shared/outlet.ts";
-import type { PageError } from "../index.ts";
-import { useAdapterCtx, type ErrorComponent } from "./context.ts";
+} from "../engine/adapter-shared/outlet.js";
+import type { PageError } from "../engine/index.js";
+import { useAdapterCtx, type ErrorComponent } from "./context.js";
 
 /*
 The outlet chain. One outlet component renders each depth of the committed

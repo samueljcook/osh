@@ -1,6 +1,6 @@
 import { posix } from "node:path";
 import { createFilter, normalizePath } from "vite";
-import type { DevAction, VormaConfig } from "../../config.ts";
+import type { DevAction, VormaConfig } from "../../config.js";
 
 export type DevChangeRules = ReturnType<typeof compileDevChangeRules>;
 

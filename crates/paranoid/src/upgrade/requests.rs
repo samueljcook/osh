@@ -7,13 +7,13 @@ use crate::upgrade::wait::{deadline_after_positive_wait, require_valid_wait, tok
 use primitives_rs::time::Deadline;
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
-use crate::installation::contract::StateContractError;
+use crate::contract::StateContractError;
 use crate::installation::control_state::{DecodedInstallationControl, InstallationControlError};
 use crate::records::PointRecordRead;
 use crate::upgrade::policy::UpgradeCompatibilityError;
 
+use crate::db::ProtocolError;
 use crate::db::{DatabaseError, TransactionFailure, Tx, WritePool};
-use crate::installation::ProtocolError;
 use crate::installation::administration::{NativeAdministrationError, PgNativeAdministration};
 use crate::installation::control_storage::{ControlPinError, PgControlStorage};
 use crate::installation::creation::PgBackendRegistration;
@@ -77,7 +77,11 @@ impl PgNativeUpgradeRequests {
 		let deadline = self.deadline()?;
 		let interruption = tx.statement_interruption_marker();
 		let (phase, snapshot) = tokio::time::timeout_at(tokio_instant(deadline), async {
-			let phase = self.config.installation_binding.pin_source(tx).await?;
+			let phase = self
+				.config
+				.installation_binding
+				.pin_source_if_present(tx)
+				.await?;
 			let snapshot = self.config.control_storage.read_pinned_shared(tx).await?;
 			Ok::<_, NativeUpgradeRequestError>((phase, snapshot))
 		})

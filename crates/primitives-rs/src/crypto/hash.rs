@@ -55,8 +55,17 @@ impl Hasher {
 	/// Returns both complete algorithm outputs.
 	pub fn finalize(self) -> Digest {
 		let mut output = [0; DIGEST_LEN];
-		output[..64].copy_from_slice(self.sha.finalize().as_bytes());
-		output[64..].copy_from_slice(self.keccak.finalize().as_bytes());
+		let (sha_out, keccak_out) = output.split_at_mut(64);
+		self.sha.finalize_into(
+			sha_out
+				.try_into()
+				.expect("the first half of the digest has 64 bytes"),
+		);
+		self.keccak.finalize_into(
+			keccak_out
+				.try_into()
+				.expect("the second half of the digest has 64 bytes"),
+		);
 		Digest(output)
 	}
 }

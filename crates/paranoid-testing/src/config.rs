@@ -57,10 +57,9 @@ pub struct PgTestHarnessConfig {
 	pub pg_image: String,
 	/// The PgBouncer image, in the same form, which both PgBouncer containers run. Its entry
 	/// point must be PgBouncer, which receives the path of a configuration file as its only
-	/// argument. The harness copies that file and the user list into the container as files of
-	/// the user root with the mode 0600, so the image must start PgBouncer as root and let
-	/// PgBouncer drop its privileges after it reads them, as the entry point
-	/// `pgbouncer -u nobody` does. Its PgBouncer must be version
+	/// argument. The harness gives the configured container user ownership of that file and
+	/// the user list, both with mode 0600. The image must run PgBouncer as a non-root user
+	/// or start it with an option that drops root privileges. PgBouncer must be version
 	/// 1.21.0 or later (see [`expected_pgbouncer_version`](Self::expected_pgbouncer_version)).
 	pub pgbouncer_image: String,
 	/// The PgBouncer version, as `major.minor.patch`, at least 1.21.0. Startup fails when
@@ -314,13 +313,13 @@ mod tests {
 	use super::*;
 
 	const PG_IMAGE: &str = "docker.io/library/postgres@sha256:38471f330eb885e04de130b768d6db4e10469e2311879c7e5c699f6d2d8a1c74";
-	const PGBOUNCER_IMAGE: &str = "docker.io/hyperized/pgbouncer@sha256:7948b561791a7888f69e6d94b763c11847f63a0092ab5bd446108d5ce2c4b192";
+	const PGBOUNCER_IMAGE: &str = "ghcr.io/cloudnative-pg/pgbouncer@sha256:2fa259d22b8ffc0218a2421298909fb36bf45ceff7652f36bcf7b63197103fb0";
 
 	fn config() -> PgTestHarnessConfig {
 		PgTestHarnessConfig {
 			pg_image: PG_IMAGE.to_owned(),
 			pgbouncer_image: PGBOUNCER_IMAGE.to_owned(),
-			expected_pgbouncer_version: "1.25.2".to_owned(),
+			expected_pgbouncer_version: "1.26.1".to_owned(),
 			startup_timeout: Duration::from_secs(300),
 			cleanup_timeout: Duration::from_secs(60),
 			pg_startup_timeout: Duration::from_secs(60),
@@ -346,7 +345,7 @@ mod tests {
 		let parsed = config().parse().unwrap();
 		assert_eq!(parsed.pg_image.reference, PG_IMAGE);
 		assert_eq!(parsed.pgbouncer_image.reference, PGBOUNCER_IMAGE);
-		assert_eq!(parsed.expected_pgbouncer_version, "1.25.2");
+		assert_eq!(parsed.expected_pgbouncer_version, "1.26.1");
 		assert_eq!(parsed.pg_startup_timeout, Duration::from_secs(60));
 		assert_eq!(parsed.container_stop_timeout_secs, 10);
 		assert_eq!(parsed.statement_timeout_millis, 50);

@@ -32,8 +32,8 @@ pub enum JsonError {
 impl JsonError {
 	/// Converts a failure for consumers with a Serde JSON error contract.
 	///
-	/// Limit errors contain no document contents. Existing Serde errors retain
-	/// their original messages, which may contain input values.
+	/// Limit errors contain no document contents. Existing Serde and I/O errors
+	/// retain their original messages, which may contain input values.
 	pub fn into_serde_json_error(self) -> serde_json::Error {
 		match self {
 			Self::Serialize(error) | Self::Deserialize(error) => error,

@@ -1,13 +1,13 @@
 //! Ordinary Topic errors preserve borrowed codec causes and exact ending/cleanup failures.
 
 use super::TopicPublicationError;
+use crate::db::ProtocolError;
 use crate::db::{DatabaseError, TransactionFailure};
 use crate::fleet::TopicKey;
 use crate::fleet::payload::point::PayloadPointError;
 use crate::fleet::payload::point::factory::NativePayloadConstructionError;
 use crate::fleet::payload::scope::PayloadScopeValueError;
 use crate::fleet::scalar_codec::ScalarStateError;
-use crate::installation::ProtocolError;
 use crate::records::postgres::StateStorageError;
 use crate::records::postgres::scan::RecordPageError;
 use crate::runtime::admission::{NativeAdmissionError, NativeOperationError};

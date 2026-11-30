@@ -4,9 +4,9 @@ use crate::upgrade::wait::{require_valid_wait, tokio_instant};
 use primitives_rs::time::Deadline;
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
+use crate::db::ProtocolError;
 use crate::db::transaction::run_registered_transaction_write;
 use crate::db::{DatabaseError, TransactionFailure};
-use crate::installation::ProtocolError;
 use crate::kv::document::schema::IndexContractIdentity;
 use crate::runtime::admission::upgrade::{NativeUpgradeAdmissionError, NativeUpgradeInvocation};
 use crate::runtime::targets::ResolvedNativeRuntimeTarget;

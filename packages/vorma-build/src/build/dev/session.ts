@@ -13,62 +13,68 @@ import {
 	Stream,
 } from "effect";
 import { normalizePath } from "vite";
-import { loadDevConfig } from "../config/load-config.ts";
+import { loadDevConfig } from "../config/load-config.js";
 import type {
 	ResolvedDev,
 	ResolvedVormaConfig,
-} from "../config/resolve-config.ts";
-import { loadApplicationSourceLayout } from "../config/source-layout.ts";
+} from "../config/resolve-config.js";
+import { loadApplicationSourceLayout } from "../config/source-layout.js";
 import {
 	describeCause,
 	printBuildIssues,
 	readBuildIssues,
 	type VormaBuildIssues,
-} from "../issues.ts";
-import { getBuildDirPaths } from "../output/dist-dir.ts";
-import { acquireOutputOwnership } from "../output/output-ownership.ts";
+} from "../issues.js";
+import { getBuildDirPaths } from "../output/dist-dir.js";
+import { acquireOutputOwnership } from "../output/output-ownership.js";
 import {
 	preparePublicOutput,
 	writeBuildMetadata,
-} from "../publication/publish-artifacts.ts";
+} from "../publication/publish-artifacts.js";
 import {
 	superviseApplicationProcess,
 	type DevApplicationPort,
-} from "./application-process.ts";
-import { assembleDevArtifacts } from "./artifacts.ts";
-import { DEV_BROWSER_EVENT, type DevBrowserMsg } from "./browser-source.ts";
-import { prepareDevBuild, type DevBuild } from "./build.ts";
-import { readCargoMetadata, type CargoMetadata } from "./cargo-metadata.ts";
-import type { DevClientInputs } from "./client-inputs.ts";
-import { startDevClient, type DevClientIssue } from "./client.ts";
-import { getGeneratedPaths, type DevLayout } from "./generated-paths.ts";
+} from "./application-process.js";
+import { assembleDevArtifacts } from "./artifacts.js";
+import { DEV_BROWSER_EVENT, type DevBrowserMsg } from "./browser-source.js";
+import { prepareDevBuild, type DevBuild } from "./build.js";
+import { readCargoMetadata, type CargoMetadata } from "./cargo-metadata.js";
+import { classifyDevChanges, type DevInputs } from "./classify-changes.js";
+import type { DevClientInputs } from "./client-inputs.js";
+import { startDevClient, type DevClientIssue } from "./client.js";
+import { getGeneratedPaths, type DevLayout } from "./generated-paths.js";
 import {
 	prepareDevGeneration,
 	toDevGenerationClientInputs,
-} from "./generation.ts";
+} from "./generation.js";
 import {
 	createDevModuleServerAddress,
 	type DevModuleServerIssue,
-} from "./module-server.ts";
-import { compileDevChangeRules } from "./patterns.ts";
+} from "./module-server.js";
+import { compileDevChangeRules } from "./patterns.js";
 import {
 	APPLICATION_PREFERRED_PORT,
 	MODULE_SERVER_PREFERRED_PORT,
 	reserveExactPort,
 	reserveFirstFreePort,
-} from "./ports.ts";
-import { getDevSourceWatchPaths } from "./sources.ts";
-import { createDevWatcher } from "./watcher.ts";
+} from "./ports.js";
+import { getDevSourceWatchPaths } from "./sources.js";
+import { selectUpdateDelivery } from "./update-delivery.js";
 import {
-	classifyDevChanges,
-	mergeDevWork,
-	NO_DEV_WORK,
+	changeUpdatePhase,
+	enqueueUpdate,
+	finishUpdate,
+	startUpdate,
+	type UpdateLoop,
+	type RunningUpdate,
+} from "./update-loop.js";
+import { createDevWatcher } from "./watcher.js";
+import {
 	SERVER_WORK,
 	STATIC_WORK,
 	testDevWorkRequested,
-	type DevInputs,
 	type DevWork,
-} from "./work.ts";
+} from "./work.js";
 
 type LoadedConfig = Effect.Success<ReturnType<typeof loadDevConfig>>;
 
@@ -484,88 +490,55 @@ function runDevSession(input: {
 		const changeRules = compileDevChangeRules(layout.dev.onChange ?? []);
 		yield* preparePublicOutput(layout);
 
-		/**
-		 * The updates of the session, one at a time. A running update ends
-		 * when server work arrives, and its work joins the queued work; the
-		 * state changes in the same synchronous step as the take, the arrival,
-		 * and the end, so no work runs twice and no server work misses a
-		 * running update. While the running update waits for Vite's restart,
-		 * server work waits until the restart ends and then ends the update:
-		 * if server work ended the restart, Vite would go on to put a server
-		 * that Vorma closed in place of its own. The session begins with the
-		 * first start of the application as its running update.
-		 */
-		type UpdateLoopState =
-			| {
-					readonly kind: "idle";
-					readonly queued: DevWork;
-					readonly wake: Deferred.Deferred<void>;
-			  }
-			| RunningUpdate;
-		type RunningUpdate = {
-			readonly kind: "running";
-			readonly work: DevWork;
-			readonly queued: DevWork;
-			readonly superseded: Deferred.Deferred<void>;
-			readonly phase: "supersedable" | "restarting-vite";
-		};
-		const firstUpdate: RunningUpdate = {
-			kind: "running",
-			work: SERVER_WORK,
-			queued: NO_DEV_WORK,
-			superseded: Deferred.makeUnsafe<void>(),
-			phase: "supersedable",
-		};
-		let updateLoop: UpdateLoopState = firstUpdate;
-		/** Queues work; server work ends the running update. */
-		function submitWork(work: DevWork): void {
-			const current = updateLoop;
-			updateLoop = {
-				...current,
-				queued: mergeDevWork({ left: current.queued, right: work }),
-			};
-			if (current.kind === "idle") {
-				Deferred.doneUnsafe(current.wake, Effect.void);
-			} else if (work.serverWork && current.phase === "supersedable") {
-				Deferred.doneUnsafe(current.superseded, Effect.void);
+		type Signal = Deferred.Deferred<void>;
+		const firstUpdate = startUpdate(
+			SERVER_WORK,
+			Deferred.makeUnsafe<void>(),
+		);
+		let updateLoop: UpdateLoop<Signal> = firstUpdate;
+		function applyUpdate(change: {
+			readonly state: UpdateLoop<Signal>;
+			readonly notify: Signal | undefined;
+		}): void {
+			updateLoop = change.state;
+			if (change.notify !== undefined) {
+				Deferred.doneUnsafe(change.notify, Effect.void);
 			}
 		}
-		/** Sets the running update's phase; server work that arrived during Vite's restart ends the update after it. */
-		function setUpdatePhase(phase: RunningUpdate["phase"]): void {
-			const current = updateLoop;
-			if (current.kind !== "running") {
-				return;
-			}
-			updateLoop = { ...current, phase };
-			if (phase === "supersedable" && current.queued.serverWork) {
-				Deferred.doneUnsafe(current.superseded, Effect.void);
+		function submitWork(work: DevWork): void {
+			applyUpdate(enqueueUpdate(updateLoop, work));
+		}
+		function setUpdatePhase(phase: RunningUpdate<Signal>["phase"]): void {
+			if (updateLoop.kind === "running") {
+				applyUpdate(changeUpdatePhase(updateLoop, phase));
 			}
 		}
 		/** Waits for queued work and makes it the running update. */
-		const takeWork: Effect.Effect<RunningUpdate> = Effect.suspend(() => {
-			const current = updateLoop;
-			if (current.kind === "running") {
-				return Effect.die(
-					new Error("The update loop took work during an update"),
+		const takeWork: Effect.Effect<RunningUpdate<Signal>> = Effect.suspend(
+			() => {
+				const current = updateLoop;
+				if (current.kind === "running") {
+					return Effect.die(
+						new Error("The update loop took work during an update"),
+					);
+				}
+				if (testDevWorkRequested(current.queued)) {
+					const running = startUpdate(
+						current.queued,
+						Deferred.makeUnsafe<void>(),
+					);
+					updateLoop = running;
+					return Effect.succeed(running);
+				}
+				return Deferred.await(current.wake).pipe(
+					Effect.andThen(takeWork),
 				);
-			}
-			if (testDevWorkRequested(current.queued)) {
-				const running: RunningUpdate = {
-					kind: "running",
-					work: current.queued,
-					queued: NO_DEV_WORK,
-					superseded: Deferred.makeUnsafe<void>(),
-					phase: "supersedable",
-				};
-				updateLoop = running;
-				return Effect.succeed(running);
-			}
-			return Deferred.await(current.wake).pipe(Effect.andThen(takeWork));
-		});
+			},
+		);
 		/** Runs an update until it ends or server work supersedes it, and then returns to `idle`. */
 		function runSupersedableUpdate<R>(
 			update: Effect.Effect<void, unknown, R>,
-			running: RunningUpdate,
+			running: RunningUpdate<Signal>,
 		) {
 			return update.pipe(
 				Effect.as("completed" as const),
@@ -576,19 +549,16 @@ function runDevSession(input: {
 				),
 				Effect.flatMap((outcome) => {
 					return Effect.sync(() => {
-						const current = updateLoop;
-						updateLoop = {
-							kind: "idle",
-							wake: Deferred.makeUnsafe<void>(),
-							// The next update does the work of the one that ended.
-							queued:
-								outcome === "superseded"
-									? mergeDevWork({
-											left: running.work,
-											right: current.queued,
-										})
-									: current.queued,
-						};
+						if (updateLoop.kind !== "running") {
+							throw new Error(
+								"The development update ended while the loop was idle",
+							);
+						}
+						updateLoop = finishUpdate(
+							updateLoop,
+							outcome,
+							Deferred.makeUnsafe<void>(),
+						);
 					});
 				}),
 			);
@@ -744,6 +714,16 @@ function runDevSession(input: {
 				),
 			);
 		}
+		function completeUpdate() {
+			return client.endUpdate(
+				application.testProcessRunning()
+					? { kind: "completed" }
+					: {
+							kind: "failed",
+							msg: "The application stopped before the update completed.",
+						},
+			);
+		}
 
 		const startFirstApplication = application
 			.start({
@@ -755,7 +735,7 @@ function runDevSession(input: {
 			.pipe(
 				Effect.andThen(announceApplication),
 				Effect.matchCauseEffect({
-					onSuccess: () => client.endUpdate({ kind: "completed" }),
+					onSuccess: completeUpdate,
 					onFailure: failUpdate,
 				}),
 			);
@@ -790,6 +770,7 @@ function runDevSession(input: {
 						: undefined;
 				return Effect.gen(function* () {
 					if (work.serverWork) {
+						client.holdReconnects();
 						sendBrowserMsg({ kind: "rebuilding" });
 					}
 					const [generation] = yield* Effect.all(
@@ -865,48 +846,22 @@ function runDevSession(input: {
 						});
 						yield* announceApplication;
 					}
-					const previousMetadata = previous.artifacts.metadata;
 					const metadata = artifacts.metadata;
-					const indexHtmlPartsChanged =
-						previousMetadata.devHeadHtml !== metadata.devHeadHtml ||
-						previousMetadata.devBodyPrependHtml !==
-							metadata.devBodyPrependHtml ||
-						previousMetadata.devBodyHtml !== metadata.devBodyHtml;
-					const shouldReload =
-						work.serverWork ||
-						previousMetadata.clientBuildId !==
-							metadata.clientBuildId ||
-						work.staticWork?.reloadsBrowser === true ||
-						indexHtmlPartsChanged;
+					const delivery = selectUpdateDelivery({
+						work,
+						restartsVite,
+						previous: previous.artifacts.metadata,
+						next: metadata,
+					});
 					if (inspectionRevision !== undefined) {
 						client.resumeInspection({
 							revision: inspectionRevision,
-							shouldReload: shouldReload || restartsVite,
-							failed: false,
+							kind: delivery.inspection,
 						});
 					}
 					completedUpdate = { build, artifacts };
-					// Vite's restart closed every browser's connection, and each
-					// browser reloads the document when it learns that this
-					// update completed, so a restart sends no message.
-					if (!restartsVite && shouldReload) {
-						sendBrowserMsg({ kind: "full-reload" });
-					} else if (!restartsVite) {
-						if (
-							previousMetadata.criticalCss !==
-							metadata.criticalCss
-						) {
-							sendBrowserMsg({
-								kind: "css",
-								css: metadata.criticalCss,
-							});
-						}
-						sendBrowserMsg({
-							kind:
-								work.staticWork?.revalidatesClientData === true
-									? "revalidate"
-									: "ready",
-						});
+					for (const msg of delivery.messages) {
+						sendBrowserMsg(msg);
 					}
 					yield* removeUnpublishedStaticPublicAssets({
 						publicDir: layout.publicDir,
@@ -915,8 +870,7 @@ function runDevSession(input: {
 					});
 				}).pipe(
 					Effect.matchCauseEffect({
-						onSuccess: () =>
-							client.endUpdate({ kind: "completed" }),
+						onSuccess: completeUpdate,
 						onFailure: (cause) => {
 							if (Cause.hasInterruptsOnly(cause)) {
 								return failUpdate(cause);
@@ -927,12 +881,17 @@ function runDevSession(input: {
 							if (inspectionRevision !== undefined) {
 								client.resumeInspection({
 									revision: inspectionRevision,
-									shouldReload: false,
-									failed: true,
+									kind: "failed",
 								});
 							}
 							return watchBuildInputs(previous.build).pipe(
-								Effect.ignore,
+								Effect.catchCause((watchCause) => {
+									return Cause.hasInterruptsOnly(watchCause)
+										? Effect.failCause(watchCause)
+										: Effect.logError(
+												describeFailure(watchCause).msg,
+											);
+								}),
 								Effect.andThen(failUpdate(cause)),
 							);
 						},
@@ -967,6 +926,7 @@ function runDevSession(input: {
 			const nextConfig = yield* loadDevConfig(layout.configFilePath);
 			// A configuration that cannot load leaves this session running.
 			yield* loadApplicationSourceLayout(nextConfig.resolved);
+			client.holdReconnects();
 			yield* Deferred.succeed(restartRequest, nextConfig);
 		});
 
@@ -1023,7 +983,12 @@ function runDevSession(input: {
 			),
 			Effect.raceFirst(
 				application.unexpectedExit.pipe(
-					Effect.flatMap(reportFailure),
+					Effect.flatMap((cause) => {
+						if (!application.testProcessRunning()) {
+							client.holdReconnects();
+						}
+						return reportFailure(cause);
+					}),
 					Effect.forever,
 				),
 			),

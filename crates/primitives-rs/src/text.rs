@@ -1,4 +1,3 @@
-//! Text transformations and character properties.
+//! Text processing and Unicode facilities.
 
-#[cfg(feature = "unicode")]
 pub mod unicode;

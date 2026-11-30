@@ -1,9 +1,7 @@
 //! One Primitive owner with separate intrinsic and explicit embedded-payload meaning.
 
 use super::{ScopeError, ScopeOwner, ScopePolicy};
-use crate::installation::contract::{
-	ComponentPolicy, RepresentationPolicy, SchemaPolicy, StateStorageEnvelope,
-};
+use crate::contract::{ComponentPolicy, RepresentationPolicy, SchemaPolicy, StateStorageEnvelope};
 
 #[derive(Clone, Debug)]
 pub(crate) enum PrimitivePayloadPolicy {

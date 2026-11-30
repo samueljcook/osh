@@ -1,21 +1,21 @@
-import { GENERATED_TYPES_PROTOCOL } from "@vorma/client/unstable";
+import { GENERATED_TYPES_PROTOCOL } from "@vorma/client/protocol";
 import type * as Path from "effect/Path";
 import {
 	renderAssetKeyDeclaration,
 	type StaticPublicAssetProjection,
-} from "../assets/static-public-assets.ts";
+} from "../assets/static-public-assets.js";
 import type {
 	InspectedClientView,
 	InspectedProjects,
-} from "../inspection/inspect-projects.ts";
-import { selectTypeDeclarations } from "../inspection/type-declarations.ts";
-import type { ApplicationModel } from "./compile-application.ts";
+} from "../inspection/inspect-projects.js";
+import { selectTypeDeclarations } from "../inspection/type-declarations.js";
+import type { ApplicationModel } from "./compile-application.js";
 import {
 	GENERATED_SOURCE_HEADER,
 	getModuleSpecifier,
 	indentRenderedText,
 	type GeneratedSource,
-} from "./render-source-text.ts";
+} from "./render-source-text.js";
 
 /*
 The client project's generated types: each view's and endpoint's types, as

@@ -14,7 +14,7 @@ use crate::fleet::primitive_scope::ManagedPrimitiveRegistration;
 use crate::kv::document::schema::managed::{
 	ManagedDocumentError, ManagedDocumentRegistration, ManagedDocumentRegistry,
 };
-use crate::upgrade::policy::scope::{CandidateScopePolicy, ScopedUpgradeCompatibilityError};
+use crate::scope::selection::{ScopeBindingError, ScopeSelection};
 
 pub(crate) struct ManagedScopeRegistryFields {
 	pub(crate) document_registry: Arc<ManagedDocumentRegistry>,
@@ -101,7 +101,7 @@ impl ManagedScopeRegistry {
 		&self,
 		installed: &super::ScopePolicySet,
 	) -> Result<super::selection::ScopeSelections, super::selection::ScopeSelectionError> {
-		use super::selection::{RawScopeSelectionFields, ScopeSelection, ScopeSelectionsFields};
+		use super::selection::RawScopeSelectionFields;
 		let installed_policy = |scope: &ScopeIdentity| {
 			installed
 				.policies()
@@ -129,9 +129,9 @@ impl ManagedScopeRegistry {
 			let candidate = primitive
 				.bind_final_candidate(policy)
 				.map_err(|error| ScopeSelection::payload_failure(primitive.identity(), error))?;
-			scopes.push(ScopeSelection::from_candidate(candidate));
+			scopes.push(candidate);
 		}
-		super::selection::ScopeSelections::new(ScopeSelectionsFields { scopes })
+		super::selection::ScopeSelections::new(scopes)
 	}
 
 	/// The upgrade target of every registered scope that `installed` does not have. Such a
@@ -142,7 +142,7 @@ impl ManagedScopeRegistry {
 		&self,
 		installed: &super::ScopePolicySet,
 	) -> Result<Vec<super::ScopePolicy>, super::selection::ScopeSelectionError> {
-		use super::selection::{RawScopeSelectionFields, ScopeSelection, ScopeSelectionErrorKind};
+		use super::selection::{RawScopeSelectionFields, ScopeSelectionErrorKind};
 		let absent = |scope: &ScopeIdentity| installed.lookup(scope).is_err();
 		let mut targets = Vec::new();
 		for document in self.fields.document_registry.registrations() {
@@ -176,7 +176,7 @@ impl ManagedScopeRegistry {
 				let candidate = primitive.bind_final_candidate(policy).map_err(|error| {
 					ScopeSelection::payload_failure(primitive.identity(), error)
 				})?;
-				targets.push(ScopeSelection::from_candidate(candidate).into_policy());
+				targets.push(candidate.into_policy());
 			}
 		}
 		Ok(targets)
@@ -188,7 +188,7 @@ impl ManagedScopeRegistry {
 	pub(crate) fn initial_selections(
 		&self,
 	) -> Result<super::selection::ScopeSelections, super::selection::ScopeSelectionError> {
-		use super::selection::{RawScopeSelectionFields, ScopeSelection, ScopeSelectionsFields};
+		use super::selection::RawScopeSelectionFields;
 		let mut scopes = Vec::new();
 		for document in self.fields.document_registry.registrations() {
 			scopes.push(document.initial_selection(self.queries(document.scope()))?);
@@ -206,9 +206,9 @@ impl ManagedScopeRegistry {
 			let candidate = primitive
 				.bind_final_candidate(policy)
 				.map_err(|error| ScopeSelection::payload_failure(primitive.identity(), error))?;
-			scopes.push(ScopeSelection::from_candidate(candidate));
+			scopes.push(candidate);
 		}
-		super::selection::ScopeSelections::new(ScopeSelectionsFields { scopes })
+		super::selection::ScopeSelections::new(scopes)
 	}
 	pub(crate) fn lookup(
 		&self,
@@ -247,20 +247,20 @@ impl ManagedScopeRegistry {
 	pub(crate) fn bind_final_candidate(
 		&self,
 		policy: ScopePolicy,
-	) -> Result<CandidateScopePolicy, ManagedScopeRegistryError> {
+	) -> Result<ScopeSelection, ManagedScopeRegistryError> {
 		let scope = policy.identity().clone();
 		let fail = |source| ManagedScopeRegistryError {
 			scope: scope.clone(),
 			source,
 		};
 		if matches!(policy.owner(), ScopeOwner::Closed) {
-			return CandidateScopePolicy::closed(policy)
+			return ScopeSelection::closed(policy)
 				.map_err(|error| fail(ManagedScopeRegistryInnerError::Candidate(error)));
 		}
 		match self.lookup(&scope)? {
 			ManagedScopeRegistration::Document(document) => document
 				.bind_final_candidate(policy)
-				.map(CandidateScopePolicy::from_document)
+				.map(ScopeSelection::from_document)
 				.map_err(|error| fail(ManagedScopeRegistryInnerError::Document(error))),
 			ManagedScopeRegistration::Raw(raw) => {
 				let component = raw.declaration();
@@ -269,7 +269,7 @@ impl ManagedScopeRegistry {
 					&component,
 					ComponentScopeKind::Raw,
 				);
-				CandidateScopePolicy::from_component(&declaration, policy)
+				ScopeSelection::from_component(&declaration, policy)
 					.map_err(|error| fail(ManagedScopeRegistryInnerError::Candidate(error)))
 			}
 			ManagedScopeRegistration::Primitive(primitive) => primitive
@@ -301,7 +301,7 @@ pub(crate) enum ManagedScopeRegistryInnerError {
 	#[error("scope has no owner")]
 	MissingOwner,
 	#[error("scope target does not bind its component code")]
-	Candidate(#[source] ScopedUpgradeCompatibilityError),
+	Candidate(#[source] ScopeBindingError),
 	#[error("scope target does not bind its document code")]
 	Document(#[source] ManagedDocumentError),
 }

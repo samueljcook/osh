@@ -1,6 +1,6 @@
 //! Owned JSON state documents with parsed schema and version metadata.
 
-use super::StateDocument;
+use super::{DEFAULT_ENVELOPE_MAX_DEPTH, StateDocument};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::fmt;
@@ -17,9 +17,31 @@ pub struct EncodedStateDocument {
 
 impl EncodedStateDocument {
 	/// Parses an owned JSON value without interpreting its state payload.
+	///
+	/// Inputs nested deeper than the default envelope depth limit are rejected with
+	/// [`StateDocumentError::TooDeep`].
 	pub fn from_raw(encoded: Box<RawValue>) -> Result<Self, StateDocumentError> {
+		if crate::serialization::limits::exceeds_max_nesting_depth(
+			encoded.get().as_bytes(),
+			DEFAULT_ENVELOPE_MAX_DEPTH,
+		) {
+			return Err(StateDocumentError::TooDeep {
+				max: DEFAULT_ENVELOPE_MAX_DEPTH,
+			});
+		}
+		Self::parse_raw(encoded)
+	}
+
+	fn from_raw_after_outer_parse(encoded: Box<RawValue>) -> Result<Self, StateDocumentError> {
+		Self::parse_raw(encoded)
+	}
+
+	fn parse_raw(encoded: Box<RawValue>) -> Result<Self, StateDocumentError> {
+		let mut deserializer = serde_json::Deserializer::from_str(encoded.get());
+		deserializer.disable_recursion_limit();
 		let document: StateDocument<'_> =
-			serde_json::from_str(encoded.get()).map_err(json_error)?;
+			StateDocument::deserialize(&mut deserializer).map_err(json_error)?;
+		deserializer.end().map_err(json_error)?;
 		if document.schema.is_empty() {
 			return Err(StateDocumentError::EmptySchema);
 		}
@@ -38,8 +60,19 @@ impl EncodedStateDocument {
 	/// Parses UTF-8 JSON bytes into owned storage without interpreting the state.
 	pub fn from_encoded(encoded: Vec<u8>) -> Result<Self, StateDocumentError> {
 		let encoded = String::from_utf8(encoded).map_err(|_| StateDocumentError::NonUtf8)?;
-		let encoded = RawValue::from_string(encoded).map_err(json_error)?;
-		Self::from_raw(encoded)
+		if crate::serialization::limits::exceeds_max_nesting_depth(
+			encoded.as_bytes(),
+			DEFAULT_ENVELOPE_MAX_DEPTH,
+		) {
+			return Err(StateDocumentError::TooDeep {
+				max: DEFAULT_ENVELOPE_MAX_DEPTH,
+			});
+		}
+		let mut deserializer = serde_json::Deserializer::from_str(&encoded);
+		deserializer.disable_recursion_limit();
+		let raw = Box::<RawValue>::deserialize(&mut deserializer).map_err(json_error)?;
+		deserializer.end().map_err(json_error)?;
+		Self::from_raw_after_outer_parse(raw)
 	}
 
 	/// Returns the nonempty schema identifier.
@@ -77,7 +110,7 @@ impl Serialize for EncodedStateDocument {
 
 impl<'de> Deserialize<'de> for EncodedStateDocument {
 	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-		Self::from_raw(Box::<RawValue>::deserialize(deserializer)?)
+		Self::from_raw_after_outer_parse(Box::<RawValue>::deserialize(deserializer)?)
 			.map_err(serde::de::Error::custom)
 	}
 }
@@ -94,6 +127,12 @@ pub enum StateDocumentError {
 	#[error("state document encoding is not UTF-8")]
 	/// The input bytes were not UTF-8.
 	NonUtf8,
+	#[error("state document JSON exceeds maximum nesting depth of {max}")]
+	/// The JSON document exceeded the maximum nesting depth.
+	TooDeep {
+		/// Maximum allowed nesting depth.
+		max: usize,
+	},
 	#[error("state document JSON is invalid: {category:?} at line {line}, column {column}")]
 	/// JSON parsing rejected the document structure.
 	Json {

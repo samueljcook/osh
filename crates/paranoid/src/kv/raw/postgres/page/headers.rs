@@ -42,8 +42,16 @@ struct HeaderPageFields<'a> {
 	selection: &'a RecordKeySelection,
 }
 
-impl PgPointStorage {
-	pub(crate) async fn read_raw_key_page(
+pub(crate) trait RawKeyPagePointStorage {
+	fn read_raw_key_page(
+		&self,
+		tx: &mut Tx<'_>,
+		request: RawPhysicalPageRequest<'_>,
+	) -> impl std::future::Future<Output = Result<KeyHeaderPage, RawPageStorageError>> + Send;
+}
+
+impl RawKeyPagePointStorage for PgPointStorage {
+	async fn read_raw_key_page(
 		&self,
 		tx: &mut Tx<'_>,
 		request: RawPhysicalPageRequest<'_>,
@@ -51,8 +59,8 @@ impl PgPointStorage {
 		read_raw_headers(tx, request, RawReadLayout::Native(self)).await
 	}
 }
-impl PgSourcePointStorage {
-	pub(crate) async fn read_raw_key_page(
+impl RawKeyPagePointStorage for PgSourcePointStorage {
+	async fn read_raw_key_page(
 		&self,
 		tx: &mut Tx<'_>,
 		request: RawPhysicalPageRequest<'_>,
@@ -60,8 +68,8 @@ impl PgSourcePointStorage {
 		read_raw_headers(tx, request, RawReadLayout::Source(self)).await
 	}
 }
-impl PgRelocatingPointStorage {
-	pub(crate) async fn read_raw_key_page(
+impl RawKeyPagePointStorage for PgRelocatingPointStorage {
+	async fn read_raw_key_page(
 		&self,
 		tx: &mut Tx<'_>,
 		request: RawPhysicalPageRequest<'_>,

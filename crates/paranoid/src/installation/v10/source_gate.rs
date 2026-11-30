@@ -11,8 +11,8 @@ use std::time::Duration;
 use primitives_rs::time::Deadline;
 
 use crate::db::{
-	AdmissionError, DatabaseError, SchemaError, StateMutationCompletion, TransactionFailure, Tx,
-	WriteTx,
+	AdmissionError, DatabaseError, DatabaseOperationKind, SchemaError, StateMutationCompletion,
+	TransactionFailure, Tx, WriteTx, owned_portable_query,
 };
 use crate::installation::protocol::{
 	LEGACY_PROTOCOL, ProtocolDef, ProtocolLock, ProtocolUpgradePlan, ProtocolUpgradePolicy,
@@ -20,7 +20,28 @@ use crate::installation::protocol::{
 use crate::installation::protocol_schema::record_activation;
 use crate::installation::{Protocol, ProtocolError};
 
-/// This exact definition excludes published v10 source mutators after retirement.
+const PIN_SOURCE_SAVEPOINT_CREATE_LABEL: &str = "db.native_source_gate.pin_savepoint_create";
+const PIN_SOURCE_SAVEPOINT_CREATE_SQL: &str = "SAVEPOINT paranoid_v10_source_pin";
+const PIN_SOURCE_SAVEPOINT_ROLLBACK_LABEL: &str = "db.native_source_gate.pin_savepoint_rollback";
+const PIN_SOURCE_SAVEPOINT_ROLLBACK_SQL: &str =
+	"ROLLBACK TO SAVEPOINT paranoid_v10_source_pin; RELEASE SAVEPOINT paranoid_v10_source_pin";
+const PIN_SOURCE_SAVEPOINT_RELEASE_LABEL: &str = "db.native_source_gate.pin_savepoint_release";
+const PIN_SOURCE_SAVEPOINT_RELEASE_SQL: &str = "RELEASE SAVEPOINT paranoid_v10_source_pin";
+
+async fn execute_pin_savepoint(
+	tx: &mut Tx<'_>,
+	label: &'static str,
+	statement: &'static str,
+) -> Result<(), DatabaseError> {
+	tx.record_database_operation(DatabaseOperationKind::Execute, label, Some(statement));
+	owned_portable_query(statement)
+		.execute(tx.inner.as_mut())
+		.await
+		.map(|_| ())
+		.map_err(|error| error.with_operation_label(label))
+}
+
+/// This exact definition excludes Paranoid 0.0.0-pre.10 source mutators after retirement.
 /// It describes source exclusion, not the selected native document representation.
 const RETIRED_SOURCE_PROTOCOL: ProtocolDef =
 	ProtocolDef::new(3, "paranoid.protocol.native-source-retired.v1");
@@ -110,6 +131,50 @@ impl PgNativeSourceGate {
 		Ok(phase)
 	}
 
+	/// Pins the source protocol relation under a savepoint so a concurrent finalization that
+	/// drops the v10 protocol relation (`42P01`) rolls back only the savepoint and returns
+	/// `Ok(None)` without putting PostgreSQL into an aborted transaction state.
+	pub(crate) async fn pin_shared_if_present(
+		&self,
+		tx: &mut Tx<'_>,
+	) -> Result<Option<NativeSourceGatePhase>, SchemaError> {
+		let mut completion = tx.track_state_mutation();
+		execute_pin_savepoint(
+			tx,
+			PIN_SOURCE_SAVEPOINT_CREATE_LABEL,
+			PIN_SOURCE_SAVEPOINT_CREATE_SQL,
+		)
+		.await?;
+		match self
+			.protocol
+			.read_def(tx, ProtocolLock::Shared, "db.native_source_gate.pin_shared")
+			.await
+		{
+			Ok(active) => {
+				execute_pin_savepoint(
+					tx,
+					PIN_SOURCE_SAVEPOINT_RELEASE_LABEL,
+					PIN_SOURCE_SAVEPOINT_RELEASE_SQL,
+				)
+				.await?;
+				let phase = self.phase(&active)?;
+				completion.complete();
+				Ok(Some(phase))
+			}
+			Err(AdmissionError::Protocol(ProtocolError::RelationAbsent { .. })) => {
+				execute_pin_savepoint(
+					tx,
+					PIN_SOURCE_SAVEPOINT_ROLLBACK_LABEL,
+					PIN_SOURCE_SAVEPOINT_ROLLBACK_SQL,
+				)
+				.await?;
+				completion.complete();
+				Ok(None)
+			}
+			Err(other) => Err(schema_admission_error(other)),
+		}
+	}
+
 	/// Acquires [`ProtocolLock::Exclusive`] on the source protocol relation within `wait` and
 	/// returns a proof token required by native source-writer and source-data retirement.
 	pub(crate) async fn pin_exclusive_for_retirement<'a, E>(
@@ -128,6 +193,61 @@ impl PgNativeSourceGate {
 			phase,
 			completion,
 		})
+	}
+
+	/// Acquires [`ProtocolLock::Exclusive`] on the source protocol relation under a savepoint so
+	/// a concurrent finalization that drops the relation returns `Ok(None)` without aborting the
+	/// enclosing transaction.
+	pub(crate) async fn pin_exclusive_for_retirement_if_present<'a, E>(
+		&'a self,
+		tx: &mut WriteTx<'_>,
+		wait: Duration,
+	) -> Result<Option<PinnedV10SourceGate<'a>>, NativeSourceRetirementError<E>> {
+		if wait.is_zero() {
+			return Err(NativeSourceRetirementError::InvalidSourceLockWaitTimeout);
+		}
+		let mut completion = tx.track_state_mutation();
+		execute_pin_savepoint(
+			tx,
+			PIN_SOURCE_SAVEPOINT_CREATE_LABEL,
+			PIN_SOURCE_SAVEPOINT_CREATE_SQL,
+		)
+		.await
+		.map_err(NativeSourceRetirementError::Database)?;
+		match self.lock_exclusive_retirement_def(tx, wait).await {
+			Ok(active) => {
+				execute_pin_savepoint(
+					tx,
+					PIN_SOURCE_SAVEPOINT_RELEASE_LABEL,
+					PIN_SOURCE_SAVEPOINT_RELEASE_SQL,
+				)
+				.await
+				.map_err(NativeSourceRetirementError::Database)?;
+				let phase = self
+					.phase(&active)
+					.map_err(NativeSourceRetirementError::Schema)?;
+				Ok(Some(PinnedV10SourceGate {
+					gate: self,
+					active,
+					phase,
+					completion,
+				}))
+			}
+			Err(NativeSourceRetirementError::Schema(SchemaError::Protocol(
+				ProtocolError::RelationAbsent { .. },
+			))) => {
+				execute_pin_savepoint(
+					tx,
+					PIN_SOURCE_SAVEPOINT_ROLLBACK_LABEL,
+					PIN_SOURCE_SAVEPOINT_ROLLBACK_SQL,
+				)
+				.await
+				.map_err(NativeSourceRetirementError::Database)?;
+				completion.complete();
+				Ok(None)
+			}
+			Err(other) => Err(other),
+		}
 	}
 
 	/// Fixed retirement runners retain this relation pin through their owned transaction ending.

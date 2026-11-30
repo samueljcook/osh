@@ -2,8 +2,8 @@
 
 use std::{convert::Infallible, error::Error, fmt};
 
+use crate::db::ProtocolError;
 use crate::db::{DatabaseError, TransactionFailure};
-use crate::installation::ProtocolError;
 use crate::kv::document::postgres::slot::RecordSlotError;
 use crate::records::postgres::record_many::RecordManyStorageError;
 use crate::records::postgres::record_many::write::RecordManyWriteError;

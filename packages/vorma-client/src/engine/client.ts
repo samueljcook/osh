@@ -1,26 +1,26 @@
 import { createObservableValue } from "primitives-ts/observable-values";
 import { createResourceScope } from "primitives-ts/resource-scopes";
-import { rememberScroll } from "../browser/history.ts";
-import { readScrollPosition } from "../browser/scroll.ts";
+import { rememberScroll } from "../dom/history.js";
+import { readScrollPosition } from "../dom/scroll.js";
 import type {
 	BootResult,
 	ClientState,
 	CoreOptions,
 	VormaClient,
-} from "../results.ts";
-import { closeBootMetadata } from "./boot-metadata.ts";
-import { bootClient } from "./boot.ts";
-import { createClientLoaderRegistry } from "./client-loaders.ts";
-import { INITIAL_CORE_STATE } from "./core-state.ts";
-import type { ClientCtx, RendererBinding } from "./ctx.ts";
-import { getCurrentCtx, setCurrentCtx } from "./current.ts";
-import { reportFailure } from "./events.ts";
-import { INITIAL_FRESHNESS, retireDemand } from "./freshness.ts";
-import { closeActiveCandidate } from "./nav.ts";
-import { retirePreparationsAndOutputs } from "./prefetch.ts";
-import { closeRenderer } from "./renderer-ownership.ts";
-import { applyFreshness, cancelScheduledRevalidation } from "./revalidation.ts";
-import { updateState } from "./state.ts";
+} from "../protocol/results.js";
+import { closeBootMetadata } from "./boot-metadata.js";
+import { bootClient } from "./boot.js";
+import { createClientLoaderRegistry } from "./client-loaders.js";
+import { INITIAL_CORE_STATE } from "./core-state.js";
+import type { ClientCtx, RendererBinding } from "./ctx.js";
+import { getCurrentCtx, setCurrentCtx } from "./current.js";
+import { reportFailure } from "./events.js";
+import { INITIAL_FRESHNESS, retireDemand } from "./freshness.js";
+import { closeActiveCandidate } from "./nav.js";
+import { retirePreparationsAndOutputs } from "./prefetch.js";
+import { closeRenderer } from "./renderer-ownership.js";
+import { applyFreshness, cancelScheduledRevalidation } from "./revalidation.js";
+import { updateState } from "./state.js";
 
 /*
 Creating a client starts nothing and touches no document. A document has one

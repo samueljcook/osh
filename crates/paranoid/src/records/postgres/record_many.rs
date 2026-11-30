@@ -21,17 +21,17 @@ type ReadRow = (
 	Option<String>,
 	i64,
 );
-pub(crate) struct RecordManyReadFields<'a> {
-	pub(crate) namespace: &'a RecordNamespace,
-	pub(crate) keys: &'a [RecordKey],
+pub struct RecordManyReadFields<'a> {
+	pub namespace: &'a RecordNamespace,
+	pub keys: &'a [RecordKey],
 }
-pub(crate) struct RecordManyRead {
-	pub(crate) records: Vec<PointRecordRead>,
-	pub(crate) observed_at: StateTimestampMicros,
+pub struct RecordManyRead {
+	pub records: Vec<PointRecordRead>,
+	pub observed_at: StateTimestampMicros,
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum RecordManyStorageError {
+pub enum RecordManyStorageError {
 	#[error("native record batch database work failed")]
 	Database(#[from] DatabaseError),
 	#[error("native record batch physical record is invalid")]
@@ -51,7 +51,7 @@ pub(crate) enum RecordManyStorageError {
 	},
 }
 impl RecordManyStorageError {
-	pub(crate) fn database_error(&self) -> Option<&DatabaseError> {
+	pub fn database_error(&self) -> Option<&DatabaseError> {
 		match self {
 			Self::Database(source) => Some(source),
 			Self::Physical(source) => source.database_error(),
@@ -59,13 +59,13 @@ impl RecordManyStorageError {
 			_ => None,
 		}
 	}
-	pub(crate) fn identity(&self) -> Option<&RecordIdentity> {
+	pub fn identity(&self) -> Option<&RecordIdentity> {
 		match self {
 			Self::Record { identity, .. } => Some(identity),
 			_ => None,
 		}
 	}
-	pub(crate) fn input_index(&self) -> Option<usize> {
+	pub fn input_index(&self) -> Option<usize> {
 		match self {
 			Self::Record { input_index, .. } => *input_index,
 			_ => None,
@@ -73,7 +73,7 @@ impl RecordManyStorageError {
 	}
 }
 impl PgPointStorage {
-	pub(crate) async fn read_many(
+	pub async fn read_many(
 		&self,
 		tx: &mut Tx<'_>,
 		fields: RecordManyReadFields<'_>,
@@ -168,7 +168,8 @@ fn parse_rows(
 				}
 				None => {
 					if actual_key.is_some()
-						|| body.is_some() || expiry.is_some()
+						|| body.is_some()
+						|| expiry.is_some()
 						|| update.is_some()
 						|| indexes.is_some()
 					{
@@ -195,4 +196,4 @@ fn parse_rows(
 	})
 }
 
-pub(crate) mod write;
+pub mod write;

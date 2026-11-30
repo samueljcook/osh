@@ -29,21 +29,15 @@ pub(super) fn submitted_token<'a>(
 /// Appends one `Set-Cookie` header for each cookie, in order, and marks the
 /// response `Cache-Control: private, no-store`. An empty list changes nothing.
 /// When the response already sets a cookie with the name of any listed cookie,
-/// the response owns that cookie and this function appends no header.
+/// the response owns that cookie and this function leaves `headers` unchanged.
 pub fn append_set_cookie_headers(
 	headers: &mut HeaderMap,
 	cookies: &[Cookie<'_>],
 ) -> Result<(), Error> {
-	if cookies.is_empty() {
-		return Ok(());
-	}
-	headers.insert(
-		http::header::CACHE_CONTROL,
-		HeaderValue::from_static("private, no-store"),
-	);
-	if cookies
-		.iter()
-		.any(|cookie| response_already_sets_cookie(headers, cookie.name()))
+	if cookies.is_empty()
+		|| cookies
+			.iter()
+			.any(|cookie| response_already_sets_cookie(headers, cookie.name()))
 	{
 		return Ok(());
 	}
@@ -51,6 +45,10 @@ pub fn append_set_cookie_headers(
 		.iter()
 		.map(crate::http::cookies::headers::to_set_cookie_header)
 		.collect::<Result<Vec<_>, _>>()?;
+	headers.insert(
+		http::header::CACHE_CONTROL,
+		HeaderValue::from_static("private, no-store"),
+	);
 	for value in values {
 		headers.append(SET_COOKIE, value);
 	}

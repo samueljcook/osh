@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use http::header::HOST;
 use http::uri::Authority;
@@ -58,7 +58,7 @@ struct LoopbackAuthority {
 
 impl LoopbackAuthority {
 	fn matches(&self, other: &Self) -> bool {
-		self.host == other.host && self.port == other.port
+		self.host == other.host && self.port.unwrap_or(80) == other.port.unwrap_or(80)
 	}
 }
 
@@ -94,11 +94,11 @@ fn parse_loopback_host(host: &str) -> Option<LoopbackHost> {
 	if host.eq_ignore_ascii_case("localhost") {
 		return Some(LoopbackHost::Localhost);
 	}
-	let host = host
-		.strip_prefix('[')
-		.and_then(|host| host.strip_suffix(']'))
-		.unwrap_or(host);
-	let ip: IpAddr = host.parse().ok()?;
+	let ip = if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+		IpAddr::V6(inner.parse::<Ipv6Addr>().ok()?)
+	} else {
+		IpAddr::V4(host.parse::<Ipv4Addr>().ok()?)
+	};
 	if !ip_is_loopback(ip) {
 		return None;
 	}

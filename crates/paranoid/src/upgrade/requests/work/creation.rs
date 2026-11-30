@@ -12,7 +12,6 @@ use crate::upgrade::work::{
 };
 use crate::{
 	installation::control_state::InstallationControlState,
-	runtime::admission::bindings::PgInstallationAdmissionBinding,
 	runtime::targets::NativeRuntimeTargetCode,
 	upgrade::policy::{InstallationUpgradeCandidate, request::PolicyUpgradeRequestIdentity},
 };
@@ -32,10 +31,7 @@ pub(crate) struct UpgradeCreationIntent {
 
 impl UpgradeCreationIntent {
 	pub(crate) fn new(fields: UpgradeCreationIntentFields) -> Result<Self, UpgradeCreationError> {
-		let origin = match fields.code.installation().as_ref() {
-			PgInstallationAdmissionBinding::Fresh { .. } => UpgradeSourceOrigin::Fresh,
-			PgInstallationAdmissionBinding::Imported { .. } => UpgradeSourceOrigin::Imported,
-		};
+		let origin = fields.code.installation().current_upgrade_origin();
 		fields.source_goal.require_origin(origin)?;
 		let identity = RuntimeUpgradeWorkIdentity {
 			installation_id: fields

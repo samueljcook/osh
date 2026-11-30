@@ -1,5 +1,5 @@
 import type { Schema } from "effect";
-import type { InspectedProjects } from "../inspection/inspect-projects.ts";
+import type { InspectedProjects } from "../inspection/inspect-projects.js";
 
 /**
  * The static contracts on which browser code and learned routing depend.

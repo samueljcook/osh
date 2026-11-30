@@ -6,9 +6,7 @@ use super::{
 	QueueAuxiliaryComponent, QueueJobComponent, QueueRelocationRecord,
 	QueueSourceRelocationOutcome, TransactionFailure, WriteTx,
 };
-use crate::installation::contract::{
-	BoundComponentContract, ComponentDeclaration, ComponentPolicy,
-};
+use crate::contract::{BoundComponentContract, ComponentDeclaration, ComponentPolicy};
 use crate::queue::v10::source_auxiliary_bridge::QueueAuxiliarySourceBridge;
 use crate::queue::v10::source_bridge::QueueSourceBridge;
 use crate::queue::v10::source_group_storage::QueueSourceGroupReaders;
@@ -114,7 +112,8 @@ impl<'defs> QueueSourceConversionDeclarations<'defs> {
 	pub(crate) fn bind<'bound, 'current>(
 		&'bound self,
 		contracts: &'bound NativeUpgradeContracts<'current>,
-	) -> Result<BoundQueueSourceConversion<'bound, 'defs, 'current>, QueueSourceConversionError> {
+	) -> Result<BoundQueueSourceConversion<'bound, 'defs, 'current>, QueueSourceConversionError>
+	{
 		QueueSourceContext::Upgrade(contracts)
 			.require_queue_source_storage(
 				self.source.storage.descriptor(),

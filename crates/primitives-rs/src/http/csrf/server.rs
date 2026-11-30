@@ -5,8 +5,8 @@
 //! renews missing, invalid, expired, or differently bound tokens. When a request
 //! carries two or more cookies with the token cookie's name, as browsers can
 //! after an application changes the cookie's partition setting, the layer also
-//! deletes both partition variants of the token cookie before it sets the new
-//! token. Responses with an issued token use Cache-Control: private, no-store.
+//! deletes the token cookie before setting its replacement. Over HTTPS it clears
+//! both partition variants, and over loopback HTTP it clears the unpartitioned cookie. Responses with an issued token use Cache-Control: private, no-store.
 //!
 //! Applications must cycle tokens after changing the request binding. The
 //! binding extractor may return None before login and must authenticate any
@@ -29,6 +29,7 @@
 //!     cookie_manager: manager, extract_binding_fn: Arc::new(|_| Ok(None)),
 //!     cookie_name: "csrf".into(), header_name: "x-csrf-token".parse()?,
 //!     token_max_age: CookieMaxAge::from_secs(3600)?,
+//!     same_site: None,
 //!     allowed_origins: vec!["https://example.com".into()],
 //! })?;
 //! let token = csrf.create_token_cookie_for_binding(None)?;
@@ -56,16 +57,13 @@ use subtle::ConstantTimeEq;
 use tower_layer::Layer;
 use tower_service::Service;
 
-use crate::{
-	encoding::binary_to_text::{ByteEncoding, DecodeOptions},
-	http::cookies::manager::{
-		CookieConfig, CookieDefinition, CookieError, CookieManager, CookieMaxAge, CookieScope,
-		CookieSecurity, EncryptedCookieDefinition, EncryptedCookieError, MAX_SET_COOKIE_SIZE,
-		SameSite,
-	},
-	random::secure_bytes::generate_random_byte_array,
-	secret_bytes::SecretBytes,
+use crate::encoding::binary_to_text::{ByteEncoding, DecodeOptions};
+use crate::http::cookies::manager::{
+	CookieConfig, CookieDefinition, CookieError, CookieManager, CookieMaxAge, CookieScope,
+	CookieSecurity, EncryptedCookieDefinition, EncryptedCookieError, MAX_SET_COOKIE_SIZE, SameSite,
 };
+use crate::random::secure_bytes::generate_random_byte_array;
+use crate::secret_bytes::SecretBytes;
 
 const CSRF_NONCE_SIZE: usize = 16;
 
@@ -82,8 +80,10 @@ pub const MAX_CSRF_ORIGIN_SIZE: usize = 2048;
 pub const MAX_CSRF_ALLOWED_ORIGINS: usize = 128;
 
 mod error;
-internal_modules!(private; header_helpers, method_helpers, origin_helpers);
+mod header_helpers;
 mod host_helpers;
+mod method_helpers;
+mod origin_helpers;
 
 pub use error::Error as CsrfError;
 use error::Error;
@@ -149,6 +149,13 @@ pub struct CsrfProtectorConfig {
 	pub header_name: HeaderName,
 	/// CSRF token cookie max-age.
 	pub token_max_age: CookieMaxAge,
+	/// Optional `SameSite` policy for the CSRF token cookie.
+	///
+	/// When `None`, the token cookie uses `SameSite::Lax` and never inherits
+	/// `default_same_site` from `cookie_manager`. `SameSite::None` requires
+	/// HTTPS. Every policy requires a matching submitted token on unsafe
+	/// requests.
+	pub same_site: Option<SameSite>,
 	/// Optional origin allowlist for unsafe requests.
 	///
 	/// When non-empty, unsafe requests must include an `Origin` or `Referer`
@@ -175,6 +182,7 @@ impl fmt::Debug for CsrfProtectorConfig {
 			.field("cookie_name", &self.cookie_name)
 			.field("header_name", &self.header_name)
 			.field("token_max_age", &self.token_max_age)
+			.field("same_site", &self.same_site)
 			.field("allowed_origins", &self.allowed_origins)
 			.finish()
 	}
@@ -196,13 +204,20 @@ pub struct CsrfProtector {
 }
 
 impl CsrfProtector {
-	/// Creates a CSRF protector from cookie policy.
+	/// Creates a CSRF protector.
+	///
+	/// When `config.same_site` is `None`, the token cookie uses `SameSite::Lax`
+	/// rather than inheriting `default_same_site` from `config.cookie_manager`.
+	/// `SameSite::None` requires HTTPS, and `config.cookie_manager` controls
+	/// partitioning. Every policy requires a matching submitted token on unsafe
+	/// requests.
 	///
 	/// Construction fails with [`CsrfError::EncryptedCookie`] when a token with a
 	/// binding of [`MAX_CSRF_BINDING_SIZE`] bytes would not fit in the token
 	/// cookie's size bound, for example because the cookie name is long. This
 	/// check reads no keys.
 	pub fn new(config: CsrfProtectorConfig) -> Result<Self, Error> {
+		let same_site = config.same_site.unwrap_or(SameSite::Lax);
 		let allowed_origins = normalize_allowed_origins(config.allowed_origins)?;
 		let uses_loopback_http = config.cookie_manager.security() == CookieSecurity::LoopbackHttp;
 		let cookie = config
@@ -211,7 +226,7 @@ impl CsrfProtector {
 				name: config.cookie_name,
 				scope: CookieScope::HostOnly,
 				max_age: Some(config.token_max_age),
-				same_site: Some(SameSite::Lax),
+				same_site: Some(same_site),
 				http_only: Some(false),
 				partitioned: None,
 			})?;
@@ -447,11 +462,11 @@ impl CsrfProtector {
 			TokenRenewal::Withheld => Ok(Vec::new()),
 			TokenRenewal::Issue(binding) => Ok(vec![self.new_token_cookie(binding.as_ref())?]),
 			TokenRenewal::ReplaceDuplicates(binding) => {
-				let mut cookies = Vec::from(
-					self.cookie
-						.definition()
-						.deletion_cookies_for_both_partition_modes(),
-				);
+				let mut cookies: Vec<_> = self
+					.cookie
+					.definition()
+					.deletion_cookies_for_both_partition_modes()
+					.collect();
 				cookies.push(self.new_token_cookie(binding.as_ref())?);
 				Ok(cookies)
 			}
@@ -459,10 +474,12 @@ impl CsrfProtector {
 	}
 
 	fn new_token_cookie(&self, binding: Option<&CsrfBinding>) -> Result<Cookie<'static>, Error> {
+		let max_age_secs =
+			i64::try_from(self.token_max_age.as_secs()).map_err(|_| Error::ExpirationOverflow)?;
 		let payload = CsrfCookiePayload {
 			nonce: generate_random_byte_array::<CSRF_NONCE_SIZE>()?,
 			expires_at_unix_secs: current_unix_secs()?
-				.checked_add(self.token_max_age.as_secs() as i64)
+				.checked_add(max_age_secs)
 				.ok_or(Error::ExpirationOverflow)?,
 			binding: binding.map(|binding| binding.as_bytes().to_owned()),
 		};
@@ -558,8 +575,7 @@ enum TokenRenewal {
 	Withheld,
 	/// The response sets one new token for this binding.
 	Issue(Option<CsrfBinding>),
-	/// The response deletes both partition variants of the token cookie and
-	/// then sets one new token for this binding.
+	/// The response deletes the token cookies for this transport and sets a new token.
 	ReplaceDuplicates(Option<CsrfBinding>),
 }
 
@@ -855,5 +871,89 @@ impl Drop for CsrfCookiePayload {
 		if let Some(binding) = &mut self.binding {
 			binding.zeroize();
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::crypto::{Key32, keysets::derive_keyset_from_latest_first_keys};
+	use crate::http::cookies::manager::{CookieKeysetSource, CookieManagerConfig};
+
+	#[test]
+	fn csrf_origin_normalization_preserves_ipv6_brackets() {
+		assert_eq!(
+			origin_helpers::normalize_exact_origin("https://[::1]:8443", "Origin")
+				.expect("normalized"),
+			"https://[::1]:8443"
+		);
+	}
+
+	#[test]
+	fn csrf_origin_normalization_rejects_hostile_corpus() {
+		for header in [
+			"not a url",
+			"https:",
+			"https://",
+			"https://[::1",
+			"file:///etc/passwd",
+			"javascript:alert(1)",
+			"mailto:user@example.com",
+		] {
+			assert!(
+				origin_helpers::normalize_exact_origin(header, "Origin").is_err(),
+				"{header}"
+			);
+		}
+	}
+
+	#[test]
+	fn csrf_response_cookie_ownership_does_not_depend_on_parsing_the_application_value() {
+		let keyset = derive_keyset_from_latest_first_keys([Key32::from_array([11; 32])], "tests")
+			.expect("keyset");
+		let manager = CookieManager::new(CookieManagerConfig {
+			keys: CookieKeysetSource::from_keyset(keyset),
+			security: CookieSecurity::Https,
+			default_same_site: SameSite::Lax,
+			default_http_only: true,
+			default_partitioned: true,
+		})
+		.expect("manager");
+		let protector = CsrfProtector::new(CsrfProtectorConfig {
+			cookie_manager: manager,
+			extract_binding_fn: Arc::new(|_| Ok(None)),
+			cookie_name: "csrf_token".into(),
+			header_name: "x-csrf-token".parse().expect("header"),
+			token_max_age: CookieMaxAge::from_secs(3600).expect("max age"),
+			same_site: None,
+			allowed_origins: Vec::new(),
+		})
+		.expect("protector");
+		let cookie_name = protector.cookie_name().to_owned();
+		let cookie = protector
+			.create_token_cookie_for_binding(None)
+			.expect("csrf cookie");
+		let mut raw = format!(" {cookie_name} =").into_bytes();
+		raw.push(0xff);
+		let mut headers = HeaderMap::new();
+		headers.append(
+			SET_COOKIE,
+			HeaderValue::from_bytes(&raw).expect("opaque Set-Cookie field value"),
+		);
+
+		append_set_cookie_headers(&mut headers, &[cookie])
+			.expect("application owns the cookie name");
+
+		assert_eq!(headers.get_all(SET_COOKIE).iter().count(), 1);
+	}
+
+	#[test]
+	fn csrf_safe_method_set_matches_http_csrf_safety_contract() {
+		assert!(is_csrf_safe_method("GET"));
+		assert!(is_csrf_safe_method("HEAD"));
+		assert!(is_csrf_safe_method("OPTIONS"));
+		assert!(is_csrf_safe_method("TRACE"));
+		assert!(!is_csrf_safe_method("POST"));
+		assert!(!is_csrf_safe_method("PATCH"));
 	}
 }

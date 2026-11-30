@@ -1,10 +1,10 @@
 import * as hooks from "preact/hooks";
-import { createAdapterHooks } from "../adapter-shared/hooks.ts";
-import { useSyncExternalStore } from "./external-store.ts";
+import { createAdapterHooks } from "../engine/adapter-shared/hooks.js";
+import { useSyncExternalStore } from "./external-store.js";
 export type {
 	UseMutationOptions,
 	UseUrlSyncOptions,
-} from "../adapter-shared/hooks.ts";
+} from "../engine/adapter-shared/hooks.js";
 const adapterHooks = createAdapterHooks({
 	...hooks,
 	useSyncExternalStore,

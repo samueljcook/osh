@@ -4,7 +4,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::installation::contract::{ComponentDeclaration, ComponentSettings};
+use crate::contract::{ComponentDeclaration, ComponentSettings};
 use crate::kv::raw::engine::store::RawKvComponent;
 
 use super::wire::{ScopeIdentityWire, ScopeWireError};

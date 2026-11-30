@@ -3,7 +3,7 @@
 //! The owning source adapter must establish coherent physical observation, exact layout,
 //! source-aware admission, and retirement before persisting retained running state.
 
-use crate::installation::contract::{
+use crate::contract::{
 	BoundComponentContract, ComponentPolicy, ComponentPolicyFields, ComponentSettings,
 	ComponentSettingsRequirement, SemanticContractDef, StateContractError,
 };

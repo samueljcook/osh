@@ -1,9 +1,9 @@
 import * as hooks from "react";
-import { createAdapterHooks } from "../adapter-shared/hooks.ts";
+import { createAdapterHooks } from "../engine/adapter-shared/hooks.js";
 export type {
 	UseMutationOptions,
 	UseUrlSyncOptions,
-} from "../adapter-shared/hooks.ts";
+} from "../engine/adapter-shared/hooks.js";
 const adapterHooks = createAdapterHooks(hooks);
 
 /**

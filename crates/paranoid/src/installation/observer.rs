@@ -19,6 +19,7 @@ use crate::fleet::lease::{
 	LeaseComponent, LeaseSourceBridge, NativeLeaseError, NativeLeaseSourceBindings,
 };
 use crate::fleet::{CounterKey, LeaseKey, PgCounterError, PgLeaseError, PgLeaseHolder};
+use crate::participant::ParticipantSchema;
 use crate::queue::engine::{NativeQueueBindings, NativeQueueGroupError, PgNativeQueueGroup};
 use crate::queue::{
 	PgQueueReader, QueueAuxiliaryComponent, QueueJobComponent, QueueSourceImportDefs,
@@ -27,7 +28,6 @@ use crate::records::{RecordIdentity, RecordKey};
 use crate::runtime::admission::bindings::PgInstallationAdmissionBinding;
 use crate::runtime::admission::observation::{PgNativeObservation, PgOperationAdmission};
 use crate::runtime::parameters;
-use crate::runtime::participation::state::ParticipantSchema;
 use crate::runtime::v10::{
 	NativeSourcePreparationError, NativeSourcePreparationFields, RuntimeSourceAdapters,
 };
@@ -113,24 +113,56 @@ impl PgInstallationObserver {
 					(native, control, installation, None, id)
 				}
 				InspectedInstallation::ImportedFromV10(_) => {
-					let opened = PgRecordedImportedInstallation::open_recorded(
+					let fallback_identity = fields.identity;
+					match PgRecordedImportedInstallation::open_recorded(
 						fields.pool,
-						layout,
+						layout.clone(),
 						fields.identity,
 					)
-					.await?;
-					let id = opened.installation_id();
-					let source_queue = crate::runtime::v10::prepare_recorded_queue_source(
-						&opened,
-						Arc::new(QueueSourceImportDefs::new()),
-					);
-					let (source, native, control) = opened.into_parts();
-					let native = Arc::new(native);
-					let installation = Arc::new(PgInstallationAdmissionBinding::Imported {
-						native: Arc::clone(&native),
-						source: Arc::new(source),
-					});
-					(native, control, installation, source_queue, id)
+					.await
+					{
+						Ok(opened) => {
+							let id = opened.installation_id();
+							let source_queue = crate::runtime::v10::prepare_recorded_queue_source(
+								&opened,
+								Arc::new(QueueSourceImportDefs::new()),
+							);
+							let observed_phase = opened.observed_phase();
+							let (source, native, control) = opened.into_parts();
+							let native = Arc::new(native);
+							let installation = Arc::new(PgInstallationAdmissionBinding::imported(
+								Arc::clone(&native),
+								Arc::new(source),
+								observed_phase,
+							));
+							(native, control, installation, source_queue, id)
+						}
+						Err(error) => {
+							// Finalization to `NativeFresh` may have committed between inspection
+							// and reopen.
+							if matches!(
+								inspect_installation(fields.pool, &layout, None).await,
+								Ok(InspectedInstallation::Fresh)
+							) {
+								let opened = PgNativeInstallation::open_recorded(
+									fields.pool,
+									layout,
+									fallback_identity,
+								)
+								.await?;
+								let id = opened.installation_id();
+								let (native, control) = opened.into_parts();
+								let native = Arc::new(native);
+								let installation =
+									Arc::new(PgInstallationAdmissionBinding::Fresh {
+										native: Arc::clone(&native),
+									});
+								(native, control, installation, None, id)
+							} else {
+								return Err(error.into());
+							}
+						}
+					}
 				}
 				InspectedInstallation::Absent | InspectedInstallation::PublishedV10 => {
 					return Err(ObserverOpenCause::Absent);

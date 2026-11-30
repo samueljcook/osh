@@ -14,34 +14,34 @@ use primitives_rs::id::time_sortable::SortableId;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
+use crate::contract::{
+	BoundStateSchema, ComponentDeclaration, StateContractError, StateStorageEnvelope,
+};
 use crate::fleet::counter::state::{CounterComponent, CounterRepresentationError};
 use crate::fleet::lease::{LeaseComponent, LeaseSourceBridge};
 use crate::fleet::{scalar::FleetScalarCode, scalar_codec::ScalarStateError};
-use crate::installation::contract::{
-	BoundStateSchema, ComponentDeclaration, StateContractError, StateStorageEnvelope,
-};
 use crate::installation::control_state::{
 	InstallationControlComponent, InstallationControlError, InstallationControlFields,
 	InstallationControlReader, InstallationControlState,
 };
 use crate::kv::raw::core_component::CoreRawComponent;
+use crate::participant::{ParticipantSchema, ParticipationSemantics};
 use crate::queue::{
 	PublishedV10QueueLayout, QueueAuxiliaryComponent, QueueGroupError, QueueJobComponent,
 	QueueRecoveryPolicy, QueueSourceImportDefs,
 };
 use crate::records::{PointRecordRead, RecordKey, RecordMetadata, RecordNamespace};
-use crate::runtime::participation::state::{ParticipantSchema, ParticipationSemantics};
 use crate::scope::{ScopePolicySet, selection::ScopeSelections};
 
 use super::BootstrapError;
 use super::administration::PgNativeAdministration;
 use super::binding_fingerprint::frame_fingerprint_input;
 use super::bootstrap_lock::acquire_transaction_lock;
+use crate::db::ProtocolError;
 use crate::db::{
 	DatabaseError, SchemaError, TransactionFailure, WritePool, run_transaction_read,
 	run_transaction_write,
 };
-use crate::installation::ProtocolError;
 use crate::installation::control_storage::{ControlPinError, PgControlStorage};
 use crate::installation::protocol_schema::is_protocol_table;
 use crate::installation::v10::source_gate::NativeSourceGatePhase;
@@ -65,6 +65,7 @@ pub(crate) use fleet_scalar::{
 	FleetScalarPlacementError, PgNativeFleetScalarStorage, PgNativeFleetScalarStorageFields,
 };
 use initial_document_indexes::{InitialDocumentIndexes, require_initial_index_ledger};
+pub(crate) use v10::source_phase::native_fresh_finalized_registration;
 pub(crate) use v10::source_phase::source_data_retired_registration;
 pub(crate) use v10::source_phase::source_writers_retired_registration;
 
@@ -523,6 +524,7 @@ impl UnexpectedV10Protocol<'_> {
 }
 
 /// Explicit recorded identity discovery or enforcement; neither mode mints an identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordedInstallationIdentity {
 	/// Reads the existing recorded identity without creating a replacement.
 	DiscoverRecorded,
@@ -630,8 +632,8 @@ impl PgNativeInstallation {
 			}
 			let queue = bindings.queue();
 			queue
-				.storage()
-				.create_queue_selection_indexes(tx, queue.selection_indexes())
+				.selection_indexes()
+				.create(tx, queue.storage().table())
 				.await?;
 			for storage in bindings.raw_record_containers() {
 				storage.create_record_expiry_index(tx).await?;
@@ -696,8 +698,8 @@ impl PgNativeInstallation {
 				}
 				let queue = bindings.queue();
 				queue
-					.storage()
-					.validate_queue_selection_indexes(tx, queue.selection_indexes())
+					.selection_indexes()
+					.validate(tx, queue.storage().table())
 					.await?;
 				Ok::<_, NativeInstallationError>((state.installation_id(), control_component))
 			})
@@ -855,6 +857,15 @@ pub(crate) fn verify_fresh_registration(
 	let registration = bindings
 		.backend_schema
 		.decode_bound_document(control.backend_registration(), backend)?;
+	verify_fresh_registration_decoded(control, bindings, registration)
+}
+
+/// Validates an already-decoded native-fresh backend registration against current control state.
+pub(crate) fn verify_fresh_registration_decoded(
+	control: &InstallationControlState,
+	bindings: &PgNativeStorageBindings,
+	registration: PgBackendRegistration,
+) -> Result<PgBackendRegistration, NativeInstallationError> {
 	if !matches!(&registration.origin, BackendOrigin::NativeFresh) {
 		return Err(NativeInstallationError::WrongOrigin);
 	}
@@ -867,18 +878,15 @@ pub(crate) fn verify_fresh_registration(
 	Ok(registration)
 }
 
-/// Descriptor-only admission still rechecks exact durable facts and observed source phase.
-/// A descriptor supplies lookup facts; only installer opening validates retained physical proof.
-pub(crate) fn inspect_descriptor_imported_registration(
+/// Validates an already-decoded imported backend registration against its descriptor and observed
+/// source-gate phase.
+pub(crate) fn verify_descriptor_imported_registration_decoded(
 	control: &InstallationControlState,
 	bindings: &PgNativeStorageBindings,
 	source: &PgV10SourceDescriptor,
 	observed_gate: NativeSourceGatePhase,
-	backend: &BoundStateSchema<'_, PgBackendRegistration, PgBackendRegistrationCodecError>,
+	registration: PgBackendRegistration,
 ) -> Result<(PgBackendRegistration, ImportedPhase), NativeInstallationError> {
-	let registration = bindings
-		.backend_schema
-		.decode_bound_document(control.backend_registration(), backend)?;
 	let (observed, phase) = require_imported_registration(control, bindings, &registration)?;
 	require_observed_source_phase(phase, observed_gate)?;
 	if !source.matches_descriptor(observed) {
@@ -1234,6 +1242,10 @@ pub(crate) enum NativeInstallationError {
 	SourceWriterRetirementPhase { recorded: ImportedPhase },
 	#[error("source data retirement requires recorded writer retirement, observed {recorded:?}")]
 	SourceDataRetirementPhase { recorded: ImportedPhase },
+	#[error(
+		"native-fresh finalization requires recorded source data retirement, observed {recorded:?}"
+	)]
+	NativeFreshFinalizationPhase { recorded: ImportedPhase },
 	#[error("a query-ready initial document index has no document code")]
 	InitialDocumentIndexCode {
 		scope: crate::scope::ScopeIdentity,

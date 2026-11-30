@@ -6,27 +6,27 @@ import {
 	collectStaticPublicAssets,
 	type StaticPublicAssetIssue,
 	type StaticPublicAssetProjection,
-} from "../assets/static-public-assets.ts";
-import type { ConfigResolutionIssue } from "../config/resolve-config.ts";
+} from "../assets/static-public-assets.js";
+import type { ConfigResolutionIssue } from "../config/resolve-config.js";
 import type {
 	ApplicationSourceLayout,
 	ApplicationSourceLayoutIssues,
-} from "../config/source-layout.ts";
-import { withApplicationInspection } from "../inspection/inspect-application.ts";
+} from "../config/source-layout.js";
+import { withApplicationInspection } from "../inspection/inspect-application.js";
 import type {
 	InspectedProjects,
 	InspectionIssues,
-} from "../inspection/inspect-projects.ts";
-import { inspectStartedRustServer } from "../inspection/rust-server.ts";
-import type { TsProjectIssue } from "../inspection/typescript-projects.ts";
-import { writeOutputFile } from "../output/output-files.ts";
+} from "../inspection/inspect-projects.js";
+import { inspectStartedRustServer } from "../inspection/rust-server.js";
+import type { TsProjectIssue } from "../inspection/typescript-projects.js";
+import { writeOutputFile } from "../output/output-files.js";
 import {
 	compileApplicationModel,
 	type ApplicationModel,
 	type ApplicationModelIssue,
-} from "./compile-application.ts";
-import { renderGeneratedClientTypes } from "./render-client-contracts.ts";
-import type { GeneratedSource } from "./render-source-text.ts";
+} from "./compile-application.js";
+import { renderGeneratedClientTypes } from "./render-client-contracts.js";
+import type { GeneratedSource } from "./render-source-text.js";
 
 export type ApplicationModelIssues = {
 	readonly _tag: "ApplicationModelIssues";

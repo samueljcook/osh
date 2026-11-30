@@ -5,13 +5,11 @@
 //! These operations preserve effective installed policy and generation. Recovered targets
 //! still require actual code binding and controller proofs before any effective transition.
 
-use super::{
-	Arc, NativeUpgradeRequestError, PgInstallationAdmissionBinding, PgNativeUpgradeRequests,
-};
+use super::{Arc, NativeUpgradeRequestError, PgNativeUpgradeRequests};
 use crate::db::transaction::run_registered_transaction_write;
 use crate::runtime::admission::upgrade::NativeUpgradeEnrollment;
 use crate::upgrade::progress::PgControlProgressStorage;
-use crate::upgrade::work::{UpgradeSourceOrigin, UpgradeWork};
+use crate::upgrade::work::UpgradeWork;
 
 pub(crate) mod creation;
 pub(in crate::upgrade) mod creation_execution;
@@ -41,13 +39,6 @@ impl CommittedUpgradeWork {
 }
 
 impl PgNativeUpgradeRequests {
-	fn work_origin(&self) -> UpgradeSourceOrigin {
-		match self.config.installation_binding.as_ref() {
-			PgInstallationAdmissionBinding::Fresh { .. } => UpgradeSourceOrigin::Fresh,
-			PgInstallationAdmissionBinding::Imported { .. } => UpgradeSourceOrigin::Imported,
-		}
-	}
-
 	fn progress_storage(&self) -> Result<PgControlProgressStorage<'_>, NativeUpgradeRequestError> {
 		Ok(PgControlProgressStorage::new(
 			&self.config.installation_binding,

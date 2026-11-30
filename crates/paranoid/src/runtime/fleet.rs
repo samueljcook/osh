@@ -6,10 +6,10 @@ use crate::scope::declarations::InitialUse;
 
 use crate::fleet::scalar::FleetScalarCode;
 use crate::fleet::scalar_codec::ScalarStateError;
+use crate::participant::ParticipantComponentSupport;
+use crate::participant::catalog::ParticipantUseReference;
 use crate::records::postgres::v10::relocating_point::PgRelocatingPointStorage;
 use crate::runtime::admission::{NativeAdmissionError, NativeAdmittedContracts};
-use crate::runtime::participation::state::ParticipantComponentSupport;
-use crate::runtime::participation::state::catalog::ParticipantUseReference;
 
 /// Which Fleet families a runtime uses actively when it starts.
 pub struct FleetUseIntent {

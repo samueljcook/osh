@@ -1,8 +1,8 @@
 import { Effect, FileSystem, Path } from "effect";
 import { normalizePath } from "vite";
-import type { InspectionIssues } from "../inspection/inspect-projects.ts";
-import { describeCause } from "../issues.ts";
-import type { CargoMetadata } from "./cargo-metadata.ts";
+import type { InspectionIssues } from "../inspection/inspect-projects.js";
+import { describeCause } from "../issues.js";
+import type { CargoMetadata } from "./cargo-metadata.js";
 
 /**
  * The files that trigger a Rust server rebuild when they change: every file that compiling

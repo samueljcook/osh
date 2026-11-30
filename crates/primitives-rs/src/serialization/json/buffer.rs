@@ -11,70 +11,93 @@ pub(super) enum BufferZeroization {
 	Enabled,
 }
 
+impl BufferZeroization {
+	fn clear(self, bytes: &mut Vec<u8>) {
+		match (self, bytes) {
+			(Self::Disabled, _) => {}
+			#[cfg(feature = "json-secret")]
+			(Self::Enabled, bytes) => bytes.zeroize(),
+		}
+	}
+}
+
 pub(super) fn serialize<T: Serialize + ?Sized>(
 	value: &T,
 	options: SerializeOptions<'_>,
 	zeroization: BufferZeroization,
 ) -> Result<Vec<u8>, JsonError> {
 	let mut buffer = OutputBuffer {
-		bytes: Vec::new(),
+		state: BufferState::Writing(Vec::new()),
 		max_size: options.limits.max_size,
 		zeroization,
-		allocation: AllocationState::Available,
 	};
 	let result = serialize_to_writer(&mut buffer, value, options);
-	if matches!(buffer.allocation, AllocationState::Failed) {
-		return Err(JsonError::AllocationFailed);
+	match std::mem::replace(&mut buffer.state, BufferState::AllocationFailed) {
+		BufferState::AllocationFailed => Err(JsonError::AllocationFailed),
+		BufferState::Writing(mut bytes) => match result {
+			Ok(()) => Ok(bytes),
+			Err(error) => {
+				buffer.zeroization.clear(&mut bytes);
+				Err(error)
+			}
+		},
 	}
-	result?;
-	Ok(std::mem::take(&mut buffer.bytes))
 }
 
-enum AllocationState {
-	Available,
-	Failed,
+enum BufferState {
+	Writing(Vec<u8>),
+	AllocationFailed,
 }
 
 struct OutputBuffer {
-	bytes: Vec<u8>,
+	state: BufferState,
 	max_size: usize,
 	zeroization: BufferZeroization,
-	allocation: AllocationState,
 }
 impl OutputBuffer {
-	fn reserve(&mut self, required: usize) -> Result<(), std::collections::TryReserveError> {
-		if required <= self.bytes.capacity() {
+	fn reserve(
+		bytes: &mut Vec<u8>,
+		required: usize,
+		max_size: usize,
+		zeroization: BufferZeroization,
+	) -> Result<(), std::collections::TryReserveError> {
+		if required <= bytes.capacity() {
 			return Ok(());
 		}
 		let capacity = required
-			.max(self.bytes.capacity().saturating_mul(2))
+			.max(bytes.capacity().saturating_mul(2))
 			.max(256)
-			.min(self.max_size);
-		#[cfg(feature = "json-secret")]
-		if matches!(self.zeroization, BufferZeroization::Enabled) {
-			let mut replacement = Vec::new();
-			replacement.try_reserve_exact(capacity)?;
-			replacement.extend_from_slice(&self.bytes);
-			self.bytes.zeroize();
-			self.bytes = replacement;
-			return Ok(());
+			.min(max_size);
+		match zeroization {
+			BufferZeroization::Disabled => bytes.try_reserve_exact(capacity - bytes.len()),
+			#[cfg(feature = "json-secret")]
+			BufferZeroization::Enabled => {
+				let mut replacement = Vec::new();
+				replacement.try_reserve_exact(capacity)?;
+				replacement.extend_from_slice(bytes);
+				bytes.zeroize();
+				*bytes = replacement;
+				Ok(())
+			}
 		}
-		self.bytes.try_reserve_exact(capacity - self.bytes.len())
 	}
 }
 impl Write for OutputBuffer {
 	fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-		let required = self
-			.bytes
+		let BufferState::Writing(buffer) = &mut self.state else {
+			return Err(io::Error::other("JSON buffer allocation failed"));
+		};
+		let required = buffer
 			.len()
 			.checked_add(bytes.len())
 			.filter(|size| *size <= self.max_size)
 			.ok_or_else(|| io::Error::other("JSON buffer exceeds its size limit"))?;
-		if self.reserve(required).is_err() {
-			self.allocation = AllocationState::Failed;
+		if Self::reserve(buffer, required, self.max_size, self.zeroization).is_err() {
+			self.zeroization.clear(buffer);
+			self.state = BufferState::AllocationFailed;
 			return Err(io::Error::other("JSON buffer allocation failed"));
 		}
-		self.bytes.extend_from_slice(bytes);
+		buffer.extend_from_slice(bytes);
 		Ok(bytes.len())
 	}
 	fn flush(&mut self) -> io::Result<()> {
@@ -83,10 +106,8 @@ impl Write for OutputBuffer {
 }
 impl Drop for OutputBuffer {
 	fn drop(&mut self) {
-		match self.zeroization {
-			BufferZeroization::Disabled => {}
-			#[cfg(feature = "json-secret")]
-			BufferZeroization::Enabled => self.bytes.zeroize(),
+		if let BufferState::Writing(bytes) = &mut self.state {
+			self.zeroization.clear(bytes);
 		}
 	}
 }

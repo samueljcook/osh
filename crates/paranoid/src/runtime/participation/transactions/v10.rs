@@ -4,11 +4,9 @@
 //! actual selected administrative binding, and canonical live participant authentication.
 //! No source phase, control policy, role enrollment, or arbitrary use change is exposed.
 
-use crate::installation::contract::{BoundComponentContract, BoundStateSchema};
+use crate::contract::{BoundComponentContract, BoundStateSchema};
+use crate::participant::{ParticipantAuthority, ParticipantState, ParticipationSemantics};
 use crate::records::StateTimestampMicros;
-use crate::runtime::participation::state::{
-	ParticipantAuthority, ParticipantState, ParticipationSemantics,
-};
 
 use super::NativeParticipationError;
 use crate::runtime::admission::bindings::InstallationStorageRoute;
@@ -18,14 +16,13 @@ pub(super) fn reconcile_retired_source_uses(
 	authority: &ParticipantAuthority,
 	route: InstallationStorageRoute,
 	administration: &BoundComponentContract<'_, '_, ParticipationSemantics>,
-	schema: &BoundStateSchema<
-		'_,
-		ParticipantState,
-		crate::runtime::participation::state::ParticipantStateError,
-	>,
+	schema: &BoundStateSchema<'_, ParticipantState, crate::participant::ParticipantStateError>,
 	observed_at: StateTimestampMicros,
 ) -> Result<(), NativeParticipationError> {
-	if route == InstallationStorageRoute::NativeImported {
+	if matches!(
+		route,
+		InstallationStorageRoute::NativeImported | InstallationStorageRoute::NativeFresh
+	) {
 		administration.transitions().reconcile_retired_source_uses(
 			state,
 			authority,

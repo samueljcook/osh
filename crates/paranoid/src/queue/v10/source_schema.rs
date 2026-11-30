@@ -1,4 +1,4 @@
-//! Read-only validation of the physical Queue versions admitted by published v10.
+//! Read-only validation of the physical Queue versions admitted by Paranoid 0.0.0-pre.10.
 
 use serde::{Deserialize, Serialize};
 
@@ -46,7 +46,7 @@ pub(crate) async fn validate_published_v10_physical_in_current_transaction(
 	.await
 }
 
-pub(super) fn queue_source_schema_instance_key(tables: QueueSourceSchemaTables<'_>) -> String {
+pub(crate) fn queue_source_schema_instance_key(tables: QueueSourceSchemaTables<'_>) -> String {
 	schema_instance_key_for_parts([
 		("jobs_table", tables.jobs),
 		("dead_letter_table", tables.dead_letters),

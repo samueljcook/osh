@@ -1,8 +1,7 @@
 //! Cryptographically secure bytes from the platform's random source.
 //!
-//! Enable the `random` feature to use these operations without encryption
-//! dependencies. Browser WASM applications must enable `getrandom` 0.3's
-//! `wasm_js` feature to select its Web Crypto backend.
+//! Browser WASM applications must enable `getrandom` 0.3's `wasm_js` feature
+//! to select its Web Crypto backend.
 //!
 //! ```
 //! use primitives_rs::random::secure_bytes::{fill_random_bytes, generate_random_byte_array};
@@ -71,6 +70,9 @@ pub(crate) fn fill_random_bytes_with_source(
 	bytes: &mut [u8],
 	random_fill_fn: &mut impl FnMut(&mut [u8]) -> Result<(), RandomError>,
 ) -> Result<(), RandomError> {
+	if bytes.is_empty() {
+		return Ok(());
+	}
 	if let Err(error) = random_fill_fn(bytes) {
 		bytes.zeroize();
 		return Err(error);
@@ -107,5 +109,16 @@ mod tests {
 		.expect("entropy");
 
 		assert_eq!(destination, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+	}
+
+	#[test]
+	fn empty_destination_succeeds_without_calling_random_source() {
+		let mut called = false;
+		fill_random_bytes_with_source(&mut [], &mut |_| {
+			called = true;
+			Err(RandomError::new(getrandom::Error::UNSUPPORTED))
+		})
+		.expect("empty slice succeeds without entropy");
+		assert!(!called);
 	}
 }

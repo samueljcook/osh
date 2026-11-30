@@ -1,7 +1,7 @@
 //! Layout-specific initial policies of the v10 Queue source readers, without source authority.
 
 use super::{QueueSourceImportBindingError, QueueSourceImportDefs};
-use crate::installation::contract::{ComponentPolicy, StateContractError};
+use crate::contract::{ComponentPolicy, StateContractError};
 use crate::queue::PublishedV10QueueLayout;
 
 /// Borrows the reader registry that an imported installation records, without source

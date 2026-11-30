@@ -213,8 +213,7 @@ impl LeaseDriver {
 			NativeLeaseWorkPhase::OnceCompletion,
 		)?;
 		if !Arc::ptr_eq(&fields.once.lease().bindings, &self.lease.bindings)
-			|| fields.once.lease().identity() != self.lease.identity()
-			|| fields.once.lease().key() != self.lease.key()
+			|| !fields.once.lease().matches_binding(&self.lease)
 			|| !Arc::ptr_eq(fields.once.admission(), &self.lease.bindings.admission)
 			|| !Arc::ptr_eq(&fields.caller.shared, &self.shared)
 			|| !self.ownership.permits_final_purpose()

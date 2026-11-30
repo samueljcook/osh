@@ -2,11 +2,11 @@
 
 use std::{num::NonZeroU32, sync::Arc};
 
+use crate::db::ProtocolError;
 use crate::db::{
 	Database, DatabaseError, TransactionFailure, WriteDatabase, run_transaction_read,
 	run_transaction_write,
 };
-use crate::installation::ProtocolError;
 use crate::records::postgres::{PgPointStorage, StateStorageError};
 use crate::records::{PointRecordLock, RecordIdentity, RecordMetadata};
 use crate::runtime::admission::{NativeAdmissionError, NativeOperationError, PgNativeAdmission};

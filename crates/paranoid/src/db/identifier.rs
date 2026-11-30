@@ -133,7 +133,7 @@ impl fmt::Display for QuotedPgQualifiedTableName<'_> {
 	}
 }
 
-pub(crate) fn pg_table_name_set_contains_duplicate(table_names: &[&PgQualifiedTableName]) -> bool {
+pub fn pg_table_name_set_contains_duplicate(table_names: &[&PgQualifiedTableName]) -> bool {
 	for (index, left) in table_names.iter().enumerate() {
 		for right in &table_names[index + 1..] {
 			if left == right {
@@ -216,7 +216,7 @@ fn is_pg_identifier_trailing_byte(byte: u8) -> bool {
 }
 
 /// Names a table in the `public` schema for synthetic internal handles.
-#[cfg(any(test, feature = "__internal"))]
+#[cfg(test)]
 pub(crate) fn table_name_for_tests(table: &str) -> PgQualifiedTableName {
 	PgQualifiedTableName::new(
 		PgSchemaName::from_identifier_text("public")

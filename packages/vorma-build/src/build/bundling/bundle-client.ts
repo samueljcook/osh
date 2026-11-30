@@ -2,40 +2,41 @@ import { stripVTControlCharacters } from "node:util";
 import { Effect, Result } from "effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import { decodeUtf8 } from "primitives-ts/encoding/utf8";
 import { testPathContained } from "primitives-ts/fs/path-containment/node";
 import { build, normalizePath, type Plugin, type Rollup } from "vite";
-import { checkVormaPlugin } from "../../vite/plugin-api.ts";
+import { checkVormaPlugin } from "../../vite/plugin-api.js";
 import {
 	createCssStaticPublicAssets,
 	type CssStaticPublicAssets,
 	type JsAssetReference,
-} from "../assets/css-static-public-assets.ts";
-import { createStaticPublicAssetPlugin } from "../assets/static-public-asset-plugin.ts";
-import { createViteConfigCheckPlugin } from "../config/load-config.ts";
-import type { StaticPublicAssetsServeUrlPathPrefix } from "../config/resolve-config.ts";
+} from "../assets/css-static-public-assets.js";
+import { createStaticPublicAssetPlugin } from "../assets/static-public-asset-plugin.js";
+import { createViteConfigCheckPlugin } from "../config/load-config.js";
+import type { StaticPublicAssetsServeUrlPathPrefix } from "../config/resolve-config.js";
 import {
 	createBuildViteOptions,
 	createClientBuildViteOptions,
-} from "../config/vite-options.ts";
+} from "../config/vite-options.js";
 import {
 	getClientViewEntries,
 	type ClientViewEntry,
-} from "../generation/client-view-entries.ts";
-import type { ApplicationGeneration } from "../generation/generate-application.ts";
-import { describeCause } from "../issues.ts";
-import { toContentHash } from "../output/content-hash.ts";
-import { ARTIFACT_PROTOCOL } from "../output/dist-dir.ts";
-import { checkOutputPath } from "../output/output-ownership.ts";
+} from "../generation/client-view-entries.js";
+import type { ApplicationGeneration } from "../generation/generate-application.js";
+import { describeCause } from "../issues.js";
+import { toContentHash } from "../output/content-hash.js";
+import { ARTIFACT_PROTOCOL } from "../output/dist-dir.js";
+import { checkOutputPath } from "../output/output-ownership.js";
 import {
 	toPublishedFileUrl,
 	toRenderedAssetUrl,
-} from "../output/published-file-url.ts";
+} from "../output/published-file-url.js";
 import {
 	createClientModule,
 	type ClientModule,
-} from "../publication/build-metadata.ts";
-import { createClientOutputHashingPlugins } from "./client-output-hashing.ts";
-import { findCriticalCssFileName } from "./critical-css.ts";
+} from "../publication/build-metadata.js";
+import { createClientOutputHashingPlugins } from "./client-output-hashing.js";
+import { findCriticalCssFileName } from "./critical-css.js";
 
 type ClientModuleOutput = {
 	readonly file: string;
@@ -180,12 +181,13 @@ export function bundleClient(
 			}
 		}
 		for (const output of outputs) {
+			if (output.type !== "asset" || sourceMaps.has(output.fileName)) {
+				continue;
+			}
+			const contentHash = toContentHash(output.source);
 			if (
-				output.type === "asset" &&
-				!sourceMaps.has(output.fileName) &&
-				built.nativeOutputHashes.get(output.fileName) !==
-					toContentHash(output.source) &&
-				!output.fileName.includes(toContentHash(output.source))
+				built.nativeOutputHashes.get(output.fileName) !== contentHash &&
+				!output.fileName.includes(contentHash)
 			) {
 				return yield* Effect.fail(
 					`The build would publish ${output.fileName} without its BLAKE3 content hash. A plugin should emit the asset with a name and let the bundler choose its content-hashed ${ARTIFACT_PROTOCOL.publicOutputFileNamePrefix} fileName, or include the asset's complete base32 BLAKE3 hash in an explicit fileName.`,
@@ -614,10 +616,19 @@ async function runClientBuild(input: {
 					}
 					// Vite's CSS pipeline has already minified the stylesheet with
 					// the application's build.cssMinify and build.cssTarget.
-					criticalCss =
-						typeof stylesheet.source === "string"
-							? stylesheet.source
-							: new TextDecoder().decode(stylesheet.source);
+					if (typeof stylesheet.source === "string") {
+						criticalCss = stylesheet.source;
+					} else {
+						const decodedCss = decodeUtf8(stylesheet.source, {
+							invalidBytes: "reject",
+						});
+						if (decodedCss.kind === "error") {
+							return this.error(
+								"Vite produced invalid UTF-8 bytes in the critical stylesheet",
+							);
+						}
+						criticalCss = decodedCss.value;
+					}
 					const source =
 						entryModuleIds.criticalCssEntry === undefined
 							? null

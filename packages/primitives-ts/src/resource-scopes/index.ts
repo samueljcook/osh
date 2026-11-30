@@ -1,33 +1,25 @@
 import { callWithResult } from "../results/index.ts";
 
-type ScopeRegistration = {
-	state:
-		| { readonly kind: "cleanup"; readonly cleanupFn: () => unknown }
-		| {
-				readonly kind: "child";
-				readonly disposeChildInto: (options: {
-					readonly reason: unknown;
-					readonly reportingErrors: Array<unknown>;
-				}) => void;
-		  }
-		| { readonly kind: "removed" }
-		| { readonly kind: "executed" };
+type Registration =
+	| { readonly kind: "cleanup"; readonly cleanupFn: () => unknown }
+	| { readonly kind: "child"; readonly node: ScopeNode };
+
+type Registrations = Map<symbol, Registration>;
+type ParentRegistration = {
+	readonly entries: Registrations;
+	readonly key: symbol;
 };
 
-type ScopeState =
-	| { readonly kind: "open"; readonly cleanups: Array<ScopeRegistration> }
-	| {
-			readonly kind: "disposing";
-			readonly cleanups: Array<ScopeRegistration>;
-	  }
-	| { readonly kind: "disposed" };
-
-type InternalScopeNode = {
-	readonly scope: ResourceScope;
-	readonly disposeInto: (options: {
-		readonly reason: unknown;
-		readonly reportingErrors: Array<unknown>;
-	}) => void;
+type ScopeNode = {
+	readonly controller: AbortController;
+	state:
+		| {
+				readonly kind: "open";
+				readonly entries: Registrations;
+				readonly parent: ParentRegistration | null;
+		  }
+		| { readonly kind: "disposing"; readonly entries: Registrations }
+		| { readonly kind: "disposed" };
 };
 
 /** A resource scope owns cancellation and synchronous cleanup for a group of work. */
@@ -69,136 +61,6 @@ function throwReportingErrors(errors: Array<unknown>): void {
 	}
 }
 
-function createScopeNode(input: {
-	readonly onCleanupErrorFn: (error: unknown) => unknown;
-	readonly onDisposeStartFn?: () => void;
-}): InternalScopeNode {
-	const controller = new AbortController();
-	let state: ScopeState = { kind: "open", cleanups: [] };
-
-	function runCleanup(options: {
-		readonly cleanupFn: () => unknown;
-		readonly reportingErrors: Array<unknown>;
-	}): void {
-		const result = callWithResult(options.cleanupFn);
-		if (result.kind === "error") {
-			const reported = callWithResult(() =>
-				input.onCleanupErrorFn(result.error),
-			);
-			if (reported.kind === "error") {
-				options.reportingErrors.push(reported.error);
-			}
-		}
-	}
-
-	function removeEntry(entry: ScopeRegistration): void {
-		if (entry.state.kind !== "cleanup" && entry.state.kind !== "child") {
-			return;
-		}
-		entry.state = { kind: "removed" };
-		if (state.kind !== "disposed") {
-			const index = state.cleanups.indexOf(entry);
-			if (index !== -1) {
-				state.cleanups.splice(index, 1);
-			}
-		}
-	}
-
-	function disposeInto(options: {
-		readonly reason: unknown;
-		readonly reportingErrors: Array<unknown>;
-	}): void {
-		if (state.kind !== "open") {
-			return;
-		}
-		const disposing: Extract<ScopeState, { kind: "disposing" }> = {
-			kind: "disposing",
-			cleanups: state.cleanups,
-		};
-		state = disposing;
-		input.onDisposeStartFn?.();
-		controller.abort(options.reason);
-		while (disposing.cleanups.length > 0) {
-			const entry = disposing.cleanups.pop();
-			if (entry?.state.kind === "cleanup") {
-				const { cleanupFn } = entry.state;
-				entry.state = { kind: "executed" };
-				runCleanup({
-					cleanupFn,
-					reportingErrors: options.reportingErrors,
-				});
-			} else if (entry?.state.kind === "child") {
-				const { disposeChildInto } = entry.state;
-				entry.state = { kind: "executed" };
-				disposeChildInto({
-					reason: controller.signal.reason,
-					reportingErrors: options.reportingErrors,
-				});
-			}
-		}
-		state = { kind: "disposed" };
-	}
-
-	function dispose(reason?: unknown): void {
-		const reportingErrors: Array<unknown> = [];
-		disposeInto({ reason, reportingErrors });
-		throwReportingErrors(reportingErrors);
-	}
-
-	function addCleanup(cleanupFn: () => unknown): () => void {
-		if (state.kind !== "open") {
-			const reportingErrors: Array<unknown> = [];
-			runCleanup({ cleanupFn, reportingErrors });
-			throwReportingErrors(reportingErrors);
-			return () => undefined;
-		}
-		const entry: ScopeRegistration = {
-			state: { kind: "cleanup", cleanupFn },
-		};
-		state.cleanups.push(entry);
-		return () => {
-			removeEntry(entry);
-		};
-	}
-
-	function createChild(): ResourceScope {
-		if (state.kind !== "open") {
-			const child = createScopeNode({
-				onCleanupErrorFn: input.onCleanupErrorFn,
-			});
-			const reportingErrors: Array<unknown> = [];
-			child.disposeInto({
-				reason: controller.signal.reason,
-				reportingErrors,
-			});
-			throwReportingErrors(reportingErrors);
-			return child.scope;
-		}
-		let childEntry: ScopeRegistration | undefined;
-		const child = createScopeNode({
-			onCleanupErrorFn: input.onCleanupErrorFn,
-			onDisposeStartFn: () => {
-				if (childEntry !== undefined) {
-					removeEntry(childEntry);
-				}
-			},
-		});
-		childEntry = {
-			state: {
-				kind: "child",
-				disposeChildInto: child.disposeInto,
-			},
-		};
-		state.cleanups.push(childEntry);
-		return child.scope;
-	}
-
-	return {
-		scope: { signal: controller.signal, addCleanup, createChild, dispose },
-		disposeInto,
-	};
-}
-
 /**
  * Creates a scope without starting work. Cleanup registered after disposal runs
  * immediately. Cleanup failures go to the supplied handler, and remaining
@@ -213,5 +75,111 @@ export function createResourceScope<ReportReturnValue>(input: {
 			? unknown
 			: never);
 }): ResourceScope {
-	return createScopeNode({ onCleanupErrorFn: input.onCleanupErrorFn }).scope;
+	const { onCleanupErrorFn } = input;
+
+	function runCleanup(
+		cleanupFn: () => unknown,
+		reportingErrors: Array<unknown>,
+	): void {
+		const result = callWithResult(cleanupFn);
+		if (result.kind === "error") {
+			const reported = callWithResult(() =>
+				onCleanupErrorFn(result.error),
+			);
+			if (reported.kind === "error") {
+				reportingErrors.push(reported.error);
+			}
+		}
+	}
+
+	function dispose(root: ScopeNode, reason: unknown): void {
+		const reportingErrors: Array<unknown> = [];
+		const pending: Array<{
+			node: ScopeNode;
+			entries: Registrations;
+			keys: Array<symbol>;
+		}> = [];
+
+		function begin(node: ScopeNode, reason: unknown): void {
+			const current = node.state;
+			if (current.kind !== "open") {
+				return;
+			}
+			node.state = { kind: "disposing", entries: current.entries };
+			current.parent?.entries.delete(current.parent.key);
+			node.controller.abort(reason);
+			pending.push({
+				node,
+				entries: current.entries,
+				keys: [...current.entries.keys()],
+			});
+		}
+
+		begin(root, reason);
+		while (pending.length > 0) {
+			const frame = pending[pending.length - 1]!;
+			const key = frame.keys.pop();
+			if (key === undefined) {
+				frame.node.state = { kind: "disposed" };
+				pending.pop();
+				continue;
+			}
+			const entry = frame.entries.get(key);
+			frame.entries.delete(key);
+			if (entry?.kind === "child") {
+				begin(entry.node, frame.node.controller.signal.reason);
+			} else if (entry?.kind === "cleanup") {
+				runCleanup(entry.cleanupFn, reportingErrors);
+			}
+		}
+		throwReportingErrors(reportingErrors);
+	}
+
+	function createScope(node: ScopeNode): ResourceScope {
+		return {
+			signal: node.controller.signal,
+			dispose: (reason) => dispose(node, reason),
+			addCleanup(cleanupFn) {
+				if (node.state.kind !== "open") {
+					const reportingErrors: Array<unknown> = [];
+					runCleanup(cleanupFn, reportingErrors);
+					throwReportingErrors(reportingErrors);
+					return () => undefined;
+				}
+				const key = Symbol();
+				node.state.entries.set(key, { kind: "cleanup", cleanupFn });
+				return () => {
+					if (node.state.kind !== "disposed") {
+						node.state.entries.delete(key);
+					}
+				};
+			},
+			createChild() {
+				const controller = new AbortController();
+				if (node.state.kind !== "open") {
+					controller.abort(node.controller.signal.reason);
+					return createScope({
+						controller,
+						state: { kind: "disposed" },
+					});
+				}
+				const key = Symbol();
+				const child: ScopeNode = {
+					controller,
+					state: {
+						kind: "open",
+						entries: new Map(),
+						parent: { entries: node.state.entries, key },
+					},
+				};
+				node.state.entries.set(key, { kind: "child", node: child });
+				return createScope(child);
+			},
+		};
+	}
+
+	return createScope({
+		controller: new AbortController(),
+		state: { kind: "open", entries: new Map(), parent: null },
+	});
 }

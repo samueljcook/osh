@@ -5,10 +5,12 @@ use std::{num::NonZeroU32, sync::Arc};
 
 use crate::db::RetryClassification;
 use crate::db::transaction_ending::TransactionEndingDisposition;
+use crate::runtime::admission::bindings::InstallationStorageRoute;
 use crate::runtime::admission::upgrade::ending::{
 	NativeUpgradeEndingWait, NativeUpgradeEndingWaitError, wait_upgrade_transaction_ending,
 };
 use crate::runtime::admission::upgrade::{NativeUpgradeEnrollment, NativeUpgradeEnrollmentFields};
+use crate::upgrade::participants::target_completion::control_matches_final_target;
 use crate::upgrade::requests::work::creation_execution::{
 	NativeCreateExecutionError, NativeUpgradeCreateRecoveryObservation,
 	NativeUpgradeCreationObservation, NativeUpgradeWorkCreationRequest,
@@ -25,7 +27,7 @@ use crate::upgrade::requests::{
 	work::{NativeUpgradeWorkCancellationRequest, NativeUpgradeWorkReadRequest},
 };
 use crate::upgrade::wait::tokio_instant;
-use crate::upgrade::work::PgUpgradeStatus;
+use crate::upgrade::work::{PgUpgradeStatus, SourceGoal, UpgradeWork};
 
 use super::super::execution::failure::{
 	NativeUpgradeProofBudget, NativeUpgradeStepFailureReason, classify_request_error,
@@ -140,7 +142,9 @@ impl Driver {
 				self.purpose = DriverPurpose::Cancel;
 			}
 			if self.recovery.is_some() {
-				self.recover_ordering().await?;
+				if let Some(exit) = self.recover_ordering().await? {
+					return Ok(exit);
+				}
 				continue;
 			}
 			if self.creation.state().is_some() {
@@ -639,7 +643,9 @@ impl Driver {
 		}
 	}
 
-	async fn recover_ordering(&mut self) -> Result<(), Arc<NativeUpgradeDriverError>> {
+	async fn recover_ordering(
+		&mut self,
+	) -> Result<Option<DriverExit>, Arc<NativeUpgradeDriverError>> {
 		self.set_phase(PgUpgradePhase::Recovering);
 
 		self.transaction
@@ -678,9 +684,23 @@ impl Driver {
 			Ok(observation) => {
 				// Creation recovery must compare its retained baseline even after physical ordering.
 				if self.creation.state().is_none() {
+					if observation.shared_work().is_none()
+						&& self.last_step == Some(PgUpgradeStep::CompleteTarget)
+						&& observation.route() == InstallationStorageRoute::NativeFresh
+						&& let Some(resolved) = self.target.resolved()
+						&& resolved.target().source_goal() == SourceGoal::DataRetired
+						&& control_matches_final_target(observation.control(), resolved.target())
+						&& let Ok(completed) = UpgradeWork::completed_v10_finalization(
+							resolved.target().as_ref().clone(),
+							observation.control().generation(),
+						) {
+						self.shared
+							.update(|snapshot| snapshot.work = Some(Arc::new(completed)));
+						return Ok(Some(DriverExit::Completed));
+					}
 					self.accept_observation(observation)?;
 				}
-				Ok(())
+				Ok(None)
 			}
 			Err(error) => {
 				let decision = decide(classify_request_error(&error));
@@ -692,7 +712,8 @@ impl Driver {
 				if ordered {
 					self.observation.invalidate();
 				}
-				self.handle_failure(decision, source, None).await
+				self.handle_failure(decision, source, None).await?;
+				Ok(None)
 			}
 		}
 	}

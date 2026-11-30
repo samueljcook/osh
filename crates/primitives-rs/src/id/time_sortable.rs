@@ -6,7 +6,6 @@ use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::encoding::binary_to_text::{ByteEncoding, DecodeError};
-
 use crate::random::secure_bytes::{fill_random_bytes, fill_random_bytes_with_source};
 
 /// Size, in bytes, of a sortable ID.
@@ -33,7 +32,7 @@ pub struct SortableId([u8; SORTABLE_ID_LEN]);
 pub use crate::random::secure_bytes::RandomError;
 
 /// Failures of building a [`SortableId`] from bytes or text.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SortableIdParseError {
 	/// Raw bytes were not exactly [`SORTABLE_ID_LEN`] bytes long.
 	InvalidByteLength {
@@ -164,12 +163,16 @@ fn id_to_system_time(id: SortableId) -> SystemTime {
 	UNIX_EPOCH + Duration::from_micros(unix_micros as u64)
 }
 
-fn serialize_id(id: SortableId) -> String {
+fn serialize_id_array(id: SortableId) -> [u8; SORTABLE_ID_TEXT_LEN] {
 	let mut encoded = id.0;
 	for index in 0..TIME_LEN {
 		encoded[index] ^= encoded[index + TIME_LEN];
 	}
-	encode_base32_no_padding_lower(&encoded)
+	encode_base32_no_padding_lower_array(&encoded)
+}
+
+fn serialize_id(id: SortableId) -> String {
+	String::from_utf8(serialize_id_array(id).to_vec()).expect("base32 output is ASCII")
 }
 
 fn parse_id(input: &str) -> Result<SortableId, SortableIdParseError> {
@@ -227,22 +230,6 @@ impl SortableId {
 	/// supplied.
 	pub fn generate_at_unix_micros(unix_micros: i64) -> Result<Self, RandomError> {
 		generate_at_unix_micros_with_random_fill_internal(unix_micros, fill_random_bytes)
-	}
-
-	/// Generates a new sortable ID at an explicit Unix-microsecond timestamp,
-	/// drawing its random bits from `random_fill_fn`.
-	///
-	/// Every successful `random_fill_fn` invocation must overwrite the entire
-	/// slice with fresh CSPRNG output. Fixed or repeating output destroys the
-	/// collision-resistance claim and is suitable only for test vectors. A
-	/// partial destination is cleared if the callback reports an error.
-	#[cfg(feature = "__internal")]
-	#[doc(hidden)]
-	pub fn generate_at_unix_micros_with_random_fill(
-		unix_micros: i64,
-		random_fill_fn: impl FnMut(&mut [u8]) -> Result<(), RandomError>,
-	) -> Result<Self, RandomError> {
-		generate_at_unix_micros_with_random_fill_internal(unix_micros, random_fill_fn)
 	}
 
 	/// Generates `count` IDs that share one timestamp tick.
@@ -341,7 +328,9 @@ impl AsRef<[u8]> for SortableId {
 
 impl fmt::Display for SortableId {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.write_str(&self.to_text())
+		let encoded = serialize_id_array(*self);
+		let text = std::str::from_utf8(&encoded).expect("base32 output is ASCII");
+		f.write_str(text)
 	}
 }
 
@@ -398,8 +387,27 @@ fn read_timestamp_ticks(id: [u8; SORTABLE_ID_LEN]) -> u64 {
 		| ((id[6] >> 4) as u64)
 }
 
-fn encode_base32_no_padding_lower(bytes: &[u8; SORTABLE_ID_LEN]) -> String {
-	ByteEncoding::Base32LowerUnpadded.encode(bytes)
+const BASE32_LOWER_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+
+fn encode_base32_no_padding_lower_array(
+	bytes: &[u8; SORTABLE_ID_LEN],
+) -> [u8; SORTABLE_ID_TEXT_LEN] {
+	let mut out = [0_u8; SORTABLE_ID_TEXT_LEN];
+	for (chunk_idx, &[b0, b1, b2, b3, b4]) in bytes[..15].as_chunks::<5>().0.iter().enumerate() {
+		let dst = &mut out[chunk_idx * 8..(chunk_idx + 1) * 8];
+		dst[0] = BASE32_LOWER_ALPHABET[usize::from(b0 >> 3)];
+		dst[1] = BASE32_LOWER_ALPHABET[usize::from(((b0 & 0x07) << 2) | (b1 >> 6))];
+		dst[2] = BASE32_LOWER_ALPHABET[usize::from((b1 >> 1) & 0x1f)];
+		dst[3] = BASE32_LOWER_ALPHABET[usize::from(((b1 & 0x01) << 4) | (b2 >> 4))];
+		dst[4] = BASE32_LOWER_ALPHABET[usize::from(((b2 & 0x0f) << 1) | (b3 >> 7))];
+		dst[5] = BASE32_LOWER_ALPHABET[usize::from((b3 >> 2) & 0x1f)];
+		dst[6] = BASE32_LOWER_ALPHABET[usize::from(((b3 & 0x03) << 3) | (b4 >> 5))];
+		dst[7] = BASE32_LOWER_ALPHABET[usize::from(b4 & 0x1f)];
+	}
+	let last = bytes[15];
+	out[24] = BASE32_LOWER_ALPHABET[usize::from(last >> 3)];
+	out[25] = BASE32_LOWER_ALPHABET[usize::from((last & 0x07) << 2)];
+	out
 }
 
 fn decode_base32_no_padding(input: &[u8]) -> Result<[u8; SORTABLE_ID_LEN], SortableIdParseError> {
@@ -419,6 +427,13 @@ fn decode_base32_no_padding(input: &[u8]) -> Result<[u8; SORTABLE_ID_LEN], Sorta
 					index,
 					byte: input[index],
 				}
+			}
+			DecodeError::InvalidPadding => {
+				let index = input
+					.iter()
+					.position(|&byte| byte == b'=')
+					.expect("InvalidPadding for unpadded base32 requires an '=' byte");
+				SortableIdParseError::InvalidTextByte { index, byte: b'=' }
 			}
 			_ => SortableIdParseError::InvalidTextLength {
 				actual: input.len(),
@@ -730,8 +745,13 @@ mod tests {
 
 	#[test]
 	fn display_and_from_str_use_text_encoding() {
-		let id = SortableId::min_at_unix_micros(1_738_838_400_123_400);
+		let id = SortableId::from_bytes(&[
+			0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+			0x32, 0x10,
+		])
+		.expect("16-byte id");
 		let text = id.to_string();
+		assert_eq!(text, id.to_text());
 		assert_eq!(SortableId::from_str(&text).expect("parse"), id);
 	}
 
@@ -765,5 +785,16 @@ mod tests {
 			Err(RandomError::new(getrandom::Error::UNSUPPORTED))
 		});
 		assert!(failed.is_err());
+	}
+
+	#[test]
+	fn parse_reports_padding_equals_as_invalid_text_byte() {
+		assert_eq!(
+			SortableId::parse("aaaaaaaaaaaaaaaaaaaaaaaaa="),
+			Err(SortableIdParseError::InvalidTextByte {
+				index: 25,
+				byte: b'=',
+			})
+		);
 	}
 }

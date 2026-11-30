@@ -1,11 +1,10 @@
 //! Byte range requests (RFC 9110 section 14): what the `Range` and `If-Range`
 //! fields of a `GET` request select from one representation.
 //!
-//! Enable the `range-requests` Cargo feature. [`select_byte_ranges`] reads the
-//! request and reports what it selects. The server chooses its answer from the
-//! [`RangeSelection`]: which status it sends, whether it sends several ranges
-//! as `multipart/byteranges`, whether it ignores or refuses a field that it
-//! cannot use, and its cache policy.
+//! [`select_byte_ranges`] reads the request and reports what it selects. The
+//! server chooses its answer from the [`RangeSelection`]: which status it sends,
+//! whether it sends several ranges as `multipart/byteranges`, whether it ignores
+//! or refuses a field that it cannot use, and its cache policy.
 //!
 //! A range request can also be conditional. RFC 9110 section 13.2.2 orders
 //! the evaluation: `If-Match`, `If-Unmodified-Since`, `If-None-Match`, and
@@ -97,7 +96,9 @@ fn to_header_value(text: String) -> HeaderValue {
 pub enum RangeSelection {
 	/// The request has no `Range` field, or it has an `If-Range` field that
 	/// does not match the representation's current entity tag. RFC 9110
-	/// requires the whole representation in both cases.
+	/// requires the whole representation in both cases. This function also
+	/// selects the whole representation for a valid range set that includes
+	/// a positive suffix when the representation is empty.
 	Whole,
 	/// The ranges that overlap the representation, at least one and at most
 	/// [`RangeLimits::max_range_count`], each cut at the representation's end.
@@ -116,8 +117,8 @@ pub enum RangeSelection {
 	/// section 14.2 permits, or refuse the request.
 	TooManyRanges,
 	/// The `Range` field is a valid list of byte ranges, and none of them
-	/// overlaps the representation. Every valid list of byte ranges selects
-	/// this case for a zero-length representation. A server can answer `416`
+	/// is satisfiable. A positive suffix is satisfiable even when the
+	/// representation is empty. A server can answer `416`
 	/// with [`unsatisfied_content_range`] or ignore the field.
 	NotSatisfiable,
 	/// The `Range` field names a range unit other than `bytes`. RFC 9110
@@ -156,8 +157,8 @@ pub struct RangeLimits {
 /// regard to ASCII case and followed directly by `=`. The ranges follow as a
 /// comma-separated list in which empty items are ignored. A range is
 /// `first-last` or `first-` with decimal offsets, or `-suffix` for the last
-/// `suffix` bytes; spaces and tabs around a range and around its `-` are
-/// ignored. A range with a last offset before its first offset makes the
+/// `suffix` bytes. The parser accepts spaces and tabs around list items.
+/// Spaces and tabs immediately beside a hyphen within an item are invalid. A range with a last offset before its first offset makes the
 /// whole field invalid. A range that starts at or after the representation's
 /// end, or a suffix of zero bytes, does not overlap the representation, and a
 /// range or a suffix that reaches past the end is cut at the end. An offset or
@@ -191,7 +192,11 @@ pub fn select_byte_ranges(
 		return RangeSelection::Invalid;
 	};
 	if !unit.eq_ignore_ascii_case("bytes") {
-		return if !unit.is_empty() && unit.bytes().all(is_token_byte) {
+		return if !unit.is_empty()
+			&& unit.bytes().all(is_token_byte)
+			&& !range_set.is_empty()
+			&& range_set.bytes().all(|byte| matches!(byte, 0x21..=0x7e))
+		{
 			RangeSelection::UnsupportedUnit
 		} else {
 			RangeSelection::Invalid
@@ -238,6 +243,7 @@ fn parse_byte_range_set(
 		.filter(|spec| !spec.is_empty())
 	{
 		scan = match read_byte_range(spec, representation_length) {
+			RangeSpec::EmptySuffixMatch => RangeSetScan::WholeEmpty,
 			RangeSpec::Invalid => return RangeSelection::Invalid,
 			RangeSpec::Unsatisfiable => scan.add_unsatisfiable_range(),
 			RangeSpec::Satisfiable(range) => scan.add_satisfiable_range(range, limits),
@@ -245,6 +251,7 @@ fn parse_byte_range_set(
 	}
 	match scan {
 		RangeSetScan::Empty => RangeSelection::Invalid,
+		RangeSetScan::WholeEmpty => RangeSelection::Whole,
 		RangeSetScan::OnlyUnsatisfiable => RangeSelection::NotSatisfiable,
 		RangeSetScan::Satisfiable(ranges) => RangeSelection::Ranges(ranges),
 		RangeSetScan::TooMany => RangeSelection::TooManyRanges,
@@ -253,6 +260,8 @@ fn parse_byte_range_set(
 
 /// What the ranges of a range set select so far, while the set is valid.
 enum RangeSetScan {
+	/// A positive suffix matches the empty representation.
+	WholeEmpty,
 	/// The set has no range so far.
 	Empty,
 	/// Every range so far starts at or after the representation's end.
@@ -268,7 +277,10 @@ impl RangeSetScan {
 	fn add_unsatisfiable_range(self) -> Self {
 		match self {
 			Self::Empty => Self::OnlyUnsatisfiable,
-			scan @ (Self::OnlyUnsatisfiable | Self::Satisfiable(_) | Self::TooMany) => scan,
+			scan @ (Self::WholeEmpty
+			| Self::OnlyUnsatisfiable
+			| Self::Satisfiable(_)
+			| Self::TooMany) => scan,
 		}
 	}
 
@@ -280,12 +292,14 @@ impl RangeSetScan {
 				Self::Satisfiable(ranges)
 			}
 			Self::Satisfiable(_) | Self::TooMany => Self::TooMany,
+			Self::WholeEmpty => unreachable!("an empty representation has no nonempty byte range"),
 		}
 	}
 }
 
 /// One range of a `bytes` range set, read against a representation.
 enum RangeSpec {
+	EmptySuffixMatch,
 	Satisfiable(ByteRange),
 	/// The range starts at or after the representation's end, or it is a
 	/// suffix of zero bytes.
@@ -298,14 +312,16 @@ fn read_byte_range(spec: &str, representation_length: u64) -> RangeSpec {
 	let Some((first, last)) = spec.split_once('-') else {
 		return RangeSpec::Invalid;
 	};
-	let (first, last) = (trim_ows_text(first), trim_ows_text(last));
 	let (start, end) = if first.is_empty() {
 		// A suffix range: the last `last` bytes.
 		let Some(suffix_length) = parse_decimal(last) else {
 			return RangeSpec::Invalid;
 		};
-		if suffix_length == 0 || representation_length == 0 {
+		if suffix_length == 0 {
 			return RangeSpec::Unsatisfiable;
+		}
+		if representation_length == 0 {
+			return RangeSpec::EmptySuffixMatch;
 		}
 		let suffix_length = suffix_length.min(representation_length);
 		(

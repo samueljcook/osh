@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,6 +17,8 @@ use primitives_rs::html::escaping::escape_style_text_content;
 use primitives_rs::http::csp::{
 	csp_sha256_inline_content_hash_source, csp_sha256_inline_hash_sources,
 };
+use primitives_rs::io::bounded_reads::{ReadError, ReadOptions, read_to_end_async};
+use primitives_rs::serialization::json::{JsonError, JsonLimits, deserialize_slice};
 use serde::{Deserialize, Deserializer};
 use tokio::sync::Mutex;
 
@@ -25,6 +28,17 @@ use crate::search::DeploymentQueryKey;
 /// format. The `vorma` package writes the same number as `formatVersion`, in
 /// `BUILD_METADATA_FORMAT_VERSION`.
 pub const BUILD_METADATA_FORMAT_VERSION: u32 = 1;
+
+/// Maximum byte size of a `metadata.json` file read into memory.
+const MAX_BUILD_METADATA_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum JSON container depth accepted when parsing `metadata.json`.
+const MAX_BUILD_METADATA_DEPTH: usize = 32;
+
+const BUILD_METADATA_JSON_LIMITS: JsonLimits = JsonLimits {
+	max_size: MAX_BUILD_METADATA_BYTES,
+	max_depth: MAX_BUILD_METADATA_DEPTH,
+};
 
 /// One browser module's build-to-runtime projection. A view module's default
 /// export is its view. The metadata leaves out a list that is empty.
@@ -117,9 +131,9 @@ pub(crate) struct BuildMetadata {
 	/// that the static public assets layer serves, each with the immutable
 	/// cache policy in production. The layer serves no other file of the
 	/// directory.
-	pub(crate) static_public_asset_file_names: Vec<String>,
+	pub(crate) static_public_asset_file_names: HashSet<String>,
 	/// Each static public asset's source key and its published URL path.
-	pub(crate) static_public_asset_urls: HashMap<String, String>,
+	pub(crate) static_public_asset_urls: Arc<StaticPublicAssets>,
 	/// The critical CSS. [`BuildSnapshot::new`] escapes it for a `<style>`
 	/// element.
 	pub(crate) critical_css: String,
@@ -156,7 +170,8 @@ pub(crate) struct DevCsp {
 }
 
 /// Each static public asset's published URL by its source file name.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
 pub struct StaticPublicAssets(HashMap<String, String>);
 
 impl StaticPublicAssets {
@@ -278,8 +293,8 @@ impl TestBuild {
 			declarations_hash,
 			runtime_mode: RuntimeMode::Prod,
 			static_public_assets_serve_url_path_prefix: "/".to_owned(),
-			static_public_asset_file_names: Vec::new(),
-			static_public_asset_urls: self.static_public_assets.0,
+			static_public_asset_file_names: HashSet::new(),
+			static_public_asset_urls: Arc::new(self.static_public_assets),
 			critical_css: String::new(),
 			dev_head_html: None,
 			dev_body_prepend_html: None,
@@ -354,9 +369,6 @@ pub struct CspSources {
 #[derive(Debug)]
 pub(crate) struct BuildSnapshot {
 	pub(crate) metadata: BuildMetadata,
-	/// The names of the files that the static public assets layer serves.
-	pub(crate) static_public_asset_file_names: HashSet<String>,
-	pub(crate) static_public_assets: Arc<StaticPublicAssets>,
 	/// The sources that a page response needs for Vorma's own content.
 	pub(crate) page_csp_sources: Arc<CspSources>,
 }
@@ -380,14 +392,6 @@ impl BuildSnapshot {
 	pub(crate) fn new(mut metadata: BuildMetadata) -> Self {
 		metadata.critical_css = escape_style_text_content(&metadata.critical_css);
 		Self {
-			static_public_asset_file_names: metadata
-				.static_public_asset_file_names
-				.iter()
-				.cloned()
-				.collect(),
-			static_public_assets: Arc::new(StaticPublicAssets(
-				metadata.static_public_asset_urls.clone(),
-			)),
 			page_csp_sources: Arc::new(read_csp_sources(&metadata)),
 			metadata,
 		}
@@ -466,6 +470,7 @@ fn read_csp_sources(metadata: &BuildMetadata) -> CspSources {
 	}
 	let mut static_asset_entries: Vec<(&str, &str)> = metadata
 		.static_public_asset_urls
+		.0
 		.iter()
 		.map(|(key, url)| (key.as_str(), url.as_str()))
 		.collect();
@@ -571,7 +576,7 @@ enum BuildSource {
 }
 
 struct ParsedBuild {
-	text: String,
+	bytes: Vec<u8>,
 	snapshot: Arc<BuildSnapshot>,
 }
 
@@ -582,7 +587,7 @@ enum DevBuild {
 	},
 	Rejected {
 		current: Arc<ParsedBuild>,
-		text: String,
+		bytes: Vec<u8>,
 		error: Arc<BuildOutputError>,
 	},
 }
@@ -597,35 +602,47 @@ impl DevBuild {
 
 impl BuildOutput {
 	/// Reads the build output that the build directory holds.
-	pub(crate) async fn load(build_dir: &Path) -> Result<Self, BuildOutputError> {
+	pub(crate) async fn load(
+		build_dir: &Path,
+	) -> Result<(Self, Arc<BuildSnapshot>), BuildOutputError> {
 		let metadata_path = build_dir.join("metadata.json");
-		let text = tokio::fs::read_to_string(&metadata_path)
+		let bytes = read_metadata_bytes(&metadata_path)
 			.await
-			.map_err(|error| BuildOutputError {
-				message: format!(
-					"Vorma found no metadata.json in the build directory {}. Run vorma build or vorma dev before starting the application.",
-					build_dir.display()
-				),
-				source: Some(Box::new(error)),
+			.map_err(|error| match error {
+				ReadError::Io(io_error) if io_error.kind() == ErrorKind::NotFound => {
+					BuildOutputError {
+						message: format!(
+							"Vorma found no metadata.json in the build directory {}. Run vorma build or vorma dev before starting the application.",
+							build_dir.display()
+						),
+						source: Some(Box::new(io_error)),
+					}
+				}
+				other => BuildOutputError {
+					message: format!("Vorma could not read {}: {other}", metadata_path.display()),
+					source: Some(Box::new(other)),
+				},
 			})?;
-		let metadata = parse_metadata(&metadata_path, &text)?;
+		let metadata = parse_metadata(&metadata_path, &bytes)?;
 		let snapshot = Arc::new(BuildSnapshot::new(metadata));
 		let public_dir = build_dir.join("public");
-		Ok(Self {
-			source: match snapshot.metadata.runtime_mode {
-				RuntimeMode::Prod => BuildSource::Prod {
-					public_dir,
-					snapshot,
-				},
-				RuntimeMode::Dev => BuildSource::Dev {
-					metadata_path,
-					public_dir,
-					current: Mutex::new(DevBuild::Ready {
-						current: Arc::new(ParsedBuild { text, snapshot }),
-					}),
-				},
+		let source = match snapshot.metadata.runtime_mode {
+			RuntimeMode::Prod => BuildSource::Prod {
+				public_dir,
+				snapshot: Arc::clone(&snapshot),
 			},
-		})
+			RuntimeMode::Dev => BuildSource::Dev {
+				metadata_path,
+				public_dir,
+				current: Mutex::new(DevBuild::Ready {
+					current: Arc::new(ParsedBuild {
+						bytes,
+						snapshot: Arc::clone(&snapshot),
+					}),
+				}),
+			},
+		};
+		Ok((Self { source }, snapshot))
 	}
 
 	/// A production build that exists only in memory. It has no build
@@ -681,14 +698,28 @@ impl BuildOutput {
 	}
 }
 
+async fn read_metadata_bytes(path: &Path) -> Result<Vec<u8>, ReadError> {
+	let mut file = tokio::fs::File::open(path).await.map_err(ReadError::Io)?;
+	let mut bytes = Vec::new();
+	read_to_end_async(
+		&mut file,
+		&mut bytes,
+		ReadOptions {
+			max_size: MAX_BUILD_METADATA_BYTES,
+		},
+	)
+	.await?;
+	Ok(bytes)
+}
+
 /// Reads the development build's metadata file and updates the state of the
 /// development build, which the caller holds locked.
 async fn read_dev_snapshot(
 	metadata_path: &Path,
 	state: &mut DevBuild,
 ) -> Result<Arc<BuildSnapshot>, Arc<BuildOutputError>> {
-	let text = match tokio::fs::read_to_string(metadata_path).await {
-		Ok(text) => text,
+	let bytes = match read_metadata_bytes(metadata_path).await {
+		Ok(bytes) => bytes,
 		Err(error) => {
 			return Err(report_build_output_error(BuildOutputError {
 				message: format!("Vorma could not read {}", metadata_path.display()),
@@ -696,27 +727,48 @@ async fn read_dev_snapshot(
 			}));
 		}
 	};
-	if text == state.current().text {
+	if bytes == state.current().bytes {
 		let current = Arc::clone(state.current());
 		let snapshot = Arc::clone(&current.snapshot);
 		*state = DevBuild::Ready { current };
 		return Ok(snapshot);
 	}
 	if let DevBuild::Rejected {
-		text: failed_text,
+		bytes: failed_bytes,
 		error,
 		..
 	} = &*state
-		&& *failed_text == text
+		&& *failed_bytes == bytes
 	{
 		return Err(Arc::clone(error));
 	}
-	match parse_metadata(metadata_path, &text) {
+	let metadata = parse_metadata(metadata_path, &bytes).and_then(|metadata| {
+		if metadata.runtime_mode != RuntimeMode::Dev {
+			return Err(BuildOutputError {
+				message: format!(
+					"{} holds a production build in a development process",
+					metadata_path.display()
+				),
+				source: None,
+			});
+		}
+		if metadata.declarations_hash != state.current().snapshot.metadata.declarations_hash {
+			return Err(BuildOutputError {
+				message: format!(
+					"{} was built for different server declarations",
+					metadata_path.display()
+				),
+				source: None,
+			});
+		}
+		Ok(metadata)
+	});
+	match metadata {
 		Ok(metadata) => {
 			let snapshot = Arc::new(BuildSnapshot::new(metadata));
 			*state = DevBuild::Ready {
 				current: Arc::new(ParsedBuild {
-					text,
+					bytes,
 					snapshot: Arc::clone(&snapshot),
 				}),
 			};
@@ -726,7 +778,7 @@ async fn read_dev_snapshot(
 			let error = report_build_output_error(error);
 			*state = DevBuild::Rejected {
 				current: Arc::clone(state.current()),
-				text,
+				bytes,
 				error: Arc::clone(&error),
 			};
 			Err(error)
@@ -756,12 +808,13 @@ struct MetadataClientBuildId {
 	client_build_id: String,
 }
 
-fn parse_metadata(path: &Path, text: &str) -> Result<BuildMetadata, BuildOutputError> {
-	let not_metadata = |error: serde_json::Error| BuildOutputError {
+fn parse_metadata(path: &Path, bytes: &[u8]) -> Result<BuildMetadata, BuildOutputError> {
+	let not_metadata = |error: JsonError| BuildOutputError {
 		message: format!("{} is not Vorma build metadata", path.display()),
 		source: Some(Box::new(error)),
 	};
-	let format: MetadataFormat = serde_json::from_str(text).map_err(not_metadata)?;
+	let format: MetadataFormat =
+		deserialize_slice(bytes, BUILD_METADATA_JSON_LIMITS).map_err(not_metadata)?;
 	if format.format_version != Some(BUILD_METADATA_FORMAT_VERSION) {
 		let found = format
 			.format_version
@@ -774,17 +827,160 @@ fn parse_metadata(path: &Path, text: &str) -> Result<BuildMetadata, BuildOutputE
 			source: None,
 		});
 	}
-	serde_json::from_str(text).map_err(|error| {
-		// A client build ID that cannot be a header value is named in the
-		// message.
-		match serde_json::from_str::<MetadataClientBuildId>(text)
-			.map(|metadata| ClientBuildId::parse(metadata.client_build_id))
-		{
-			Ok(Err(problem)) => BuildOutputError {
-				message: format!("{} is invalid: {problem}", path.display()),
+	let metadata: BuildMetadata =
+		deserialize_slice(bytes, BUILD_METADATA_JSON_LIMITS).map_err(|error| {
+			// A client build ID that cannot be a header value is named in the
+			// message.
+			match deserialize_slice::<MetadataClientBuildId>(bytes, BUILD_METADATA_JSON_LIMITS)
+				.map(|metadata| ClientBuildId::parse(metadata.client_build_id))
+			{
+				Ok(Err(problem)) => BuildOutputError {
+					message: format!("{} is invalid: {problem}", path.display()),
+					source: None,
+				},
+				Ok(Ok(_)) | Err(_) => not_metadata(error),
+			}
+		})?;
+	if let Some(nonce) = metadata
+		.dev_csp
+		.as_ref()
+		.and_then(|csp| csp.nonce.as_deref())
+		&& !check_csp_nonce(nonce)
+	{
+		return Err(BuildOutputError {
+			message: format!(
+				"{} is invalid: devCsp.nonce must be nonempty visible ASCII without quotes, commas, semicolons, or backslashes",
+				path.display()
+			),
+			source: None,
+		});
+	}
+	for file_name in &metadata.static_public_asset_file_names {
+		if !check_static_public_asset_file_name(file_name) {
+			return Err(BuildOutputError {
+				message: format!(
+					"{} is invalid: staticPublicAssetFileNames contains an invalid relative path {file_name:?}",
+					path.display()
+				),
 				source: None,
-			},
-			Ok(Ok(_)) | Err(_) => not_metadata(error),
+			});
 		}
-	})
+	}
+	Ok(metadata)
+}
+
+fn check_csp_nonce(nonce: &str) -> bool {
+	!nonce.is_empty()
+		&& nonce.bytes().all(|byte| {
+			byte.is_ascii_graphic() && !matches!(byte, b'\'' | b'"' | b';' | b',' | b'\\')
+		})
+}
+
+fn check_static_public_asset_file_name(file_name: &str) -> bool {
+	!file_name.is_empty()
+		&& file_name.split('/').all(|segment| {
+			!segment.is_empty()
+				&& segment != "."
+				&& segment != ".."
+				&& !segment.contains(['\\', ':', '\0'])
+		})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn valid_metadata_json(extra_dev_csp: &str, asset_names: &str) -> String {
+		format!(
+			r#"{{
+				"formatVersion": {BUILD_METADATA_FORMAT_VERSION},
+				"clientBuildId": "test-build",
+				"declarationsHash": "abc",
+				"runtimeMode": "dev",
+				"staticPublicAssetsServeUrlPathPrefix": "/public/",
+				"staticPublicAssetFileNames": {asset_names},
+				"staticPublicAssetUrls": {{}},
+				"criticalCss": "",
+				"clientEntry": {{"importUrl": "/entry.js", "depUrls": [], "cssBundleUrls": [], "referencedStaticPublicAssetUrls": []}},
+				"clientViews": {{}}
+				{extra_dev_csp}
+			}}"#
+		)
+	}
+
+	#[test]
+	fn parse_metadata_rejects_excessive_nesting_depth() {
+		let mut deeply_nested = String::from(r#"{"formatVersion":1,"nested":"#);
+		deeply_nested.push_str(&"[".repeat(MAX_BUILD_METADATA_DEPTH + 1));
+		deeply_nested.push_str(&"]".repeat(MAX_BUILD_METADATA_DEPTH + 1));
+		deeply_nested.push('}');
+
+		let Err(error) = parse_metadata(Path::new("dist/metadata.json"), deeply_nested.as_bytes())
+		else {
+			panic!("deeply nested metadata must fail");
+		};
+		assert_eq!(
+			error.message,
+			"dist/metadata.json is not Vorma build metadata"
+		);
+	}
+
+	#[test]
+	fn parse_metadata_rejects_invalid_dev_csp_nonces_and_accepts_valid_ones() {
+		for bad in [
+			"",
+			"bad'nonce",
+			"bad;nonce",
+			"bad nonce",
+			"bad\nnonce",
+			"bad,nonce",
+		] {
+			let raw = valid_metadata_json(
+				&format!(
+					r#","devCsp":{{"moduleServerOrigin":"http://127.0.0.1:5173","webSocketOrigin":"ws://127.0.0.1:5173","nonce":{}}}"#,
+					serde_json::to_string(bad).unwrap()
+				),
+				"[]",
+			);
+			let err = parse_metadata(Path::new("dist/metadata.json"), raw.as_bytes()).unwrap_err();
+			assert!(
+				err.message.contains("devCsp.nonce"),
+				"{bad:?}: {}",
+				err.message
+			);
+		}
+		let valid = valid_metadata_json(
+			r#","devCsp":{"moduleServerOrigin":"http://127.0.0.1:5173","webSocketOrigin":"ws://127.0.0.1:5173","nonce":"abc123-_+/="}"#,
+			"[]",
+		);
+		assert!(parse_metadata(Path::new("dist/metadata.json"), valid.as_bytes()).is_ok());
+	}
+
+	#[test]
+	fn parse_metadata_validates_static_public_asset_file_name_segments() {
+		for bad in [
+			"",
+			".",
+			"..",
+			"../secret.txt",
+			"images/../logo.png",
+			"images/./logo.png",
+			"/leading.png",
+			"trailing/",
+			"double//slash.png",
+			r"win\path.png",
+			"drive:file.png",
+			"nul\0byte.png",
+		] {
+			let raw = valid_metadata_json("", &serde_json::to_string(&[bad]).unwrap());
+			let err = parse_metadata(Path::new("dist/metadata.json"), raw.as_bytes()).unwrap_err();
+			assert!(
+				err.message.contains("staticPublicAssetFileNames"),
+				"{bad:?}: {}",
+				err.message
+			);
+		}
+		let valid = valid_metadata_json("", r#"["logo.png","images/icons/app-123.svg"]"#);
+		assert!(parse_metadata(Path::new("dist/metadata.json"), valid.as_bytes()).is_ok());
+	}
 }

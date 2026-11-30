@@ -5,19 +5,17 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::installation::contract::{
+use crate::contract::{
 	BoundComponentContract, ComponentDeclaration, ComponentPolicy, ContractStateReadError,
 	StateContractError,
 };
 use crate::installation::control_state::{
 	DecodedInstallationControl, InstallationControlError, InstallationControlState,
 };
+use crate::participant::{ParticipantComponentSupport, ParticipantState, ParticipantStateError};
 use crate::records::PointRecordRead;
 use crate::runtime::local_admission::{
 	RuntimeAdmissionError, RuntimeAdmissionStop, RuntimeAdmissionTracker,
-};
-use crate::runtime::participation::state::{
-	ParticipantComponentSupport, ParticipantState, ParticipantStateError,
 };
 use crate::scope::ScopeError;
 
@@ -49,7 +47,6 @@ pub(crate) mod upgrade;
 /// Explicit physical/semantic bindings and committed private registration for one runtime.
 pub(crate) struct PgNativeAdmissionConfig {
 	pub(crate) installation_binding: Arc<PgInstallationAdmissionBinding>,
-	pub(crate) retired_source_phase: Arc<RetiredSourcePhase>,
 	pub(crate) control_storage: PgControlStorage,
 	pub(crate) administration: Arc<PgNativeAdministration>,
 	pub(crate) participant_storage: PgPointStorage,
@@ -63,43 +60,6 @@ pub(crate) struct PgNativeAdmission {
 	/// The control pin that also reads this runtime's participant registration.
 	shared_pin_with_participant: PgSharedPinWithPoint,
 	decoded_records: Mutex<Option<Arc<CachedAdmissionRecords>>>,
-}
-
-/// The v10 source gate's phase, once a transaction of the runtime has observed that the
-/// installation retired its v10 data. Data retirement is final and the gate never changes after
-/// it, so the runtime's later transactions do not pin the gate. The runtime's admission and its
-/// participation share one value.
-#[derive(Default)]
-pub(crate) struct RetiredSourcePhase(std::sync::OnceLock<NativeSourceGatePhase>);
-
-impl RetiredSourcePhase {
-	/// Pins the v10 source gate of an imported installation, unless an earlier transaction of
-	/// the runtime observed that the installation retired its v10 data.
-	pub(crate) async fn pin_source(
-		&self,
-		installation: &PgInstallationAdmissionBinding,
-		tx: &mut Tx<'_>,
-	) -> Result<Option<NativeSourceGatePhase>, InstallationAdmissionBindingError> {
-		match self.0.get() {
-			Some(phase) => Ok(Some(*phase)),
-			None => installation.pin_source(tx).await,
-		}
-	}
-
-	/// Retains `source_phase` when `route`, which the caller verified from the control record
-	/// that its transaction read, shows that the installation retired its v10 data.
-	pub(crate) fn record(
-		&self,
-		route: InstallationStorageRoute,
-		source_phase: Option<NativeSourceGatePhase>,
-	) {
-		if route == InstallationStorageRoute::NativeImported
-			&& let Some(phase) = source_phase
-		{
-			// Another transaction may have recorded the same phase first.
-			let _ = self.0.set(phase);
-		}
-	}
 }
 
 struct AdmissionObservation {
@@ -319,7 +279,7 @@ impl PgNativeAdmission {
 	/// registration, which proves by the database clock that an upgrade has not deleted the
 	/// registration as expired. One statement reads both.
 	async fn observe(&self, tx: &mut Tx<'_>) -> Result<AdmissionObservation, NativeAdmissionError> {
-		let source_phase = self.pin_source(tx).await?;
+		let source_phase = self.pin_source_if_present(tx).await?;
 		let cached = self
 			.decoded_records
 			.lock()
@@ -361,15 +321,15 @@ impl PgNativeAdmission {
 		Ok(observation)
 	}
 
-	/// Pins the v10 source gate unless the runtime observed that the installation retired its
-	/// v10 data.
-	async fn pin_source(
+	/// Pins the v10 source gate under a savepoint unless the installation binding already observed
+	/// data retirement or native-fresh finalization.
+	async fn pin_source_if_present(
 		&self,
 		tx: &mut Tx<'_>,
 	) -> Result<Option<NativeSourceGatePhase>, InstallationAdmissionBindingError> {
 		self.config
-			.retired_source_phase
-			.pin_source(&self.config.installation_binding, tx)
+			.installation_binding
+			.pin_source_if_present(tx)
 			.await
 	}
 
@@ -435,7 +395,6 @@ impl PgNativeAdmission {
 			participant_snapshot,
 			cached.map(|cached| Arc::clone(&cached.participant)),
 		)?;
-		self.config.retired_source_phase.record(route, source_phase);
 		Ok(AdmissionObservation {
 			installation_binding: Arc::clone(&self.config.installation_binding),
 			route,
@@ -449,11 +408,7 @@ impl PgNativeAdmission {
 		&self,
 		tx: &mut Tx<'_>,
 		control: &InstallationControlState,
-		administration: &BoundComponentContract<
-			'_,
-			'_,
-			crate::runtime::participation::state::ParticipationSemantics,
-		>,
+		administration: &BoundComponentContract<'_, '_, crate::participant::ParticipationSemantics>,
 	) -> Result<Arc<ParticipantState>, NativeAdmissionError> {
 		let participant_snapshot = self
 			.config
@@ -473,11 +428,7 @@ impl PgNativeAdmission {
 		&self,
 		tx: &mut Tx<'_>,
 		control: &InstallationControlState,
-		administration: &BoundComponentContract<
-			'_,
-			'_,
-			crate::runtime::participation::state::ParticipationSemantics,
-		>,
+		administration: &BoundComponentContract<'_, '_, crate::participant::ParticipationSemantics>,
 		participant_snapshot: &PointRecordRead,
 		cached: Option<Arc<ParticipantState>>,
 	) -> Result<Arc<ParticipantState>, NativeAdmissionError> {

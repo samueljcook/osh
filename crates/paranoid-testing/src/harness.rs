@@ -6,9 +6,9 @@ use crate::containers::{
 	ContainerCleanup, ContainerRemoval, ContainerRuntime, ContainerStartup, DATABASE_NAME,
 	Deadline, HarnessContainers, PgBouncerPorts, READ_ONLY_ROLE_NAME,
 	RECORDED_CREATION_SETTLE_BUDGET, STATEMENT_TIMEOUT_ROLE_NAME,
-	SUBJECT_TO_ROW_SECURITY_ROLE_NAME, UNLOGGED_SESSION_SQL, WRITER_ROLE_NAME,
-	create_role_provisioning_sql, remove_container, remove_uncertain_container_by_name, start_pg,
-	start_pgbouncer, until,
+	SUBJECT_TO_ROW_SECURITY_ROLE_NAME, UNLOGGED_SESSION_SQL, WRITER_ROLE_NAME, container_name,
+	create_role_provisioning_sql, ensure_image, remove_container,
+	remove_uncertain_container_by_name, start_pg, start_pgbouncer, until,
 };
 use crate::database::PgTestHarnessDatabase;
 use crate::error::{PgTestHarnessError, PgTestHarnessPhase, PgTestHarnessShutdownError};
@@ -47,8 +47,6 @@ pub enum PgTestHarnessPooler {
 }
 
 impl PgTestHarnessPooler {
-	pub(crate) const ALL: [Self; 2] = [Self::Transaction, Self::Statement];
-
 	/// The value of PgBouncer's `pool_mode` setting.
 	pub(crate) fn pool_mode(self) -> &'static str {
 		match self {
@@ -190,7 +188,11 @@ pub(crate) fn create_pool_config(
 /// creates after that from the abandoned request is never started, so it holds no port, and it
 /// keeps its label and name until someone removes it.
 ///
-/// The removal reports no failure. Each container has the label `paranoid-testing.run`, with
+/// Startup continues after an error recovering an earlier harness, within the startup deadline.
+/// [`Self::recovery_failures`] lists the observed errors. If startup fails, inspect
+/// [`PgTestHarnessError::recovery_failures`] on the returned error.
+///
+/// Each container has the label `paranoid-testing.run`, with
 /// its harness identifier as the value, and the name
 /// `paranoid-testing-<identifier>-postgres`,
 /// `paranoid-testing-<identifier>-pgbouncer-transaction`, or
@@ -198,6 +200,7 @@ pub(crate) fn create_pool_config(
 /// process, the PostgreSQL port, the first PgBouncer port, and 16 random hexadecimal digits,
 /// joined by `-`.
 pub struct PgTestHarness {
+	recovery_failures: Vec<PgTestHarnessError>,
 	config: ParsedConfig,
 	client: HarnessClient,
 	ownership: HarnessOwnership,
@@ -289,19 +292,29 @@ impl Drop for HarnessResources {
 	}
 }
 
-/// This struct owns the harness's resources until [`finish`](Self::finish) takes them, and it
-/// stores `None` afterward. When a caller drops the harness while this struct still owns those
-/// resources, `Drop` starts container removal on a separate cleanup thread without waiting for
-/// network operations.
+/// Dropping the owner transfers unfinished container removal to a cleanup thread.
 struct HarnessOwnership {
-	resources: Option<HarnessResources>,
+	state: HarnessOwnershipState,
+}
+
+enum HarnessOwnershipState {
+	Owned(Box<HarnessResources>),
+	Released,
 }
 
 impl HarnessOwnership {
+	fn resources(&self) -> &HarnessResources {
+		let HarnessOwnershipState::Owned(resources) = &self.state else {
+			unreachable!("a running harness owns its resources");
+		};
+		resources
+	}
+
 	fn resources_mut(&mut self) -> &mut HarnessResources {
-		self.resources
-			.as_mut()
-			.expect("the harness owns its resources until it finishes")
+		let HarnessOwnershipState::Owned(resources) = &mut self.state else {
+			unreachable!("a running harness owns its resources");
+		};
+		resources
 	}
 
 	/// Removes the containers, ends the reservations, and returns every failure. When the
@@ -311,14 +324,16 @@ impl HarnessOwnership {
 		let resources = self.resources_mut();
 		let mut failures = resources.remove_containers(removal).await;
 		failures.extend(resources.end_reservations());
-		self.resources.take();
+		self.state = HarnessOwnershipState::Released;
 		failures
 	}
 }
 
 impl Drop for HarnessOwnership {
 	fn drop(&mut self) {
-		let Some(mut resources) = self.resources.take() else {
+		let HarnessOwnershipState::Owned(mut resources) =
+			std::mem::replace(&mut self.state, HarnessOwnershipState::Released)
+		else {
 			return;
 		};
 		if resources.containers.are_settled() {
@@ -366,27 +381,20 @@ fn create_password() -> Result<SecretString, PgTestHarnessError> {
 	Ok(SecretString::from(ByteEncoding::HexLower.encode(&bytes)))
 }
 
-/// Runs file and socket work on a thread of Tokio's blocking pool, or returns `None` when the
-/// async runtime shut down before the work ran.
-async fn run_blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-	match tokio::task::spawn_blocking(work).await {
-		Ok(value) => Some(value),
-		Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-		Err(_) => None,
-	}
-}
-
-/// Runs reservation work, which reads, locks, and writes files and binds sockets, on a thread
-/// of Tokio's blocking pool.
+/// Runs reservation I/O on Tokio's blocking pool and preserves the phase of a cancelled operation.
 async fn run_reservation<T: Send + 'static>(
+	phase: PgTestHarnessPhase,
 	work: impl FnOnce() -> Result<T, PgTestHarnessError> + Send + 'static,
 ) -> Result<T, PgTestHarnessError> {
-	run_blocking(work).await.unwrap_or_else(|| {
-		Err(PgTestHarnessError::new(
-			PgTestHarnessPhase::PortReserve,
-			"the async runtime shut down before the port reservation ran",
-		))
-	})
+	match tokio::task::spawn_blocking(work).await {
+		Ok(result) => result,
+		Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+		Err(error) => Err(PgTestHarnessError::with_source(
+			phase,
+			"the async runtime shut down before the reservation operation ran",
+			error,
+		)),
+	}
 }
 
 impl PgTestHarness {
@@ -407,6 +415,20 @@ impl PgTestHarness {
 	/// budget. A creation that the deadline interrupts is uncertain, and its reservations stay
 	/// until a harness settles it, as [`PgTestHarness`] describes.
 	pub async fn start(config: PgTestHarnessConfig) -> Result<Self, PgTestHarnessError> {
+		let mut failures = Vec::new();
+		match Self::start_with_recovery(config, &mut failures).await {
+			Ok(mut harness) => {
+				harness.recovery_failures = failures;
+				Ok(harness)
+			}
+			Err(error) => Err(error.with_recovery_failures(failures)),
+		}
+	}
+
+	async fn start_with_recovery(
+		config: PgTestHarnessConfig,
+		recovery_failures: &mut Vec<PgTestHarnessError>,
+	) -> Result<Self, PgTestHarnessError> {
 		let config = config.parse()?;
 		let end = Deadline::after(config.startup_timeout, "startup_timeout")?;
 		if is_pgoptions_set() {
@@ -421,14 +443,20 @@ impl PgTestHarness {
 			ContainerRuntime::connect(end, config.startup_timeout.max(config.cleanup_timeout))
 				.await?;
 		let attempts = config.port_reservation_attempts;
-		let (mut pg_port, earlier) = run_reservation(move || {
-			let pg_port = PortReservation::reserve(attempts)?;
-			let earlier = pg_port.take_unheld_reservations();
-			Ok((pg_port, earlier))
-		})
+		let (mut pg_port, scan) = until(
+			end,
+			PgTestHarnessPhase::Environment,
+			run_reservation(PgTestHarnessPhase::PortReserve, move || {
+				let pg_port = PortReservation::reserve(attempts)?;
+				let earlier = pg_port.take_unheld_reservations();
+				Ok((pg_port, earlier))
+			}),
+		)
 		.await?;
+		*recovery_failures = scan.failures;
 		until(end, PgTestHarnessPhase::Environment, async {
-			remove_what_earlier_harnesses_left(earlier, &runtime, end).await;
+			remove_what_earlier_harnesses_left(scan.reservations, &runtime, end, recovery_failures)
+				.await;
 			if end.has_passed() {
 				return Err(PgTestHarnessError::new(
 					PgTestHarnessPhase::Environment,
@@ -440,33 +468,37 @@ impl PgTestHarness {
 		.await?;
 		let runtime_url = runtime.address.url().to_owned();
 		// The reservations, the identifier, and the records are file and socket work.
-		let (pg_port, [transaction_port, statement_port], run_id) = run_reservation(move || {
-			let mut pgbouncer_ports = [
-				PortReservation::reserve(attempts)?,
-				PortReservation::reserve(attempts)?,
-			];
-			let run_id = create_harness_identifier(IdentifierPorts {
-				pg_port: pg_port.port(),
-				first_pgbouncer_port: pgbouncer_ports[0].port(),
-			})
-			.map_err(|error| {
-				PgTestHarnessError::with_source(
-					PgTestHarnessPhase::Environment,
-					"the platform's random source failed",
-					error,
-				)
-			})?;
-			let record = HarnessRecord {
-				identifier: run_id.clone(),
-				runtime: RecordedRuntime::Address(runtime_url),
-				containers: RecordedContainers::absent(),
-			};
-			pg_port.record_harness(&record)?;
-			for port in &mut pgbouncer_ports {
-				port.associate_with(&record)?;
-			}
-			Ok((pg_port, pgbouncer_ports, run_id))
-		})
+		let (pg_port, [transaction_port, statement_port], run_id) = until(
+			end,
+			PgTestHarnessPhase::PortReserve,
+			run_reservation(PgTestHarnessPhase::PortReserve, move || {
+				let mut pgbouncer_ports = [
+					PortReservation::reserve(attempts)?,
+					PortReservation::reserve(attempts)?,
+				];
+				let run_id = create_harness_identifier(IdentifierPorts {
+					pg_port: pg_port.port(),
+					first_pgbouncer_port: pgbouncer_ports[0].port(),
+				})
+				.map_err(|error| {
+					PgTestHarnessError::with_source(
+						PgTestHarnessPhase::Environment,
+						"the platform's random source failed",
+						error,
+					)
+				})?;
+				let record = HarnessRecord {
+					identifier: run_id.clone(),
+					runtime: RecordedRuntime::Address(runtime_url),
+					containers: RecordedContainers::absent(),
+				};
+				pg_port.record_harness(&record)?;
+				for port in &mut pgbouncer_ports {
+					port.associate_with(&record)?;
+				}
+				Ok((pg_port, pgbouncer_ports, run_id))
+			}),
+		)
 		.await?;
 		let client = HarnessClient {
 			harness_identity: Arc::new(()),
@@ -478,9 +510,10 @@ impl PgTestHarness {
 			query_timeout: config.client_query_timeout,
 		};
 		let mut harness = Self {
+			recovery_failures: Vec::new(),
 			client,
 			ownership: HarnessOwnership {
-				resources: Some(HarnessResources {
+				state: HarnessOwnershipState::Owned(Box::new(HarnessResources {
 					run_id,
 					runtime,
 					pg_reservation: pg_port,
@@ -488,7 +521,7 @@ impl PgTestHarness {
 					containers: HarnessContainers::not_created(),
 					cleanup_timeout: config.cleanup_timeout,
 					container_stop_timeout_secs: config.container_stop_timeout_secs,
-				}),
+				})),
 			},
 			config,
 		};
@@ -499,6 +532,17 @@ impl PgTestHarness {
 				Err(error.with_cleanup_failures(failures))
 			}
 		}
+	}
+
+	/// Failures that startup observed while recovering reservations or containers from earlier
+	/// harnesses. Recovery skips active reservations and primary records that identify another runtime.
+	pub fn recovery_failures(&self) -> &[PgTestHarnessError] {
+		&self.recovery_failures
+	}
+
+	/// The Docker-compatible runtime URL that the harness used to start its containers.
+	pub fn container_runtime_url(&self) -> &str {
+		self.ownership.resources().runtime.address.url()
 	}
 
 	/// Stops and removes the containers and releases the reserved ports. Every step runs even
@@ -588,6 +632,7 @@ impl PgTestHarness {
 			config,
 			client,
 			ownership,
+			..
 		} = self;
 		let HarnessResources {
 			run_id,
@@ -611,36 +656,58 @@ impl PgTestHarness {
 			provision_roles(config, client),
 		)
 		.await?;
-		start_pgbouncer(
-			config,
-			PgBouncerPorts {
-				pg_port: client.pg_port,
-				pgbouncer_port: client.pgbouncer_port(PgTestHarnessPooler::Transaction),
-			},
-			PgTestHarnessPooler::Transaction,
-			&startup,
-			&mut containers.pgbouncer_transaction,
+		// Pre-pull the shared PgBouncer image once before starting both poolers concurrently.
+		ensure_image(
+			&runtime.docker,
+			&config.pgbouncer_image,
+			end,
+			PgTestHarnessPhase::PgBouncerStart,
 		)
 		.await?;
-		start_pgbouncer(
-			config,
-			PgBouncerPorts {
-				pg_port: client.pg_port,
-				pgbouncer_port: client.pgbouncer_port(PgTestHarnessPooler::Statement),
+		// Join both PgBouncer starts and verifications without cancelling a sibling mid-create.
+		let (transaction_result, statement_result) = futures_util::future::join(
+			async {
+				start_pgbouncer(
+					config,
+					PgBouncerPorts {
+						pg_port: client.pg_port,
+						pgbouncer_port: client.pgbouncer_port(PgTestHarnessPooler::Transaction),
+					},
+					PgTestHarnessPooler::Transaction,
+					&startup,
+					&mut containers.pgbouncer_transaction,
+				)
+				.await?;
+				until(
+					end,
+					PgTestHarnessPhase::PgBouncerVerify,
+					verify_pgbouncer(config, client, PgTestHarnessPooler::Transaction),
+				)
+				.await
 			},
-			PgTestHarnessPooler::Statement,
-			&startup,
-			&mut containers.pgbouncer_statement,
+			async {
+				start_pgbouncer(
+					config,
+					PgBouncerPorts {
+						pg_port: client.pg_port,
+						pgbouncer_port: client.pgbouncer_port(PgTestHarnessPooler::Statement),
+					},
+					PgTestHarnessPooler::Statement,
+					&startup,
+					&mut containers.pgbouncer_statement,
+				)
+				.await?;
+				until(
+					end,
+					PgTestHarnessPhase::PgBouncerVerify,
+					verify_pgbouncer(config, client, PgTestHarnessPooler::Statement),
+				)
+				.await
+			},
 		)
-		.await?;
-		for pooler in PgTestHarnessPooler::ALL {
-			until(
-				end,
-				PgTestHarnessPhase::PgBouncerVerify,
-				verify_pgbouncer(config, client, pooler),
-			)
-			.await?;
-		}
+		.await;
+		transaction_result?;
+		statement_result?;
 		Ok(())
 	}
 }
@@ -778,66 +845,47 @@ async fn inspect_pgbouncer(
 	}
 }
 
-/// Removes what earlier harnesses left: the containers and the port reservations of a harness
-/// that ended without a complete shutdown, in this process or in a process that has ended.
-///
-/// `earlier` lists the reservation files that no process holds locked. When the containers of
-/// an earlier harness cannot be removed, or another runtime holds them, the reservation that
-/// names that harness stays, and the next harness that starts tries again. Failures are not
-/// reported.
+/// Process the primary reservations first. Each associated reservation must stay until its
+/// primary record is gone or names a different harness.
 async fn remove_what_earlier_harnesses_left(
 	earlier: Vec<UnheldReservation>,
 	runtime: &ContainerRuntime,
 	end: Deadline,
+	failures: &mut Vec<PgTestHarnessError>,
 ) {
-	let mut associated = Vec::new();
-	for reservation in earlier {
+	let (associated, primary): (Vec<_>, Vec<_>) = earlier
+		.into_iter()
+		.partition(UnheldReservation::is_associated);
+	for reservation in primary.into_iter().chain(associated) {
 		if end.has_passed() {
 			return;
 		}
-		if reservation.is_associated() {
-			associated.push(reservation);
-			continue;
-		}
-		match reservation.harness_record().cloned() {
-			Some(record) if !runtime.address.is_recorded_as(&record.runtime) => {}
+		let result = match reservation.harness_record().cloned() {
+			Some(record) if !runtime.address.is_recorded_as(&record.runtime) => continue,
 			Some(record) => {
-				if let Some(reservation) =
-					remove_recorded_containers(reservation, &record, &runtime.docker, end).await
-				{
-					run_blocking(move || reservation.remove()).await;
-				}
+				remove_recorded_containers(reservation, &record, &runtime.docker, end).await
 			}
-			None => remove_when_no_harness_names_it(reservation).await,
+			None => {
+				run_reservation(PgTestHarnessPhase::PortRelease, move || {
+					reservation.remove_if_unreferenced()
+				})
+				.await
+			}
+		};
+		if let Err(error) = result {
+			failures.push(error);
 		}
-	}
-	for reservation in associated {
-		remove_when_no_harness_names_it(reservation).await;
 	}
 }
 
-/// Removes a reservation that names no harness of its own, when no live record names it
-/// either. The check reads another reservation file, so it runs in a blocking task.
-async fn remove_when_no_harness_names_it(reservation: UnheldReservation) {
-	run_blocking(move || {
-		if reservation.can_remove_without_harness() {
-			reservation.remove();
-		}
-	})
-	.await;
-}
-
-/// Removes by name each container that `record` names as possibly present, records each
-/// removal in the reservation, and returns the reservation when no recorded container remains.
-/// A container that the runtime does not have counts as removed: the runtime never created it,
-/// or it creates it later from a request that the earlier harness abandoned, and then the
-/// runtime never starts it. The record is written in a blocking task.
+/// Record each confirmed removal before attempting the next container. A later start retries
+/// any removal that the current recovery could not confirm or record.
 async fn remove_recorded_containers(
 	mut reservation: UnheldReservation,
 	record: &HarnessRecord,
 	docker: &Docker,
 	end: Deadline,
-) -> Option<UnheldReservation> {
+) -> Result<(), PgTestHarnessError> {
 	for target in CreationTarget::ALL {
 		if record.containers.get(target) == RecordedContainer::Absent {
 			continue;
@@ -854,20 +902,23 @@ async fn remove_recorded_containers(
 			.map_err(|error| {
 				PgTestHarnessError::with_source(
 					PgTestHarnessPhase::Environment,
-					"could not remove a container that an earlier harness left",
+					format!(
+						"could not remove leftover container {}",
+						container_name(&record.identifier, target)
+					),
 					error,
 				)
 			})
 		})
-		.await
-		.ok()?;
-		let (returned, recorded) = run_blocking(move || {
-			let recorded = reservation.record_absent(target);
-			(reservation, recorded)
+		.await?;
+		reservation = run_reservation(PgTestHarnessPhase::Environment, move || {
+			reservation.record_absent(target)?;
+			Ok(reservation)
 		})
 		.await?;
-		recorded.ok()?;
-		reservation = returned;
 	}
-	Some(reservation)
+	run_reservation(PgTestHarnessPhase::PortRelease, move || {
+		reservation.remove()
+	})
+	.await
 }

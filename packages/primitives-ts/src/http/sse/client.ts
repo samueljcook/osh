@@ -12,6 +12,12 @@ import {
 } from "../../results/index.ts";
 import type { SseEvent } from "./event.ts";
 import { createSseParser, type SseParser } from "./parser.ts";
+import {
+	readResumeFields,
+	takeReconnectAttempt,
+	type SseReconnectPolicy,
+	type SseResumeState,
+} from "./reconnect.ts";
 
 /** Observable connection state; no network activity starts until iteration. */
 export type SseConnectionState =
@@ -38,11 +44,7 @@ export type SseClientOptions = {
 	readonly openTimeoutMillis: number | null;
 	readonly idleTimeoutMillis: number | null;
 	/** Specifies the total reconnect budget across the lifetime of this connection; each reconnect attempt consumes one attempt from this budget even after an intervening successful connection. */
-	readonly reconnect: {
-		readonly maxAttempts: number;
-		readonly delayMillis: number;
-		readonly maxDelayMillis: number;
-	};
+	readonly reconnect: SseReconnectPolicy;
 };
 /** Invalid limits, retry settings, timeouts, URL, native Request options, or
  * request headers that contain `Accept` or `Last-Event-ID`. */
@@ -86,19 +88,6 @@ function checkDelay(value: number): boolean {
 	return (
 		Number.isSafeInteger(value) && value >= 0 && value <= MAX_TIMER_MILLIS
 	);
-}
-
-function clampRetryDelay(
-	value: bigint,
-	options: SseClientOptions["reconnect"],
-): number {
-	if (value > BigInt(options.maxDelayMillis)) {
-		return options.maxDelayMillis;
-	}
-	if (value < BigInt(options.delayMillis)) {
-		return options.delayMillis;
-	}
-	return Number(value);
 }
 
 /** Creates a connection without starting I/O. Iteration starts Fetch; each event
@@ -197,9 +186,11 @@ export function createSseConnection(
 		| { readonly kind: "reading"; readonly completed: Promise<void> } = {
 		kind: "available",
 	};
-	let lastEventId = "";
-	let retryMillis = options.reconnect.delayMillis;
-	let reconnects = 0;
+	let resume: SseResumeState = {
+		lastEventId: "",
+		delayMillis: options.reconnect.delayMillis,
+		remainingAttempts: options.reconnect.maxAttempts,
+	};
 
 	function getScope(phase: ConnectionState): ResourceScope | null {
 		switch (phase.kind) {
@@ -292,13 +283,14 @@ export function createSseConnection(
 	function scheduleReconnect(
 		cause: SseClientError | null,
 	): ClientRead | null {
-		if (reconnects >= options.reconnect.maxAttempts) {
+		const next = takeReconnectAttempt(resume);
+		if (next === undefined) {
 			return fail({ kind: "reconnect-exhausted", cause });
 		}
-		reconnects += 1;
+		resume = next;
 		const scope = lifetime.createChild();
 		const ready = new Promise<void>((resolve) => {
-			const timer = setTimeout(resolve, retryMillis);
+			const timer = setTimeout(resolve, next.delayMillis);
 			scope.addCleanup(() => clearTimeout(timer));
 		});
 		transition({ kind: "reconnect-wait", scope, ready });
@@ -328,10 +320,10 @@ export function createSseConnection(
 				case "opening": {
 					const headers = new Headers(request.headers);
 					headers.set("accept", "text/event-stream");
-					if (lastEventId !== "") {
+					if (resume.lastEventId !== "") {
 						let header = "";
 						for (const byte of new TextEncoder().encode(
-							lastEventId,
+							resume.lastEventId,
 						)) {
 							header += String.fromCharCode(byte);
 						}
@@ -381,7 +373,7 @@ export function createSseConnection(
 					}
 					const parser = createSseParser({
 						maxFrameSize: options.maxFrameSize,
-						initialEventId: lastEventId,
+						initialEventId: resume.lastEventId,
 					});
 					if (parser.kind === "error") {
 						throw new Error(
@@ -420,15 +412,12 @@ export function createSseConnection(
 										chunk: buffered.chunk,
 										offset: parsed.value.offset,
 									};
-						const serverRetry = current.parser.getRetryMillis();
-						if (serverRetry !== null) {
-							retryMillis = clampRetryDelay(
-								serverRetry,
-								options.reconnect,
-							);
-						}
+						resume = readResumeFields(resume, {
+							retryMillis: current.parser.getRetryMillis(),
+							lastEventId: current.parser.getLastEventId(),
+							policy: options.reconnect,
+						});
 						if (parsed.value.frame !== null) {
-							lastEventId = current.parser.getLastEventId();
 							if (parsed.value.frame.event !== null) {
 								return {
 									done: false,

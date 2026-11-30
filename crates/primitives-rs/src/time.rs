@@ -17,28 +17,32 @@ impl fmt::Display for DurationConversionError {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
 			Self::Zero => f.write_str("duration must be greater than zero"),
-			Self::Overflow => f.write_str("rounded duration overflows target representation"),
+			Self::Overflow => f.write_str("duration overflows target representation"),
 		}
 	}
 }
 
 impl StdError for DurationConversionError {}
 
+fn duration_to_ceil_micros_u128(duration: Duration) -> Result<u128, DurationConversionError> {
+	if duration.is_zero() {
+		return Err(DurationConversionError::Zero);
+	}
+	let truncated = duration.as_micros();
+	if !duration.subsec_nanos().is_multiple_of(1_000) {
+		Ok(truncated + 1)
+	} else {
+		Ok(truncated)
+	}
+}
+
 /// Rounds a positive `duration` up to whole microseconds as a `u64`.
 ///
 /// Returns [`DurationConversionError::Zero`] when `duration` is zero and
 /// [`DurationConversionError::Overflow`] when the rounded microsecond count exceeds `u64::MAX`.
 pub fn duration_to_ceil_micros_u64(duration: Duration) -> Result<u64, DurationConversionError> {
-	if duration.is_zero() {
-		return Err(DurationConversionError::Zero);
-	}
-	let truncated = duration.as_micros();
-	let ceiled = if !duration.subsec_nanos().is_multiple_of(1_000) {
-		truncated + 1
-	} else {
-		truncated
-	};
-	u64::try_from(ceiled).map_err(|_| DurationConversionError::Overflow)
+	u64::try_from(duration_to_ceil_micros_u128(duration)?)
+		.map_err(|_| DurationConversionError::Overflow)
 }
 
 /// Rounds a positive `duration` up to whole microseconds as an `i64`.
@@ -46,16 +50,8 @@ pub fn duration_to_ceil_micros_u64(duration: Duration) -> Result<u64, DurationCo
 /// Returns [`DurationConversionError::Zero`] when `duration` is zero and
 /// [`DurationConversionError::Overflow`] when the rounded microsecond count exceeds `i64::MAX`.
 pub fn duration_to_ceil_micros_i64(duration: Duration) -> Result<i64, DurationConversionError> {
-	if duration.is_zero() {
-		return Err(DurationConversionError::Zero);
-	}
-	let truncated = duration.as_micros();
-	let ceiled = if !duration.subsec_nanos().is_multiple_of(1_000) {
-		truncated + 1
-	} else {
-		truncated
-	};
-	i64::try_from(ceiled).map_err(|_| DurationConversionError::Overflow)
+	i64::try_from(duration_to_ceil_micros_u128(duration)?)
+		.map_err(|_| DurationConversionError::Overflow)
 }
 
 /// Rounds a positive `duration` up to whole seconds.
@@ -90,6 +86,7 @@ pub fn duration_from_nanos_u128(nanos: u128) -> Result<Duration, DurationConvers
 ///
 /// Returns [`Duration::ZERO`] when `secs` is `NaN`, zero, or negative, or when `max` is zero.
 /// Returns `max` when `secs` is positive infinity or exceeds `max`.
+#[must_use]
 pub fn duration_from_clamped_secs_f64(secs: f64, max: Duration) -> Duration {
 	if secs.is_nan() || secs <= 0.0 || max.is_zero() {
 		return Duration::ZERO;
@@ -129,6 +126,7 @@ pub struct Deadline {
 
 impl Deadline {
 	/// Wraps an explicit monotonic [`Instant`] as a deadline.
+	#[must_use]
 	pub const fn new(instant: Instant) -> Self {
 		Self { instant }
 	}
@@ -146,16 +144,19 @@ impl Deadline {
 	}
 
 	/// Returns the underlying monotonic [`Instant`].
+	#[must_use]
 	pub const fn instant(&self) -> Instant {
 		self.instant
 	}
 
 	/// Returns the remaining non-zero duration after `Instant::now()`, or `None` once `Instant::now() >= self.instant()`.
+	#[must_use]
 	pub fn remaining(&self) -> Option<Duration> {
 		self.remaining_at(Instant::now())
 	}
 
 	/// Returns the remaining non-zero duration after `now`, or `None` once `now >= self.instant()`.
+	#[must_use]
 	pub fn remaining_at(&self, now: Instant) -> Option<Duration> {
 		self.instant
 			.checked_duration_since(now)

@@ -157,11 +157,7 @@ impl ObservationGuard {
 		})
 	}
 
-	pub(super) fn finish(&mut self, outcome: ObservedOutcome) {
-		assert!(
-			matches!(self.completion, ObservationCompletion::Pending),
-			"a task observation finishes once"
-		);
+	pub(super) fn finish(mut self, outcome: ObservedOutcome) {
 		self.completion = ObservationCompletion::Finished(outcome);
 	}
 }
@@ -169,13 +165,16 @@ impl Drop for ObservationGuard {
 	fn drop(&mut self) {
 		let at = Instant::now();
 		let duration = at.saturating_duration_since(self.started);
-		let outcome = if std::thread::panicking() {
-			ObservedOutcome::Panicked
-		} else {
-			match self.completion {
-				ObservationCompletion::Pending => ObservedOutcome::Cancelled,
-				ObservationCompletion::Finished(outcome) => outcome,
-			}
+		let outcome = match self.completion {
+			ObservationCompletion::Finished(outcome) => outcome,
+			ObservationCompletion::Pending => match self.kind {
+				ObservationKind::Execution { .. } if std::thread::panicking() => {
+					ObservedOutcome::Panicked
+				}
+				ObservationKind::Execution { .. } | ObservationKind::Call => {
+					ObservedOutcome::Cancelled
+				}
+			},
 		};
 		let kind = match self.kind {
 			ObservationKind::Execution { run_id } => TaskEventKind::ExecutionFinished {

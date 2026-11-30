@@ -15,7 +15,7 @@ use std::num::NonZeroU64;
 use crate::encoding::binary_to_text::ByteEncoding;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
-use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
+use subtle::{Choice, ConditionallySelectable, ConstantTimeEq, CtOption};
 use zeroize::{Zeroize, Zeroizing};
 
 /// An HMAC algorithm supported by RFC 6238.
@@ -192,15 +192,27 @@ impl Totp {
 			format!("&period={}", self.config.step_secs)
 		};
 		let secret = self.inner.secret().as_bytes();
-		let encoded_size = secret.len() / 5 * 8 + (secret.len() % 5 * 8).div_ceil(5);
-		let capacity = "otpauth://totp/:?secret=&issuer=".len()
-			+ issuer.len() * 2
-			+ account.len()
-			+ encoded_size
-			+ digits.len()
-			+ algorithm.len()
-			+ period.len();
-		let mut uri = Zeroizing::new(String::with_capacity(capacity));
+		let encoded_size = (secret.len() / 5)
+			.checked_mul(8)
+			.and_then(|full| full.checked_add((secret.len() % 5 * 8).div_ceil(5)))
+			.expect("Base32 secret length fits in usize");
+		let capacity = "otpauth://totp/:?secret=&issuer="
+			.len()
+			.checked_add(
+				issuer
+					.len()
+					.checked_mul(2)
+					.expect("duplicated issuer length fits in usize"),
+			)
+			.and_then(|total| total.checked_add(account.len()))
+			.and_then(|total| total.checked_add(encoded_size))
+			.and_then(|total| total.checked_add(digits.len()))
+			.and_then(|total| total.checked_add(algorithm.len()))
+			.and_then(|total| total.checked_add(period.len()))
+			.expect("provisioning URI length fits in usize");
+		let mut uri = Zeroizing::new(String::new());
+		uri.try_reserve_exact(capacity)
+			.expect("provisioning URI allocation fits in memory");
 		uri.push_str("otpauth://totp/");
 		uri.push_str(&issuer);
 		uri.push(':');
@@ -223,11 +235,37 @@ impl Totp {
 
 	/// Generates the code at an explicit Unix time.
 	pub fn code_at(&self, unix_secs: u64) -> Code {
+		struct StackCodeWriter {
+			bytes: [u8; 8],
+			len: usize,
+		}
+		impl fmt::Write for StackCodeWriter {
+			fn write_str(&mut self, text: &str) -> fmt::Result {
+				let end = self.len.checked_add(text.len()).ok_or(fmt::Error)?;
+				if end > self.bytes.len() {
+					return Err(fmt::Error);
+				}
+				self.bytes[self.len..end].copy_from_slice(text.as_bytes());
+				self.len = end;
+				Ok(())
+			}
+		}
+		impl Drop for StackCodeWriter {
+			fn drop(&mut self) {
+				self.bytes.zeroize();
+			}
+		}
+
 		let token = Zeroizing::new(self.inner.generate(unix_secs));
-		let mut text = Zeroizing::new(String::with_capacity(self.config.digits.count()));
-		write!(&mut *text, "{}", *token)
-			.expect("formatting a TOTP token into a String does not fail");
-		Code::parse(&text, self.config.digits)
+		let mut writer = StackCodeWriter {
+			bytes: [0; 8],
+			len: 0,
+		};
+		write!(&mut writer, "{}", *token)
+			.expect("formatting a TOTP token into an 8-byte stack buffer does not fail");
+		let text = std::str::from_utf8(&writer.bytes[..writer.len])
+			.expect("formatting a TOTP token writes UTF-8 digits");
+		Code::parse(text, self.config.digits)
 			.expect("the RFC generator returns the configured decimal code length")
 	}
 
@@ -245,24 +283,18 @@ impl Totp {
 		if code.digits != self.config.digits {
 			return None;
 		}
-		let current = unix_secs / self.config.step_secs.get();
+		let current = unix_secs / self.config.step_secs;
 		let start = current.saturating_sub(u64::from(window.past_steps));
 		let end = current
 			.saturating_add(u64::from(window.future_steps))
-			.min(u64::MAX / self.config.step_secs.get());
-		let mut has_match = Choice::from(0);
-		let mut matched_step = 0_u64;
+			.min(u64::MAX / self.config.step_secs);
+		let mut matched_step = CtOption::new(0_u64, Choice::from(0));
 		for step in start..=end {
 			let candidate = self.code_at(step * self.config.step_secs.get());
 			let is_match = candidate.bytes.ct_eq(&code.bytes);
-			matched_step = u64::conditional_select(&matched_step, &step, is_match);
-			has_match |= is_match;
+			matched_step.conditional_assign(&CtOption::new(step, Choice::from(1)), is_match);
 		}
-		if bool::from(has_match) {
-			Some(matched_step)
-		} else {
-			None
-		}
+		Option::from(matched_step)
 	}
 
 	/// Enumerates all time steps intersecting an inclusive Unix-time interval.
@@ -274,8 +306,8 @@ impl Totp {
 		if interval.start_unix_secs > interval.end_unix_secs {
 			return Err(Error::InvalidInterval);
 		}
-		let start = interval.start_unix_secs / self.config.step_secs.get();
-		let end = interval.end_unix_secs / self.config.step_secs.get();
+		let start = interval.start_unix_secs / self.config.step_secs;
+		let end = interval.end_unix_secs / self.config.step_secs;
 		let count = end
 			.checked_sub(start)
 			.and_then(|difference| difference.checked_add(1))

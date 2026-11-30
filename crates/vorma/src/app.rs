@@ -6,9 +6,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use primitives_rs::async_work::memoized_tasks::TaskRuntime;
+use primitives_rs::http::cross_origin_protection::{CrossOriginProtection, TrustedOrigin};
 
 use crate::build_output::{
-	BuildOutput, BuildSnapshot, ClientBuildId, RuntimeMode, SkewProtection, TestBuild,
+	BuildOutput, BuildSnapshot, ClientBuildId, RuntimeMode, SkewProtection, StaticPublicAssets,
+	TestBuild,
 };
 use crate::contract::{
 	ContractError, DeclarationDescription, describe, write_contract_if_requested,
@@ -17,7 +19,7 @@ use crate::declarations::{ApiEndpoint, TaskMiddleware, ViewLoader};
 use crate::dev::{CHECK_BUILD_DIR_ENV_VAR, is_dev, read_vercel_skew_protection};
 use crate::document::{HeadDedupeRule, HeadRules};
 use crate::href::{CurrentPlanTargetResolver, PageHrefs};
-use crate::plan::{CurrentPlan, Declarations, Plan, PlanError};
+use crate::plan::{CurrentPlan, Declarations, Plan, PlanError, UnavailableBuildError};
 use crate::service::{AppService, AppServiceInner, StaticPublicAssetsLayer};
 
 /// The environment variable in which `vorma dev` names the dist directory,
@@ -75,6 +77,16 @@ pub struct App<State> {
 	/// files are stored in files, which the endpoint's
 	/// [`FormInputLimits`](crate::FormInputLimits) bound in number and size.
 	pub max_request_body_size: usize,
+	/// Additional cross-origin origins that are allowed to submit browser
+	/// requests to [`ApiEndpointKind::Mutation`](crate::ApiEndpointKind::Mutation)
+	/// endpoints.
+	///
+	/// By default, Vorma rejects cross-site and same-site cross-origin browser
+	/// requests to mutation endpoints using W3C Fetch Metadata (`Sec-Fetch-Site`)
+	/// and an `Origin`-versus-`Host` fallback, unless the endpoint opts out with
+	/// [`ApiEndpoint::allow_cross_origin`]. Non-browser requests that omit both
+	/// `Sec-Fetch-Site` and `Origin` are allowed.
+	pub trusted_origins: Vec<TrustedOrigin>,
 }
 
 /// The app cannot load: `dist_dir` is empty, `vorma dev` did not name
@@ -183,12 +195,11 @@ impl<State: Send + Sync + 'static> App<State> {
 		}
 	}
 
-	/// The hash of the declarations that `vorma build` records in the build
-	/// directory's metadata and that [`App::load`] compares. It exists for
-	/// code that writes build metadata without `vorma build`, such as a test.
-	#[cfg(feature = "__internal")]
-	#[doc(hidden)]
-	pub fn __declarations_hash(&self) -> Result<String, StartupError> {
+	/// Computes the BLAKE3 hash of the app's client-visible declarations.
+	///
+	/// `vorma build` writes this hash into the build directory's metadata file,
+	/// and [`App::load`] verifies that the build directory matches this hash.
+	pub fn declarations_hash(&self) -> Result<String, StartupError> {
 		describe(&self.clone_declarations())
 			.map(|description| description.declarations_hash)
 			.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
@@ -280,21 +291,17 @@ impl<State: Send + Sync + 'static> App<State> {
 			Ok(description) => description,
 			Err(error) => {
 				let snapshot = async {
-					let build = BuildOutput::load(&self.build_dir_to_read().ok()?)
+					let (_, snapshot) = BuildOutput::load(&self.build_dir_to_read().ok()?)
 						.await
 						.ok()?;
-					build.read_snapshot().await.ok()
+					Some(snapshot)
 				}
 				.await;
 				return Err(report_description_error(error, &declarations, snapshot));
 			}
 		};
 		let build_dir = self.build_dir_to_read()?;
-		let build = BuildOutput::load(&build_dir)
-			.await
-			.map_err(|error| StartupError::from_error(StartupErrorKind::BuildOutput, error))?;
-		let snapshot = build
-			.read_snapshot()
+		let (build, snapshot) = BuildOutput::load(&build_dir)
 			.await
 			.map_err(|error| StartupError::from_error(StartupErrorKind::BuildOutput, error))?;
 		match (snapshot.metadata.runtime_mode, is_dev()) {
@@ -408,6 +415,8 @@ impl<State: Send + Sync + 'static> App<State> {
 				));
 			}
 		};
+		let cross_origin_protection = CrossOriginProtection::new(self.trusted_origins)
+			.map_err(|error| StartupError::from_error(StartupErrorKind::Config, error))?;
 		Ok(LoadedApp {
 			declarations: Arc::new(declarations),
 			head_rules: Arc::new(HeadRules::new(&self.head_dedupe_rules)),
@@ -415,6 +424,7 @@ impl<State: Send + Sync + 'static> App<State> {
 			plan: Arc::new(CurrentPlan::new(Arc::new(plan))),
 			max_request_body_size: self.max_request_body_size,
 			skew_protection,
+			cross_origin_protection: Arc::new(cross_origin_protection),
 		})
 	}
 }
@@ -462,6 +472,7 @@ pub struct LoadedApp<State> {
 	plan: Arc<CurrentPlan<State>>,
 	max_request_body_size: usize,
 	skew_protection: SkewProtection,
+	cross_origin_protection: Arc<CrossOriginProtection>,
 }
 
 impl<State: Send + Sync + 'static> LoadedApp<State> {
@@ -484,6 +495,7 @@ impl<State: Send + Sync + 'static> LoadedApp<State> {
 			max_request_body_size: self.max_request_body_size,
 			tasks: task_runtime,
 			skew_protection: self.skew_protection.clone(),
+			cross_origin_protection: Arc::clone(&self.cross_origin_protection),
 		})
 	}
 
@@ -498,6 +510,16 @@ impl<State: Send + Sync + 'static> LoadedApp<State> {
 			plan: Arc::clone(&self.plan),
 			deployment_query_key: self.skew_protection.deployment_query_key(),
 		}))
+	}
+
+	/// Returns the asset URL map for the build that the application service most
+	/// recently planned, or the initial build before the first request. This method
+	/// performs no I/O. In development, call it again after a rebuild to obtain the
+	/// latest planned map. A previously returned map keeps its original URLs.
+	/// If the service rejected the latest build, this method returns its error.
+	pub fn static_public_assets(&self) -> Result<Arc<StaticPublicAssets>, UnavailableBuildError> {
+		let plan = self.plan.read_serving_plan()?;
+		Ok(Arc::clone(&plan.snapshot.metadata.static_public_asset_urls))
 	}
 
 	/// Makes the layer that serves the build directory's static public assets

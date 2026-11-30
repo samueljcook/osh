@@ -35,9 +35,8 @@ pub(super) type JoinedJob =
 ///
 /// - Running: the job's task runs the job. `running` holds the claim under the task's ID, and
 ///   `tasks` holds the task.
-/// - Unsettled: the job's task failed or was cancelled before it settled the job, so the claim
-///   can still hold the job. `unsettled` holds the claim, and the worker returns the job to
-///   pending when it stops.
+/// - Unsettled: the worker stopped before dispatch, or the task failed or was cancelled.
+///   The worker retains the claim and returns the job to pending if the claim still owns it.
 ///
 /// A task that ends with an outcome settled its job, and the worker drops the claim when it joins
 /// the task.
@@ -59,6 +58,24 @@ impl WorkerJobs {
 	/// The number of running jobs.
 	pub(super) fn running_count(&self) -> usize {
 		self.tasks.len()
+	}
+
+	/// Retains a returned batch for cleanup if shutdown arrived during the claim or counting failed.
+	pub(super) fn accept(
+		&mut self,
+		runtime: &WorkerRuntime,
+		summary: &mut WorkerRunLoopSummary,
+		claims: Vec<ClaimedJob>,
+	) -> Result<(), WorkerRunError> {
+		let counted = summary.record_claimed_count(claims.len());
+		if counted.is_err() || runtime.worker_shutdown_signal.is_cancellation_requested() {
+			self.unsettled.extend(claims);
+		} else {
+			for claim in claims {
+				self.spawn(runtime, claim);
+			}
+		}
+		counted
 	}
 
 	/// Starts the task that runs `claimed_job`.
@@ -307,7 +324,7 @@ fn start_worker_heartbeat_loop(
 								job_cancellation_signal.request_cancellation();
 								return Ok(());
 							}
-							Err(error) if error.is_protocol_failure() => {
+							Err(error) if !error.permits_worker_retry() => {
 								job_cancellation_signal.request_cancellation();
 								return Err(error);
 							}
@@ -599,8 +616,7 @@ pub fn worker_job_persistence_error_after_requeue(
 	}
 }
 
-#[doc(hidden)]
-pub fn combine_worker_heartbeat_and_job_finalization_results(
+pub(in crate::queue) fn combine_worker_heartbeat_and_job_finalization_results(
 	heartbeat_result: Result<(), WorkerJobError>,
 	finalization_result: Result<ProcessedJobOutcome, WorkerJobError>,
 ) -> Result<ProcessedJobOutcome, WorkerJobError> {
@@ -616,8 +632,7 @@ pub fn combine_worker_heartbeat_and_job_finalization_results(
 	}
 }
 
-#[doc(hidden)]
-pub fn worker_runtime_error_after_claimed_job_cleanup(
+pub(in crate::queue) fn worker_runtime_error_after_claimed_job_cleanup(
 	worker_error: WorkerRunError,
 	cleanup_result: Result<(), WorkerStepError>,
 ) -> WorkerRunError {
@@ -630,8 +645,7 @@ pub fn worker_runtime_error_after_claimed_job_cleanup(
 	}
 }
 
-#[doc(hidden)]
-pub fn worker_runtime_error_after_in_flight_abort_and_claimed_job_cleanup(
+pub(in crate::queue) fn worker_runtime_error_after_in_flight_abort_and_claimed_job_cleanup(
 	worker_error: WorkerRunError,
 	mut in_flight_errors: Vec<WorkerRunError>,
 	cleanup_result: Result<(), WorkerStepError>,
@@ -648,8 +662,7 @@ pub fn worker_runtime_error_after_in_flight_abort_and_claimed_job_cleanup(
 	WorkerRunError::MultipleFailures { failures }
 }
 
-#[doc(hidden)]
-pub fn worker_runtime_shutdown_timeout_result_after_in_flight_abort_and_claimed_job_cleanup(
+pub(in crate::queue) fn worker_runtime_shutdown_timeout_result_after_in_flight_abort_and_claimed_job_cleanup(
 	summary: WorkerRunLoopSummary,
 	mut in_flight_errors: Vec<WorkerRunError>,
 	cleanup_result: Result<(), WorkerStepError>,
@@ -710,8 +723,7 @@ pub(super) async fn abort_and_collect_in_flight_jobs(
 	}
 }
 
-#[doc(hidden)]
-pub fn worker_runtime_error_from_joined_in_flight_job_after_abort(
+pub(in crate::queue) fn worker_runtime_error_from_joined_in_flight_job_after_abort(
 	joined: JoinedJob,
 ) -> Option<WorkerRunError> {
 	match joined {

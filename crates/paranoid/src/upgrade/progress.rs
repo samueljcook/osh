@@ -7,8 +7,8 @@ use std::{num::NonZeroU32, time::Duration};
 
 use primitives_rs::time::Deadline;
 
+use crate::contract::StateContractError;
 use crate::installation::administration::{NativeAdministrationError, PgNativeAdministration};
-use crate::installation::contract::StateContractError;
 use crate::installation::control_state::{
 	DecodedInstallationControl, InstallationControlError, InstallationControlState,
 };
@@ -122,7 +122,7 @@ impl<'bindings> PgControlProgressStorage<'bindings> {
 		let interruption = tx.statement_interruption_marker();
 		let (phase, physical) =
 			tokio::time::timeout_at(tokio::time::Instant::from_std(deadline.instant()), async {
-				let phase = self.installation.pin_source(tx).await?;
+				let phase = self.installation.pin_source_if_present(tx).await?;
 				let physical = self.storage.lock_progress(tx, conflict_attempts).await?;
 				Ok::<_, ControlProgressError>((phase, physical))
 			})

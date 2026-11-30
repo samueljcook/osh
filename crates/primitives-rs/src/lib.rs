@@ -32,13 +32,14 @@
 //! | `fs` | Directory-relative files, atomic writes, copies, and moves | `fs`, `fs-json`, `fs-secret` |
 //! | `os::credential_store` | Bounded byte secrets in explicit OS credential backends | `credential-store-secret-service`, `credential-store-macos-keychain` |
 //! | `os::app_dirs` | Native user/application locations and ordered XDG config/data search paths | `app-dirs` |
-//! | `processes` | Child processes, local locks, and shutdown signals | `child-process`, `child-process-http`, `process-lock`, `shutdown-signals` |
+//! | `processes` | Child processes, local locks, and shutdown signals | `child-process`, `process-lock`, `shutdown-signals` |
 //! | `async_work::memoized_tasks` | Input-keyed async tasks and bounded passive observation | `tasks` |
 //! | `html` | HTML construction, context-specific escaping, and name syntax | `html` |
 //! | `path_matcher` | Flat and nested path matching | `path-matcher` |
 //! | `tsgen` | Serde-aware TypeScript declarations | `tsgen` |
 //! | `browser::theme` | Cookie-free pre-paint theme initialization | `browser-theme` |
 //!
+//! The `crypto-json` feature enables both `crypto` and `json-secret`.
 //! Features enable only their documented dependency closure. Native Rust UTF-8,
 //! Result, and comparison facilities remain appropriate without library wrappers.
 #![deny(missing_docs)]
@@ -57,33 +58,12 @@ pub mod rate_limit;
 pub mod browser;
 
 pub mod bytes;
+pub mod encoding;
 pub mod future;
 pub mod time;
 
 #[cfg(any(feature = "sqlite-transactions", feature = "record-identity"))]
 pub mod db;
-
-#[cfg(feature = "__internal")]
-#[allow(unused_macros)]
-macro_rules! internal_modules {
-	(private; $($name:ident),* $(,)?) => {
-		$(#[doc(hidden)] pub mod $name;)*
-	};
-	(crate; $($name:ident),* $(,)?) => {
-		$(#[doc(hidden)] pub mod $name;)*
-	};
-}
-
-#[cfg(not(feature = "__internal"))]
-#[allow(unused_macros)]
-macro_rules! internal_modules {
-	(private; $($name:ident),* $(,)?) => {
-		$(mod $name;)*
-	};
-	(crate; $($name:ident),* $(,)?) => {
-		$(pub(crate) mod $name;)*
-	};
-}
 
 #[cfg(any(feature = "credential-store", feature = "app-dirs"))]
 pub mod os;
@@ -100,16 +80,15 @@ pub mod io;
 #[cfg(any(feature = "json", feature = "versioned-state"))]
 pub mod serialization;
 
-/// Misuse-resistant cryptographic constructions.
 #[cfg(feature = "crypto")]
 pub mod crypto;
 
-/// Sortable, random-alphabet, and random-word identifiers.
 #[cfg(feature = "id")]
 pub mod id;
 
 #[cfg(feature = "tasks")]
 pub mod async_work;
+
 #[cfg(feature = "path-matcher")]
 pub mod path_matcher;
 
@@ -117,24 +96,20 @@ pub mod path_matcher;
 #[cfg(feature = "tsgen")]
 extern crate self as primitives_rs;
 
-/// Serde-aware Rust-to-TypeScript contract generation.
 #[cfg(feature = "tsgen")]
 pub mod tsgen;
 
-/// Context-specific HTML escaping.
 #[cfg(feature = "html")]
 pub mod html;
 
-pub mod encoding;
-#[cfg(any(feature = "id", feature = "mnemonic"))]
-mod english_words;
-/// Filesystem operations with explicit publication and access policies.
 #[cfg(all(feature = "fs", any(unix, windows)))]
 pub mod fs;
+
 #[cfg(any(
 	feature = "sse",
 	feature = "cookie-headers",
 	feature = "cookies",
+	feature = "cross-origin-protection",
 	feature = "csrf",
 	feature = "csp",
 	feature = "conditional-responses",

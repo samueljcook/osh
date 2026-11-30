@@ -1,16 +1,17 @@
 //! Child-process management, local locks, and shutdown notifications.
-#[cfg(all(
-	feature = "child-process",
-	any(
-		windows,
-		target_os = "linux",
-		target_os = "android",
-		target_os = "freebsd",
-		target_vendor = "apple"
-	)
+
+#[cfg(any(
+	windows,
+	target_os = "linux",
+	target_os = "android",
+	target_os = "freebsd",
+	target_vendor = "apple"
 ))]
+#[cfg(feature = "child-process")]
 pub mod child_processes;
-#[cfg(all(feature = "process-lock", any(unix, windows)))]
+#[cfg(any(unix, windows))]
+#[cfg(feature = "process-lock")]
 pub mod local_locks;
-#[cfg(all(feature = "shutdown-signals", any(unix, windows)))]
+#[cfg(any(unix, windows))]
+#[cfg(feature = "shutdown-signals")]
 pub mod shutdown_signals;

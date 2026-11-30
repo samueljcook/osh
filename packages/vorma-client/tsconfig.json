@@ -1,18 +1,25 @@
 {
 	"extends": "@sjcx/repo-tooling/tsconfig.package.json",
+	"compilerOptions": {
+		"emitDeclarationOnly": false,
+		"sourceMap": true
+	},
 	"files": [],
 	"references": [
 		{
-			"path": "src"
+			"path": "./tsconfig.protocol.json"
 		},
 		{
-			"path": "src/react"
+			"path": "./tsconfig.shared.json"
 		},
 		{
-			"path": "src/preact"
+			"path": "./tsconfig.react.json"
 		},
 		{
-			"path": "src/solid"
+			"path": "./tsconfig.preact.json"
+		},
+		{
+			"path": "./tsconfig.solid.json"
 		}
 	]
 }

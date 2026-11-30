@@ -2,9 +2,9 @@ import { Effect, Record, Result } from "effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import { testPathContained } from "primitives-ts/fs/path-containment/node";
-import { describeCause } from "../issues.ts";
-import { canonicalizeOutputPath } from "../output/output-ownership.ts";
-import type { ResolvedVormaConfig } from "./resolve-config.ts";
+import { describeCause } from "../issues.js";
+import { canonicalizeOutputPath } from "../output/output-ownership.js";
+import type { ResolvedVormaConfig } from "./resolve-config.js";
 
 declare const APPLICATION_SOURCE_LAYOUT_BRAND: unique symbol;
 
@@ -102,12 +102,15 @@ export function loadApplicationSourceLayout<Config extends ResolvedVormaConfig>(
 		function inspectSourcePath(
 			requirement: SourcePathRequirement,
 		): Effect.Effect<Result.Result<string, ApplicationSourceLayoutIssue>> {
-			return Effect.all({
-				stat: Effect.result(fileSystem.stat(requirement.path)),
-				canonicalPath: Effect.result(
-					fileSystem.realPath(requirement.path),
-				),
-			}).pipe(
+			return Effect.all(
+				{
+					stat: Effect.result(fileSystem.stat(requirement.path)),
+					canonicalPath: Effect.result(
+						fileSystem.realPath(requirement.path),
+					),
+				},
+				{ concurrency: 2 },
+			).pipe(
 				Effect.map((inspection) => {
 					if (Result.isFailure(inspection.stat)) {
 						const failure = inspection.stat.failure;

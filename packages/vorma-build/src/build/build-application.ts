@@ -1,20 +1,20 @@
 import { Effect, Path } from "effect";
-import { bundleClient } from "./bundling/bundle-client.ts";
-import type { ResolvedVormaConfig } from "./config/resolve-config.ts";
-import { loadApplicationSourceLayout } from "./config/source-layout.ts";
+import { bundleClient } from "./bundling/bundle-client.js";
+import type { ResolvedVormaConfig } from "./config/resolve-config.js";
+import { loadApplicationSourceLayout } from "./config/source-layout.js";
 import {
 	prepareApplicationGeneration,
 	writeApplicationGeneration,
-} from "./generation/generate-application.ts";
-import { checkStartedRustServer } from "./inspection/rust-server.ts";
-import { toBuildIssues } from "./issues.ts";
+} from "./generation/generate-application.js";
+import { checkStartedRustServer } from "./inspection/rust-server.js";
+import { toBuildIssues } from "./issues.js";
 import {
 	acquireOutputOwnership,
 	getStagedBuildDirPaths,
 	createStagedBuildDir,
-} from "./output/output-ownership.ts";
-import { assembleApplicationArtifacts } from "./publication/assemble-artifacts.ts";
-import { writeBuildMetadata } from "./publication/publish-artifacts.ts";
+} from "./output/output-ownership.js";
+import { assembleApplicationArtifacts } from "./publication/assemble-artifacts.js";
+import { writeBuildMetadata } from "./publication/publish-artifacts.js";
 
 /**
  * Builds and publishes one production application while holding the build

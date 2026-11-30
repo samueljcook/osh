@@ -8,12 +8,12 @@ import {
 	resolve,
 } from "node:path";
 import { blake3 } from "@noble/hashes/blake3.js";
-import { utf8ToBytes } from "@noble/hashes/utils.js";
 import { Result } from "effect";
+import { encodeUtf8 } from "primitives-ts/encoding/utf8";
 import { normalizePath, type Plugin } from "vite";
-import { describeCause } from "../issues.ts";
-import { encodeContentHash, toContentHash } from "../output/content-hash.ts";
-import { ARTIFACT_PROTOCOL } from "../output/dist-dir.ts";
+import { describeCause } from "../issues.js";
+import { encodeContentHash, toContentHash } from "../output/content-hash.js";
+import { ARTIFACT_PROTOCOL } from "../output/dist-dir.js";
 
 // Vite's `vite:css-post` appends `/*$vite$:1*/` before emitting CSS assets so
 // that Rolldown computes an output hash, and then strips the marker in
@@ -72,19 +72,47 @@ export function createClientOutputHashingPlugins(input: {
 				(candidate) =>
 					candidate.name === PRE_OUTPUT_HASHING_PLUGIN_NAME,
 			);
+			if (preIndex === -1) {
+				this.error(
+					`Vorma expected its own plugin ${JSON.stringify(PRE_OUTPUT_HASHING_PLUGIN_NAME)} in Vite's resolved plugin list.`,
+				);
+			}
 			if (preIndex > 0) {
 				const [found] = plugins.splice(preIndex, 1);
 				if (found !== undefined) {
 					plugins.unshift(found);
 				}
 			}
+			// In Vite 8, `resolvePlugins` always includes `vite:css-post`, and
+			// `resolveBuildPlugins` includes `vite:build-import-analysis` for
+			// both main client builds and `config.isWorker` worker builds when
+			// `config.command === "build"`.
+			const expectedPluginNames =
+				config.command === "build"
+					? VITE_POST_HASH_CHUNK_PLUGINS
+					: new Set(["vite:css-post"]);
+			const wrappedNames = new Set<string>();
 			for (const candidate of plugins) {
-				if (VITE_POST_HASH_CHUNK_PLUGINS.has(candidate.name)) {
+				if (expectedPluginNames.has(candidate.name)) {
+					if (candidate.generateBundle === undefined) {
+						this.error(
+							`Vorma expected Vite's built-in plugin ${JSON.stringify(candidate.name)} to define a generateBundle hook, but it did not. Update Vorma for this Vite version.`,
+						);
+					}
 					wrapVitePostHashGenerateBundlePlugin({
 						plugin: candidate,
 						preGenerateBundleChunkHashes,
 					});
+					wrappedNames.add(candidate.name);
 				}
+			}
+			const missingPlugins = [...expectedPluginNames].filter(
+				(name) => !wrappedNames.has(name),
+			);
+			if (missingPlugins.length > 0) {
+				this.error(
+					`Vorma could not find Vite's expected built-in plugins (${missingPlugins.join(", ")}) in the resolved ${config.isWorker ? "worker" : "client"} build configuration. Update Vorma for this Vite version.`,
+				);
 			}
 		},
 		generateBundle: {
@@ -184,15 +212,28 @@ export function createClientOutputHashingPlugins(input: {
 				// A virtual module's id names no file of the machine, and the map
 				// names the module by its id.
 				if (id.startsWith("\0") || !isAbsolute(filePath)) {
-					hasher.update(utf8ToBytes(`${id}\0`));
+					const encodedId = encodeUtf8(`${id}\0`, {
+						invalidText: "reject",
+					});
+					if (encodedId.kind === "error") {
+						return this.error(
+							`Vorma could not hash module id ${JSON.stringify(id)} because it contains an unpaired UTF-16 surrogate`,
+						);
+					}
+					hasher.update(encodedId.value);
 					continue;
 				}
 				const query = queryIndex === -1 ? "" : id.slice(queryIndex);
-				hasher.update(
-					utf8ToBytes(
-						`${normalizePath(relative(mapDir, filePath))}${query}\0`,
-					),
+				const encodedPath = encodeUtf8(
+					`${normalizePath(relative(mapDir, filePath))}${query}\0`,
+					{ invalidText: "reject" },
 				);
+				if (encodedPath.kind === "error") {
+					return this.error(
+						`Vorma could not hash module path ${JSON.stringify(filePath)} because it contains an unpaired UTF-16 surrogate`,
+					);
+				}
+				hasher.update(encodedPath.value);
 				// A module id that names no regular file has no original text
 				// apart from the code in the chunk.
 				const text = Result.try(() => {

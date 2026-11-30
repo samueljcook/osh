@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::kv::document::schema::IndexContractIdentity;
 use crate::kv::document::schema::managed::{TypedManagedDocument, TypedManagedDocumentFields};
-use crate::runtime::participation::state::catalog::ParticipantUseReference;
+use crate::participant::catalog::ParticipantUseReference;
 use crate::scope::{DocumentRole, DocumentRoleSupport, ScopeIdentity};
 
 use super::{

@@ -2,6 +2,7 @@ import { close, fstat, open } from "node:fs";
 import type { BigIntStats } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { encodeBytes } from "../../../encoding/binary-to-text/index.ts";
+import { getErrorMsg } from "../../../error-msgs/index.ts";
 import { fillRandomBytes } from "../../../random/secure-bytes/index.ts";
 import {
 	createErrorResult,
@@ -46,17 +47,8 @@ export type PlatformOwnership = {
 	readonly end: () => Promise<Result<void, unknown>>;
 };
 
-export function readErrorCode(error: unknown): string | undefined {
-	return typeof error === "object" &&
-		error !== null &&
-		"code" in error &&
-		typeof error.code === "string"
-		? error.code
-		: undefined;
-}
-
 export function describeError(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
+	return getErrorMsg(error) ?? String(error);
 }
 
 export function toIoFailure(input: {

@@ -1,22 +1,23 @@
-import { ChildProcess } from "node:child_process";
-import { Writable } from "node:stream";
-import { Deferred, Duration, Effect, Exit } from "effect";
+import type { Readable } from "node:stream";
+import { fileURLToPath } from "node:url";
+import { NodeStream } from "@effect/platform-node-shared";
+import { Effect, Stream } from "effect";
+import { spawnSupervisedChildProcess } from "primitives-ts/processes/child-processes/node";
+import { callWithResult } from "primitives-ts/results";
 import {
-	API,
-	DiagnosticCategory,
-	type APIOptions,
-	type Project,
-} from "typescript/unstable/async";
-import { normalizePath } from "vite";
-import { describeCause } from "../issues.ts";
-import { BUILD_PROCESS_SHUTDOWN_GRACE_MILLIS } from "../process.ts";
+	BUILD_PROCESS_SHUTDOWN_GRACE_MILLIS,
+	readInheritedEnvironment,
+} from "../process.js";
+import type { ClientInspection, InspectionIssues } from "./inspect-projects.js";
+import type { TsWorkerRequest, TsWorkerResponse } from "./typescript-worker.js";
 
 /*
-The build's reader of client source. TypeScript's checker resolves the client
-project the way the editor does: it follows imports and aliases and computes
-types, and it executes nothing. One session opens the configured client
-project, and every build-time fact about views and static public asset lookups
-is read from it while the session is open.
+The build's reader of client source. Each query runs `typescript/unstable/sync`
+inside a disposable Node worker process supervised in its own process group.
+Running synchronously inside a child process keeps the parent event loop free
+for parallel Rust server builds, stops the worker and `tsgo` together on parent
+cancellation, and reports compiler exit immediately without private monkey
+patches.
 */
 
 export type TsProjectIssue = {
@@ -25,308 +26,229 @@ export type TsProjectIssue = {
 	readonly cause?: unknown;
 };
 
+export type ClientInspectionOutput = {
+	readonly inspection: ClientInspection;
+	readonly sourceFileNames: ReadonlyArray<string>;
+	readonly rootFiles: ReadonlyArray<string>;
+	readonly fsFiles: ReadonlySet<string>;
+	readonly fsDirs: ReadonlySet<string>;
+};
+
+function createTsProjectIssue(msg: string, cause?: unknown): TsProjectIssue {
+	return cause === undefined
+		? { _tag: "TsProjectIssue", msg }
+		: { _tag: "TsProjectIssue", msg, cause };
+}
+
+function getWorkerScriptPath(): string {
+	const workerFileName = import.meta.url.endsWith(".ts")
+		? "./typescript-worker.ts"
+		: "./typescript-worker.js";
+	return fileURLToPath(new URL(workerFileName, import.meta.url));
+}
+
+function readStreamText(stream: Readable | null) {
+	if (stream === null) {
+		return Effect.succeed("");
+	}
+	return Stream.mkString(
+		Stream.decodeText(
+			NodeStream.fromReadable({
+				evaluate: () => stream,
+				onError: (error) => {
+					return createTsProjectIssue(
+						`Vorma could not read output from the TypeScript worker process: ${String(error)}`,
+						error,
+					);
+				},
+			}),
+		),
+	);
+}
+
+function parseWorkerResponse(text: string): TsWorkerResponse | undefined {
+	const trimmed = text.trim();
+	if (trimmed.length === 0) {
+		return undefined;
+	}
+	const parsed = callWithResult(() => JSON.parse(trimmed) as unknown);
+	if (
+		parsed.kind === "error" ||
+		typeof parsed.value !== "object" ||
+		parsed.value === null ||
+		!("kind" in parsed.value) ||
+		typeof parsed.value.kind !== "string"
+	) {
+		return undefined;
+	}
+	return parsed.value as TsWorkerResponse;
+}
+
+function runTsWorker(
+	request: TsWorkerRequest,
+): Effect.Effect<TsWorkerResponse, TsProjectIssue> {
+	return Effect.scoped(
+		Effect.gen(function* () {
+			const child = yield* Effect.acquireRelease(
+				Effect.promise(() => {
+					return spawnSupervisedChildProcess({
+						cmd: [process.execPath, getWorkerScriptPath()],
+						cwd: request.configDir,
+						env: readInheritedEnvironment(),
+						stdin: "pipe",
+						stdout: "pipe",
+						stderr: "pipe",
+						shutdownGraceMillis:
+							BUILD_PROCESS_SHUTDOWN_GRACE_MILLIS,
+					});
+				}).pipe(
+					Effect.flatMap((result) => {
+						return result.kind === "ok"
+							? Effect.succeed(result.value)
+							: Effect.fail(
+									createTsProjectIssue(
+										`Vorma could not start the TypeScript worker process: ${result.error.msg}`,
+										result.error.cause,
+									),
+								);
+					}),
+				),
+				(supervised) => Effect.promise(() => supervised.terminate()),
+			);
+			const payload = JSON.stringify(request);
+			if (child.stdin === null) {
+				return yield* Effect.fail(
+					createTsProjectIssue(
+						"Vorma could not write to the TypeScript worker process because standard input was unavailable",
+					),
+				);
+			}
+			// Swallow broken-pipe stream errors so an early worker exit surfaces
+			// cleanly through `child.exit` rather than as an uncaught stream error.
+			child.stdin.on("error", () => {});
+			child.stdin.end(payload);
+
+			const [stdoutText, stderrText, exitResult] = yield* Effect.all(
+				[
+					readStreamText(child.stdout),
+					readStreamText(child.stderr),
+					Effect.promise(() => child.exit),
+				],
+				{ concurrency: "unbounded" },
+			);
+
+			if (exitResult.kind === "error") {
+				return yield* Effect.fail(
+					createTsProjectIssue(
+						`Vorma could not supervise the TypeScript worker process: ${exitResult.error.msg}`,
+						exitResult.error.cause,
+					),
+				);
+			}
+			const parsed = parseWorkerResponse(stdoutText);
+			const exit = exitResult.value;
+			if (exit.signal !== null || exit.code !== 0) {
+				if (parsed?.kind === "ts-project-issue") {
+					return yield* Effect.fail(createTsProjectIssue(parsed.msg));
+				}
+				const details = stderrText.trim();
+				const reason =
+					exit.signal !== null
+						? `signal ${exit.signal}`
+						: `code ${exit.code}`;
+				return yield* Effect.fail(
+					createTsProjectIssue(
+						`Vorma could not read the application's client TypeScript project: the worker process ended with ${reason}${details.length > 0 ? `: ${details}` : ""}`,
+					),
+				);
+			}
+			if (parsed === undefined) {
+				const details = stderrText.trim();
+				return yield* Effect.fail(
+					createTsProjectIssue(
+						`Vorma received an invalid response from the TypeScript worker process${details.length > 0 ? `: ${details}` : ""}`,
+					),
+				);
+			}
+			return parsed;
+		}),
+	);
+}
+
 /** Reads the client project's root files without loading its program or declaration types. */
 export function readClientProjectRoots(input: {
 	readonly configDir: string;
 	readonly clientTsConfigFilePath: string;
-}) {
-	return withTsApi({
+}): Effect.Effect<ReadonlyArray<string>, TsProjectIssue> {
+	return runTsWorker({
+		kind: "read-roots",
 		configDir: input.configDir,
-		useFn: (api) => {
-			return runTsOperation(async () => {
-				return (await api.parseConfigFile(input.clientTsConfigFilePath))
-					.fileNames;
-			});
-		},
-	});
+		clientTsConfigFilePath: input.clientTsConfigFilePath,
+	}).pipe(
+		Effect.flatMap((response) => {
+			if (response.kind === "roots") {
+				return Effect.succeed(response.fileNames);
+			}
+			if (response.kind === "ts-project-issue") {
+				return Effect.fail(createTsProjectIssue(response.msg));
+			}
+			return Effect.fail(
+				createTsProjectIssue(
+					`Vorma received an unexpected TypeScript worker response kind: ${response.kind}`,
+				),
+			);
+		}),
+	);
 }
 
-/** Opens the configured client project for the duration of `useFn`, then closes the checker session. */
-export function withClientProject<A, E, R>(input: {
+/** Runs full client project inspection inside a disposable TypeScript sync worker. */
+export function inspectClientProjectInWorker(input: {
 	readonly configDir: string;
 	readonly clientTsConfigFilePath: string;
-	/**
-	 * Files that the checker reads as empty. Inspection empties the generated
-	 * types file, so it reads every build as the first build does and never
-	 * depends on a previous build's output.
-	 */
-	readonly emptiedFiles: ReadonlyArray<string>;
-	readonly fileSystem?: APIOptions["fs"];
-	readonly useFn: (client: Project) => Effect.Effect<A, E, R>;
-}): Effect.Effect<A, E | TsProjectIssue, R> {
-	const emptiedFiles = new Set(input.emptiedFiles.map(normalizePath));
-	return withTsApi({
-		configDir: input.configDir,
-		fileSystem: {
-			...input.fileSystem,
-			readFile(filePath) {
-				const content = input.fileSystem?.readFile?.(filePath);
-				return emptiedFiles.has(normalizePath(filePath)) ? "" : content;
-			},
-		},
-		useFn: (api) => {
-			return Effect.gen(function* () {
-				// Closing the API session disposes the snapshot.
-				const snapshot = yield* runTsOperation(() => {
-					return api.updateSnapshot({
-						openProjects: [input.clientTsConfigFilePath],
-					});
-				});
-				const client = snapshot.getProject(
-					input.clientTsConfigFilePath,
-				);
-				if (client === undefined) {
-					return yield* Effect.fail({
-						_tag: "TsProjectIssue" as const,
-						msg: `TypeScript did not load ${input.clientTsConfigFilePath}`,
-					});
-				}
-				const diagnostics = yield* runTsOperation(() => {
-					return client.program.getConfigFileParsingDiagnostics();
-				});
-				const errors = diagnostics.filter((diagnostic) => {
-					return diagnostic.category === DiagnosticCategory.Error;
-				});
-				if (errors.length > 0) {
-					return yield* Effect.fail({
-						_tag: "TsProjectIssue" as const,
-						msg: errors
-							.map(
-								(error) =>
-									`${error.fileName}: TS${error.code}: ${error.text}`,
-							)
-							.join("\n"),
-					});
-				}
-				return yield* input.useFn(client);
-			});
-		},
-	});
-}
-
-/**
- * One request to the compiler. The compiler has no cancellation API, so an
- * interrupted request stays pending, and the session's release ends the
- * compiler process.
- */
-export function runTsOperation<Value>(fn: () => Promise<Value>) {
-	return Effect.tryPromise({
-		try: fn,
-		catch: (cause): TsProjectIssue => {
-			return {
-				_tag: "TsProjectIssue",
-				msg: `Vorma could not read the application's client TypeScript project: ${describeCause(cause)}`,
-				cause,
-			};
-		},
-	});
-}
-
-/*
-The API's requests settle only while its compiler process runs: when the
-process exits, for example because a terminal's interrupt reached the whole
-process group, a pending request and the API's `close` wait forever. The API
-does not expose the process, so a session reads it from the API's client, and
-it fails to open when the client does not have the shape of the pinned
-`typescript` version.
-
-The API also does not handle a failed write to the process. A write that
-fails because the process ended, for example a request that an interrupted
-operation sends after its session killed the compiler, rejects a promise that
-nothing observes, and Node ends the whole program on it. A session therefore
-puts a guard between the API and the process's input: the guard reports the
-first failed write or exit as the end of the compiler, and it drops every
-write after the compiler ended, which leaves the request pending as an ended
-compiler leaves every request.
-*/
-
-/** The API's client, which holds the compiler process from the session's first request. */
-type ApiClient = { process: unknown };
-
-function readApiClient(api: API): ApiClient | undefined {
-	const client: unknown = Reflect.get(api, "client");
-	return typeof client === "object" && client !== null && "process" in client
-		? client
-		: undefined;
-}
-
-/** Whether a session's compiler runs, or has ended. */
-type CompilerLifetime =
-	| { readonly kind: "running" }
-	| { readonly kind: "ended" };
-
-/**
- * Guards each compiler process that the client starts, from the moment that
- * the client assigns it, which is before the client reads the process's input.
- * `onEnded` receives, once, a message that says why the compiler ended.
- */
-function guardCompilerProcesses(input: {
-	readonly client: ApiClient;
-	readonly onEnded: (msg: string) => void;
-}) {
-	let compiler: unknown = input.client.process;
-	let lifetime: CompilerLifetime = { kind: "running" };
-	function end(msg: string) {
-		if (lifetime.kind === "running") {
-			lifetime = { kind: "ended" };
-			input.onEnded(msg);
-		}
-	}
-	Object.defineProperty(input.client, "process", {
-		configurable: true,
-		enumerable: true,
-		get: () => compiler,
-		set: (value: unknown) => {
-			compiler = value;
-			if (value instanceof ChildProcess && value.stdin !== null) {
-				const compilerInput = value.stdin;
-				// A write error reaches this listener and the write's callback.
-				compilerInput.on("error", () => {});
-				value.stdin = new Writable({
-					write(chunk, encoding, callback) {
-						if (lifetime.kind === "ended") {
-							callback();
-							return;
-						}
-						compilerInput.write(chunk, encoding, (error) => {
-							if (error !== null && error !== undefined) {
-								end(
-									`writing to it failed with ${error.message}`,
-								);
-							}
-							callback();
-						});
-					},
-				});
-				// The pinned `typescript` client creates its message writer from
-				// the process's `stdin` in the same synchronous turn in which it
-				// assigns the process, so the writer receives the guard. Node
-				// destroys the process's `stdin` property when the process
-				// exits, and the guard must stay writable after that, so the
-				// property returns to the process's own input in the next
-				// microtask.
-				queueMicrotask(() => {
-					value.stdin = compilerInput;
-				});
-				value.once("exit", (code, signal) => {
-					end(`it exited with ${signal ?? `code ${code}`}`);
-				});
-				// The client's connection closes when the compiler's output
-				// closes, which Node can report before the process's exit. A
-				// request that starts after that fails at once, so the end of
-				// the output ends the session too.
-				value.stdout?.once("close", () => {
-					end("its output closed");
-				});
-			}
-		},
-	});
-}
-
-/** Completes when the compiler process has exited. */
-function awaitCompilerExit(compiler: ChildProcess): Effect.Effect<void> {
-	return Effect.callback<void>((resume) => {
-		if (compiler.exitCode !== null || compiler.signalCode !== null) {
-			resume(Effect.void);
-			return;
-		}
-		function onExit() {
-			resume(Effect.void);
-		}
-		compiler.once("exit", onExit);
-		return Effect.sync(() => {
-			compiler.off("exit", onExit);
+	readonly clientTypesFilePath: string;
+	readonly viewFilePattern: string;
+	readonly fileOverrides: Readonly<Record<string, string>>;
+	readonly recordFsInputs: boolean;
+}): Effect.Effect<ClientInspectionOutput, InspectionIssues | TsProjectIssue> {
+	return Effect.gen(function* () {
+		const response = yield* runTsWorker({
+			kind: "inspect-client",
+			configDir: input.configDir,
+			clientTsConfigFilePath: input.clientTsConfigFilePath,
+			clientTypesFilePath: input.clientTypesFilePath,
+			viewFilePattern: input.viewFilePattern,
+			fileOverrides: input.fileOverrides,
+			recordFsInputs: input.recordFsInputs,
 		});
-	});
-}
-
-/**
- * Closes a session that ended. After success, no request is pending, and the
- * session closes the API, which ends the compiler's input, and waits for the
- * compiler to exit. After a failure or an interruption, a request can be
- * pending, so the session ends the compiler. A compiler that cannot close its
- * API, or that has not exited within the shutdown grace period of Vorma's
- * build processes, is also ended: the session's results are already read, and
- * the API does not end a compiler after a failed close.
- */
-function closeTsSession(input: {
-	readonly api: API;
-	readonly client: ApiClient;
-	readonly exit: Exit.Exit<unknown, unknown>;
-}): Effect.Effect<void> {
-	const compiler = input.client.process;
-	if (!(compiler instanceof ChildProcess)) {
-		return Effect.promise(() => input.api.close());
-	}
-	const endCompiler = Effect.sync(() => {
-		compiler.kill("SIGKILL");
-	});
-	if (Exit.isFailure(input.exit)) {
-		return endCompiler;
-	}
-	return Effect.tryPromise(() => input.api.close()).pipe(
-		Effect.andThen(awaitCompilerExit(compiler)),
-		Effect.raceFirst(awaitCompilerExit(compiler)),
-		Effect.timeoutOrElse({
-			duration: Duration.millis(BUILD_PROCESS_SHUTDOWN_GRACE_MILLIS),
-			orElse: () => endCompiler,
-		}),
-		Effect.catch(() => endCompiler),
-	);
-}
-
-function withTsApi<A, E, R>(input: {
-	readonly configDir: string;
-	readonly fileSystem?: APIOptions["fs"];
-	readonly useFn: (api: API) => Effect.Effect<A, E, R>;
-}): Effect.Effect<A, E | TsProjectIssue, R> {
-	return Effect.scoped(
-		Effect.gen(function* () {
-			const compilerEnded = yield* Deferred.make<TsProjectIssue>();
-			const session = yield* Effect.acquireRelease(
-				Effect.suspend(() => {
-					const api = new API({
-						cwd: input.configDir,
-						...(input.fileSystem === undefined
-							? {}
-							: { fs: input.fileSystem }),
-					});
-					const client = readApiClient(api);
-					if (client === undefined) {
-						return Effect.fail({
-							_tag: "TsProjectIssue" as const,
-							msg: "Vorma cannot manage this version of the TypeScript API: its API has no client with a compiler process",
-						});
-					}
-					guardCompilerProcesses({
-						client,
-						onEnded: (msg) => {
-							Deferred.doneUnsafe(
-								compilerEnded,
-								Exit.succeed({
-									_tag: "TsProjectIssue",
-									msg: `Vorma could not read the application's client TypeScript project: the compiler process ended during the session, because ${msg}`,
-								}),
-							);
-						},
-					});
-					return Effect.succeed({ api, client });
-				}),
-				(session, exit) => {
-					return closeTsSession({ ...session, exit });
-				},
-			);
-			// A request to an ended compiler never settles, so the end of the
-			// compiler fails the session.
-			return yield* input
-				.useFn(session.api)
-				.pipe(
-					Effect.raceFirst(
-						Deferred.await(compilerEnded).pipe(
-							Effect.flatMap((error) => Effect.fail(error)),
-						),
+		if (response.kind === "client-inspection") {
+			return {
+				inspection: {
+					clientViews: response.views,
+					staticPublicAssetLookups: response.staticPublicAssetLookups,
+					clientSourceTexts: new Map(response.sourceTexts),
+					inspectedClientFiles: new Set(
+						response.inspectedClientFiles,
 					),
-				);
-		}),
-	);
+				},
+				sourceFileNames: response.sourceFileNames,
+				rootFiles: response.rootFiles,
+				fsFiles: new Set(response.fsFiles),
+				fsDirs: new Set(response.fsDirs),
+			} satisfies ClientInspectionOutput;
+		}
+		if (response.kind === "inspection-issues") {
+			return yield* Effect.fail({
+				_tag: "InspectionIssues",
+				issues: response.issues,
+			} satisfies InspectionIssues);
+		}
+		if (response.kind === "ts-project-issue") {
+			return yield* Effect.fail(createTsProjectIssue(response.msg));
+		}
+		return yield* Effect.fail(
+			createTsProjectIssue(
+				`Vorma received an unexpected TypeScript worker response kind: ${response.kind}`,
+			),
+		);
+	});
 }

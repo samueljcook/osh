@@ -6,8 +6,8 @@
 //! associated data. Rotation information identifies values that an application
 //! can rewrite under its newest key after successful decryption.
 //!
-//! The `crypto-json` feature adds explicit JSON serialization. JSON payloads are
-//! ordinary Serde JSON bytes inside the same envelope. Byte payloads can use any
+//! Explicit JSON operations (`encrypt_json` and `decrypt_json`) use ordinary
+//! Serde JSON bytes inside the same envelope. Byte payloads can use any
 //! application-selected encoding; no serialization format is inferred.
 //! The [`envelope_len_for_plaintext_len`](super::encryption::envelope_len_for_plaintext_len)
 //! and [`max_plaintext_len_for_envelope_limit`](super::encryption::max_plaintext_len_for_envelope_limit)
@@ -29,10 +29,9 @@
 //! # Ok(())
 //! # }
 //! ```
-//! With `crypto-json`, a typed JSON value uses the same envelope:
+//! A typed JSON value uses the same envelope:
 //!
 //! ```
-//! # #[cfg(feature = "crypto-json")]
 //! # fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! use primitives_rs::crypto::{Key32, keysets::derive_keyset_from_latest_first_keys};
 //! use primitives_rs::crypto::encrypted_value::{EncryptedValue, JsonEncryptInput};
@@ -50,14 +49,12 @@
 //! # }
 //! ```
 
-use crate::{
-	crypto::{
-		encryption as envelope,
-		encryption::{DecryptError, DecryptInput, EncryptError, EncryptInput},
-		keysets::{KeyMatch, Keyset},
-	},
-	secret_bytes::{SecretBytes, allocate_byte_buffer},
+use crate::crypto::{
+	encryption as envelope,
+	encryption::{DecryptError, DecryptInput, EncryptError, EncryptInput},
+	keysets::{KeyMatch, Keyset},
 };
+use crate::secret_bytes::{SecretBytes, allocate_byte_buffer};
 
 use std::{fmt, marker::PhantomData};
 
@@ -71,8 +68,8 @@ pub enum OpaqueBytes {}
 
 /// An owned, structurally parsed envelope with a compile-time payload marker.
 ///
-/// With the `serde` feature, this type serializes as bytes. Deserialization
-/// bounds the envelope size and checks its structure without authenticating it.
+/// With Serde, this type serializes as bytes. Deserialization bounds the
+/// envelope size and checks its structure without authenticating it.
 pub struct EncryptedValue<T = OpaqueBytes> {
 	bytes: Vec<u8>,
 	marker: PhantomData<fn() -> T>,
@@ -180,9 +177,9 @@ impl<T> fmt::Debug for EncryptedValue<T> {
 	}
 }
 
-#[cfg(feature = "serde")]
 mod serde_impl {
 	use super::*;
+	use crate::crypto::encryption::envelope::{SALT_OFFSET, validate_prefix};
 	use serde::{
 		Deserialize, Deserializer, Serialize, Serializer,
 		de::{self, SeqAccess, Visitor},
@@ -226,6 +223,10 @@ mod serde_impl {
 							de::Error::custom("encrypted envelope allocation failed")
 						})?;
 						bytes.push(byte);
+						if bytes.len() == SALT_OFFSET {
+							validate_prefix(bytes.first_chunk().expect("the prefix has six bytes"))
+								.map_err(de::Error::custom)?;
+						}
 					}
 					self.visit_byte_buf(bytes)
 				}

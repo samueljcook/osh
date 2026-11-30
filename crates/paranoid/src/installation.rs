@@ -1,15 +1,16 @@
 //! [`PgInstallation`] opens the installation in one PostgreSQL schema. When the schema contains no
-//! installation of this version, opening creates one, or imports the published v10 installation
-//! at the [`PgV10Location`] that the caller names; otherwise it checks the recorded installation
-//! against this code. [`PgInstallation::inspect`] reports which state is recorded in the schema
-//! without changing anything. [`PgInstallationObserver`] reads Queue and Fleet state through a
-//! neutral pool without registering a participant, pinning and checking the installed contracts in
-//! each read transaction.
+//! installation of this version, opening creates one, or imports the Paranoid 0.0.0-pre.10
+//! installation at the [`PgV10Location`] that the caller names; otherwise it checks the recorded
+//! installation against this code. [`PgInstallation::inspect`] reports which state is recorded in
+//! the schema without changing anything. [`PgInstallationObserver`] reads Queue and Fleet state
+//! through a neutral pool without registering a participant, pinning and checking the installed
+//! contracts in each read transaction.
 //!
-//! An import leaves the v10 installation in place. During a rolling deployment, v10 instances and
-//! runtimes of this version serve from the same data: Raw values, Counters, leases, Mutexes,
-//! Crons, cache invalidation, the Queue, and application schemas are shared. When no v10 instance
-//! remains, [`PgRuntime::retire_v10`](crate::runtime::PgRuntime::retire_v10) fences v10 out and
+//! An import leaves the 0.0.0-pre.10 installation in place. During a rolling deployment,
+//! 0.0.0-pre.10 instances and runtimes of this version serve from the same data: Raw values,
+//! Counters, leases, Mutexes, Crons, cache invalidation, the Queue, and application schemas are
+//! shared. When no 0.0.0-pre.10 instance remains,
+//! [`PgRuntime::retire_v10`](crate::runtime::PgRuntime::retire_v10) fences 0.0.0-pre.10 out and
 //! moves its records into this version's storage.
 //! [`PgRuntime::start_upgrade`](crate::runtime::PgRuntime::start_upgrade) moves the installation
 //! to the formats that the newest code writes after every older deployment has stopped.
@@ -28,7 +29,6 @@ use crate::queue::{QueueRecoveryPolicy, QueueSourceImportDefs};
 use crate::{fleet::scalar::FleetScalarCode, scope::declarations::AppDeclarations};
 
 use crate::db::{PgIdentifier, PgQualifiedTableName, PgSchemaName, Pool, WritePool};
-use crate::runtime::PgNativeRuntimeInstallation;
 use creation::v10::recorded_source::{
 	PgImportedV10PreparationOptions, PgRecordedImportedInstallation,
 };
@@ -44,12 +44,11 @@ mod bootstrap;
 mod bootstrap_lock;
 pub(crate) mod component_ledger;
 mod component_schema;
-pub(crate) mod contract;
 pub(crate) mod control_state;
 pub(crate) mod control_storage;
 pub(crate) mod creation;
 mod error;
-mod layout;
+pub(crate) mod layout;
 mod observer;
 pub(crate) mod protocol;
 pub(crate) mod protocol_schema;
@@ -84,9 +83,10 @@ pub(crate) use schema_migration::{ComponentSchemaMigrationPlan, RecordedComponen
 pub use schema_migration::{ComponentSchemaMigrationStep, ComponentSchemaMigrationVersion};
 pub use v10::{PgV10Location, PgV10LocationFields};
 
-/// The published v10 installation that a database can contain. Opening imports the v10
-/// installation when the database contains one and no installation of this Paranoid version has
-/// imported it. The payload of every v10 Queue job stays the JSON that v10 stored.
+/// The Paranoid 0.0.0-pre.10 installation that a database can contain. Opening imports the
+/// 0.0.0-pre.10 installation when the database contains one and no installation of this Paranoid
+/// version has imported it. The payload of every 0.0.0-pre.10 Queue job stays the JSON that
+/// 0.0.0-pre.10 stored.
 ///
 /// Opening imports a v10 installation, and opens an installation that still reads v10 data,
 /// only in a database with the encoding `UTF8` or `SQL_ASCII` because in those encodings
@@ -110,16 +110,22 @@ pub struct PgV10Fields {
 /// creation or import fails, opening checks the database again and reopens the installation if
 /// the failed attempt or another deployment recorded one; otherwise it returns the error.
 pub struct PgInstallation {
-	pub(crate) installation: PgNativeRuntimeInstallation,
+	pub(crate) installation: OpenedInstallation,
 	pub(crate) app_declarations: AppDeclarations,
+}
+
+/// The origin that Paranoid verified when it opened the installation.
+pub(crate) enum OpenedInstallation {
+	Fresh(Box<PgNativeInstallation>),
+	Imported(Box<PgRecordedImportedInstallation>),
 }
 
 impl PgInstallation {
 	/// The installation's ID, which the installation records when opening creates it.
 	pub fn installation_id(&self) -> SortableId {
 		match &self.installation {
-			PgNativeRuntimeInstallation::Fresh(installation) => installation.installation_id(),
-			PgNativeRuntimeInstallation::Imported(installation) => installation.installation_id(),
+			OpenedInstallation::Fresh(installation) => installation.installation_id(),
+			OpenedInstallation::Imported(installation) => installation.installation_id(),
 		}
 	}
 }
@@ -127,17 +133,19 @@ impl PgInstallation {
 /// What a database contains in one PostgreSQL schema and at an optional v10 location.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PgInstallationState {
-	/// Neither an installation of this Paranoid version nor a published v10 installation at the
-	/// v10 location exists. Opening still rejects creation when the schema itself contains a v10
-	/// `protocol` table and the v10 location does not name the schema.
+	/// Neither an installation of this Paranoid version nor a Paranoid 0.0.0-pre.10 installation
+	/// at the location exists. Opening still rejects creation when the schema itself contains a
+	/// 0.0.0-pre.10 `protocol` table and the location does not name the schema.
 	Absent,
-	/// The schema contains no installation of this version, and a v10 protocol table exists at the
-	/// location. Opening attempts to import it, which fails if another installation has
-	/// already imported it.
+	/// The schema contains no installation of this version, and a 0.0.0-pre.10 protocol table
+	/// exists at the location. Opening attempts to import it, which fails if another installation
+	/// has already imported it.
 	PublishedV10,
-	/// An installation that this Paranoid version created without a v10 import exists.
+	/// A native-fresh installation exists, either created without a 0.0.0-pre.10 import or
+	/// finalized from a 0.0.0-pre.10 import by [`PgRuntime::retire_v10`](crate::runtime::PgRuntime::retire_v10).
 	Fresh,
-	/// An installation that imported a published v10 installation exists.
+	/// An installation that imported a Paranoid 0.0.0-pre.10 installation exists and has not yet
+	/// finalized into native-fresh storage.
 	ImportedFromV10 {
 		/// How far the import has progressed.
 		phase: PgV10ImportPhase,
@@ -151,12 +159,15 @@ pub enum PgV10ImportPhase {
 	Coexisting,
 	/// v10 deployments can no longer write; v10 data remains to be moved.
 	WritersRetired,
-	/// Every v10 record was moved; the v10 tables hold no data.
+	/// Every v10 record has moved into Paranoid's tables, and the installation has not yet
+	/// finalized into native-fresh storage.
 	///
-	/// Every opening of the installation still reads the v10 `protocol` and `schema_ledger`
-	/// tables, and the component schema ledger reads a component's v10 row until a native
-	/// migration writes the component's native entry. The application must keep both tables:
-	/// when either is dropped, opening fails.
+	/// Until [`PgRuntime::retire_v10`](crate::runtime::PgRuntime::retire_v10) finishes finalization,
+	/// opening the installation reads the v10 `protocol` and `schema_ledger` tables, and the
+	/// component schema ledger reads a component's v10 row until a native migration writes the
+	/// component's native entry. Completing `retire_v10` copies any remaining application rows from
+	/// `schema_ledger` into the native component schema ledger, transitions the installation to
+	/// [`PgInstallationState::Fresh`], and drops the v10 tables.
 	DataRetired,
 }
 
@@ -182,14 +193,14 @@ pub struct PgOpenInstallationFields<'a> {
 	/// privilege on the database. Paranoid chooses every table, namespace, and index inside
 	/// the schema.
 	pub schema: PgSchemaName,
-	/// Where a published v10 installation can be. Opening imports the v10 installation at this
-	/// location when no installation of this Paranoid version holds the schema. An installation
-	/// that imported v10 records its v10 location, and opening it accepts `None` or the
-	/// recorded location; another location is an error. When the schema itself holds a
-	/// published v10 installation, opening creates or imports an installation only when this
-	/// location names the schema. Opening recognizes that installation by a `protocol` table
-	/// with the columns, primary key, and checks of a v10 protocol table, so an application's
-	/// own relation of that name in the schema does not count.
+	/// Where a Paranoid 0.0.0-pre.10 installation can be. Opening imports the 0.0.0-pre.10
+	/// installation at this location when no installation of this Paranoid version holds the
+	/// schema. An installation that imported 0.0.0-pre.10 records its 0.0.0-pre.10 location, and
+	/// opening it accepts `None` or the recorded location; another location is an error. When the
+	/// schema itself holds a Paranoid 0.0.0-pre.10 installation, opening creates or imports an
+	/// installation only when this location names the schema. Opening recognizes that installation
+	/// by a `protocol` table with the columns, primary key, and checks of a 0.0.0-pre.10 protocol
+	/// table, so an application's own relation of that name in the schema does not count.
 	pub v10: Option<PgV10Fields>,
 	/// The app's scopes and this deployment's roles in them. When opening creates an
 	/// installation or imports v10, it makes each scope's newest version that the code writes
@@ -212,16 +223,16 @@ pub struct PgInspectInstallationFields<'a> {
 	pub pool: &'a Pool,
 	/// The PostgreSQL schema that holds the installation.
 	pub schema: PgSchemaName,
-	/// Where a published v10 installation can be, as
+	/// Where a Paranoid 0.0.0-pre.10 installation can be, as
 	/// [`PgOpenInstallationFields::v10`] names it.
 	pub v10_location: Option<PgV10Location>,
 }
 
 impl PgInstallation {
-	/// Reports what the database holds in the schema and at the v10 location, without changing
-	/// anything. It fails when the schema holds an installation that did not import v10 and
-	/// the v10 location holds a published v10 installation, and when the schema holds an
-	/// installation that imported v10 from another location.
+	/// Reports what the database holds in the schema and at the 0.0.0-pre.10 location, without
+	/// changing anything. It fails when the schema holds an installation that did not import
+	/// 0.0.0-pre.10 and the location holds a Paranoid 0.0.0-pre.10 installation, and when the
+	/// schema holds an installation that imported 0.0.0-pre.10 from another location.
 	pub async fn inspect(
 		fields: PgInspectInstallationFields<'_>,
 	) -> Result<PgInstallationState, PgInstallationError> {
@@ -255,8 +266,8 @@ impl PgInstallation {
 	}
 
 	/// Opens the installation that the database holds: creates a fresh one when none exists,
-	/// imports a published v10 installation that no installation of this Paranoid version has
-	/// imported, or reopens a recorded one. When another deployment creates or imports the
+	/// imports a Paranoid 0.0.0-pre.10 installation that no installation of this Paranoid version
+	/// has imported, or reopens a recorded one. When another deployment creates or imports the
 	/// installation at the same time, opening reopens the installation that the other
 	/// deployment recorded.
 	pub async fn open(fields: PgOpenInstallationFields<'_>) -> Result<Self, PgInstallationError> {
@@ -281,7 +292,7 @@ impl PgInstallation {
 		v10: Option<PgV10Fields>,
 		app_declarations: &AppDeclarations,
 		initial: PgInitialInstallationOptions,
-	) -> Result<PgNativeRuntimeInstallation, PgInstallationError> {
+	) -> Result<OpenedInstallation, PgInstallationError> {
 		let initial_selections = || {
 			app_declarations.initial_selections().map_err(|error| {
 				PgInstallationError::new(InstallationOpeningFailure::ScopeSelections(error))
@@ -319,7 +330,7 @@ impl PgInstallation {
 				},
 			)
 			.await
-			.map(|installation| PgNativeRuntimeInstallation::Imported(Box::new(installation)))
+			.map(|installation| OpenedInstallation::Imported(Box::new(installation)))
 		};
 		let state = Self::inspect_schema(control_pool, schema, location.as_ref()).await?;
 		let installed = match state {
@@ -327,7 +338,13 @@ impl PgInstallation {
 				return Self::reopen_fresh(control_pool, &layout).await;
 			}
 			PgInstallationState::ImportedFromV10 { .. } => {
-				return Self::reopen_imported(control_pool, &layout).await;
+				return Self::reopen_imported_or_fresh(
+					control_pool,
+					schema,
+					location.as_ref(),
+					&layout,
+				)
+				.await;
 			}
 			PgInstallationState::Absent => {
 				let unexpected_v10_protocols = match location.as_ref() {
@@ -354,7 +371,7 @@ impl PgInstallation {
 					},
 				)
 				.await
-				.map(|installation| PgNativeRuntimeInstallation::Fresh(Box::new(installation)))
+				.map(|installation| OpenedInstallation::Fresh(Box::new(installation)))
 			}
 			PgInstallationState::PublishedV10 => {
 				let source = location
@@ -371,9 +388,32 @@ impl PgInstallation {
 		match Self::inspect_schema(control_pool, schema, location.as_ref()).await {
 			Ok(PgInstallationState::Fresh) => Self::reopen_fresh(control_pool, &layout).await,
 			Ok(PgInstallationState::ImportedFromV10 { .. }) => {
-				Self::reopen_imported(control_pool, &layout).await
+				Self::reopen_imported_or_fresh(control_pool, schema, location.as_ref(), &layout)
+					.await
 			}
 			_ => Err(error),
+		}
+	}
+
+	/// Reopens an imported installation, falling back to `reopen_fresh` if a concurrent
+	/// `NativeFresh` finalization committed between inspection and reopen.
+	async fn reopen_imported_or_fresh(
+		control_pool: &WritePool,
+		schema: &PgSchemaName,
+		location: Option<&PgV10Location>,
+		layout: &PgStorageLayout,
+	) -> Result<OpenedInstallation, PgInstallationError> {
+		match Self::reopen_imported(control_pool, layout).await {
+			Ok(installation) => Ok(installation),
+			Err(error) => {
+				if matches!(
+					Self::inspect_schema(control_pool, schema, location).await,
+					Ok(PgInstallationState::Fresh)
+				) {
+					return Self::reopen_fresh(control_pool, layout).await;
+				}
+				Err(error)
+			}
 		}
 	}
 
@@ -382,14 +422,14 @@ impl PgInstallation {
 	async fn reopen_fresh(
 		control_pool: &WritePool,
 		layout: &PgStorageLayout,
-	) -> Result<PgNativeRuntimeInstallation, PgInstallationError> {
+	) -> Result<OpenedInstallation, PgInstallationError> {
 		let installation = PgNativeInstallation::open_recorded(
 			control_pool,
 			layout.clone().into_bindings(),
 			RecordedInstallationIdentity::DiscoverRecorded,
 		)
 		.await?;
-		Ok(PgNativeRuntimeInstallation::Fresh(Box::new(installation)))
+		Ok(OpenedInstallation::Fresh(Box::new(installation)))
 	}
 
 	/// Opens an imported installation by its recorded v10 location and import phase. A first
@@ -400,16 +440,14 @@ impl PgInstallation {
 	async fn reopen_imported(
 		control_pool: &WritePool,
 		layout: &PgStorageLayout,
-	) -> Result<PgNativeRuntimeInstallation, PgInstallationError> {
+	) -> Result<OpenedInstallation, PgInstallationError> {
 		let installation = PgRecordedImportedInstallation::open_recorded(
 			control_pool,
 			layout.clone().into_bindings(),
 			RecordedInstallationIdentity::DiscoverRecorded,
 		)
 		.await?;
-		Ok(PgNativeRuntimeInstallation::Imported(Box::new(
-			installation,
-		)))
+		Ok(OpenedInstallation::Imported(Box::new(installation)))
 	}
 }
 

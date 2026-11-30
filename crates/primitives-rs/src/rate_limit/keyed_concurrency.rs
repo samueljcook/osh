@@ -12,7 +12,7 @@ use std::{
 };
 
 /// Explicit limits for all active work and for each key.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Config {
 	/// The maximum number of active permits across all keys.
 	pub max_concurrent: NonZeroUsize,
@@ -91,28 +91,28 @@ impl<K: Eq + Hash + Clone> KeyedConcurrency<K> {
 
 	/// Acquires one permit without waiting, retaining a clone of the key in shared state.
 	pub fn try_acquire(&self, key: K) -> Result<Permit<K>, AcquireError> {
-		let mut state = self
+		let mut guard = self
 			.inner
 			.state
 			.lock()
 			.map_err(|_| AcquireError::Poisoned)?;
-		if state.counts.get(&key).map_or(0, |count| count.get())
-			>= self.inner.config.max_concurrent_per_key.get()
-		{
-			return Err(AcquireError::KeyCapacity);
+		let state = &mut *guard;
+		if let Some(count) = state.counts.get_mut(&key) {
+			if count.get() >= self.inner.config.max_concurrent_per_key.get() {
+				return Err(AcquireError::KeyCapacity);
+			}
+			if state.total >= self.inner.config.max_concurrent.get() {
+				return Err(AcquireError::GlobalCapacity);
+			}
+			*count = count
+				.checked_add(1)
+				.expect("admitted key counts fit the configured bound");
+		} else {
+			if state.total >= self.inner.config.max_concurrent.get() {
+				return Err(AcquireError::GlobalCapacity);
+			}
+			state.counts.insert(key.clone(), NonZeroUsize::MIN);
 		}
-		if state.total >= self.inner.config.max_concurrent.get() {
-			return Err(AcquireError::GlobalCapacity);
-		}
-		state
-			.counts
-			.entry(key.clone())
-			.and_modify(|count| {
-				*count = count
-					.checked_add(1)
-					.expect("admitted key counts fit the configured bound")
-			})
-			.or_insert(NonZeroUsize::new(1).expect("one is nonzero"));
 		state.total += 1;
 		Ok(Permit {
 			inner: self.inner.clone(),
@@ -123,19 +123,24 @@ impl<K: Eq + Hash + Clone> KeyedConcurrency<K> {
 
 impl<K: Eq + Hash> Drop for Permit<K> {
 	fn drop(&mut self) {
-		let Ok(mut state) = self.inner.state.lock() else {
-			return;
+		let removed_entry = {
+			let Ok(mut state) = self.inner.state.lock() else {
+				return;
+			};
+			let count = state
+				.counts
+				.get_mut(&self.key)
+				.expect("an active permit has a retained key");
+			let removed = match NonZeroUsize::new(count.get() - 1) {
+				Some(remaining) => {
+					*count = remaining;
+					None
+				}
+				None => state.counts.remove_entry(&self.key),
+			};
+			state.total -= 1;
+			removed
 		};
-		let count = state
-			.counts
-			.get_mut(&self.key)
-			.expect("an active permit has a retained key");
-		match NonZeroUsize::new(count.get() - 1) {
-			Some(remaining) => *count = remaining,
-			None => {
-				state.counts.remove(&self.key);
-			}
-		}
-		state.total -= 1;
+		drop(removed_entry);
 	}
 }

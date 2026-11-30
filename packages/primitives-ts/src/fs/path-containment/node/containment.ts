@@ -1,10 +1,12 @@
 import type nodePath from "node:path";
+import { getErrorMsg } from "../../../error-msgs/index.ts";
 import {
 	callWithResultAsync,
 	createErrorResult,
 	createSuccessResult,
 	type Result,
 } from "../../../results/index.ts";
+import { readErrorCode } from "../../node/file-metadata.ts";
 import type {
 	CanonicalPathError,
 	PathContainmentError,
@@ -23,18 +25,63 @@ export type ContainmentFileSystem = {
 	readonly realpath: (filePath: string) => Promise<string>;
 };
 
+// POSIX resolves parent components after following the preceding symbolic links.
+function toAbsolutePath(
+	path: ContainmentPathOperations,
+	filePath: string,
+): string {
+	if (path.sep !== "/") {
+		return path.resolve(filePath);
+	}
+	return path.isAbsolute(filePath)
+		? filePath
+		: `${path.resolve(".")}/${filePath}`;
+}
+
+async function checkDirectory(
+	fs: ContainmentFileSystem,
+	path: string,
+	allowMissing: boolean,
+): Promise<Result<void, CanonicalPathError>> {
+	const entry = await callWithResultAsync(() => fs.readEntryKind(path));
+	if (entry.kind === "error") {
+		return allowMissing && readErrorCode(entry.error) === "ENOENT"
+			? createSuccessResult(undefined)
+			: createErrorResult(toIoError({ path, cause: entry.error }));
+	}
+	return entry.value === "directory"
+		? createSuccessResult(undefined)
+		: createErrorResult(
+				toIoError({
+					path,
+					cause: new Error(`${path} is not a directory`),
+				}),
+			);
+}
+
 export async function resolveCanonicalPathWithFs(input: {
 	readonly filePath: string;
 	readonly fs: ContainmentFileSystem;
 }): Promise<Result<string, CanonicalPathError>> {
 	const { fs } = input;
-	let current = fs.path.resolve(input.filePath);
+	let current = toAbsolutePath(fs.path, input.filePath);
 	const missingComponents: Array<string> = [];
+	let missingParent: CanonicalPathError | undefined;
 	for (;;) {
 		const resolved = await callWithResultAsync(() => fs.realpath(current));
 		if (resolved.kind === "ok") {
+			if (missingParent !== undefined) {
+				return createErrorResult(missingParent);
+			}
+			if (missingComponents.length === 0) {
+				return createSuccessResult(resolved.value);
+			}
+			const ancestor = await checkDirectory(fs, resolved.value, false);
+			if (ancestor.kind === "error") {
+				return ancestor;
+			}
 			return createSuccessResult(
-				fs.path.join(resolved.value, ...missingComponents),
+				fs.path.join(resolved.value, ...missingComponents.reverse()),
 			);
 		}
 		if (readErrorCode(resolved.error) !== "ENOENT") {
@@ -44,8 +91,10 @@ export async function resolveCanonicalPathWithFs(input: {
 		}
 		// `realpath` fails with ENOENT both for a missing entry and for a
 		// link to a missing target; only the first case continues upward.
+		const entryPath =
+			fs.path.sep === "/" ? current.replace(/\/+$/u, "") || "/" : current;
 		const entry = await callWithResultAsync(() =>
-			fs.readEntryKind(current),
+			fs.readEntryKind(entryPath),
 		);
 		if (entry.kind === "ok") {
 			if (entry.value !== "symbolic-link") {
@@ -53,8 +102,8 @@ export async function resolveCanonicalPathWithFs(input: {
 			}
 			return createErrorResult({
 				kind: "dangling-symbolic-link",
-				linkPath: current,
-				msg: `${current} is a symbolic link with a missing target`,
+				linkPath: entryPath,
+				msg: `${entryPath} is a symbolic link with a missing target`,
 			});
 		}
 		if (readErrorCode(entry.error) !== "ENOENT") {
@@ -68,7 +117,11 @@ export async function resolveCanonicalPathWithFs(input: {
 				toIoError({ path: current, cause: resolved.error }),
 			);
 		}
-		missingComponents.unshift(fs.path.basename(current));
+		const name = fs.path.basename(current);
+		if (name === "..") {
+			missingParent = toIoError({ path: current, cause: resolved.error });
+		}
+		missingComponents.push(name);
 		current = parent;
 	}
 }
@@ -79,8 +132,8 @@ export async function checkPathContainedWithFs(input: {
 	readonly fs: ContainmentFileSystem;
 }): Promise<Result<void, PathContainmentError>> {
 	const { fs } = input;
-	const dir = fs.path.resolve(input.dir);
-	const filePath = fs.path.resolve(input.filePath);
+	const dir = toAbsolutePath(fs.path, input.dir);
+	const filePath = toAbsolutePath(fs.path, input.filePath);
 	if (!testPathContained({ path: fs.path, dir, filePath })) {
 		return createErrorResult({
 			kind: "outside-dir",
@@ -97,55 +150,18 @@ export async function checkPathContainedWithFs(input: {
 	if (canonicalFilePath.kind === "error") {
 		return canonicalFilePath;
 	}
-	const dirEntry = await callWithResultAsync(() =>
-		fs.readEntryKind(canonicalDir.value),
-	);
-	if (dirEntry.kind === "error") {
-		if (readErrorCode(dirEntry.error) !== "ENOENT") {
-			return createErrorResult(
-				toIoError({ path: canonicalDir.value, cause: dirEntry.error }),
-			);
-		}
-	} else if (dirEntry.value !== "directory") {
-		return createErrorResult(
-			toIoError({
-				path: canonicalDir.value,
-				cause: new Error(`${canonicalDir.value} is not a directory`),
-			}),
-		);
+	const directory = await checkDirectory(fs, canonicalDir.value, true);
+	if (directory.kind === "error") {
+		return directory;
 	}
-	const relativePath = fs.path.relative(dir, filePath);
-	if (relativePath !== "") {
-		const segments = relativePath.split(fs.path.sep);
-		let current = canonicalDir.value;
-		for (let index = 0; index < segments.length; index++) {
-			current = fs.path.join(current, segments[index]!);
-			const entry = await callWithResultAsync(() =>
-				fs.readEntryKind(current),
-			);
-			if (entry.kind === "error") {
-				if (readErrorCode(entry.error) === "ENOENT") {
-					break;
-				}
-				return createErrorResult(
-					toIoError({ path: current, cause: entry.error }),
-				);
-			}
-			if (entry.value === "symbolic-link") {
-				return createErrorResult({
-					kind: "symbolic-link-below-dir",
-					msg: `${filePath} passes through a symbolic link below ${dir}; it resolves to ${canonicalFilePath.value}`,
-				});
-			}
-			if (index < segments.length - 1 && entry.value !== "directory") {
-				return createErrorResult(
-					toIoError({
-						path: current,
-						cause: new Error(`${current} is not a directory`),
-					}),
-				);
-			}
-		}
+	const checked = await checkTraversedLinks({
+		fs,
+		dir,
+		filePath,
+		canonicalDir: canonicalDir.value,
+	});
+	if (checked.kind === "error") {
+		return checked;
 	}
 	if (
 		!testPathContained({
@@ -155,20 +171,85 @@ export async function checkPathContainedWithFs(input: {
 		})
 	) {
 		return createErrorResult({
-			kind: "symbolic-link-below-dir",
-			msg: `${filePath} passes through a symbolic link below ${dir}; it resolves to ${canonicalFilePath.value}`,
+			kind: "outside-dir",
+			msg: `${canonicalFilePath.value} is outside ${canonicalDir.value}`,
 		});
 	}
 	return createSuccessResult(undefined);
 }
 
-function readErrorCode(error: unknown): string | undefined {
-	return typeof error === "object" &&
-		error !== null &&
-		"code" in error &&
-		typeof error.code === "string"
-		? error.code
-		: undefined;
+/** Checks every entry below the directory, including entries before a POSIX parent step. */
+async function checkTraversedLinks(input: {
+	fs: ContainmentFileSystem;
+	dir: string;
+	filePath: string;
+	canonicalDir: string;
+}): Promise<Result<void, PathContainmentError>> {
+	const { fs, dir, filePath, canonicalDir } = input;
+	const { path } = fs;
+	const fromRoot =
+		path.sep === "/" &&
+		(dir.split("/").includes("..") || filePath.split("/").includes(".."));
+	const parts = (fromRoot ? filePath : path.relative(dir, filePath))
+		.split(path.sep)
+		.filter((part) => part !== "" && part !== ".");
+	let prefix = canonicalDir;
+	let start = 0;
+	if (fromRoot) {
+		const base = dir
+			.split("/")
+			.filter((part) => part !== "" && part !== ".");
+		while (start < base.length && base[start] === parts[start]) {
+			start++;
+		}
+		prefix = "/" + parts.slice(0, start).join("/");
+	}
+	for (let index = start; index < parts.length; index++) {
+		const part = parts[index]!;
+		const parent = prefix;
+		prefix = parent.endsWith(path.sep)
+			? parent + part
+			: parent + path.sep + part;
+		if (part === "..") {
+			continue;
+		}
+		const entry = await callWithResultAsync(() => fs.readEntryKind(prefix));
+		if (entry.kind === "error") {
+			if (readErrorCode(entry.error) === "ENOENT") {
+				break;
+			}
+			return createErrorResult(
+				toIoError({ path: prefix, cause: entry.error }),
+			);
+		}
+		if (entry.value !== "symbolic-link") {
+			continue;
+		}
+		if (fromRoot) {
+			const physicalParent = await callWithResultAsync(() =>
+				fs.realpath(parent),
+			);
+			if (physicalParent.kind === "error") {
+				return createErrorResult(
+					toIoError({ path: parent, cause: physicalParent.error }),
+				);
+			}
+			if (
+				!testPathContained({
+					path,
+					dir: canonicalDir,
+					filePath: physicalParent.value,
+				})
+			) {
+				continue;
+			}
+		}
+		return createErrorResult({
+			kind: "symbolic-link-below-dir",
+			msg: `${prefix} is a symbolic link below ${canonicalDir}`,
+		});
+	}
+	return createSuccessResult(undefined);
 }
 
 function toIoError(input: {
@@ -178,7 +259,7 @@ function toIoError(input: {
 	return {
 		kind: "io",
 		path: input.path,
-		msg: `Cannot resolve ${input.path}: ${input.cause instanceof Error ? input.cause.message : String(input.cause)}`,
+		msg: `Cannot resolve ${input.path}: ${getErrorMsg(input.cause) ?? String(input.cause)}`,
 		cause: input.cause,
 	};
 }

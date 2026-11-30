@@ -6,7 +6,7 @@ use primitives_rs::id::time_sortable::SORTABLE_ID_LEN;
 use primitives_rs::serialization::json::deserialize_required_option;
 use serde::{Deserialize, Serialize};
 
-use crate::installation::contract::policy_wire::ComponentPolicyWire;
+use crate::contract::policy_wire::ComponentPolicyWire;
 use crate::queue::{JobId, QueuePauseScope, TaskName, parse_source_pause_scope};
 use crate::{
 	fleet::lease, kv, scope::wire::ScopePolicySetWire,

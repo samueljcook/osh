@@ -12,7 +12,8 @@
 
 use super::engine;
 use crate::db::database_work_error;
-use primitives_rs::{id::time_sortable as id, random::secure_bytes as random};
+use primitives_rs::id::time_sortable as id;
+use primitives_rs::random::secure_bytes as random;
 use std::time::Duration;
 
 /// A task name is invalid.
@@ -486,7 +487,7 @@ macro_rules! queue_error {
 					Self::CommitTimedOut { operation, timeout }
 				}
 
-				fn database_error(&self) -> Option<&$crate::db::DatabaseError> {
+				fn database_error(&self) -> Option<&crate::db::DatabaseError> {
 					match self {
 						Self::Database(error) => Some(error),
 						_ => None,
@@ -509,25 +510,26 @@ queue_error! {
 	}
 }
 
-macro_rules! impl_is_protocol_failure {
+macro_rules! impl_worker_retry_queries {
 	($($name:ident),*) => {$(
 		impl $name {
-			/// Whether the failure is a protocol failure, directly or as the failure that
-			/// required a rollback.
-			pub(in crate::queue) fn is_protocol_failure(&self) -> bool {
+			/// Each retry uses a fresh claim or checks the existing heartbeat capability again.
+			pub(in crate::queue) fn permits_worker_retry(&self) -> bool {
 				match self {
-					Self::Protocol(_) => true,
-					Self::RollbackFailed {
-						operation_error, ..
-					} => operation_error.is_protocol_failure(),
-					_ => false,
+					Self::TimedOut { .. } | Self::CommitTimedOut { .. } => true,
+					Self::Runtime(error) if error.kind() == QueueRuntimeErrorKind::Contention => true,
+					Self::RollbackFailed { operation_error, rollback_error } => {
+						operation_error.permits_worker_retry()
+							&& crate::db::is_transient_database_failure(rollback_error)
+					}
+					_ => crate::db::is_transient_database_failure(self),
 				}
 			}
 		}
 	)*};
 }
 
-impl_is_protocol_failure!(HeartbeatError, WorkerClaimError);
+impl_worker_retry_queries!(HeartbeatError, WorkerClaimError);
 
 queue_error! {
 	/// A database step of a worker failed: marking a job started or returning claimed jobs to
@@ -588,7 +590,7 @@ macro_rules! impl_maintenance_database_failure_queries {
 			pub(in crate::queue) fn involves_database_failure(&self) -> bool {
 				match self {
 					Self::Runtime(error) => {
-						$crate::db::TransactionFailure::involves_database_failure(error.native())
+						crate::db::TransactionFailure::involves_database_failure(error.native())
 					}
 					Self::TimedOut { .. }
 					| Self::CommitTimedOut { .. }
@@ -655,7 +657,7 @@ pub enum WorkerJobError {
 	/// Random generation for the retry jitter failed.
 	#[error("queue retry jitter random generation failed")]
 	RetryJitterRandom(#[source] random::RandomError),
-	/// The execution heartbeat failed because of the protocol.
+	/// The execution heartbeat failed with an error that the worker cannot retry.
 	#[error("queue worker execution heartbeat failed")]
 	Heartbeat(#[source] HeartbeatError),
 	/// The heartbeat task panicked or was cancelled at the Tokio task boundary.

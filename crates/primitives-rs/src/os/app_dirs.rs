@@ -1,4 +1,4 @@
-//! User and application directory locations. Enable `app-dirs`.
+//! User and application directory locations.
 //!
 //! [`BaseDirs::discover`] uses the `dirs` crate for native user locations. Linux
 //! uses XDG config, data, state, cache, and runtime locations. macOS uses
@@ -7,8 +7,7 @@
 //! without a distinct state or runtime location return `None` for that location.
 //!
 //! On Linux, config and data searches include the user location first, followed
-//! by `XDG_CONFIG_DIRS` or `XDG_DATA_DIRS` in order. Unset or empty search variables
-//! use `/etc/xdg` and `/usr/local/share:/usr/share`, respectively. Relative XDG
+//! by `XDG_CONFIG_DIRS` or `XDG_DATA_DIRS` in order. If a search variable contains no absolute paths, discovery uses `/etc/xdg` and `/usr/local/share:/usr/share`, respectively. Relative XDG
 //! paths are ignored, as required by the [XDG specification](https://specifications.freedesktop.org/basedir/latest/).
 //! Other platforms have no system search locations in this facility.
 //!
@@ -33,7 +32,6 @@
 //! let bases = BaseDirs::discover()?;
 //! let app = bases.for_app(&AppDirName::new("org.example.editor")?);
 //! let config_path = app.config_dir().ok_or("config dir unavailable")?;
-//! # #[cfg(feature = "fs")]
 //! let config = primitives_rs::fs::Dir::open(config_path)?;
 //! // File operations use the selected directory and the application's permissions policy.
 //! for candidate_dir in app.config_search_dirs() {
@@ -283,10 +281,16 @@ fn application_search_dirs(
 	system: &[PathBuf],
 	name: &AppDirName,
 ) -> Vec<PathBuf> {
-	let mut paths: Vec<PathBuf> = user.iter().cloned().collect();
+	let mut seen =
+		std::collections::HashSet::with_capacity(system.len() + usize::from(user.is_some()));
+	let mut paths = Vec::with_capacity(system.len() + usize::from(user.is_some()));
+	if let Some(path) = user {
+		seen.insert(path.clone());
+		paths.push(path.clone());
+	}
 	for base in system {
 		let path = base.join(name.as_os_str());
-		if !paths.contains(&path) {
+		if seen.insert(path.clone()) {
 			paths.push(path);
 		}
 	}
@@ -295,10 +299,13 @@ fn application_search_dirs(
 
 #[cfg(target_os = "linux")]
 fn xdg_search_dirs(variable: &str, default: &str) -> Vec<PathBuf> {
-	let value = std::env::var_os(variable)
-		.filter(|value| !value.is_empty())
-		.unwrap_or_else(|| OsString::from(default));
-	std::env::split_paths(&value)
+	let value = std::env::var_os(variable).unwrap_or_default();
+	let paths: Vec<_> = std::env::split_paths(&value)
 		.filter(|path| path.is_absolute())
-		.collect()
+		.collect();
+	if paths.is_empty() {
+		std::env::split_paths(default).collect()
+	} else {
+		paths
+	}
 }

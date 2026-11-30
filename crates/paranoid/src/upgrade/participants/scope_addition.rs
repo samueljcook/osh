@@ -231,7 +231,11 @@ impl PgNativeUpgradeParticipants {
 		let interruption = tx.statement_interruption_marker();
 		let (source_phase, mut physical) =
 			tokio::time::timeout_at(tokio_instant(pin_deadline), async {
-				let phase = self.config.installation_binding.pin_source(tx).await?;
+				let phase = self
+					.config
+					.installation_binding
+					.pin_source_if_present(tx)
+					.await?;
 				let physical = self
 					.config
 					.control_storage
@@ -537,7 +541,11 @@ impl PgNativeUpgradeParticipants {
 			.await
 			.map_err(NativeUpgradeParticipantsError::Begin)?;
 		let outcome = async {
-			let source_phase = self.config.installation_binding.pin_source(&mut tx).await?;
+			let source_phase = self
+				.config
+				.installation_binding
+				.pin_source_if_present(&mut tx)
+				.await?;
 			let snapshot = self
 				.config
 				.control_storage
@@ -584,7 +592,11 @@ impl PgNativeUpgradeParticipants {
 		let interruption = tx.statement_interruption_marker();
 		let (source_phase, mut physical) =
 			tokio::time::timeout_at(tokio_instant(pin_deadline), async {
-				let phase = self.config.installation_binding.pin_source(tx).await?;
+				let phase = self
+					.config
+					.installation_binding
+					.pin_source_if_present(tx)
+					.await?;
 				let physical = self
 					.config
 					.control_storage

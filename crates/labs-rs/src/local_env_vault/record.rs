@@ -16,20 +16,16 @@ use super::{
 	EnvironmentVariableName, Key32, Keyset, SecretBytes, VaultError, VaultLimits,
 	VaultPasswordOptions, validate_value,
 };
-use primitives_rs::{
-	crypto::{
-		self,
-		encrypted_value::EncryptedValue,
-		hash, mac,
-		password_derivation::Input,
-		password_encrypted_key::{
-			PasswordDecryptInput, PasswordEncryptInput, PasswordEncryptedKey,
-		},
-	},
-	encoding::binary_to_text::{ByteEncoding, DecodeOptions},
-	random::secure_bytes::generate_random_byte_array,
-	serialization::json::{self, JsonFormat, JsonLimits, SerializeOptions},
+use primitives_rs::crypto::{
+	self as crypto,
+	encrypted_value::EncryptedValue,
+	hash, mac,
+	password_derivation::Input,
+	password_encrypted_key::{PasswordDecryptInput, PasswordEncryptInput, PasswordEncryptedKey},
 };
+use primitives_rs::encoding::binary_to_text::{ByteEncoding, DecodeOptions};
+use primitives_rs::random::secure_bytes::generate_random_byte_array;
+use primitives_rs::serialization::json::{self as json, JsonFormat, JsonLimits, SerializeOptions};
 use serde::{
 	Deserialize, Deserializer, Serialize,
 	de::{MapAccess, Visitor},
@@ -42,30 +38,44 @@ const ENCODING: ByteEncoding = ByteEncoding::Base64UrlUnpadded;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct StoredVault {
-	pub body: VaultRecordBody,
+pub(super) struct RawStoredVault {
+	pub body: RawVaultRecordBody,
 	authentication_tag: String,
 }
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct VaultRecordBody {
+pub(super) struct RawVaultRecordBody {
 	version: u32,
 	vault_id: String,
 	encrypted_master_key: String,
 	#[serde(deserialize_with = "deserialize_unique_entries")]
 	pub entries: BTreeMap<String, String>,
 }
+
+/// A structurally validated vault record whose envelope fields, entry names,
+/// master-key record, MAC tag, and encrypted entry envelopes have all been
+/// parsed against the configured policy and limits.
+pub(super) struct CheckedVault {
+	record: RawStoredVault,
+	key_record: PasswordEncryptedKey,
+	authentication_tag: mac::Tag,
+	entries: BTreeMap<EnvironmentVariableName, EncryptedValue>,
+}
+
 pub(super) struct VaultKeysets {
 	encryption: Keyset,
 	authentication: Keyset,
 }
+
 /// A record and the keys that verified or produced its authentication tag.
 /// Values decrypt only with those keys, and each change produces another
 /// authenticated record.
 pub(super) struct AuthenticatedVault {
-	record: StoredVault,
+	checked: CheckedVault,
 	keys: Arc<VaultKeysets>,
 }
+
 impl VaultKeysets {
 	pub fn new(master_key: &Key32) -> Result<Self, VaultError> {
 		let mut master_key_copy = *master_key.expose_secret();
@@ -86,7 +96,17 @@ impl VaultKeysets {
 		})
 	}
 }
-impl VaultRecordBody {
+
+struct AuthenticatedBodyBuilder {
+	version: u32,
+	vault_id: String,
+	encrypted_master_key: String,
+	key_record: PasswordEncryptedKey,
+	raw_entries: BTreeMap<String, String>,
+	parsed_entries: BTreeMap<EnvironmentVariableName, EncryptedValue>,
+}
+
+impl AuthenticatedBodyBuilder {
 	/// Creates an empty body with a new vault identity.
 	pub fn create(
 		master_key: &Key32,
@@ -103,35 +123,32 @@ impl VaultRecordBody {
 		password: &[u8],
 		options: &VaultPasswordOptions,
 	) -> Result<Self, VaultError> {
-		let encrypted_master_key = encrypt_master_key(
+		let key_record = encrypt_master_key(
 			master_key,
 			password,
 			options,
 			&key_context(FORMAT_VERSION, &vault_id),
 		)?;
+		let encrypted_master_key = ENCODING.encode(key_record.as_bytes());
 		Ok(Self {
 			version: FORMAT_VERSION,
 			vault_id,
 			encrypted_master_key,
-			entries: BTreeMap::new(),
+			key_record,
+			raw_entries: BTreeMap::new(),
+			parsed_entries: BTreeMap::new(),
 		})
 	}
 
-	pub fn authenticate(
-		self,
-		keys: Arc<VaultKeysets>,
-		limits: VaultLimits,
-	) -> Result<AuthenticatedVault, VaultError> {
-		let body = self.body_bytes(limits)?;
-		let authentication_tag =
-			ENCODING.encode(mac::authenticate_fields(&keys.authentication, &[&body]).as_bytes());
-		Ok(AuthenticatedVault {
-			record: StoredVault {
-				body: self,
-				authentication_tag,
-			},
-			keys,
-		})
+	fn from_checked(checked: &CheckedVault) -> Self {
+		Self {
+			version: checked.record.body.version,
+			vault_id: checked.record.body.vault_id.clone(),
+			encrypted_master_key: checked.record.body.encrypted_master_key.clone(),
+			key_record: checked.key_record.clone(),
+			raw_entries: checked.record.body.entries.clone(),
+			parsed_entries: checked.entries.clone(),
+		}
 	}
 
 	fn set_value(
@@ -144,17 +161,53 @@ impl VaultRecordBody {
 			keyset,
 			crypto::encryption::EncryptInput {
 				plaintext,
-				associated_data: self.value_context(name).as_ref(),
+				associated_data: value_context(self.version, &self.vault_id, name).as_ref(),
 			},
 		)
 		.map_err(|_| VaultError::Crypto)?;
-		self.entries.insert(
-			name.as_str().to_owned(),
-			ENCODING.encode(encrypted.as_bytes()),
-		);
+		let encoded = ENCODING.encode(encrypted.as_bytes());
+		self.raw_entries.insert(name.as_str().to_owned(), encoded);
+		self.parsed_entries.insert(name.clone(), encrypted);
 		Ok(())
 	}
 
+	fn remove_values(&mut self, names: &[EnvironmentVariableName]) {
+		for name in names {
+			self.raw_entries.remove(name.as_str());
+			self.parsed_entries.remove(name);
+		}
+	}
+
+	pub fn authenticate(
+		self,
+		keys: Arc<VaultKeysets>,
+		limits: VaultLimits,
+	) -> Result<AuthenticatedVault, VaultError> {
+		let body = RawVaultRecordBody {
+			version: self.version,
+			vault_id: self.vault_id,
+			encrypted_master_key: self.encrypted_master_key,
+			entries: self.raw_entries,
+		};
+		let body_bytes = body.body_bytes(limits)?;
+		let tag = mac::authenticate_fields(&keys.authentication, &[&body_bytes]);
+		let authentication_tag = ENCODING.encode(tag.as_bytes());
+		Ok(AuthenticatedVault {
+			checked: CheckedVault {
+				record: RawStoredVault {
+					body,
+					authentication_tag,
+				},
+				key_record: self.key_record,
+				authentication_tag: tag,
+				entries: self.parsed_entries,
+			},
+			keys,
+		})
+	}
+}
+
+impl RawVaultRecordBody {
 	fn body_bytes(&self, limits: VaultLimits) -> Result<Vec<u8>, VaultError> {
 		Ok(json::serialize_to_vec(
 			self,
@@ -164,39 +217,26 @@ impl VaultRecordBody {
 			},
 		)?)
 	}
+
 	fn parse_key_record(&self) -> Result<PasswordEncryptedKey, VaultError> {
 		let bytes = decode_array::<{ crypto::password_encrypted_key::RECORD_LEN }>(
 			&self.encrypted_master_key,
 		)?;
 		PasswordEncryptedKey::parse(&bytes).map_err(|_| VaultError::InvalidRecord)
 	}
-	fn key_context(&self) -> hash::Digest {
-		key_context(self.version, &self.vault_id)
-	}
-
-	fn value_context(&self, name: &EnvironmentVariableName) -> hash::Digest {
-		hash::hash_fields(hash::Fields {
-			purpose: b"labs-rs/local-env-vault/value/v1",
-			fields: &[
-				&self.version.to_be_bytes(),
-				self.vault_id.as_bytes(),
-				name.as_str().as_bytes(),
-			],
-		})
-	}
 }
 
-impl StoredVault {
-	pub fn check_structure(
-		&self,
+impl RawStoredVault {
+	pub fn into_checked(
+		self,
 		options: &VaultPasswordOptions,
 		limits: VaultLimits,
-	) -> Result<(), VaultError> {
+	) -> Result<CheckedVault, VaultError> {
 		if self.body.version != FORMAT_VERSION || self.body.entries.len() > limits.max_entry_count {
 			return Err(VaultError::InvalidRecord);
 		}
 		decode_array::<16>(&self.body.vault_id)?;
-		decode_array::<{ mac::TAG_LEN }>(&self.authentication_tag)?;
+		let authentication_tag = mac::Tag::from_array(decode_array(&self.authentication_tag)?);
 		let key_record = self.body.parse_key_record()?;
 		if key_record.requires_additional_secret() {
 			return Err(VaultError::InvalidRecord);
@@ -205,12 +245,30 @@ impl StoredVault {
 			.limits
 			.check(key_record.parameters().profile(), 0)
 			.map_err(|_| VaultError::PasswordPolicy)?;
+		let max_envelope_len =
+			crypto::encryption::envelope_len_for_plaintext_len(limits.max_value_size)
+				.ok_or(VaultError::InvalidRecord)?;
+		let mut entries = BTreeMap::new();
 		for (name, ciphertext) in &self.body.entries {
-			EnvironmentVariableName::new(name.clone()).map_err(|_| VaultError::InvalidRecord)?;
-			parse_envelope(ciphertext)?;
+			let valid_name = EnvironmentVariableName::new(name.clone())
+				.map_err(|_| VaultError::InvalidRecord)?;
+			let envelope = parse_envelope(ciphertext, max_envelope_len)?;
+			entries.insert(valid_name, envelope);
 		}
-		Ok(())
+		Ok(CheckedVault {
+			record: self,
+			key_record,
+			authentication_tag,
+			entries,
+		})
 	}
+}
+
+impl CheckedVault {
+	pub fn contains_entry(&self, name: &EnvironmentVariableName) -> bool {
+		self.entries.contains_key(name)
+	}
+
 	/// Decrypts the master key with `password` and verifies the record tag with
 	/// keys derived from it before any value can be decrypted.
 	pub fn unlock(
@@ -219,53 +277,74 @@ impl StoredVault {
 		options: &VaultPasswordOptions,
 		limits: VaultLimits,
 	) -> Result<AuthenticatedVault, VaultError> {
-		let master_key = self
-			.body
-			.parse_key_record()?
-			.decrypt(PasswordDecryptInput {
-				password: Input {
-					password,
-					additional_secret: None,
-				},
-				limits: options.limits,
-				context: self.body.key_context().as_ref(),
-			})?;
+		let context = key_context(self.record.body.version, &self.record.body.vault_id);
+		let master_key = self.key_record.decrypt(PasswordDecryptInput {
+			password: Input {
+				password,
+				additional_secret: None,
+			},
+			limits: options.limits,
+			context: context.as_ref(),
+		})?;
 		let keys = VaultKeysets::new(&master_key)?;
-		let body = self.body.body_bytes(limits)?;
-		let tag = mac::Tag::from_array(decode_array(&self.authentication_tag)?);
-		mac::verify_fields(&keys.authentication, &[&body], &tag)
+		let body = self.record.body.body_bytes(limits)?;
+		mac::verify_fields(&keys.authentication, &[&body], &self.authentication_tag)
 			.map_err(|_| VaultError::AuthenticationFailed)?;
 		Ok(AuthenticatedVault {
-			record: self,
+			checked: self,
 			keys: Arc::new(keys),
 		})
 	}
 }
 
 impl AuthenticatedVault {
-	pub fn record(&self) -> &StoredVault {
-		&self.record
+	/// Creates an empty authenticated vault with a new master key and identity.
+	pub fn create(
+		password: &[u8],
+		options: &VaultPasswordOptions,
+		limits: VaultLimits,
+	) -> Result<Self, VaultError> {
+		let master_key = Key32::generate().map_err(|_| VaultError::Crypto)?;
+		let builder = AuthenticatedBodyBuilder::create(&master_key, password, options)?;
+		let keys = VaultKeysets::new(&master_key)?;
+		builder.authenticate(Arc::new(keys), limits)
 	}
-	pub fn body(&self) -> &VaultRecordBody {
-		&self.record.body
+
+	pub fn record(&self) -> &RawStoredVault {
+		&self.checked.record
 	}
+
+	pub fn checked(&self) -> &CheckedVault {
+		&self.checked
+	}
+
+	pub fn entry_names(&self) -> impl Iterator<Item = &EnvironmentVariableName> {
+		self.checked.entries.keys()
+	}
+
 	pub fn decrypt_value(
 		&self,
 		name: &EnvironmentVariableName,
 		limits: VaultLimits,
 	) -> Result<SecretBytes, VaultError> {
-		let body = self.body();
-		let ciphertext = body
+		let envelope = self
+			.checked
 			.entries
-			.get(name.as_str())
+			.get(name)
 			.ok_or(VaultError::MissingValues)?;
-		let value = parse_envelope(ciphertext)?
-			.decrypt_bytes(&self.keys.encryption, body.value_context(name).as_ref())
+		let context = value_context(
+			self.checked.record.body.version,
+			&self.checked.record.body.vault_id,
+			name,
+		);
+		let value = envelope
+			.decrypt_bytes(&self.keys.encryption, context.as_ref())
 			.map_err(|_| VaultError::AuthenticationFailed)?
 			.value;
 		validate_value(value.expose_secret(), limits)?;
 		Ok(value)
 	}
+
 	/// Returns a record that stores `plaintext` under `name` with the same keys.
 	pub fn with_value(
 		&self,
@@ -273,25 +352,25 @@ impl AuthenticatedVault {
 		plaintext: &[u8],
 		limits: VaultLimits,
 	) -> Result<Self, VaultError> {
-		let mut body = self.body().clone();
-		body.set_value(&self.keys.encryption, name, plaintext)?;
-		if body.entries.len() > limits.max_entry_count {
+		let mut builder = AuthenticatedBodyBuilder::from_checked(&self.checked);
+		builder.set_value(&self.keys.encryption, name, plaintext)?;
+		if builder.parsed_entries.len() > limits.max_entry_count {
 			return Err(VaultError::EntryLimitExceeded);
 		}
-		body.authenticate(Arc::clone(&self.keys), limits)
+		builder.authenticate(Arc::clone(&self.keys), limits)
 	}
+
 	/// Returns a record without the entries for `names`, with the same keys.
 	pub fn without_values(
 		&self,
 		names: &[EnvironmentVariableName],
 		limits: VaultLimits,
 	) -> Result<Self, VaultError> {
-		let mut body = self.body().clone();
-		for name in names {
-			body.entries.remove(name.as_str());
-		}
-		body.authenticate(Arc::clone(&self.keys), limits)
+		let mut builder = AuthenticatedBodyBuilder::from_checked(&self.checked);
+		builder.remove_values(names);
+		builder.authenticate(Arc::clone(&self.keys), limits)
 	}
+
 	/// Returns a record with the same vault identity and values under a new master
 	/// key, which `password` protects with the configured costs. Keys from this
 	/// record neither decrypt values in nor authenticate the returned record.
@@ -301,18 +380,24 @@ impl AuthenticatedVault {
 		options: &VaultPasswordOptions,
 		limits: VaultLimits,
 	) -> Result<Self, VaultError> {
+		// Decrypt and validate all existing entries before running Argon2id.
+		let mut decrypted_entries = Vec::with_capacity(self.checked.entries.len());
+		for name in self.checked.entries.keys() {
+			let value = self.decrypt_value(name, limits)?;
+			decrypted_entries.push((name.clone(), value));
+		}
 		let master_key = Key32::generate().map_err(|_| VaultError::Crypto)?;
 		let keys = VaultKeysets::new(&master_key)?;
-		let current = self.body();
-		let mut body =
-			VaultRecordBody::new(current.vault_id.clone(), &master_key, password, options)?;
-		for name in current.entries.keys() {
-			let name = EnvironmentVariableName::new(name.clone())
-				.map_err(|_| VaultError::InvalidRecord)?;
-			let value = self.decrypt_value(&name, limits)?;
-			body.set_value(&keys.encryption, &name, value.expose_secret())?;
+		let mut builder = AuthenticatedBodyBuilder::new(
+			self.checked.record.body.vault_id.clone(),
+			&master_key,
+			password,
+			options,
+		)?;
+		for (name, value) in &decrypted_entries {
+			builder.set_value(&keys.encryption, name, value.expose_secret())?;
 		}
-		body.authenticate(Arc::new(keys), limits)
+		builder.authenticate(Arc::new(keys), limits)
 	}
 }
 
@@ -322,13 +407,25 @@ fn key_context(version: u32, vault_id: &str) -> hash::Digest {
 		fields: &[&version.to_be_bytes(), vault_id.as_bytes()],
 	})
 }
+
+fn value_context(version: u32, vault_id: &str, name: &EnvironmentVariableName) -> hash::Digest {
+	hash::hash_fields(hash::Fields {
+		purpose: b"labs-rs/local-env-vault/value/v1",
+		fields: &[
+			&version.to_be_bytes(),
+			vault_id.as_bytes(),
+			name.as_str().as_bytes(),
+		],
+	})
+}
+
 fn encrypt_master_key(
 	key: &Key32,
 	password: &[u8],
 	options: &VaultPasswordOptions,
 	context: &hash::Digest,
-) -> Result<String, VaultError> {
-	let encrypted = PasswordEncryptedKey::encrypt(
+) -> Result<PasswordEncryptedKey, VaultError> {
+	Ok(PasswordEncryptedKey::encrypt(
 		key,
 		PasswordEncryptInput {
 			password: Input {
@@ -339,8 +436,7 @@ fn encrypt_master_key(
 			limits: options.limits,
 			context: context.as_ref(),
 		},
-	)?;
-	Ok(ENCODING.encode(encrypted.as_bytes()))
+	)?)
 }
 
 pub(super) fn json_limits(limits: VaultLimits) -> JsonLimits {
@@ -349,6 +445,7 @@ pub(super) fn json_limits(limits: VaultLimits) -> JsonLimits {
 		max_depth: 4,
 	}
 }
+
 fn decode_array<const N: usize>(text: &str) -> Result<[u8; N], VaultError> {
 	let mut bytes = [0; N];
 	if ENCODING
@@ -360,14 +457,10 @@ fn decode_array<const N: usize>(text: &str) -> Result<[u8; N], VaultError> {
 	}
 	Ok(bytes)
 }
-fn parse_envelope(text: &str) -> Result<EncryptedValue, VaultError> {
+
+fn parse_envelope(text: &str, max_decoded_size: usize) -> Result<EncryptedValue, VaultError> {
 	let bytes = ENCODING
-		.decode(
-			text,
-			DecodeOptions {
-				max_decoded_size: crypto::encryption::MAX_ENVELOPE_LEN,
-			},
-		)
+		.decode(text, DecodeOptions { max_decoded_size })
 		.map_err(|_| VaultError::InvalidRecord)?;
 	EncryptedValue::try_from(bytes).map_err(|_| VaultError::InvalidRecord)
 }

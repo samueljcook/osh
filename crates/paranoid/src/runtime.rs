@@ -50,19 +50,17 @@ use std::{num::NonZeroU32, sync::Arc};
 
 use scope_handle_error::{PgScopeHandleErrorFields, ScopeHandleCause};
 
+use crate::db::ProtocolError;
 use crate::db::{DatabaseError, SchemaError, TransactionFailure, WritePool, run_transaction_read};
-use crate::installation::ProtocolError;
+use crate::installation::OpenedInstallation;
 use crate::installation::administration::{
 	NativeAdministrationError, PgNativeAdministration, PgNativeAdministrationFields,
 };
-use crate::installation::creation::PgNativeInstallation;
-use crate::installation::creation::v10::recorded_source::PgRecordedImportedInstallation;
+use crate::participant::{ParticipantComponentSupport, ParticipantSchema};
 use crate::records::{RecordIdentity, RecordKey};
 use crate::runtime::admission::{
 	NativeAdmissionError, NativeOperationError, PgNativeAdmission, PgNativeAdmissionConfig,
-	RetiredSourcePhase,
 };
-use crate::runtime::participation::state::{ParticipantComponentSupport, ParticipantSchema};
 use crate::runtime::participation::transactions::{
 	PgNativeParticipation, PgNativeParticipationConfig,
 };
@@ -98,6 +96,7 @@ pub(crate) mod throttler;
 use throttler::ThrottlerRuntimeConfig;
 pub(crate) mod targets;
 pub(crate) mod upgrade;
+use crate::contract::StateStorageEnvelope;
 use crate::fleet::HolderPrefix;
 use crate::fleet::counter::engine::{NativeCounterBindings, PgNativeCounter};
 use crate::fleet::counter::state::CounterComponent;
@@ -105,7 +104,6 @@ use crate::fleet::counter::state::CounterRepresentationError;
 use crate::fleet::lease::{
 	LeaseComponent, LeaseKey, LeaseSourceBridge, NativeLeaseBindings, PgNativeLease,
 };
-use crate::installation::contract::StateStorageEnvelope;
 use crate::kv::raw::core_component::CoreRawComponent;
 use crate::kv::raw::engine::store::{NativeRawKvBindings, PgNativeRawKvStore};
 use queue::{NativeRuntimeQueue, NativeRuntimeQueueDefs};
@@ -114,12 +112,6 @@ use targets::{
 	NativeRuntimeTargetCode, NativeRuntimeTargetCodeFields, NativeRuntimeTargetError,
 	NativeRuntimeTargetFleetScalarCode, NativeRuntimeTargetQueueCode,
 };
-
-/// Actual verified origin; each operation still checks the durable installation phase.
-pub(crate) enum PgNativeRuntimeInstallation {
-	Fresh(Box<PgNativeInstallation>),
-	Imported(Box<PgRecordedImportedInstallation>),
-}
 
 /// The inputs of a runtime.
 pub struct PgRuntimeFields {
@@ -294,7 +286,7 @@ impl PgRuntime {
 			queue_source_preparation,
 			queue_source_imports,
 		) = match config.installation.installation {
-			PgNativeRuntimeInstallation::Fresh(installation) => {
+			OpenedInstallation::Fresh(installation) => {
 				let (bindings, control) = installation.into_parts();
 				let bindings = Arc::new(bindings);
 				let association = PgInstallationAdmissionBinding::Fresh {
@@ -302,18 +294,20 @@ impl PgRuntime {
 				};
 				(bindings, control, Arc::new(association), None, None)
 			}
-			PgNativeRuntimeInstallation::Imported(installation) => {
+			OpenedInstallation::Imported(installation) => {
 				let imports = Arc::new(crate::queue::QueueSourceImportDefs::new());
 				let queue_source_preparation = crate::runtime::v10::prepare_recorded_queue_source(
 					&installation,
 					Arc::clone(&imports),
 				);
+				let observed_phase = installation.observed_phase();
 				let (source, bindings, control) = installation.into_parts();
 				let bindings = Arc::new(bindings);
-				let association = PgInstallationAdmissionBinding::Imported {
-					native: Arc::clone(&bindings),
-					source: Arc::new(source),
-				};
+				let association = PgInstallationAdmissionBinding::imported(
+					Arc::clone(&bindings),
+					Arc::new(source),
+					observed_phase,
+				);
 				(
 					bindings,
 					control,
@@ -410,10 +404,8 @@ impl PgRuntime {
 		})
 		.await
 		.map_err(|error| NativeRuntimeStartupError::ScopeAddition(Box::new(error)))?;
-		let retired_source_phase = Arc::new(RetiredSourcePhase::default());
 		let backend = PgNativeParticipation::new(PgNativeParticipationConfig {
 			installation_binding: Arc::clone(&installation_binding),
-			retired_source_phase: Arc::clone(&retired_source_phase),
 			control_pool: config.control_pool.clone(),
 			control_storage: control_storage.clone(),
 			administration: Arc::clone(&administration),
@@ -424,7 +416,7 @@ impl PgRuntime {
 		.expect("shared control bindings were checked before native registration");
 		let mut initial_optional_uses = application.initial_optional_uses;
 		initial_optional_uses.extend(support.iter().map(|component| {
-			crate::runtime::participation::state::catalog::ParticipantUseReference::Component {
+			crate::participant::catalog::ParticipantUseReference::Component {
 				identifier: component.identifier().to_owned(),
 			}
 		}));
@@ -451,7 +443,6 @@ impl PgRuntime {
 		.map_err(NativeRuntimeStartupError::Participation)?;
 		let admission = PgNativeAdmission::new(PgNativeAdmissionConfig {
 			installation_binding,
-			retired_source_phase,
 			control_storage: control_storage.clone(),
 			administration: Arc::clone(&administration),
 			participant_storage: participant.storage().clone(),
@@ -1022,8 +1013,8 @@ impl PgRuntime {
 	/// component's ledger entry, records the new version, and runs the fresh install or the
 	/// ordered migration steps and then the validation checks. A failed statement or check
 	/// rolls back the whole transaction, including the recorded version. The ledger entry
-	/// serializes concurrent instances. While a published v10 release still
-	/// writes, the ledger entry is the v10 ledger row that the published release uses.
+	/// serializes concurrent instances. While Paranoid 0.0.0-pre.10 still
+	/// writes, the ledger entry is the 0.0.0-pre.10 ledger row that Paranoid 0.0.0-pre.10 uses.
 	/// A pool starts an owned transaction; a supplied transaction includes the migration
 	/// in its own eventual commit or rollback.
 	/// An explicitly compatible newer layout is validated without changing its ledger
@@ -1076,57 +1067,108 @@ impl PgRuntime {
 	}
 
 	/// Builds the handle for one mutex; construction performs no database work. On an
-	/// installation imported from v10, the mutex's lease key is the one that v10 uses for the
-	/// same mutex key.
+	/// installation imported from v10, the mutex uses the v10 lease key before finalization and
+	/// switches to the native-fresh lease key once `NativeFresh` finalization commits.
 	pub fn mutex(
 		&self,
 		fields: crate::fleet::PgMutexFields,
 	) -> Result<crate::fleet::PgMutex, crate::fleet::PgLeaseKeyError> {
-		let lease_key = match self.admission.installation_binding().as_ref() {
-			PgInstallationAdmissionBinding::Imported { source, .. } => {
-				crate::fleet::namespace_keys::build_mutex_lease_key(
-					source.fleet_root(),
-					&fields.key,
-				)
+		let lease = match self.admission.installation_binding().as_ref() {
+			PgInstallationAdmissionBinding::Imported {
+				source,
+				source_gate,
+				..
+			} => {
+				if source_gate.state()
+					== crate::runtime::admission::bindings::SourceGateState::NativeFresh
+				{
+					let key =
+						crate::fleet::namespace_keys::native_fresh_mutex_lease_key(&fields.key)
+							.map_err(crate::fleet::PgLeaseKeyError::new)?;
+					self.native_lease(key)
+				} else {
+					let imported = crate::fleet::namespace_keys::build_mutex_lease_key(
+						source.fleet_root(),
+						&fields.key,
+					)
+					.map_err(crate::fleet::PgLeaseKeyError::new)?;
+					let native_fresh =
+						crate::fleet::namespace_keys::native_fresh_mutex_lease_key(&fields.key)
+							.ok();
+					PgNativeLease::new_transitioning(
+						Arc::clone(&self.leases),
+						imported,
+						native_fresh,
+					)
+				}
 			}
 			PgInstallationAdmissionBinding::Fresh { .. } => {
-				LeaseKey::from_parts(["paranoid.native-mutex.v1", fields.key.as_str()])
+				let key = crate::fleet::namespace_keys::native_fresh_mutex_lease_key(&fields.key)
+					.map_err(crate::fleet::PgLeaseKeyError::new)?;
+				self.native_lease(key)
 			}
-		}
-		.map_err(crate::fleet::PgLeaseKeyError::new)?;
+		};
 		Ok(crate::fleet::PgMutex::new(
 			fields,
-			self.native_lease(lease_key),
+			lease,
 			self.holder_prefix.clone(),
 		))
 	}
 
 	/// Builds the handle for one cron; construction performs no database work. On an
-	/// installation imported from v10, the cron's lease key is the one that v10 uses for the
-	/// same cron key.
+	/// installation imported from v10, the cron uses the v10 lease key before finalization and
+	/// switches to the native-fresh lease key once `NativeFresh` finalization commits.
 	pub fn cron(
 		&self,
 		fields: crate::fleet::PgCronFields,
 	) -> Result<crate::fleet::PgCron, crate::fleet::PgCronError> {
-		let lease_key = match self.admission.installation_binding().as_ref() {
-			PgInstallationAdmissionBinding::Imported { source, .. } => {
-				crate::fleet::namespace_keys::build_cron_mutex_lease_key(
-					source.fleet_root(),
-					&fields.key,
-				)
+		let lease = match self.admission.installation_binding().as_ref() {
+			PgInstallationAdmissionBinding::Imported {
+				source,
+				source_gate,
+				..
+			} => {
+				if source_gate.state()
+					== crate::runtime::admission::bindings::SourceGateState::NativeFresh
+				{
+					let key =
+						crate::fleet::namespace_keys::native_fresh_cron_lease_key(&fields.key)
+							.map_err(|error| {
+								crate::fleet::PgCronError::LeaseKey(
+									crate::fleet::PgLeaseKeyError::new(error),
+								)
+							})?;
+					self.native_lease(key)
+				} else {
+					let imported = crate::fleet::namespace_keys::build_cron_mutex_lease_key(
+						source.fleet_root(),
+						&fields.key,
+					)
+					.map_err(|error| {
+						crate::fleet::PgCronError::LeaseKey(crate::fleet::PgLeaseKeyError::new(
+							error,
+						))
+					})?;
+					let native_fresh =
+						crate::fleet::namespace_keys::native_fresh_cron_lease_key(&fields.key).ok();
+					PgNativeLease::new_transitioning(
+						Arc::clone(&self.leases),
+						imported,
+						native_fresh,
+					)
+				}
 			}
 			PgInstallationAdmissionBinding::Fresh { .. } => {
-				LeaseKey::from_parts(["paranoid.native-cron.v1", fields.key.as_str()])
+				let key = crate::fleet::namespace_keys::native_fresh_cron_lease_key(&fields.key)
+					.map_err(|error| {
+						crate::fleet::PgCronError::LeaseKey(crate::fleet::PgLeaseKeyError::new(
+							error,
+						))
+					})?;
+				self.native_lease(key)
 			}
-		}
-		.map_err(|error| {
-			crate::fleet::PgCronError::LeaseKey(crate::fleet::PgLeaseKeyError::new(error))
-		})?;
-		crate::fleet::PgCron::new(
-			fields,
-			self.native_lease(lease_key),
-			self.holder_prefix.clone(),
-		)
+		};
+		crate::fleet::PgCron::new(fields, lease, self.holder_prefix.clone())
 	}
 
 	/// Builds a handle for one lease; construction performs no database work.

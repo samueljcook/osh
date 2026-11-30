@@ -6,21 +6,21 @@
 
 use std::{fmt, num::NonZeroU32, sync::Arc};
 
-use crate::installation::contract::{ContractStateReadError, StateContractError};
+use crate::contract::{ContractStateReadError, StateContractError};
 use crate::installation::control_state::{
 	DecodedInstallationControl, InstallationControlError, InstallationControlState,
+};
+use crate::participant::catalog::{
+	ParticipantSupportCatalog, ParticipantSupportCatalogFields, ParticipantUseReference,
+};
+use crate::participant::{
+	ParticipantAuthority, ParticipantCapabilities, ParticipantComponent,
+	ParticipantComponentFields, ParticipantComponentSupport, ParticipantState,
+	ParticipantStateError, ParticipationDuration,
 };
 use crate::records::state_schema::StateSchemaError;
 use crate::records::{
 	PointRecordLock, RecordIdentity, RecordKey, RecordNamespace, StateTimestampMicros,
-};
-use crate::runtime::participation::state::catalog::{
-	ParticipantSupportCatalog, ParticipantSupportCatalogFields, ParticipantUseReference,
-};
-use crate::runtime::participation::state::{
-	ParticipantAuthority, ParticipantCapabilities, ParticipantComponent,
-	ParticipantComponentFields, ParticipantComponentSupport, ParticipantState,
-	ParticipantStateError, ParticipationDuration,
 };
 use crate::scope::payload::PayloadRoleSupport;
 use crate::scope::{DocumentRoleSupport, PrimitiveScopeSupport, RawRoleSupport};
@@ -30,9 +30,8 @@ use crate::installation::administration::{NativeAdministrationError, PgNativeAdm
 use crate::installation::control_storage::{ControlPinError, PgControlStorage};
 use crate::installation::v10::source_gate::NativeSourceGatePhase;
 use crate::records::postgres::{PgPointStorage, StateStorageError};
-use crate::runtime::admission::RetiredSourcePhase;
 use crate::runtime::admission::bindings::{
-	InstallationAdmissionBindingError, PgInstallationAdmissionBinding,
+	InstallationAdmissionBindingError, InstallationStorageRoute, PgInstallationAdmissionBinding,
 };
 
 mod v10;
@@ -40,7 +39,6 @@ mod v10;
 /// Explicit native storage bindings and control credentials, independent of an application pool.
 pub(crate) struct PgNativeParticipationConfig {
 	pub(crate) installation_binding: Arc<PgInstallationAdmissionBinding>,
-	pub(crate) retired_source_phase: Arc<RetiredSourcePhase>,
 	pub(crate) control_pool: WritePool,
 	pub(crate) control_storage: PgControlStorage,
 	pub(crate) administration: Arc<PgNativeAdministration>,
@@ -197,8 +195,8 @@ impl PgNativeParticipation {
 	) -> Result<ParticipationControlObservation, NativeParticipationError> {
 		let source_phase = self
 			.config
-			.retired_source_phase
-			.pin_source(&self.config.installation_binding, tx)
+			.installation_binding
+			.pin_source_if_present(tx)
 			.await?;
 		let snapshot = self.config.control_storage.read_pinned_shared(tx).await?;
 		let decoded = self
@@ -280,9 +278,6 @@ impl PgNativeParticipation {
 			decoded_control.source_phase,
 			&binding.bind_schema(self.config.administration.backend_schema().schema())?,
 		)?;
-		self.config
-			.retired_source_phase
-			.record(route, decoded_control.source_phase);
 		let bound_schema = binding.bind_schema(component.schema())?;
 		component.require_bound_writer(&bound_schema)?;
 		let writer_version = bound_schema.policy().writer().version;
@@ -305,7 +300,10 @@ impl PgNativeParticipation {
 			})?,
 			active_uses,
 		)?;
-		if route == crate::runtime::admission::bindings::InstallationStorageRoute::NativeImported {
+		if matches!(
+			route,
+			InstallationStorageRoute::NativeImported | InstallationStorageRoute::NativeFresh
+		) {
 			binding
 				.transitions()
 				.normalize_retired_source_capabilities(&mut capabilities, &bound_schema)?;
@@ -365,9 +363,6 @@ impl PgNativeParticipation {
 			decoded_control.source_phase,
 			&binding.bind_schema(self.config.administration.backend_schema().schema())?,
 		)?;
-		self.config
-			.retired_source_phase
-			.record(route, decoded_control.source_phase);
 		let bound_schema = binding.bind_schema(component.schema())?;
 		component.require_bound_writer(&bound_schema)?;
 		let writer_version = bound_schema.policy().writer().version;

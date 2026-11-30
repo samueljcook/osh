@@ -2,7 +2,7 @@
 
 use super::source_auxiliary_bridge::{QueueAuxiliarySourceBridge, QueueAuxiliarySourceImportError};
 use super::source_bridge::{QueueSourceBridge, QueueSourceImportError};
-use crate::installation::contract::{
+use crate::contract::{
 	BoundComponentContract, ComponentDeclaration, ComponentDeclarationFields,
 	ComponentSettingsDeclaration,
 };

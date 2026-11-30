@@ -42,6 +42,7 @@ pub struct EmailIdentity([u8; 32]);
 
 impl EmailIdentity {
 	/// Hashes a policy's temporary canonical identity as UTF-8 bytes.
+	#[must_use]
 	pub fn from_normalized(normalized: &str) -> Self {
 		Self(*blake3::hash(normalized.as_bytes()).as_bytes())
 	}
@@ -60,15 +61,15 @@ impl std::fmt::Debug for EmailIdentity {
 
 /// A parsed delivery mailbox and its independently normalized identity digest.
 #[derive(Clone, Eq, PartialEq)]
-pub struct NormalizedEmail {
+pub struct NormalizedEmail<I = EmailIdentity> {
 	mailbox: String,
-	identity: EmailIdentity,
+	identity: I,
 }
 
-impl NormalizedEmail {
+impl<I> NormalizedEmail<I> {
 	/// Parses one mailbox and associates an application-selected identity digest.
 	/// Surrounding whitespace is removed. Controls other than horizontal tabs are rejected.
-	pub fn parse(input: &str, identity: EmailIdentity) -> Result<Self, InvalidEmail> {
+	pub fn parse(input: &str, identity: I) -> Result<Self, InvalidEmail> {
 		let input = parse_mailbox_input(input)?;
 		Ok(Self {
 			mailbox: input.to_owned(),
@@ -81,13 +82,20 @@ impl NormalizedEmail {
 		&self.mailbox
 	}
 
-	/// Returns the normalized identity digest for comparisons and indexing.
+	/// Borrows the identity derived from the canonical mailbox.
+	pub fn identity_ref(&self) -> &I {
+		&self.identity
+	}
+}
+
+impl NormalizedEmail {
+	/// Returns the default normalized identity digest for comparisons and indexing.
 	pub fn identity(&self) -> EmailIdentity {
 		self.identity
 	}
 }
 
-impl std::fmt::Debug for NormalizedEmail {
+impl<I> std::fmt::Debug for NormalizedEmail<I> {
 	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		formatter.write_str("NormalizedEmail([redacted])")
 	}
@@ -140,11 +148,34 @@ impl EmailAddress {
 			text.split('.').all(|atom| {
 				!atom.is_empty()
 					&& atom.chars().all(|ch| {
-						ch.is_ascii_alphanumeric()
-							|| "!#$%&'*+-/=?^_`{|}~".contains(ch)
-							|| (!ch.is_ascii()
-								&& !ch.is_whitespace() && !ch.is_control()
-								&& !is_invisible_format_character(ch, part))
+						if ch.is_ascii() {
+							ch.is_ascii_alphanumeric()
+								|| matches!(
+									ch,
+									'!' | '#'
+										| '$'
+										| '%'
+										| '&'
+										| '\''
+										| '*'
+										| '+'
+										| '-'
+										| '/'
+										| '='
+										| '?'
+										| '^'
+										| '_'
+										| '`'
+										| '{'
+										| '|'
+										| '}'
+										| '~'
+								)
+						} else {
+							!ch.is_whitespace()
+								&& !ch.is_control()
+								&& !is_invisible_format_character(ch, part)
+						}
 					})
 			})
 		};
@@ -207,16 +238,16 @@ impl std::fmt::Debug for EmailAddress {
 /// no I/O. Applications must keep the policy consistent across instances and stored
 /// identities; changing identity mappings can require an application migration.
 /// Functions and closures with this signature implement the trait directly.
-pub trait EmailNormalizer: Send + Sync {
+pub trait EmailNormalizer<I = EmailIdentity>: Send + Sync {
 	/// Parses a mailbox and derives its identity according to this policy.
-	fn normalize_email(&self, input: &str) -> Result<NormalizedEmail, InvalidEmail>;
+	fn normalize_email(&self, input: &str) -> Result<NormalizedEmail<I>, InvalidEmail>;
 }
 
-impl<F> EmailNormalizer for F
+impl<I, F> EmailNormalizer<I> for F
 where
-	F: Fn(&str) -> Result<NormalizedEmail, InvalidEmail> + Send + Sync,
+	F: Fn(&str) -> Result<NormalizedEmail<I>, InvalidEmail> + Send + Sync,
 {
-	fn normalize_email(&self, input: &str) -> Result<NormalizedEmail, InvalidEmail> {
+	fn normalize_email(&self, input: &str) -> Result<NormalizedEmail<I>, InvalidEmail> {
 		self(input)
 	}
 }
@@ -233,6 +264,14 @@ where
 /// # Ok::<(), primitives_rs::email::InvalidEmail>(())
 /// ```
 pub fn normalize_email(input: &str) -> Result<NormalizedEmail, InvalidEmail> {
+	normalize_email_with_identity(input, EmailIdentity::from_normalized)
+}
+
+/// Parses a mailbox and passes its temporary canonical address to the supplied identity function.
+pub fn normalize_email_with_identity<I>(
+	input: &str,
+	derive_identity: impl FnOnce(&str) -> I,
+) -> Result<NormalizedEmail<I>, InvalidEmail> {
 	let input = parse_mailbox_input(input)?;
 	let (original_local, original_domain) = mailbox_parts(input)?;
 	if original_local.is_empty()
@@ -246,24 +285,43 @@ pub fn normalize_email(input: &str) -> Result<NormalizedEmail, InvalidEmail> {
 	{
 		return Err(InvalidEmail);
 	}
-	let mut local = original_local.to_ascii_lowercase();
-	let mut domain = idna::domain_to_ascii_strict(original_domain).map_err(|_| InvalidEmail)?;
-	if !domain.contains('.') || domain.ends_with('.') || local.len() + 1 + domain.len() > 254 {
+	let domain_owned = idna::domain_to_ascii_strict(original_domain).map_err(|_| InvalidEmail)?;
+	if !domain_owned.contains('.')
+		|| domain_owned.ends_with('.')
+		|| original_local.len() + 1 + domain_owned.len() > 254
+	{
 		return Err(InvalidEmail);
 	}
-	if domain == "gmail.com" || domain == "googlemail.com" {
-		domain = "gmail.com".to_owned();
-		if let Some(index) = local.find('+') {
-			local.truncate(index);
+	let is_gmail = domain_owned == "gmail.com" || domain_owned == "googlemail.com";
+	let domain = if is_gmail {
+		"gmail.com"
+	} else {
+		domain_owned.as_str()
+	};
+	let mut canonical = [0_u8; 254];
+	let mut local_len = 0;
+	for byte in original_local.bytes() {
+		if is_gmail {
+			if byte == b'+' {
+				break;
+			}
+			if byte == b'.' {
+				continue;
+			}
 		}
-		local.retain(|ch| ch != '.');
+		canonical[local_len] = byte.to_ascii_lowercase();
+		local_len += 1;
 	}
-	if local.is_empty() {
+	if local_len == 0 {
 		return Err(InvalidEmail);
 	}
+	canonical[local_len] = b'@';
+	let end = local_len + 1 + domain.len();
+	canonical[local_len + 1..end].copy_from_slice(domain.as_bytes());
+	let identity = derive_identity(std::str::from_utf8(&canonical[..end]).expect("ASCII mailbox"));
 	Ok(NormalizedEmail {
 		mailbox: input.to_owned(),
-		identity: EmailIdentity::from_normalized(&format!("{local}@{domain}")),
+		identity,
 	})
 }
 

@@ -9,7 +9,7 @@ use crate::kv::document::schema::IndexContractIdentity;
 use crate::kv::document::schema::managed::{
 	ManagedDocumentError, ManagedDocumentRegistry, ManagedDocumentRegistryError,
 };
-use crate::runtime::participation::state::catalog::ParticipantUseReference;
+use crate::participant::catalog::ParticipantUseReference;
 use crate::scope::managed::{
 	ManagedScopeRegistry, ManagedScopeRegistryError, ManagedScopeRegistryFields,
 };

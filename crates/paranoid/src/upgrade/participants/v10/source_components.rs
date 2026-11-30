@@ -1,7 +1,7 @@
 //! Fixed physical-import component withdrawal after actual durable source-data retirement.
 
+use crate::contract::StateContractError;
 use crate::fleet::scalar_codec::ScalarStateError;
-use crate::installation::contract::StateContractError;
 use crate::queue::QueueSourceImportBindingError;
 
 use super::super::NativeUpgradeParticipantsError;

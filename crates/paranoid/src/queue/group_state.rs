@@ -15,7 +15,7 @@ use super::state::{
 	QueueJobSchemaBinding, QueueRepresentationError,
 };
 use super::{ClaimedJob, DeadLetterJob, DeadLetterReason, Job, JobId, JobRunAtOrAfter, JobStatus};
-use crate::installation::contract::{
+use crate::contract::{
 	BoundComponentContract, BoundStateSchema, ComponentDeclaration, ComponentDeclarationFields,
 	ComponentPolicy, ComponentPolicyFields, ComponentSettings, ComponentSettingsDeclaration,
 	ComponentSettingsRequirement, SemanticContractDef, StateContractError, StateStorageEnvelope,
@@ -36,6 +36,7 @@ mod enqueue;
 pub(crate) use enqueue::NativeEnqueueRequest;
 pub(crate) use enqueue::{EnqueuePauses, NativeEnqueueRejection};
 mod dead_letter;
+pub(in crate::queue) use dead_letter::BatchDeadLetterDeletePreparation;
 mod operator;
 mod pause;
 mod relocation;
@@ -342,6 +343,9 @@ impl PlanBuilder {
 	}
 	fn action(&mut self, identity: RecordIdentity, action: RecordMutation) {
 		self.actions.push((identity, action));
+	}
+	fn into_actions(self) -> Vec<(RecordIdentity, RecordMutation)> {
+		self.actions
 	}
 	fn remove_source(
 		&mut self,

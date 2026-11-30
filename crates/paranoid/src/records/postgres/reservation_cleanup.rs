@@ -5,15 +5,15 @@ use crate::records::{EncodedRecord, RecordIdentity};
 
 use super::{PgPointStorage, StateStorageError, encode_index_fields};
 
-pub(crate) enum NativeReservationCleanupKeysParam {
+pub enum NativeReservationCleanupKeysParam {
 	Second,
 	Fourth,
 }
-pub(crate) struct NativeReservationCleanupSqlFields<'a> {
-	pub(crate) table: &'a PgQualifiedTableName,
-	pub(crate) keys_param: NativeReservationCleanupKeysParam,
+pub struct NativeReservationCleanupSqlFields<'a> {
+	pub table: &'a PgQualifiedTableName,
+	pub keys_param: NativeReservationCleanupKeysParam,
 }
-pub(crate) fn append_native_reservation_cleanup(
+pub fn append_native_reservation_cleanup(
 	sql: &mut AuditedSqlBuilder,
 	fields: NativeReservationCleanupSqlFields<'_>,
 ) {
@@ -28,7 +28,7 @@ pub(crate) fn append_native_reservation_cleanup(
 }
 
 /// Writes one selected slot record under an active native slot selection guard.
-pub(crate) async fn write_selected_slot_record(
+pub async fn write_selected_slot_record(
 	storage: &PgPointStorage,
 	tx: &mut WriteTx<'_>,
 	identity: &RecordIdentity,

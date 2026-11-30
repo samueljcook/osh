@@ -1,9 +1,9 @@
 //! Context-specific HTML text escaping.
 
-/// Escape `value` for use as HTML element text content: `&`, `<`, and `>`
-/// become character references.
-pub fn escape_text_content(value: &str) -> String {
-	let mut out = String::with_capacity(value.len());
+use std::fmt::Write as _;
+
+pub(crate) fn write_escaped_text(value: &str, out: &mut String) {
+	out.reserve(value.len());
 	for ch in value.chars() {
 		match ch {
 			'&' => out.push_str("&amp;"),
@@ -12,13 +12,18 @@ pub fn escape_text_content(value: &str) -> String {
 			ch => out.push(ch),
 		}
 	}
+}
+
+/// Escape `value` for use as HTML element text content: `&`, `<`, and `>`
+/// become character references.
+pub fn escape_text_content(value: &str) -> String {
+	let mut out = String::with_capacity(value.len());
+	write_escaped_text(value, &mut out);
 	out
 }
 
-/// Escape `value` for use inside a double-quoted HTML attribute value: `&`,
-/// `"`, `<`, and `>` become character references.
-pub fn escape_attr_value(value: &str) -> String {
-	let mut out = String::with_capacity(value.len());
+pub(crate) fn write_escaped_attr(value: &str, out: &mut String) {
+	out.reserve(value.len());
 	for ch in value.chars() {
 		match ch {
 			'&' => out.push_str("&amp;"),
@@ -28,10 +33,44 @@ pub fn escape_attr_value(value: &str) -> String {
 			ch => out.push(ch),
 		}
 	}
+}
+
+/// Escape `value` for use inside a double-quoted HTML attribute value: `&`,
+/// `"`, `<`, and `>` become character references.
+pub fn escape_attr_value(value: &str) -> String {
+	let mut out = String::with_capacity(value.len());
+	write_escaped_attr(value, &mut out);
 	out
 }
 
-/// Escapes CSS text for use as the content of a `<style>` element.
+pub(crate) fn write_escaped_style(value: &str, inside_noscript: bool, out: &mut String) {
+	out.reserve(value.len());
+	let mut last = 0;
+	for (index, _) in value.match_indices("</") {
+		let letter = index + 2;
+		let tail = &value.as_bytes()[letter..];
+		let escape = if tail
+			.get(..5)
+			.is_some_and(|s| s.eq_ignore_ascii_case(b"style"))
+		{
+			if tail[0] == b'S' { "\\53 " } else { "\\73 " }
+		} else if inside_noscript
+			&& tail
+				.get(..8)
+				.is_some_and(|s| s.eq_ignore_ascii_case(b"noscript"))
+		{
+			if tail[0] == b'N' { "\\4e " } else { "\\6e " }
+		} else {
+			continue;
+		};
+		out.push_str(&value[last..letter]);
+		out.push_str(escape);
+		last = letter + 1;
+	}
+	out.push_str(&value[last..]);
+}
+
+/// Escapes CSS text for use as the content of an HTML `<style>` element.
 ///
 /// The result contains no case-insensitive `</style`, so the HTML parser
 /// cannot see an end tag inside the content, and the content ends only at the
@@ -47,26 +86,8 @@ pub fn escape_attr_value(value: &str) -> String {
 /// The function does not sanitize CSS: the stylesheet keeps every rule of
 /// `value`.
 pub fn escape_style_text_content(value: &str) -> String {
-	const END_TAG_START: &str = "</style";
 	let mut out = String::with_capacity(value.len());
-	let mut last = 0;
-	for (index, _) in value.match_indices("</") {
-		let Some(candidate) = value.get(index..index + END_TAG_START.len()) else {
-			continue;
-		};
-		if !candidate.eq_ignore_ascii_case(END_TAG_START) {
-			continue;
-		}
-		let letter_index = index + "</".len();
-		out.push_str(&value[last..letter_index]);
-		out.push_str(if value.as_bytes()[letter_index] == b'S' {
-			"\\53 "
-		} else {
-			"\\73 "
-		});
-		last = letter_index + 1;
-	}
-	out.push_str(&value[last..]);
+	write_escaped_style(value, false, &mut out);
 	out
 }
 
@@ -92,13 +113,34 @@ pub fn encode_json_string_for_html_script(value: &str) -> String {
 			'\u{2028}' => out.push_str("\\u2028"),
 			'\u{2029}' => out.push_str("\\u2029"),
 			ch if (ch as u32) < 0x20 => {
-				out.push_str(&format!("\\u{:04x}", ch as u32));
+				let _ = write!(&mut out, "\\u{:04x}", ch as u32);
 			}
 			ch => out.push(ch),
 		}
 	}
 	out.push('"');
 	out
+}
+
+pub(crate) fn write_escaped_json_script(json_text: &str, out: &mut String) {
+	if !json_text
+		.chars()
+		.any(|ch| matches!(ch, '&' | '<' | '>' | '\u{2028}' | '\u{2029}'))
+	{
+		out.push_str(json_text);
+		return;
+	}
+	out.reserve(json_text.len() + 16);
+	for ch in json_text.chars() {
+		match ch {
+			'&' => out.push_str("\\u0026"),
+			'<' => out.push_str("\\u003c"),
+			'>' => out.push_str("\\u003e"),
+			'\u{2028}' => out.push_str("\\u2028"),
+			'\u{2029}' => out.push_str("\\u2029"),
+			ch => out.push(ch),
+		}
+	}
 }
 
 /// Escape a complete serialized-JSON text for embedding inside an HTML
@@ -113,22 +155,7 @@ pub fn encode_json_string_for_html_script(value: &str) -> String {
 /// instead when encoding one string value rather than a serialized
 /// document.
 pub fn escape_json_text_for_html_script(json_text: &str) -> String {
-	if !json_text
-		.chars()
-		.any(|ch| matches!(ch, '&' | '<' | '>' | '\u{2028}' | '\u{2029}'))
-	{
-		return json_text.to_owned();
-	}
-	let mut out = String::with_capacity(json_text.len() + 16);
-	for ch in json_text.chars() {
-		match ch {
-			'&' => out.push_str("\\u0026"),
-			'<' => out.push_str("\\u003c"),
-			'>' => out.push_str("\\u003e"),
-			'\u{2028}' => out.push_str("\\u2028"),
-			'\u{2029}' => out.push_str("\\u2029"),
-			ch => out.push(ch),
-		}
-	}
+	let mut out = String::new();
+	write_escaped_json_script(json_text, &mut out);
 	out
 }

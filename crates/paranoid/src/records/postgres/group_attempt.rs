@@ -14,13 +14,13 @@ use super::group::PreparedPgRecordGroupMutation;
 use super::{PgPointStorage, StateMutationCompletion, StateStorageError, WriteTx};
 
 use super::attempt_boundary::{GroupAttemptBoundaryPhase, RecordAttemptProgress, execute_boundary};
-pub(crate) use super::attempt_boundary::{
+pub use super::attempt_boundary::{
 	GroupAttemptError, GroupAttemptRejectionError, PgRecordGroupAttemptBudget,
 };
 
 /// One actual transaction owns every acquisition attempt and one sticky completion token.
 /// The snapshot records which reservation rows the current attempt inserted.
-pub(crate) struct PgRecordGroupAttempt<'a, 'tx> {
+pub struct PgRecordGroupAttempt<'a, 'tx> {
 	storage: &'a PgPointStorage,
 	tx: &'a mut WriteTx<'tx>,
 	progress: RecordAttemptProgress<RecordIdentity>,
@@ -28,7 +28,7 @@ pub(crate) struct PgRecordGroupAttempt<'a, 'tx> {
 	completion: StateMutationCompletion,
 }
 
-pub(crate) struct PgAppliedGroupAttempt<'a, 'tx> {
+pub struct PgAppliedGroupAttempt<'a, 'tx> {
 	storage: &'a PgPointStorage,
 	tx: &'a mut WriteTx<'tx>,
 	cleanup: BTreeSet<RecordIdentity>,
@@ -36,11 +36,11 @@ pub(crate) struct PgAppliedGroupAttempt<'a, 'tx> {
 }
 
 impl<'tx> PgAppliedGroupAttempt<'_, 'tx> {
-	pub(crate) fn source_tx(&mut self) -> &mut WriteTx<'tx> {
+	pub fn source_tx(&mut self) -> &mut WriteTx<'tx> {
 		self.tx
 	}
 
-	pub(crate) async fn cleanup_and_release(mut self) -> Result<(), GroupAttemptError> {
+	pub async fn cleanup_and_release(mut self) -> Result<(), GroupAttemptError> {
 		self.storage
 			.cleanup_group_reservations(self.tx, &self.cleanup)
 			.await?;
@@ -51,22 +51,22 @@ impl<'tx> PgAppliedGroupAttempt<'_, 'tx> {
 }
 
 impl<'a, 'tx> PgRecordGroupAttempt<'a, 'tx> {
-	pub(crate) fn shares_storage_container(&self, other: &PgPointStorage) -> bool {
+	pub fn shares_storage_container(&self, other: &PgPointStorage) -> bool {
 		self.storage.shares_container(other)
 	}
 
-	pub(crate) fn tx_and_snapshot(&mut self) -> (&mut WriteTx<'tx>, &RecordGroupRead) {
+	pub fn tx_and_snapshot(&mut self) -> (&mut WriteTx<'tx>, &RecordGroupRead) {
 		(self.tx, &self.snapshot)
 	}
 
-	pub(crate) fn refresh_observed_at(&mut self, observed_at: StateTimestampMicros) {
+	pub fn refresh_observed_at(&mut self, observed_at: StateTimestampMicros) {
 		self.snapshot.refresh_observed_at(observed_at);
 	}
 
 	/// Applies native group changes inside this attempt's savepoint, returning a linear guard
 	/// to execute external v10 source deletes, clean up unused inserted reservations, and release
 	/// the savepoint.
-	pub(crate) async fn apply_native_before_source(
+	pub async fn apply_native_before_source(
 		self,
 		native: PreparedPgRecordGroupMutation,
 		cleanup: BTreeSet<RecordIdentity>,
@@ -81,7 +81,7 @@ impl<'a, 'tx> PgRecordGroupAttempt<'a, 'tx> {
 	}
 
 	/// Must follow actual admission; no snapshot or returned guard supplies that prerequisite.
-	pub(crate) async fn acquire(
+	pub async fn acquire(
 		storage: &'a PgPointStorage,
 		tx: &'a mut WriteTx<'tx>,
 		identities: BTreeSet<RecordIdentity>,
@@ -110,12 +110,12 @@ impl<'a, 'tx> PgRecordGroupAttempt<'a, 'tx> {
 		}))
 	}
 
-	pub(crate) fn snapshot(&self) -> &RecordGroupRead {
+	pub fn snapshot(&self) -> &RecordGroupRead {
 		&self.snapshot
 	}
 
 	/// Restores the entire attempt before reacquiring a sorted union or returning a rejection.
-	pub(crate) async fn reacquire(
+	pub async fn reacquire(
 		mut self,
 		required: BTreeSet<RecordIdentity>,
 	) -> Result<Result<Self, GroupAttemptRejectionError>, GroupAttemptError> {
@@ -137,7 +137,7 @@ impl<'a, 'tx> PgRecordGroupAttempt<'a, 'tx> {
 	}
 
 	/// Restores all attempt changes before returning a pure rejection or unchanged result.
-	pub(crate) async fn restore(mut self) -> Result<(), GroupAttemptError> {
+	pub async fn restore(mut self) -> Result<(), GroupAttemptError> {
 		execute_boundary(self.tx, GroupAttemptBoundaryPhase::RestoreAndRelease).await?;
 		self.completion.complete();
 		Ok(())
@@ -145,7 +145,7 @@ impl<'a, 'tx> PgRecordGroupAttempt<'a, 'tx> {
 
 	/// Applies native-only actions and ends the boundary before completing the tracker.
 	/// Source-enabled aggregates need their own owner through exact source deletion as well.
-	pub(crate) async fn apply_native(
+	pub async fn apply_native(
 		mut self,
 		actions: Vec<(RecordIdentity, RecordMutation)>,
 	) -> Result<Result<(), InvalidGroupMutationError>, GroupAttemptError> {

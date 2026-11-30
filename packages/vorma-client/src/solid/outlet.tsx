@@ -22,14 +22,14 @@ import {
 	subscribeToRenderFrame,
 	toBrowserPageError,
 	type Frame,
-} from "../adapter-api.ts";
+} from "../engine/adapter-api.js";
 import {
 	attributeRenderFailure,
 	createAttributedFailure,
 	getDestinationDepth,
 	selectErrorComponents,
-} from "../adapter-shared/outlet.ts";
-import { useAdapterCtx, type ErrorComponent } from "./context.ts";
+} from "../engine/adapter-shared/outlet.js";
+import { useAdapterCtx, type ErrorComponent } from "./context.js";
 
 const FrameProvider = createContext<Accessor<Frame | undefined>>();
 

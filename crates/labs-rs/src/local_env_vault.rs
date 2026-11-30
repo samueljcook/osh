@@ -1,6 +1,6 @@
 //! Local encrypted environment values, application-defined profiles, and atomic edits.
 //!
-//! Enable `local-env-vault` on Unix. Applications choose a trusted root directory,
+//! This crate targets Unix (`#[cfg(unix)]`). Applications choose a trusted root directory,
 //! a relative vault directory, profiles, password costs, and resource limits.
 //! Filesystem calls and password derivation are synchronous; async applications
 //! can move a complete operation to their blocking executor. Once started, such
@@ -42,13 +42,14 @@
 //! Git does not track the vault file, its lock file, or the ignore file. An existing
 //! `.gitignore` entry is left unchanged.
 //!
-//! The `local-env-vault-cli` feature adds `VaultCmdRunner`. It provides
+//! The `cli` feature adds `VaultCmdRunner`. It provides
 //! `configure`, `check PROFILE`, and `run PROFILE -- COMMAND [ARG ...]`.
 //!
 //! ```no_run
 //! use labs_rs::local_env_vault::{LocalEnvVault, VaultOptions, VaultProfile,
 //!     VaultLimits, VaultPasswordOptions, EnvironmentVariableName};
-//! use primitives_rs::{fs::{Dir, RelativePath}, crypto::{algorithms::argon2id, password_derivation::ResourceLimits}};
+//! use primitives_rs::fs::{Dir, RelativePath};
+//! use primitives_rs::crypto::{algorithms::argon2id, password_derivation::ResourceLimits};
 //!
 //! # fn example(root: &std::path::Path, password: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
 //! let vault = LocalEnvVault::new(VaultOptions {
@@ -75,16 +76,11 @@
 //! # Ok(()) }
 //! ```
 
-use primitives_rs::{
-	crypto::{Key32, algorithms::argon2id, keysets::Keyset, password_derivation},
-	fs::{Dir, RelativePath},
-	processes::local_locks::ProcessLock,
-	secret_bytes::SecretBytes,
-};
-use std::{
-	collections::{BTreeMap, BTreeSet},
-	sync::Arc,
-};
+use primitives_rs::crypto::{Key32, algorithms::argon2id, keysets::Keyset, password_derivation};
+use primitives_rs::fs::{Dir, RelativePath};
+use primitives_rs::processes::local_locks::ProcessLock;
+use primitives_rs::secret_bytes::SecretBytes;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(feature = "local-env-vault-cli")]
 mod command;
@@ -92,9 +88,11 @@ mod error;
 mod record;
 mod storage;
 #[cfg(feature = "local-env-vault-cli")]
-pub use command::{CmdEnvironmentInheritance, VaultCmdOptions, VaultCmdOutcome, VaultCmdRunner};
+pub use command::{
+	CmdEnvironmentInheritance, PromptStyle, VaultCmdOptions, VaultCmdOutcome, VaultCmdRunner,
+};
 pub use error::VaultError;
-use record::{AuthenticatedVault, StoredVault, VaultKeysets, VaultRecordBody};
+use record::AuthenticatedVault;
 
 /// A portable environment variable name: `[A-Za-z_][A-Za-z0-9_]*`.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -255,7 +253,7 @@ impl ProfileEnvironment {
 /// Every mutation persists immediately; dropping this value releases the lock.
 pub struct VaultEditSession<'a> {
 	vault: &'a LocalEnvVault,
-	directory: Dir,
+	dir: Dir,
 	_lock: ProcessLock,
 	record: AuthenticatedVault,
 }
@@ -324,58 +322,57 @@ impl LocalEnvVault {
 		profile_name: &str,
 	) -> Result<ProfileCompleteness, VaultError> {
 		let profile = self.profile(profile_name)?;
-		let directory = self.open_directory()?;
-		let record = self.read_record(&directory)?;
-		Ok(profile_completeness(profile, &record.body))
+		let dir = self.open_dir()?;
+		let record = self.read_record(&dir)?;
+		Ok(profile_completeness(profile, &record))
 	}
 	/// Creates an empty encrypted vault and returns an editor with the writer lock held.
 	/// Existing files, including invalid vaults and files that appear during this
 	/// operation, are never replaced by this operation.
 	pub fn create(&self, password: &[u8]) -> Result<VaultEditSession<'_>, VaultError> {
-		let (directory, lock) = self.lock_directory()?;
-		match self.read_record(&directory) {
+		self.password_options.check_new_password(password)?;
+		let (dir, lock) = self.lock_dir()?;
+		match self.read_record(&dir) {
 			Err(VaultError::MissingVault) => {}
 			Ok(_) => return Err(VaultError::VaultAlreadyExists),
 			Err(error) => return Err(error),
 		}
-		self.create_locked(directory, lock, password)
+		self.create_locked(dir, lock, password)
 	}
 	fn create_locked(
 		&self,
-		directory: Dir,
+		dir: Dir,
 		lock: ProcessLock,
 		password: &[u8],
 	) -> Result<VaultEditSession<'_>, VaultError> {
 		self.password_options.check_new_password(password)?;
-		let master_key = Key32::generate().map_err(|_| VaultError::Crypto)?;
-		let body = VaultRecordBody::create(&master_key, password, &self.password_options)?;
-		let keys = VaultKeysets::new(&master_key)?;
-		let record = body.authenticate(Arc::new(keys), self.limits)?;
-		self.publish_new_record(&directory, record.record())?;
+		let record =
+			record::AuthenticatedVault::create(password, &self.password_options, self.limits)?;
+		self.publish_new_record(&dir, record.record())?;
 		Ok(VaultEditSession {
 			vault: self,
-			directory,
+			dir,
 			_lock: lock,
 			record,
 		})
 	}
 	/// Locks and authenticates an existing vault before returning an editor.
 	pub fn edit(&self, password: &[u8]) -> Result<VaultEditSession<'_>, VaultError> {
-		let (directory, lock) = self.lock_directory()?;
-		let record = self.read_record(&directory)?;
-		self.edit_locked(directory, lock, record, password)
+		let (dir, lock) = self.lock_dir()?;
+		let record = self.read_record(&dir)?;
+		self.edit_locked(dir, lock, record, password)
 	}
 	fn edit_locked(
 		&self,
-		directory: Dir,
+		dir: Dir,
 		lock: ProcessLock,
-		record: StoredVault,
+		record: record::CheckedVault,
 		password: &[u8],
 	) -> Result<VaultEditSession<'_>, VaultError> {
 		let record = record.unlock(password, &self.password_options, self.limits)?;
 		Ok(VaultEditSession {
 			vault: self,
-			directory,
+			dir,
 			_lock: lock,
 			record,
 		})
@@ -393,10 +390,13 @@ impl LocalEnvVault {
 	fn profile(&self, name: &str) -> Result<&VaultProfile, VaultError> {
 		self.profiles.get(name).ok_or(VaultError::UnknownProfile)
 	}
-	fn read_profile_record(&self, name: &str) -> Result<(&VaultProfile, StoredVault), VaultError> {
+	fn read_profile_record(
+		&self,
+		name: &str,
+	) -> Result<(&VaultProfile, record::CheckedVault), VaultError> {
 		let profile = self.profile(name)?;
-		let record = self.read_record(&self.open_directory()?)?;
-		if !profile_completeness(profile, &record.body)
+		let record = self.read_record(&self.open_dir()?)?;
+		if !profile_completeness(profile, &record)
 			.missing_variable_names
 			.is_empty()
 		{
@@ -407,7 +407,7 @@ impl LocalEnvVault {
 	fn decrypt_profile_record(
 		&self,
 		profile: &VaultProfile,
-		record: StoredVault,
+		record: record::CheckedVault,
 		password: &[u8],
 	) -> Result<ProfileEnvironment, VaultError> {
 		let record = record.unlock(password, &self.password_options, self.limits)?;
@@ -416,8 +416,8 @@ impl LocalEnvVault {
 			values.insert(name.clone(), record.decrypt_value(name, self.limits)?);
 		}
 		let mut managed_variable_names = self.required_variable_names.clone();
-		for name in record.body().entries.keys() {
-			managed_variable_names.insert(EnvironmentVariableName::new(name.clone())?);
+		for name in record.entry_names() {
+			managed_variable_names.insert(name.clone());
 		}
 		Ok(ProfileEnvironment {
 			values,
@@ -429,7 +429,9 @@ impl LocalEnvVault {
 impl VaultEditSession<'_> {
 	/// Returns stored names without decrypting their values.
 	pub fn stored_variable_names(&self) -> impl Iterator<Item = &str> {
-		self.record.body().entries.keys().map(String::as_str)
+		self.record
+			.entry_names()
+			.map(EnvironmentVariableName::as_str)
 	}
 	/// Reports stored and missing variables for a declared profile.
 	pub fn check_profile_completeness(
@@ -438,7 +440,7 @@ impl VaultEditSession<'_> {
 	) -> Result<ProfileCompleteness, VaultError> {
 		Ok(profile_completeness(
 			self.vault.profile(name)?,
-			self.record.body(),
+			self.record.checked(),
 		))
 	}
 	/// Encrypts and atomically saves one declared variable; empty values are valid.
@@ -457,13 +459,9 @@ impl VaultEditSession<'_> {
 	/// Lists stored variables that no declared profile requires.
 	pub fn unused_variable_names(&self) -> Vec<EnvironmentVariableName> {
 		self.record
-			.body()
-			.entries
-			.keys()
-			.filter_map(|name| {
-				let name = EnvironmentVariableName(name.clone());
-				(!self.vault.required_variable_names.contains(&name)).then_some(name)
-			})
+			.entry_names()
+			.filter(|name| !self.vault.required_variable_names.contains(*name))
+			.cloned()
 			.collect()
 	}
 	/// Explicitly removes all unused variables and returns their names.
@@ -490,12 +488,15 @@ impl VaultEditSession<'_> {
 	}
 }
 
-fn profile_completeness(profile: &VaultProfile, body: &VaultRecordBody) -> ProfileCompleteness {
+fn profile_completeness(
+	profile: &VaultProfile,
+	record: &record::CheckedVault,
+) -> ProfileCompleteness {
 	let (stored_variable_names, missing_variable_names) = profile
 		.required_variable_names
 		.iter()
 		.cloned()
-		.partition(|name| body.entries.contains_key(name.as_str()));
+		.partition(|name| record.contains_entry(name));
 	ProfileCompleteness {
 		stored_variable_names,
 		missing_variable_names,

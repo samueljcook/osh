@@ -63,7 +63,7 @@ mod authorization;
 mod operations;
 mod pages;
 mod schema;
-pub(in crate::db::sqlite) use authorization::TableAuthorization;
+pub(crate) use authorization::TableAuthorization;
 pub use operations::{
 	RecordCondition, RecordMutation, RecordMutationOutcome, RecordMutationRequest,
 };
@@ -188,7 +188,7 @@ impl<'tx, 'connection> RecordStore<'tx, 'connection> {
 			if options.limits.max_namespace_size == 0 {
 				return Err(RecordError::InvalidNamespaceLimit);
 			}
-			tx.owner.record_authorization.protect();
+			tx.owner.record_authorization().protect();
 			schema::open(tx, options.mode)
 		})?;
 		Ok(Self {

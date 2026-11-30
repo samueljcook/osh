@@ -2,7 +2,7 @@ import { findPackageJSON } from "node:module";
 import { Effect, FileSystem, Result, Schema } from "effect";
 
 /*
-The build imports `@vorma/client/unstable`, an internal contract between the
+The build imports `@vorma/client/protocol`, an internal contract between the
 members of the Vorma release family, from the application's installation. The
 contract holds only between packages of one release, so `vorma build` and
 `vorma dev` check that the installed `@vorma/client` has the version of the

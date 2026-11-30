@@ -58,7 +58,7 @@ SELECT EXISTS (
 );
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum SourceTimestampField {
+pub enum SourceTimestampField {
 	ExpiresAt,
 	UpdatedAt,
 }
@@ -68,14 +68,14 @@ pub(in crate::records::postgres) type SourcePhysicalRow =
 
 /// Identity-free physical parsing shared by direct source and relocation operations.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum SourcePhysicalError {
+pub enum SourcePhysicalError {
 	#[error("source timestamp {field:?} does not fit the native finite microsecond domain")]
 	TimestampUnrepresentable { field: SourceTimestampField },
 	#[error("source point physical value is invalid: {reason}")]
 	Invalid { reason: &'static str },
 }
 
-pub(crate) struct SourcePhysicalRecord {
+pub struct SourcePhysicalRecord {
 	body: Vec<u8>,
 	metadata: RecordMetadata,
 }
@@ -84,21 +84,21 @@ impl SourcePhysicalRecord {
 	pub(in crate::records::postgres) fn into_source(self) -> SourcePointRecord {
 		SourcePointRecord::new(self.body, self.metadata)
 	}
-	pub(crate) fn into_point(self) -> StoredRecord {
+	pub fn into_point(self) -> StoredRecord {
 		StoredRecord::from_storage(self.body, self.metadata, IndexFields::new())
 	}
 }
 
 /// Actual source body presence and timestamp projections, without opaque payload transfer.
-pub(crate) struct SourcePhysicalHeaderFields {
-	pub(crate) body_present: bool,
-	pub(crate) expires_at: Option<i64>,
-	pub(crate) updated_at: Option<i64>,
-	pub(crate) expires_at_valid: bool,
-	pub(crate) updated_at_valid: bool,
+pub struct SourcePhysicalHeaderFields {
+	pub body_present: bool,
+	pub expires_at: Option<i64>,
+	pub updated_at: Option<i64>,
+	pub expires_at_valid: bool,
+	pub updated_at_valid: bool,
 }
 
-pub(crate) fn decode_source_header(
+pub fn decode_source_header(
 	fields: SourcePhysicalHeaderFields,
 ) -> Result<RecordMetadata, SourcePhysicalError> {
 	if !fields.expires_at_valid {
@@ -125,7 +125,7 @@ pub(crate) fn decode_source_header(
 	})
 }
 
-pub(crate) fn decode_source_record(
+pub fn decode_source_record(
 	row: SourcePhysicalRow,
 ) -> Result<SourcePhysicalRecord, SourcePhysicalError> {
 	let (body, expires_at, updated_at, expires_at_valid, updated_at_valid) = row;
@@ -146,7 +146,7 @@ pub(crate) fn decode_source_record(
 
 /// Pins a present source heap before checking its physical behavior. The relation lock lasts
 /// through transaction completion; this check supplies no compatibility or retirement proof.
-pub(crate) async fn validate_source_heap(
+pub async fn validate_source_heap(
 	source_table: &PgQualifiedTableName,
 	tx: &mut Tx<'_>,
 ) -> Result<(), SchemaError> {
@@ -210,11 +210,12 @@ pub(in crate::records::postgres) async fn validate_source_existing(
 				actual.0 == *name
 					&& actual.1 == *data_type
 					&& actual.2 == *not_null
-					&& actual.4 && if *name == "key" {
-					matches!(actual.3.as_deref(), Some("C" | "POSIX"))
-				} else {
-					actual.3.is_none()
-				}
+					&& actual.4
+					&& if *name == "key" {
+						matches!(actual.3.as_deref(), Some("C" | "POSIX"))
+					} else {
+						actual.3.is_none()
+					}
 			})
 		}) {
 		return Err(SchemaError::mismatch(
@@ -370,7 +371,7 @@ LEFT JOIN source_snapshot ON TRUE
 }
 
 /// Appends the exact shared timestamp projection after a source_raw CTE body.
-pub(crate) fn append_source_snapshot_projection(sql: &mut AuditedSqlBuilder) {
+pub fn append_source_snapshot_projection(sql: &mut AuditedSqlBuilder) {
 	sql.push_text(
 		r#"
 ), source_epoch AS (
@@ -413,7 +414,7 @@ pub(in crate::records::postgres) fn source_delete_query(
 
 /// Default formatting contains no key or value bytes and retains exact cleanup failures.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum SourcePointError {
+pub enum SourcePointError {
 	#[error("source point database work failed")]
 	Database(#[from] DatabaseError),
 	#[error("source point physical layout is incompatible")]
@@ -447,7 +448,7 @@ impl From<SourcePhysicalError> for SourcePointError {
 }
 
 impl SourcePointError {
-	pub(crate) fn database_error(&self) -> Option<&DatabaseError> {
+	pub fn database_error(&self) -> Option<&DatabaseError> {
 		match self {
 			Self::Database(error) => Some(error),
 			Self::Schema(error) => error.database_error(),
@@ -461,7 +462,7 @@ impl SourcePointError {
 			_ => None,
 		}
 	}
-	pub(crate) fn involves_database_failure(&self) -> bool {
+	pub fn involves_database_failure(&self) -> bool {
 		match self {
 			Self::Database(_) => true,
 			Self::Schema(error) => error.involves_database_failure(),
@@ -481,7 +482,7 @@ impl SourcePointError {
 			| Self::MetadataValueAbsent => false,
 		}
 	}
-	pub(crate) fn commit_outcome_is_unknown(&self) -> bool {
+	pub fn commit_outcome_is_unknown(&self) -> bool {
 		match self {
 			Self::Database(error) => error.commit_outcome_is_unknown(),
 			Self::Schema(error) => error.commit_outcome_is_unknown(),
@@ -507,7 +508,7 @@ impl SourcePointError {
 
 /// A catalog-validated source-only relation. It owns no native storage or admission proof.
 #[derive(Clone, Debug)]
-pub(crate) struct PgSourcePointStorage {
+pub struct PgSourcePointStorage {
 	table: PgQualifiedTableName,
 	read: AuditedSql,
 	lock: AuditedSql,
@@ -529,7 +530,7 @@ type ReadRow = (
 type LockRow = (bool, Option<Bytea>, Option<i64>, Option<i64>, bool, bool);
 
 /// Canonical source key lock or owned new expired-row reservation in the exact write Tx.
-pub(crate) struct PgSourcePointRecordLock<'a, 'tx, Observation = PointRecordRead> {
+pub struct PgSourcePointRecordLock<'a, 'tx, Observation = PointRecordRead> {
 	storage: &'a PgSourcePointStorage,
 	tx: &'a mut WriteTx<'tx>,
 	key: Key,
@@ -540,7 +541,7 @@ pub(crate) struct PgSourcePointRecordLock<'a, 'tx, Observation = PointRecordRead
 
 impl PgSourcePointStorage {
 	/// Internal construction from an existing adapter's exact catalog-validated source relation.
-	pub(crate) fn from_validated_table(table: PgQualifiedTableName) -> Self {
+	pub fn from_validated_table(table: PgQualifiedTableName) -> Self {
 		let read = source_snapshot_query(&table, SourceSnapshotQueryKind::Read);
 		let lock = source_snapshot_query(&table, SourceSnapshotQueryKind::LockOrReserve);
 		let write = crate::audited_sql!(
@@ -576,12 +577,12 @@ WHERE key OPERATOR(pg_catalog.=) $1
 		}
 	}
 
-	pub(crate) fn table(&self) -> &PgQualifiedTableName {
+	pub fn table(&self) -> &PgQualifiedTableName {
 		&self.table
 	}
 
 	/// Includes expired physical values and samples one execution-time clock, including absence.
-	pub(crate) async fn read(
+	pub async fn read(
 		&self,
 		tx: &mut Tx<'_>,
 		key: &Key,
@@ -610,7 +611,7 @@ WHERE key OPERATOR(pg_catalog.=) $1
 	}
 
 	/// Uses the published expired empty-byte placeholder convention and exact INSERT ownership.
-	pub(crate) async fn lock<'a, 'tx>(
+	pub async fn lock<'a, 'tx>(
 		&'a self,
 		tx: &'a mut WriteTx<'tx>,
 		key: &Key,
@@ -660,11 +661,11 @@ WHERE key OPERATOR(pg_catalog.=) $1
 	}
 }
 
-pub(crate) type PgSourcePointRecordHeaderLock<'a, 'tx> =
+pub type PgSourcePointRecordHeaderLock<'a, 'tx> =
 	PgSourcePointRecordLock<'a, 'tx, RecordHeaderObservation>;
 
 impl PgSourcePointStorage {
-	pub(crate) async fn lock_header<'a, 'tx>(
+	pub async fn lock_header<'a, 'tx>(
 		&'a self,
 		tx: &'a mut WriteTx<'tx>,
 		key: &Key,
@@ -722,10 +723,10 @@ impl PgSourcePointStorage {
 	}
 }
 impl PgSourcePointRecordHeaderLock<'_, '_> {
-	pub(crate) fn header(&self) -> RecordHeaderObservation {
+	pub fn header(&self) -> RecordHeaderObservation {
 		self.snapshot
 	}
-	pub(crate) async fn delete(self) -> Result<bool, SourcePointError> {
+	pub async fn delete(self) -> Result<bool, SourcePointError> {
 		let existed = self.snapshot.metadata().is_some();
 		self.delete_value().await?;
 		Ok(existed)
@@ -733,7 +734,7 @@ impl PgSourcePointRecordHeaderLock<'_, '_> {
 }
 
 impl<Observation> PgSourcePointRecordLock<'_, '_, Observation> {
-	pub(in crate::records) async fn update_value_metadata(
+	pub async fn update_value_metadata(
 		mut self,
 		update: EncodedMetadataUpdate,
 	) -> Result<(), SourcePointError>
@@ -770,10 +771,7 @@ impl<Observation> PgSourcePointRecordLock<'_, '_, Observation> {
 		Ok(())
 	}
 
-	pub(in crate::records) async fn write_value(
-		mut self,
-		record: EncodedRecord,
-	) -> Result<(), SourcePointError> {
+	pub async fn write_value(mut self, record: EncodedRecord) -> Result<(), SourcePointError> {
 		if !record.record().index_fields().is_empty() {
 			return Err(self.reject(SourcePointError::ProjectionUnsupported).await);
 		}
@@ -801,14 +799,14 @@ impl<Observation> PgSourcePointRecordLock<'_, '_, Observation> {
 		self.completion.complete();
 		Ok(())
 	}
-	pub(in crate::records) async fn keep_value(mut self) -> Result<(), SourcePointError> {
+	pub async fn keep_value(mut self) -> Result<(), SourcePointError> {
 		if matches!(self.reservation, ReservationOwnership::Inserted) {
 			self.delete_physical().await?;
 		}
 		self.completion.complete();
 		Ok(())
 	}
-	pub(in crate::records) async fn delete_value(mut self) -> Result<(), SourcePointError> {
+	pub async fn delete_value(mut self) -> Result<(), SourcePointError> {
 		self.delete_physical().await?;
 		self.completion.complete();
 		Ok(())
@@ -870,20 +868,20 @@ impl PointRecordLock for PgSourcePointRecordLock<'_, '_> {
 	}
 }
 
-pub(crate) struct SourceWriteTimestamps {
+pub struct SourceWriteTimestamps {
 	expires_at: Option<String>,
 	updated_at: String,
 }
 
 impl SourceWriteTimestamps {
-	pub(crate) fn expires_at(&self) -> Option<&str> {
+	pub fn expires_at(&self) -> Option<&str> {
 		self.expires_at.as_deref()
 	}
-	pub(crate) fn updated_at(&self) -> &str {
+	pub fn updated_at(&self) -> &str {
 		&self.updated_at
 	}
 
-	pub(crate) fn parse(metadata: RecordMetadata) -> Result<Self, SourcePointError> {
+	pub fn parse(metadata: RecordMetadata) -> Result<Self, SourcePointError> {
 		Ok(Self {
 			expires_at: metadata
 				.expires_at
@@ -923,7 +921,7 @@ fn source_interval(
 /// The guard tracks completion across native acquisition, companion v10 source row locking, and
 /// final native write/metadata/keep plus v10 source row retirement. Dropping, cancelling, or
 /// failing before a terminal method completes leaves the transaction's mutation tracker unresolved.
-pub(crate) struct PgExternalSourcePointLock<'a, 'tx> {
+pub struct PgExternalSourcePointLock<'a, 'tx> {
 	storage: &'a PgPointStorage,
 	tx: &'a mut WriteTx<'tx>,
 	identity: RecordIdentity,
@@ -933,7 +931,7 @@ pub(crate) struct PgExternalSourcePointLock<'a, 'tx> {
 
 impl PgPointStorage {
 	/// Locks or reserves `identity` before locking external v10 source rows on the same transaction.
-	pub(crate) async fn lock_for_external_source_import<'a, 'tx>(
+	pub async fn lock_for_external_source_import<'a, 'tx>(
 		&'a self,
 		tx: &'a mut WriteTx<'tx>,
 		identity: RecordIdentity,
@@ -954,34 +952,34 @@ impl PgPointStorage {
 	}
 }
 
-pub(crate) struct PgWrittenExternalSourcePoint<'a, 'tx> {
+pub struct PgWrittenExternalSourcePoint<'a, 'tx> {
 	tx: &'a mut WriteTx<'tx>,
 	completion: StateMutationCompletion,
 }
 
 impl<'tx> PgWrittenExternalSourcePoint<'_, 'tx> {
-	pub(crate) fn source_tx(&mut self) -> &mut WriteTx<'tx> {
+	pub fn source_tx(&mut self) -> &mut WriteTx<'tx> {
 		self.tx
 	}
 
-	pub(crate) fn finish(mut self) {
+	pub fn finish(mut self) {
 		self.completion.complete();
 	}
 }
 
 impl<'a, 'tx> PgExternalSourcePointLock<'a, 'tx> {
-	pub(crate) fn source_tx(&mut self) -> &mut WriteTx<'tx> {
+	pub fn source_tx(&mut self) -> &mut WriteTx<'tx> {
 		self.tx
 	}
 
-	pub(crate) async fn observe_time(&mut self) -> Result<StateTimestampMicros, StateStorageError> {
+	pub async fn observe_time(&mut self) -> Result<StateTimestampMicros, StateStorageError> {
 		let mut completion = self.tx.track_state_mutation();
 		let observed_at = PgPointStorage::observe_time(self.tx).await?;
 		completion.complete();
 		Ok(observed_at)
 	}
 
-	pub(crate) async fn keep(mut self) -> Result<(), StateStorageError> {
+	pub async fn keep(mut self) -> Result<(), StateStorageError> {
 		if matches!(self.reservation, ReservationOwnership::Inserted) {
 			self.storage
 				.delete_record(self.tx, &self.identity, true)
@@ -991,7 +989,7 @@ impl<'a, 'tx> PgExternalSourcePointLock<'a, 'tx> {
 		Ok(())
 	}
 
-	pub(crate) async fn write_native_only(
+	pub async fn write_native_only(
 		mut self,
 		encoded: EncodedRecord,
 	) -> Result<(), StateStorageError> {
@@ -1003,7 +1001,7 @@ impl<'a, 'tx> PgExternalSourcePointLock<'a, 'tx> {
 		Ok(())
 	}
 
-	pub(crate) async fn write_native_before_source_retirement(
+	pub async fn write_native_before_source_retirement(
 		self,
 		encoded: EncodedRecord,
 	) -> Result<PgWrittenExternalSourcePoint<'a, 'tx>, StateStorageError> {
@@ -1017,7 +1015,7 @@ impl<'a, 'tx> PgExternalSourcePointLock<'a, 'tx> {
 		})
 	}
 
-	pub(crate) async fn update_metadata(
+	pub async fn update_metadata(
 		mut self,
 		update: EncodedMetadataUpdate,
 	) -> Result<(), StateStorageError> {

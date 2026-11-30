@@ -6,14 +6,69 @@
 //! describes one property of an object type.
 //! [`TypeDef::merge_shared_name_with`] merges two definitions that export the
 //! same TypeScript name into one definition when they are the two phases of
-//! one Rust type and one definition can describe both phases. The
-//! [`TsGen`](crate::tsgen::TsGen) trait in [`crate::tsgen`] produces these
-//! values, and [`crate::tsgen::render`] renders them as TypeScript source
-//! text.
+//! one Rust type and one definition can describe both phases. The [`TsGen`]
+//! trait in this module produces these values, and [`crate::tsgen::render`]
+//! renders them as TypeScript source text.
 
 use serde::Serialize;
 
-use crate::tsgen::TypePhase;
+use super::{TypePhase, TypeRegistry};
+
+/// Trait implemented by Rust types that can describe their generated TypeScript shape.
+///
+/// [`Self::type_ref`] and [`Self::collect_type_defs`] describe a type that
+/// has the same shape in both phases. The default [`Self::type_ref_for`] and
+/// [`Self::collect_type_defs_for`] ignore the phase and call those two
+/// methods, and the primitive implementations in [`crate::tsgen`] implement only
+/// those two methods. A type with different serialize-phase and
+/// deserialize-phase shapes (see [`TypePhase`]) also implements
+/// [`Self::type_ref_for`] and [`Self::collect_type_defs_for`], and the
+/// `TsGen` derive macro generates all four methods. A primitive's reference must
+/// describe the primitive's serde value wherever the primitive is nested,
+/// with one exception: the `number` reference of `f32` and `f64` describes
+/// only finite values because `serde_json` writes `null` for NaN and for
+/// infinity. Conventions for a consumer's contract boundary, such as
+/// omitting an exact top-level `()` input, belong in that consumer.
+///
+/// A named type can be reached in both phases. For example, one handler can
+/// accept a `User` type as input, and another handler can return it as
+/// output. The two phases register [`TypeDef`]s under different keys with
+/// the same exported name. [`TypeDef::merge_shared_name_with`] merges them
+/// into one TypeScript type when one type can describe both phases, for
+/// example when an `Option<T>` field or a `#[serde(default)]` field is
+/// optional only in the deserialize phase, and reports a conflict when it
+/// cannot. A hand-written `TsGen` implementation takes part in merging when
+/// it keys its two phases with the convention that the method's
+/// documentation describes.
+pub trait TsGen: Send + Sync + 'static {
+	/// Return this type's default TypeScript reference.
+	fn type_ref() -> TypeRef;
+
+	/// Collect any named definitions required by this type.
+	fn collect_type_defs(_registry: &mut TypeRegistry) -> super::Result<()> {
+		Ok(())
+	}
+
+	/// Return this type's TypeScript reference for a specific input/output phase.
+	fn type_ref_for(_phase: TypePhase) -> TypeRef {
+		Self::type_ref()
+	}
+
+	/// Collect named definitions required by this type for a specific phase.
+	fn collect_type_defs_for(phase: TypePhase, registry: &mut TypeRegistry) -> super::Result<()> {
+		let _ = phase;
+		Self::collect_type_defs(registry)
+	}
+}
+
+/// The registry key and the TypeScript name of a declaration.
+#[derive(Clone, Copy, Debug)]
+pub struct TypeIdentity<'a> {
+	/// The stable registry key that references use to find this declaration.
+	pub registry_key: &'a str,
+	/// The name that appears in generated TypeScript.
+	pub export_name: &'a str,
+}
 
 /// TypeScript type expression.
 ///
@@ -92,7 +147,7 @@ pub enum TypeRef {
 	/// `Array<T>`.
 	Array(Box<TypeRef>),
 	/// `Record<K, V>`.
-	Record(Box<TypeRef>, Box<TypeRef>),
+	Record(Box<RecordType>),
 	/// Platform `FormData`.
 	FormData,
 	/// Platform `Blob`.
@@ -124,32 +179,52 @@ pub enum TypeRef {
 	Raw(Vec<RawTsPart>),
 }
 
+/// Key and value types for a TypeScript `Record<K, V>`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecordType {
+	/// The type of the record keys.
+	pub key: TypeRef,
+	/// The type of the record values.
+	pub value: TypeRef,
+}
+
+impl Serialize for RecordType {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		(&self.key, &self.value).serialize(serializer)
+	}
+}
+
 impl TypeRef {
+	/// Create a record with the given key and value types.
+	pub fn record(fields: RecordType) -> Self {
+		Self::Record(Box::new(fields))
+	}
+
 	/// Create a named type reference that uses `name` as both its key and its
 	/// name.
 	pub fn named(name: impl Into<String>) -> Self {
 		let name = name.into();
-		Self::named_with_key(name.clone(), name)
+		Self::Named {
+			key: name.clone(),
+			name,
+			type_args: Vec::new(),
+		}
 	}
 
 	/// Create a named type reference with a separate stable key.
-	pub fn named_with_key(key: impl Into<String>, name: impl Into<String>) -> Self {
+	pub fn named_with_key(identity: TypeIdentity<'_>) -> Self {
 		Self::Named {
-			key: key.into(),
-			name: name.into(),
+			key: identity.registry_key.to_owned(),
+			name: identity.export_name.to_owned(),
 			type_args: Vec::new(),
 		}
 	}
 
 	/// Create a reference to a generic declaration.
-	pub fn generic(
-		key: impl Into<String>,
-		name: impl Into<String>,
-		type_args: Vec<TypeRef>,
-	) -> Self {
+	pub fn generic(identity: TypeIdentity<'_>, type_args: Vec<TypeRef>) -> Self {
 		Self::Named {
-			key: key.into(),
-			name: name.into(),
+			key: identity.registry_key.to_owned(),
+			name: identity.export_name.to_owned(),
 			type_args,
 		}
 	}
@@ -165,11 +240,6 @@ impl TypeRef {
 	/// Create an array type reference.
 	pub fn array(inner: TypeRef) -> Self {
 		Self::Array(Box::new(inner))
-	}
-
-	/// Create a TypeScript Record type expression.
-	pub fn record(key: TypeRef, value: TypeRef) -> Self {
-		Self::Record(Box::new(key), Box::new(value))
 	}
 
 	/// Create a nullable type reference.
@@ -223,18 +293,17 @@ pub struct TypeDef {
 }
 
 impl TypeDef {
-	/// Create a definition that exports `name` with the shape `type_ref`.
+	/// Create a definition that exports `identity.export_name` with the shape `type_ref`.
 	///
-	/// `key` identifies the definition: a [`TypeRef::Named`] reference with
+	/// The `identity.registry_key` field identifies the definition. A [`TypeRef::Named`] reference with
 	/// this key refers to this definition, and
 	/// [`crate::tsgen::TypeRegistry`] keeps one definition per key.
 	///
 	/// ```
-	/// use primitives_rs::tsgen::{FieldDef, FieldPresence, TypeDef, TypeRef};
+	/// use primitives_rs::tsgen::{TypeIdentity, FieldDef, FieldPresence, TypeDef, TypeRef};
 	///
 	/// let user = TypeDef::new(
-	///     "app::model::User",
-	///     "User",
+	///     TypeIdentity { registry_key: "app::model::User", export_name: "User" },
 	///     TypeRef::Object(vec![FieldDef::new(
 	///         "name",
 	///         TypeRef::String,
@@ -245,10 +314,10 @@ impl TypeDef {
 	/// assert_eq!(user.key(), "app::model::User");
 	/// assert_eq!(user.name(), "User");
 	/// ```
-	pub fn new(key: impl Into<String>, name: impl Into<String>, type_ref: TypeRef) -> Self {
+	pub fn new(identity: TypeIdentity<'_>, type_ref: TypeRef) -> Self {
 		Self {
-			key: key.into(),
-			name: name.into(),
+			key: identity.registry_key.to_owned(),
+			name: identity.export_name.to_owned(),
 			type_ref,
 			type_params: Vec::new(),
 			docs: None,
@@ -353,9 +422,8 @@ impl TypeDef {
 	/// kinds of expressions, the same object field names in the same order,
 	/// the same union, intersection, and tuple members in the same order,
 	/// and the same literals and raw text. Nested [`TypeRef::Named`]
-	/// references are compared by name only because a nested derived
-	/// type's key differs by phase even when that type has the same shape in
-	/// both phases.
+	/// references must have the same name and either the same key or the
+	/// matching `::serialize` and `::deserialize` phase keys of one Rust type.
 	///
 	/// An object field, at any depth, may differ in presence between the two
 	/// phases in one way. When the serialize phase always writes the field
@@ -379,12 +447,11 @@ impl TypeDef {
 	///
 	/// ```
 	/// use primitives_rs::tsgen::declarations::SharedTypeNameConflict;
-	/// use primitives_rs::tsgen::{FieldDef, FieldPresence, TypeDef, TypeRef};
+	/// use primitives_rs::tsgen::{TypeIdentity, FieldDef, FieldPresence, TypeDef, TypeRef};
 	///
 	/// let user = |key: &str, presence: FieldPresence| {
 	///     TypeDef::new(
-	///         key,
-	///         "User",
+	///         TypeIdentity { registry_key: key, export_name: "User" },
 	///         TypeRef::Object(vec![FieldDef::new(
 	///             "nickname",
 	///             TypeRef::nullable(TypeRef::String),
@@ -511,7 +578,7 @@ The `TsGen` derive macro builds every key as `{module_path}::{TypeIdent}::serial
 or `{module_path}::{TypeIdent}::deserialize`, and
 `TypeDef::merge_shared_name_with` uses these two suffixes to recognize the two
 phases of one Rust type. The derive macro implementation in
-`primitives-rs-macros-core/src/lib.rs` spells the suffixes as string
+`crates/primitives-rs-macros-core/src/lib.rs` spells the suffixes as string
 literals because `concat!` accepts only literal tokens, so those literals must
 equal these constants.
 */
@@ -529,6 +596,22 @@ pub(crate) fn split_phase_key(key: &str) -> Option<(&str, TypePhase)> {
 		.map(|base| (base, TypePhase::Deserialize))
 }
 
+fn nested_keys_compatible(serialize_key: &str, deserialize_key: &str) -> bool {
+	if serialize_key == deserialize_key {
+		return true;
+	}
+	matches!(
+		(
+			split_phase_key(serialize_key),
+			split_phase_key(deserialize_key),
+		),
+		(
+			Some((s_base, TypePhase::Serialize)),
+			Some((d_base, TypePhase::Deserialize)),
+		) if s_base == d_base
+	)
+}
+
 /// Merges a serialize-phase type expression with the deserialize-phase
 /// expression of the same Rust type, as described on
 /// [`TypeDef::merge_shared_name_with`].
@@ -539,16 +622,22 @@ fn merge_phase_type_refs(
 	Ok(match (serialize, deserialize) {
 		(
 			TypeRef::Named {
-				key,
+				key: s_key,
 				name: s,
 				type_args: sa,
 			},
 			TypeRef::Named {
+				key: d_key,
 				name: d,
 				type_args: da,
-				..
 			},
-		) if s == d => TypeRef::generic(key, s, merge_phase_type_ref_lists(sa, da)?),
+		) if s == d && nested_keys_compatible(s_key, d_key) => TypeRef::generic(
+			TypeIdentity {
+				registry_key: s_key,
+				export_name: s,
+			},
+			merge_phase_type_ref_lists(sa, da)?,
+		),
 		(TypeRef::Documented { docs, type_ref: s }, TypeRef::Documented { type_ref: d, .. }) => {
 			TypeRef::documented(merge_phase_type_refs(s, d)?, docs)
 		}
@@ -556,10 +645,10 @@ fn merge_phase_type_refs(
 		(TypeRef::Nullable(s), TypeRef::Nullable(d)) => {
 			TypeRef::nullable(merge_phase_type_refs(s, d)?)
 		}
-		(TypeRef::Record(s_key, s_value), TypeRef::Record(d_key, d_value)) => TypeRef::record(
-			merge_phase_type_refs(s_key, d_key)?,
-			merge_phase_type_refs(s_value, d_value)?,
-		),
+		(TypeRef::Record(s), TypeRef::Record(d)) => TypeRef::record(RecordType {
+			key: merge_phase_type_refs(&s.key, &d.key)?,
+			value: merge_phase_type_refs(&s.value, &d.value)?,
+		}),
 		(TypeRef::Union(s), TypeRef::Union(d)) => TypeRef::Union(merge_phase_type_ref_lists(s, d)?),
 		(TypeRef::Intersection(s), TypeRef::Intersection(d)) => {
 			TypeRef::Intersection(merge_phase_type_ref_lists(s, d)?)
@@ -688,9 +777,8 @@ pub struct FieldDef {
 impl FieldDef {
 	/// Create a field with a type reference and a presence.
 	///
-	/// A hand-written [`crate::tsgen::TsGen`] implementation can take a field
-	/// type's reference from that type's
-	/// [`TsGen::type_ref_for`](crate::tsgen::TsGen::type_ref_for).
+	/// A hand-written [`TsGen`] implementation can take a field type's
+	/// reference from that type's [`TsGen::type_ref_for`].
 	///
 	/// ```
 	/// use primitives_rs::tsgen::{FieldDef, FieldPresence, TsGen, TypePhase};
@@ -761,9 +849,9 @@ impl TypeRef {
 			| Self::Documented {
 				type_ref: inner, ..
 			} => inner.visit(visit_fn),
-			Self::Record(key, value) => {
-				key.visit(visit_fn);
-				value.visit(visit_fn);
+			Self::Record(record) => {
+				record.key.visit(visit_fn);
+				record.value.visit(visit_fn);
 			}
 			Self::Object(fields) => {
 				for field in fields {
@@ -816,8 +904,10 @@ impl TypeRef {
 				name,
 				type_args,
 			} => Self::generic(
-				key,
-				name,
+				TypeIdentity {
+					registry_key: key,
+					export_name: name,
+				},
 				type_args
 					.iter()
 					.map(&mut *map_fn)
@@ -826,7 +916,10 @@ impl TypeRef {
 			Self::Array(inner) => Self::array(map_fn(inner)?),
 			Self::Nullable(inner) => Self::nullable(map_fn(inner)?),
 			Self::Documented { docs, type_ref } => Self::documented(map_fn(type_ref)?, docs),
-			Self::Record(key, value) => Self::record(map_fn(key)?, map_fn(value)?),
+			Self::Record(record) => Self::record(RecordType {
+				key: map_fn(&record.key)?,
+				value: map_fn(&record.value)?,
+			}),
 			Self::Union(members) => Self::Union(
 				members
 					.iter()

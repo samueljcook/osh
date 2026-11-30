@@ -11,17 +11,18 @@ use self::scope::{
 	ScopeUpgradeCandidatePolicies, ScopedParticipantAssessmentFields,
 	ScopedUpgradeCompatibilityError, ScopedUpgradeParticipantDisposition,
 };
-use crate::installation::contract::{
-	BoundComponentContract, ComponentDeclaration, ComponentPolicy, StateContractError,
+use crate::contract::{
+	BoundComponentContract, CandidateComponentPolicy, ComponentDeclaration, ComponentPolicy,
+	StateContractError,
 };
 use crate::installation::control_state::{
 	InstallationControlComponent, InstallationControlError, InstallationControlState,
 };
-use crate::records::StateTimestampMicros;
-use crate::runtime::participation::state::{
+use crate::participant::{
 	ParticipantCapabilities, ParticipantSchema, ParticipantState, ParticipantStateError,
 	ParticipationSemantics,
 };
+use crate::records::StateTimestampMicros;
 use crate::scope::ScopePolicySet;
 
 pub(in crate::upgrade) mod assessment;
@@ -35,39 +36,6 @@ pub(in crate::upgrade) mod payload_stage;
 pub(crate) mod request;
 pub(crate) mod scope;
 pub(crate) mod v10;
-
-/// A complete policy checked against an actual code declaration, including its transition.
-/// Construction binds actual settings codecs and invokes no application payload or transition
-/// function.
-pub(crate) struct CandidateComponentPolicy {
-	policy: ComponentPolicy,
-}
-
-impl CandidateComponentPolicy {
-	pub(crate) fn new<Transitions>(
-		declaration: &ComponentDeclaration<'_, Transitions>,
-		policy: ComponentPolicy,
-	) -> Result<Self, UpgradeCompatibilityError> {
-		declaration.bind(&policy)?;
-		Ok(Self { policy })
-	}
-	/// Retains an already-bound policy without invoking its settings decoder again.
-	pub(crate) fn from_bound<Transitions>(
-		bound: &BoundComponentContract<'_, '_, Transitions>,
-	) -> Self {
-		Self {
-			policy: bound.policy().clone(),
-		}
-	}
-}
-
-impl fmt::Debug for CandidateComponentPolicy {
-	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		formatter
-			.debug_struct("CandidateComponentPolicy")
-			.finish_non_exhaustive()
-	}
-}
 
 /// One unique set of candidate core policies, including actual participant/control schemas.
 /// Application producer, handler, and query roles require their separate scoped protocol.
@@ -94,12 +62,14 @@ impl UpgradeCandidatePolicies {
 		let mut policies = Vec::with_capacity(other_policies.len() + 1);
 		policies.push(administrative_policy);
 		for (candidate_index, candidate) in other_policies.into_iter().enumerate() {
-			if policies.iter().any(|prior| {
-				prior.component_identifier() == candidate.policy.component_identifier()
-			}) {
+			let policy = candidate.into_policy();
+			if policies
+				.iter()
+				.any(|prior| prior.component_identifier() == policy.component_identifier())
+			{
 				return Err(UpgradeCompatibilityError::DuplicateComponent { candidate_index });
 			}
-			policies.push(candidate.policy);
+			policies.push(policy);
 		}
 		Ok(Self { policies })
 	}

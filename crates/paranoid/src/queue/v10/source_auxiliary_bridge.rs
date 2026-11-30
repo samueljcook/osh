@@ -7,7 +7,7 @@ use super::source_bridge::{
 	QueueSourceImportError, QueueSourceRetryField, QueueSourceTimestamp, QueueSourceTimestampField,
 	parse_source_retry, parse_source_timeout,
 };
-use crate::installation::contract::{
+use crate::contract::{
 	BoundComponentContract, ComponentPolicy, ComponentPolicyFields, ComponentSettings,
 	ComponentSettingsRequirement, SemanticContractDef, StateContractError,
 };

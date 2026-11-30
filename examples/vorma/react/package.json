@@ -11,11 +11,11 @@
 		"@types/react": "^19.2.18",
 		"@types/react-dom": "^19.2.5",
 		"@vitejs/plugin-react": "^6.1.1",
-		"@vorma/client": "0.86.0-pre.8",
+		"@vorma/client": "0.86.0-pre.9",
 		"react": "19.2.8",
 		"react-dom": "19.2.8",
 		"typescript": "^7.0.2",
 		"vite": "^8.3.5",
-		"vorma": "0.86.0-pre.8"
+		"vorma": "0.86.0-pre.9"
 	}
 }

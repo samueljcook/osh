@@ -32,7 +32,7 @@
 //!
 //! [`SimpleQuery`] writes one space between each piece that it appends, a fragment or a
 //! literal, and the piece before it. Every fragment ends in SQL code because
-//! [`audited_sql!`](crate::audited_sql) rejects a template that ends inside a string constant,
+//! [`audited_sql!`](crate::db::audited_sql) rejects a template that ends inside a string constant,
 //! a quoted identifier, a dollar-quoted string, or a comment. A space ends every other token,
 //! so the last token of one piece never continues into the first token of the next. The one
 //! join that a space does not prevent is PostgreSQL's continuation of a string constant: a text
@@ -156,9 +156,9 @@ impl PgLiteral<'_> {
 /// PostgreSQL's grammar so that it can never be a column label: the keyword `TRUE` alone is the
 /// label "true" after `.`, after `AS`, and after an output column's expression. Shared with
 /// [`portable_query`](super::portable_query)'s literal encoder and the `bool` arguments of
-/// [`audited_sql!`](crate::audited_sql) so that every surface renders `boolean` values
+/// [`audited_sql!`](crate::db::audited_sql) so that every surface renders `boolean` values
 /// identically.
-pub(crate) fn encode_bool_literal(value: bool, out: &mut String) {
+pub fn encode_bool_literal(value: bool, out: &mut String) {
 	out.push_str(if value { "(TRUE)" } else { "(FALSE)" });
 }
 
@@ -168,17 +168,17 @@ pub(crate) fn encode_bool_literal(value: bool, out: &mut String) {
 // surfaces render integers identically.
 
 /// Emits `value` as `(value)::pg_catalog.int2`.
-pub(crate) fn encode_i16_literal(value: i16, out: &mut String) {
+pub fn encode_i16_literal(value: i16, out: &mut String) {
 	write!(out, "({value})::pg_catalog.int2").expect("write to String is infallible");
 }
 
 /// Emits `value` as `(value)::pg_catalog.int4`.
-pub(crate) fn encode_i32_literal(value: i32, out: &mut String) {
+pub fn encode_i32_literal(value: i32, out: &mut String) {
 	write!(out, "({value})::pg_catalog.int4").expect("write to String is infallible");
 }
 
 /// Emits `value` as `(value)::pg_catalog.int8`.
-pub(crate) fn encode_i64_literal(value: i64, out: &mut String) {
+pub fn encode_i64_literal(value: i64, out: &mut String) {
 	write!(out, "({value})::pg_catalog.int8").expect("write to String is infallible");
 }
 
@@ -193,7 +193,7 @@ pub(crate) fn encode_i64_literal(value: i64, out: &mut String) {
 /// `(-0.0)::pg_catalog.float8` negates a `numeric` zero, which has no sign.
 /// Shared with [`portable_query`](super::portable_query)'s literal encoder so both surfaces
 /// render `double precision` values identically.
-pub(crate) fn encode_f64_literal(value: f64, out: &mut String) {
+pub fn encode_f64_literal(value: f64, out: &mut String) {
 	// `{:?}` gives a round-trippable decimal for finite values (e.g. `1.0`, not `1`).
 	if value.is_nan() {
 		out.push_str("('NaN'::pg_catalog.float8)");
@@ -216,10 +216,7 @@ pub(crate) fn encode_f64_literal(value: f64, out: &mut String) {
 /// text cannot contain it. Shared with
 /// [`portable_query`](super::portable_query)'s literal encoder so both surfaces render
 /// `text` values identically.
-pub(crate) fn encode_text_literal(
-	value: &str,
-	out: &mut String,
-) -> Result<(), LiteralEncodingError> {
+pub fn encode_text_literal(value: &str, out: &mut String) -> Result<(), LiteralEncodingError> {
 	if value.as_bytes().contains(&0) {
 		return Err(LiteralEncodingError::new(
 			"text value contains a NUL byte, which Postgres text cannot represent",
@@ -241,7 +238,7 @@ pub(crate) fn encode_text_literal(
 /// escaping of the value is required; the `E'\\x` prefix is escape-string-safe under any
 /// `standard_conforming_strings` setting. Shared with [`portable_query`](super::portable_query)'s
 /// literal encoder so both surfaces render `bytea` values identically.
-pub(crate) fn encode_bytea_literal(bytes: &[u8], out: &mut String) {
+pub fn encode_bytea_literal(bytes: &[u8], out: &mut String) {
 	out.push_str("E'\\\\x");
 	for byte in bytes {
 		write!(out, "{byte:02x}").expect("write to String is infallible");

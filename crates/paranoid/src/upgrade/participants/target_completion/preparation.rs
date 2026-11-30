@@ -1,7 +1,7 @@
 //! Supported complete-target component changes derived from actual current and retained code.
 
+use crate::contract::ComponentPolicy;
 use crate::fleet::counter::state::{CounterReaderRetirement, CounterReaderRetirementFields};
-use crate::installation::contract::ComponentPolicy;
 use crate::installation::control_state::InstallationControlState;
 use crate::runtime::admission::bindings::InstallationStorageRoute;
 use crate::runtime::targets::NativeRuntimeTargetCode;

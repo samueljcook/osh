@@ -450,7 +450,8 @@ impl OwnedPrimitivePendingOrigins {
 			&& matches!(
 				ordering._kind,
 				OwnedPrimitiveOriginOrderingKind::Exclusive { .. }
-			) && retained.same_kind_identity(&ordering.origins)
+			)
+			&& retained.same_kind_identity(&ordering.origins)
 			&& retained.receipts().all(|required| {
 				ordering
 					.origins
@@ -585,7 +586,8 @@ impl<'a> OwnedPrimitiveRegistration<'a> {
 		&self,
 		tx: &mut WriteTx<'_>,
 		fields: OwnedPrimitiveOrderingFields<'_>,
-	) -> Result<(Option<NativeSourceGatePhase>, PointRecordRead), OwnedPrimitiveAdmissionError> {
+	) -> Result<(Option<NativeSourceGatePhase>, PointRecordRead), OwnedPrimitiveAdmissionError>
+	{
 		self.admission
 			.observe_owned_primitive_origins(tx, fields)
 			.await
@@ -625,9 +627,10 @@ impl PgNativeAdmission {
 		&self,
 		tx: &mut WriteTx<'_>,
 		fields: OwnedPrimitiveOrderingFields<'_>,
-	) -> Result<(Option<NativeSourceGatePhase>, PointRecordRead), OwnedPrimitiveAdmissionError> {
+	) -> Result<(Option<NativeSourceGatePhase>, PointRecordRead), OwnedPrimitiveAdmissionError>
+	{
 		let source_phase = self
-			.pin_source(tx)
+			.pin_source_if_present(tx)
 			.await
 			.map_err(NativeAdmissionError::from)?;
 		let record = if fields.origins.dispositions.all_known {

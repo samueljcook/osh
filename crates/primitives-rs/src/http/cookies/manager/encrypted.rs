@@ -1,13 +1,18 @@
 use super::*;
-use crate::{
-	crypto::{self, encrypted_value::EncryptedValue, encryption::EncryptInput, keysets::Keyset},
-	encoding::binary_to_text::{ByteEncoding, DecodeOptions},
-	secret_bytes::SecretBytes,
+use crate::crypto::{
+	self as crypto, encrypted_value::EncryptedValue, encryption::EncryptInput, keysets::Keyset,
 };
+use crate::encoding::binary_to_text::{ByteEncoding, DecodeOptions};
+use crate::secret_bytes::SecretBytes;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{fmt, marker::PhantomData, sync::Arc};
 
 const ENCRYPTED_PURPOSE: &str = "primitives-rs.cookies.encrypted.v1";
+const COOKIE_JSON_LIMITS: crate::serialization::json::JsonLimits =
+	crate::serialization::json::JsonLimits {
+		max_size: MAX_SET_COOKIE_SIZE,
+		max_depth: 128,
+	};
 
 /// An encrypted-cookie failure. Messages never contain payloads or key material.
 #[derive(Debug)]
@@ -154,8 +159,17 @@ impl<T: Serialize> EncryptedCookieDefinition<T> {
 		let plaintext_len = serialize_json(value)?.expose_secret().len();
 		let envelope_len = crypto::encryption::envelope_len_for_plaintext_len(plaintext_len)
 			.ok_or(EncryptedCookieError::PayloadTooLarge)?;
+		let remainder_chars = match envelope_len % 3 {
+			0 => 0,
+			1 => 2,
+			_ => 3,
+		};
+		let encoded_len = (envelope_len / 3)
+			.checked_mul(4)
+			.and_then(|full| full.checked_add(remainder_chars))
+			.ok_or(EncryptedCookieError::PayloadTooLarge)?;
 		self.definition
-			.create_cookie(ByteEncoding::Base64UrlUnpadded.encode(&vec![0; envelope_len]))?;
+			.check_size_for_ascii_value_len(encoded_len)?;
 		Ok(())
 	}
 }
@@ -163,14 +177,17 @@ impl<T: DeserializeOwned> EncryptedCookieDefinition<T> {
 	/// Authenticates and decodes a raw cookie value with any retained rotation key.
 	pub fn decode_value(&self, value: &str) -> Result<T, EncryptedCookieError> {
 		let bytes = decode_envelope_bytes(value)?;
-		let envelope: EncryptedValue = EncryptedValue::parse(bytes.expose_secret())
+		let envelope: EncryptedValue = EncryptedValue::try_from(bytes)
 			.map_err(|_| EncryptedCookieError::InvalidEncryptedValue)?;
 		let keyset = self.keys.derive_child_keyset(ENCRYPTED_PURPOSE)?;
 		let plaintext = envelope
 			.decrypt_bytes(&keyset, &self.associated_data)
 			.map_err(|_| EncryptedCookieError::InvalidEncryptedValue)?;
-		serde_json::from_slice(plaintext.value.expose_secret())
-			.map_err(|_| EncryptedCookieError::Deserialization)
+		crate::serialization::json::deserialize_slice(
+			plaintext.value.expose_secret(),
+			COOKIE_JSON_LIMITS,
+		)
+		.map_err(|_| EncryptedCookieError::Deserialization)
 	}
 	/// Reads and decodes a unique cookie. None means absence, not invalid input.
 	pub fn read_value(&self, headers: &HeaderMap) -> Result<Option<T>, EncryptedCookieError> {
@@ -194,14 +211,11 @@ impl<T> fmt::Debug for EncryptedCookieDefinition<T> {
 }
 
 fn serialize_json<T: Serialize>(value: &T) -> Result<SecretBytes, EncryptedCookieError> {
-	use crate::serialization::json::{self, JsonError, JsonFormat, JsonLimits, SerializeOptions};
+	use crate::serialization::json::{self as json, JsonError, JsonFormat, SerializeOptions};
 	json::serialize_to_secret_bytes(
 		value,
 		SerializeOptions {
-			limits: JsonLimits {
-				max_size: MAX_SET_COOKIE_SIZE,
-				max_depth: usize::MAX,
-			},
+			limits: COOKIE_JSON_LIMITS,
 			format: JsonFormat::Compact,
 		},
 	)
@@ -211,17 +225,16 @@ fn serialize_json<T: Serialize>(value: &T) -> Result<SecretBytes, EncryptedCooki
 		_ => EncryptedCookieError::Serialization,
 	})
 }
-fn decode_envelope_bytes(value: &str) -> Result<SecretBytes, EncryptedCookieError> {
+fn decode_envelope_bytes(value: &str) -> Result<Vec<u8>, EncryptedCookieError> {
 	if value.len() > MAX_SET_COOKIE_SIZE {
 		return Err(CookieError::ValueTooLarge.into());
 	}
-	let bytes = ByteEncoding::Base64UrlUnpadded
+	ByteEncoding::Base64UrlUnpadded
 		.decode(
 			value,
 			DecodeOptions {
 				max_decoded_size: MAX_SET_COOKIE_SIZE,
 			},
 		)
-		.map_err(|_| EncryptedCookieError::InvalidEncryptedValue)?;
-	Ok(SecretBytes::from_vec(bytes))
+		.map_err(|_| EncryptedCookieError::InvalidEncryptedValue)
 }

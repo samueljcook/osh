@@ -5,7 +5,7 @@ import {
 	type DuplicatePositionError,
 } from "primitives-ts/path-matcher";
 import { createSuccessResult, type Result } from "primitives-ts/results";
-import { decodeMatch } from "../protocol/path.ts";
+import { decodeMatch } from "../protocol/path.js";
 
 /*
 What a client loader's early start needs: the matcher over the registrations

@@ -15,8 +15,8 @@ use crate::queue::engine::{
 };
 use crate::queue::{
 	ClaimedJob, DeadLetterReason, DeleteFinishedJobsError, FromNativeQueueError, JobId, JobStatus,
-	OwnedJobUpdate, RecoverStaleClaimsError, TaskName, WorkerClaimError, WorkerClaimToken,
-	WorkerName, WorkerPersistenceError, WorkerRunError, WorkerStepError, run_worker_step,
+	OwnedJobUpdate, RecoverStaleClaimsError, WorkerClaimError, WorkerClaimToken, WorkerName,
+	WorkerPersistenceError, WorkerRunError, WorkerStepError, run_worker_step,
 };
 use std::time::Duration;
 
@@ -24,22 +24,16 @@ use std::time::Duration;
 const CANDIDATE_SELECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl PgNativeQueueGroup {
-	/// Claims at most `claim_limit` due jobs of `task_names` under one claim token.
-	pub(in crate::queue) async fn worker_claim(
+	/// Claims pre-selected candidate jobs under one claim token inside the caller's transaction.
+	pub(in crate::queue) async fn worker_claim_candidates(
 		&self,
 		tx: &mut WriteTx<'_>,
-		task_names: &[TaskName],
-		claim_limit: u32,
+		candidates: &[JobId],
 		worker_owner_id: &WorkerOwnerId,
 		worker_claim_token: WorkerClaimToken,
 	) -> Result<Vec<ClaimedJob>, WorkerClaimError> {
-		let names: Vec<&str> = task_names.iter().map(TaskName::as_str).collect();
-		let candidates = self
-			.select_due(tx, &names, claim_limit)
-			.await
-			.map_err(WorkerClaimError::from_native_queue_error)?;
 		let mut claims = Vec::new();
-		for job_id in candidates {
+		for &job_id in candidates {
 			let request = NativeClaimRequest {
 				job_id,
 				owner: worker_owner_id.clone(),
@@ -249,8 +243,8 @@ impl PgNativeQueueGroup {
 	}
 
 	/// Deletes at most `request.limit` records from each of completed jobs, failed jobs, and dead
-	/// letters, oldest first, when their database age exceeds their retention. Each deletion is
-	/// its own transaction, which checks the age again under the record's lock.
+	/// letters, oldest first, when their database age exceeds their retention. Native deletions
+	/// run in canonical-order batches that check each record's age again under its lock.
 	pub(in crate::queue) async fn delete_finished(
 		&self,
 		pool: &WritePool,
@@ -276,17 +270,13 @@ impl PgNativeQueueGroup {
 				},
 			)
 			.await?;
-			for job_id in candidates {
-				if let NativeQueueGroupOutcome::JobDeleted = self
-					.delete_finished_job(pool, job_id, retention_micros)
-					.await
-					.map_err(DeleteFinishedJobsError::from_native_queue_error)?
-				{
-					match status {
-						JobStatus::Completed => counts.completed += 1,
-						_ => counts.failed += 1,
-					}
-				}
+			let deleted = self
+				.delete_finished_jobs_batch(pool, &candidates, retention_micros)
+				.await
+				.map_err(DeleteFinishedJobsError::from_native_queue_error)?;
+			match status {
+				JobStatus::Completed => counts.completed += deleted,
+				_ => counts.failed += deleted,
 			}
 		}
 		let dead_letters = run_worker_step::<_, DeleteFinishedJobsError>(
@@ -304,19 +294,14 @@ impl PgNativeQueueGroup {
 			},
 		)
 		.await?;
-		for dead_letter_id in dead_letters {
-			if let NativeQueueGroupOutcome::DeadLetterDeleted = self
-				.delete_expired_dead_letter(
-					pool,
-					dead_letter_id,
-					request.dead_letter_retention_micros,
-				)
-				.await
-				.map_err(DeleteFinishedJobsError::from_native_queue_error)?
-			{
-				counts.dead_letters += 1;
-			}
-		}
+		counts.dead_letters += self
+			.delete_expired_dead_letters_batch(
+				pool,
+				&dead_letters,
+				request.dead_letter_retention_micros,
+			)
+			.await
+			.map_err(DeleteFinishedJobsError::from_native_queue_error)?;
 		Ok(counts)
 	}
 }
@@ -409,18 +394,20 @@ async fn run_native_worker(run: NativeWorkerRun) -> Result<WorkerRunLoopSummary,
 	let recovery = async {
 		loop {
 			tokio::select! {
+				biased;
 				() = shutdown.wait_until_cancellation_requested() => return Ok(()),
 				() = tokio::time::sleep(run.recovery.interval) => {}
 			}
-			match run
-				.queue
-				.recover_stale_claims_automatically(
+			let recovered = tokio::select! {
+				biased;
+				result = run.queue.recover_stale_claims_automatically(
 					&run.pool,
 					run.recovery.interval,
 					run.recovery.batch_size,
-				)
-				.await
-			{
+				) => result,
+				() = shutdown.wait_until_cancellation_requested() => return Ok(()),
+			};
+			match recovered {
 				Ok(_) => {}
 				// A pass that its own timeout or a transient database failure ended runs again
 				// at the next interval.
@@ -468,25 +455,23 @@ async fn run_native_worker(run: NativeWorkerRun) -> Result<WorkerRunLoopSummary,
 	};
 	let maintained = async { tokio::try_join!(recovery, cleanup) };
 	tokio::pin!(maintained);
-	tokio::select! {
+	let (joined, maintenance) = tokio::select! {
 		joined = &mut worker => {
 			shutdown.request_cancellation();
-			let cleanup_res = maintained.await;
-			let summary = joined.map_err(WorkerRunError::WorkerTaskJoinFailed)??;
-			cleanup_res?;
-			Ok(summary)
+			(joined, maintained.await)
 		}
-		maintained = &mut maintained => match maintained {
-			// Recovery and cleanup end without failure only after a shutdown request.
-			Ok(((), ())) => worker.await.map_err(WorkerRunError::WorkerTaskJoinFailed)?,
-			Err(error) => {
-				shutdown.request_cancellation();
-				// The recovery or cleanup failure is the worker's result; the stopped loop's own
-				// result is superseded by it.
-				drop(worker.await);
-				Err(error)
-			}
-		},
+		result = &mut maintained => {
+			shutdown.request_cancellation();
+			(worker.await, result)
+		}
+	};
+	let result = super::job::queue_worker_run_loop_result_from_join_result(joined);
+	match (result, maintenance) {
+		(Err(worker), Err(maintenance)) => Err(WorkerRunError::MultipleFailures {
+			failures: vec![worker, maintenance],
+		}),
+		(result, Ok(_)) => result,
+		(Ok(_), Err(error)) => Err(error),
 	}
 }
 

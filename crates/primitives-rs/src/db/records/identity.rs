@@ -3,15 +3,15 @@
 use std::fmt;
 
 /// Nonempty bytes that distinguish one record namespace within a store.
-#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct RecordNamespace(Vec<u8>);
 
 /// A record's key within its namespace. A key can hold any bytes, including none.
-#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct RecordKey(Vec<u8>);
 
 /// A record's namespace and key. An absent record also has an identity.
-#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct RecordIdentity {
 	namespace: RecordNamespace,
 	key: RecordKey,
@@ -46,7 +46,7 @@ impl fmt::Debug for RecordIdentity {
 }
 
 /// An invalid record identity.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum RecordIdentityError {
 	/// No namespace bytes were supplied.
 	#[error("a record namespace must not be empty")]

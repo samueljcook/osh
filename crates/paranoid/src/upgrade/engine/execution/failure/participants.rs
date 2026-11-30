@@ -114,7 +114,18 @@ fn classify_target_error(error: &TargetCompletionError) -> Reason<'_> {
 		TargetCompletionError::ParticipantInspection { summary } => {
 			super::classify_inspection_error(summary)
 		}
-		TargetCompletionError::CompletionWaitElapsed => Reason::ProtectedWait,
+		TargetCompletionError::CompletionWaitElapsed
+		| TargetCompletionError::SourceLockWaitElapsed => Reason::ProtectedWait,
+		TargetCompletionError::SourceSchema(error) | TargetCompletionError::V10TableDrop(error) => {
+			super::classify_schema_error(error)
+		}
+		TargetCompletionError::Backend(error) => super::classify_installation_error(error),
+		TargetCompletionError::SchemaLedgerCopy(error) => {
+			super::classify_diagnostic_database_error(error.database_error())
+		}
+		TargetCompletionError::LeaseRekey(error) => {
+			super::classify_diagnostic_database_error(error.database_error())
+		}
 		TargetCompletionError::ScopeNotFinal { .. }
 		| TargetCompletionError::SourceGoalNotSatisfied { .. } => Reason::ReobserveExactRequest,
 		_ => Reason::Prerequisite,

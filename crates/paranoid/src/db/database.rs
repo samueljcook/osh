@@ -33,7 +33,7 @@ impl Database for &mut WriteTx<'_> {}
 impl WriteDatabase for &WritePool {}
 impl WriteDatabase for &mut WriteTx<'_> {}
 
-pub(crate) mod sealed {
+pub mod sealed {
 	use super::{DatabaseError, TransactionFailure, Tx, WriteTx};
 
 	/// Runs `work_fn` against a handle. When the handle is a pool, `work_fn` runs in a transaction
@@ -132,7 +132,9 @@ impl sealed::Database for &mut Tx<'_> {
 		E: TransactionFailure,
 		W: AsyncFnOnce(&mut Tx<'_>) -> Result<R, E>,
 	{
+		let mut interruption = self.track_statement_interruption();
 		let result = work_fn(&mut *self).await;
+		interruption.complete();
 		if let Err(error) = &result
 			&& error.involves_database_failure()
 		{
@@ -154,7 +156,9 @@ impl sealed::Database for &mut WriteTx<'_> {
 		E: TransactionFailure,
 		W: AsyncFnOnce(&mut Tx<'_>) -> Result<R, E>,
 	{
+		let mut interruption = self.tx.track_statement_interruption();
 		let result = work_fn(&mut self.tx).await;
+		interruption.complete();
 		if let Err(error) = &result
 			&& error.involves_database_failure()
 		{
@@ -204,7 +208,9 @@ impl sealed::WriteDatabase for &mut WriteTx<'_> {
 		E: TransactionFailure,
 		W: AsyncFnOnce(&mut WriteTx<'_>) -> Result<R, E>,
 	{
+		let mut interruption = self.track_statement_interruption();
 		let result = work_fn(&mut *self).await;
+		interruption.complete();
 		if let Err(error) = &result
 			&& error.involves_database_failure()
 		{

@@ -1,13 +1,13 @@
 import { dirname, normalize, relative } from "node:path";
 import { Effect, Path, Result, Schema } from "effect";
 import { loadConfigFromFile, type Plugin, type PluginOption } from "vite";
-import type { VormaConfig } from "../../config.ts";
-import { checkVormaPlugin } from "../../vite/plugin-api.ts";
-import { findInvalidDevChangeRules } from "../dev/patterns.ts";
-import { describeCause } from "../issues.ts";
-import { resolveVormaConfig } from "./resolve-config.ts";
-import { VormaConfigSchema } from "./schema.ts";
-import { findViteOptionsWithoutEffect } from "./vite-options.ts";
+import type { VormaConfig } from "../../config.js";
+import { checkVormaPlugin } from "../../vite/plugin-api.js";
+import { findInvalidDevChangeRules } from "../dev/patterns.js";
+import { describeCause } from "../issues.js";
+import { resolveVormaConfig } from "./resolve-config.js";
+import { VormaConfigSchema } from "./schema.js";
+import { findViteOptionsWithoutEffect } from "./vite-options.js";
 
 export type ConfigLoadIssue = {
 	readonly _tag: "ConfigLoadIssue";

@@ -81,8 +81,6 @@ pub(crate) enum NativeRuntimeUpgradeStartError {
 	V10RetirementUnfinished,
 	#[error("the installation did not import v10")]
 	NotImportedFromV10,
-	#[error("the installation already retired v10")]
-	V10AlreadyRetired,
 	#[error("this runtime's declarations do not form a valid upgrade target")]
 	Scopes(#[source] Box<crate::scope::selection::ScopeSelectionError>),
 	#[error("native runtime upgrade code is invalid")]
@@ -151,12 +149,23 @@ impl PgRuntime {
 			.map_err(PgUpgradeStartError::new)
 	}
 
-	/// Retires the published v10 installation that this runtime's installation imported: v10
-	/// deployments can no longer write, and the v10 records move to Paranoid's storage. Key-value
-	/// values, counters, Once completions, cache epochs, Queue jobs, and leases move; the v10
-	/// Semaphore, Throttler, cache value, and Topic records are deleted because this runtime's
-	/// scopes keep their own. The installation keeps its Queue recovery settings. Start it only
-	/// after no v10 deployment remains because v10 deployments cannot register their presence.
+	/// Retires the Paranoid 0.0.0-pre.10 installation that this runtime's installation imported:
+	/// 0.0.0-pre.10 deployments can no longer write, the 0.0.0-pre.10 records move to Paranoid's
+	/// storage, remaining application rows in the 0.0.0-pre.10 `schema_ledger` table copy into the
+	/// native component schema ledger without overwriting native entries, the installation
+	/// finalizes into native-fresh storage, and the 0.0.0-pre.10 tables are dropped. Key-value
+	/// values, counters, Once completions, cache epochs, Queue jobs, and leases move; the
+	/// 0.0.0-pre.10 Semaphore, Throttler, cache value, and Topic records are deleted because this
+	/// runtime's scopes keep their own. The installation keeps its Queue recovery settings. Start
+	/// this retirement only after no 0.0.0-pre.10 deployment remains because 0.0.0-pre.10
+	/// deployments cannot register their presence. The database role of `control_pool` must own
+	/// the 0.0.0-pre.10 tables so that finalization can drop them with `DROP TABLE IF EXISTS ...
+	/// RESTRICT`.
+	///
+	/// Finalization waits until every live Paranoid runtime supports transitioning an imported
+	/// installation to native-fresh storage. Calling `retire_v10` on an installation that already
+	/// reached [`PgV10ImportPhase::DataRetired`](crate::installation::PgV10ImportPhase::DataRetired)
+	/// completes the remaining ledger copy, native-fresh finalization, and v10 table removal.
 	///
 	/// While the retirement moves the v10 records, the Queue keeps working: workers claim,
 	/// reclaim, and clean up jobs wherever the move has left them, the operator operations of
@@ -248,13 +257,12 @@ impl PgRuntime {
 					InstallationStorageRoute::NativeFresh => {
 						return Err(NativeRuntimeUpgradeStartError::NotImportedFromV10);
 					}
-					InstallationStorageRoute::NativeImported => {
-						return Err(NativeRuntimeUpgradeStartError::V10AlreadyRetired);
-					}
-					// No unfinished upgrade is recorded here, so a retirement that ended without
-					// finishing, for example because it was cancelled after v10 writers retired,
-					// left the installation on the relocation route; a new retirement finishes it.
-					InstallationStorageRoute::SourceRelocation
+					// No unfinished upgrade is recorded here. An imported installation in
+					// `Coexisting`, `SourceRelocation`, or `NativeImported` (where earlier
+					// releases stopped after moving data) completes finalization into native-fresh
+					// storage and drops the v10 tables.
+					InstallationStorageRoute::NativeImported
+					| InstallationStorageRoute::SourceRelocation
 					| InstallationStorageRoute::SourceCoexistence => {}
 				}
 				(

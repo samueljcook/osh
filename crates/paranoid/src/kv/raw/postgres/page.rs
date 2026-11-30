@@ -1,6 +1,7 @@
 //! Fixed ordinary raw page observations. Admission and logical ownership belong to callers.
 
 mod headers;
+pub(crate) use headers::RawKeyPagePointStorage;
 
 use crate::db::AuditedSqlBuilder;
 use crate::kv::Key;
@@ -115,8 +116,16 @@ impl RawReadLayout<'_> {
 	}
 }
 
-impl PgPointStorage {
-	pub(crate) async fn read_raw_page(
+pub(crate) trait RawPagePointStorage {
+	fn read_raw_page(
+		&self,
+		tx: &mut Tx<'_>,
+		request: RawPhysicalPageRequest<'_>,
+	) -> impl std::future::Future<Output = Result<RawPhysicalPage, RawPageStorageError>> + Send;
+}
+
+impl RawPagePointStorage for PgPointStorage {
+	async fn read_raw_page(
 		&self,
 		tx: &mut Tx<'_>,
 		request: RawPhysicalPageRequest<'_>,
@@ -124,8 +133,8 @@ impl PgPointStorage {
 		read_page(tx, request, RawReadLayout::Native(self)).await
 	}
 }
-impl PgSourcePointStorage {
-	pub(crate) async fn read_raw_page(
+impl RawPagePointStorage for PgSourcePointStorage {
+	async fn read_raw_page(
 		&self,
 		tx: &mut Tx<'_>,
 		request: RawPhysicalPageRequest<'_>,
@@ -133,8 +142,8 @@ impl PgSourcePointStorage {
 		read_page(tx, request, RawReadLayout::Source(self)).await
 	}
 }
-impl PgRelocatingPointStorage {
-	pub(crate) async fn read_raw_page(
+impl RawPagePointStorage for PgRelocatingPointStorage {
+	async fn read_raw_page(
 		&self,
 		tx: &mut Tx<'_>,
 		request: RawPhysicalPageRequest<'_>,

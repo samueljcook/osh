@@ -71,19 +71,7 @@ impl Ttl {
 	}
 
 	/// Returns this TTL as positive microseconds, or `None` when it does not expire.
-	#[cfg(not(feature = "__internal"))]
-	pub(crate) fn positive_micros(self) -> Option<i64> {
-		self.positive_micros_inner()
-	}
-
-	/// Returns this TTL as positive microseconds, or `None` when it does not expire.
-	#[cfg(feature = "__internal")]
-	#[doc(hidden)]
 	pub fn positive_micros(self) -> Option<i64> {
-		self.positive_micros_inner()
-	}
-
-	fn positive_micros_inner(self) -> Option<i64> {
 		let duration = self.positive_duration?;
 		Some(
 			primitives_rs::time::duration_to_ceil_micros_i64(duration)

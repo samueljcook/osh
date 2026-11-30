@@ -2,6 +2,9 @@
 	"private": true,
 	"type": "module",
 	"packageManager": "pnpm@12.18.0",
+	"scripts": {
+		"build": "pnpm --filter './packages/*' run build"
+	},
 	"devDependencies": {
 		"@sjcx/repo-tooling": "workspace:*",
 		"@types/node": "^26.4.0",

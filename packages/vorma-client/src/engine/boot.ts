@@ -1,30 +1,31 @@
 import { getErrorMsg } from "primitives-ts/error-msgs";
 import { callWithResult, callWithResultAsync } from "primitives-ts/results";
-import { readDocumentHead } from "../browser/head.ts";
+import { readDocumentHead } from "../dom/head.js";
 import {
 	readBrowserHistoryEntry,
 	recallScroll,
 	rememberScroll,
-} from "../browser/history.ts";
-import { readScrollPosition, type ScrollTarget } from "../browser/scroll.ts";
-import { readDocumentStylesheets } from "../browser/stylesheets.ts";
-import { DOCUMENT_PROTOCOL } from "../protocol/constants.ts";
-import { readBootstrapPayload } from "../protocol/wire.ts";
-import type { BootResult } from "../results.ts";
-import { recordBootMetadata } from "./boot-metadata.ts";
-import { commitFrame } from "./commit.ts";
-import type { ClientCtx } from "./ctx.ts";
-import { reportFailure } from "./events.ts";
-import { attachPointerModalityTracking } from "./link-intent.ts";
-import { handlePopstate } from "./nav.ts";
-import { toBootPageError } from "./page-error.ts";
-import { prepareBootPage, type PreparedPage } from "./prepare.ts";
-import { mountRenderer } from "./renderer-ownership.ts";
+} from "../dom/history.js";
+import { readScrollPosition, type ScrollTarget } from "../dom/scroll.js";
+import { readDocumentStylesheets } from "../dom/stylesheets.js";
+import { DOCUMENT_PROTOCOL } from "../protocol/constants.js";
+import type { BootResult } from "../protocol/results.js";
+import { readBootstrapPayload } from "../protocol/wire.js";
+import { recordBootMetadata } from "./boot-metadata.js";
+import { commitFrame } from "./commit.js";
+import type { ClientCtx } from "./ctx.js";
+import { reportFailure } from "./events.js";
+import { attachPointerModalityTracking } from "./link-intent.js";
+import { handlePopstate } from "./nav.js";
+import { toBootPageError } from "./page-error.js";
+import { prepareBootPage, type PreparedPage } from "./prepare.js";
+import { mountRenderer } from "./renderer-ownership.js";
 import {
 	attachRevalidationTriggers,
 	checkRevalidationOptions,
-} from "./revalidation.ts";
-import { startWorkIndicator } from "./work-indicator.ts";
+} from "./revalidation.js";
+import type {} from "./vite-env.d.ts";
+import { startWorkIndicator } from "./work-indicator.js";
 
 /*
 Boot reads the document that the server rendered, prepares its page from the
@@ -162,7 +163,7 @@ export async function bootClient(
 	});
 	// Vorma's production Vite mode excludes development controls regardless of NODE_ENV.
 	if (import.meta.env.MODE !== "production" && payload.value.devMode) {
-		const dev = await callWithResultAsync(() => import("./dev.ts"));
+		const dev = await callWithResultAsync(() => import("./dev.js"));
 		if (dev.kind === "error") {
 			reportFailure(ctx, "hmr", dev.error);
 		} else {
@@ -238,7 +239,7 @@ export async function bootClient(
 	}
 	bootScope.dispose();
 	attachBrowserListeners(ctx);
-	void callWithResultAsync(() => import("./learned-matching.ts")).then(
+	void callWithResultAsync(() => import("./learned-matching.js")).then(
 		(matching) => {
 			if (matching.kind === "ok") {
 				ctx.loaders.installMatching(matching.value);

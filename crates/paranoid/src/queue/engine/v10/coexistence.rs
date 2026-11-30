@@ -1,11 +1,11 @@
 //! Native Queue operations on the v10 Queue tables while v10 writers remain.
 //!
-//! Until v10 writers retire, an imported installation keeps its jobs, dead letters, and pauses
-//! in the tables that published v10 created, and v10 deployments keep using them. Each
-//! statement here has the effect that v10 gives the same operation, so v10 workers and
-//! native workers claim, run, and recover each other's jobs. V10 identifies a claim by its
-//! owner label alone, so on these tables a native claim is checked against its owner label and
-//! its private token is not stored.
+//! Until 0.0.0-pre.10 writers retire, an imported installation keeps its jobs, dead letters, and
+//! pauses in the tables that Paranoid 0.0.0-pre.10 created, and 0.0.0-pre.10 deployments keep
+//! using them. Each statement here has the effect that 0.0.0-pre.10 gives the same operation, so
+//! 0.0.0-pre.10 workers and native workers claim, run, and recover each other's jobs.
+//! 0.0.0-pre.10 identifies a claim by its owner label alone, so on these tables a native claim is
+//! checked against its owner label and its private token is not stored.
 
 use super::source::NativeQueueSourceBindings;
 use crate::db::bytea::Bytea;
@@ -92,7 +92,7 @@ enum DueSelection<'a> {
 }
 
 impl<'a> CoexistenceTables<'a> {
-	/// Requires the schema version that published v10 created. A prepared version 2 schema
+	/// Requires the schema version that Paranoid 0.0.0-pre.10 created. A prepared version 2 schema
 	/// is used only by releases that never ran beside a native runtime.
 	pub(super) fn new(
 		source: &'a NativeQueueSourceBindings,

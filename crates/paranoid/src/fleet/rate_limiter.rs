@@ -5,15 +5,21 @@ use crate::fleet::RateLimit;
 use crate::kv::{AtomicMutation, PgRawFields, RecordKey, Ttl};
 use crate::runtime::PgRuntime;
 use crate::scope::ScopeIdentity;
-use primitives_rs::{
-	crypto::hash, encoding::binary_to_text::ByteEncoding, rate_limit::token_bucket,
-};
-use serde::{Deserialize, Serialize};
+use primitives_rs::crypto::algorithms::blake3;
+use primitives_rs::rate_limit::token_bucket;
 use std::{
 	num::{NonZeroU32, NonZeroU64},
 	sync::Arc,
 	time::Duration,
 };
+
+const KEY_PREFIX: &[u8] = b"prl\x02";
+const KEY_KIND_CONFIG: u8 = 0x00;
+const KEY_KIND_BUCKET: u8 = 0x01;
+const KEY_HASH_CONTEXT: &str = "paranoid/keyed-rate-limit/v1";
+const RECORD_FORMAT: u8 = 1;
+const GROUP_RECORD_LEN: usize = 33;
+const BUCKET_RECORD_LEN: usize = 57;
 
 /// A group of independently keyed buckets that all use the same persistent rate configuration.
 pub struct PgRateLimiterFields {
@@ -65,7 +71,8 @@ pub enum PgRateLimitResult {
 pub struct PgRateLimiter {
 	runtime: Arc<PgRuntime>,
 	scope: ScopeIdentity,
-	group_prefix: String,
+	config_key: RecordKey,
+	bucket_key_prefix: Vec<u8>,
 	config: token_bucket::Config,
 	generation: NonZeroU64,
 }
@@ -78,7 +85,7 @@ pub enum PgRateLimiterError {
 	Database(#[source] crate::db::DatabaseError),
 	/// The installation cannot admit this operation.
 	#[error("keyed rate-limit protocol admission failed")]
-	Protocol(#[source] crate::installation::ProtocolError),
+	Protocol(#[source] crate::db::ProtocolError),
 	/// The operation failed and its transaction also failed to roll back.
 	#[error("keyed rate-limit operation and rollback failed")]
 	RollbackFailed {
@@ -104,26 +111,62 @@ pub enum PgRateLimiterError {
 
 crate::db::impl_transaction_failure!(PgRateLimiterError, Self::Storage(_));
 
-#[derive(Serialize, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
+impl PgRateLimiterError {
+	/// The database error, when a database statement or the transaction's own control failed.
+	pub fn database_error(&self) -> Option<&crate::db::DatabaseError> {
+		match self {
+			Self::Database(error) => Some(error),
+			Self::RollbackFailed {
+				operation_error,
+				rollback_error,
+			} => operation_error.database_error().or(Some(rollback_error)),
+			Self::Storage(error) => {
+				if let Some(point_error) =
+					error.downcast_ref::<crate::kv::raw::engine::store::NativeRawKvError<Self>>()
+				{
+					return crate::kv::raw::handle::error::point_database_error(point_error);
+				}
+				if let Some(raw_error) = error.downcast_ref::<crate::kv::PgRawError<Self>>() {
+					return raw_error.database_error();
+				}
+				let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error.as_ref());
+				while let Some(source) = current {
+					if let Some(db_error) = source.downcast_ref::<crate::db::DatabaseError>() {
+						return Some(db_error);
+					}
+					current = source.source();
+				}
+				None
+			}
+			Self::Protocol(_) | Self::InvalidInput | Self::ConfigMismatch | Self::InvalidRecord => {
+				None
+			}
+		}
+	}
+
+	/// Whether a transaction's own `COMMIT` failed, which means that the rate-limit change
+	/// may or may not have been stored.
+	pub fn commit_outcome_is_unknown(&self) -> bool {
+		self.database_error()
+			.is_some_and(crate::db::DatabaseError::commit_outcome_is_unknown)
+	}
+}
+
+#[derive(Debug, Eq, PartialEq)]
 struct GroupRecord {
-	format: u8,
 	generation: NonZeroU64,
 	rate: RateRecord,
 }
 
-#[derive(Clone, Serialize, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct RateRecord {
 	capacity: u32,
 	refill_tokens: u32,
 	period_nanos: u128,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Eq, PartialEq)]
 struct BucketRecord {
-	format: u8,
 	generation: NonZeroU64,
 	rate: RateRecord,
 	credit_units: u128,
@@ -168,20 +211,19 @@ impl PgRateLimiter {
 		};
 		let mut bucket = token_bucket::TokenBucket::new(config, Duration::ZERO)
 			.map_err(|_| PgRateLimiterError::InvalidInput)?;
-		bucket.try_take(token_bucket::TakeInput {
+		let drained = bucket.try_take(token_bucket::TakeInput {
 			tokens: config.capacity,
 			now: Duration::ZERO,
 		});
+		assert!(
+			matches!(drained, token_bucket::Admission::Allowed),
+			"draining a newly constructed token bucket by its capacity must succeed"
+		);
 		// TTL arithmetic uses signed microseconds. Reject rates that cannot retain a drained bucket.
 		Ttl::expires_after(bucket.time_until_full().max(Duration::from_secs(1)))
 			.map_err(|_| PgRateLimiterError::InvalidInput)?;
-		let group_prefix = format!(
-			"paranoid-rate-limit:{}:",
-			ByteEncoding::HexLower.encode(fields.group.as_bytes())
-		);
-		let key = RecordKey::new(format!("{group_prefix}config:").into_bytes());
+		let (config_key, bucket_key_prefix) = build_group_key_parts(&fields.group)?;
 		let expected = GroupRecord {
-			format: 1,
 			generation: fields.generation,
 			rate: RateRecord::from_config(config),
 		};
@@ -191,12 +233,9 @@ impl PgRateLimiter {
 				scope: fields.scope.clone(),
 			})
 			.map_err(storage_error)?;
-		raw.mutate(database, &key, |current| {
+		raw.mutate(database, &config_key, |current| {
 			if let Some(bytes) = current.live_value() {
-				let actual: GroupRecord = decode_record(bytes)?;
-				if actual.format != 1 {
-					return Err(PgRateLimiterError::InvalidRecord);
-				}
+				let actual = GroupRecord::decode(bytes)?;
 				if actual.generation > expected.generation
 					|| actual.generation == expected.generation && actual.rate != expected.rate
 				{
@@ -207,7 +246,7 @@ impl PgRateLimiter {
 				}
 			}
 			Ok(AtomicMutation::SetBytes {
-				value: encode_record(&expected)?,
+				value: expected.encode().to_vec(),
 				ttl: Ttl::NO_EXPIRATION,
 			})
 		})
@@ -216,7 +255,8 @@ impl PgRateLimiter {
 		Ok(Self {
 			runtime: fields.runtime,
 			scope: fields.scope,
-			group_prefix,
+			config_key,
+			bucket_key_prefix,
 			config,
 			generation: fields.generation,
 		})
@@ -233,18 +273,7 @@ impl PgRateLimiter {
 		if input.key.len() > 2048 || input.cost > self.config.capacity {
 			return Err(PgRateLimiterError::InvalidInput);
 		}
-		let digest = hash::hash_fields(hash::Fields {
-			purpose: b"paranoid/keyed-rate-limit/v1",
-			fields: &[input.key],
-		});
-		let key = RecordKey::new(
-			format!(
-				"{}bucket:{}:",
-				self.group_prefix,
-				ByteEncoding::HexLower.encode(digest.as_bytes())
-			)
-			.into_bytes(),
-		);
+		let key = build_bucket_key(&self.bucket_key_prefix, input.key);
 		let raw = self
 			.runtime
 			.raw_scope(PgRawFields {
@@ -260,19 +289,14 @@ impl PgRateLimiter {
 					rollback_error,
 				},
 				async |tx| {
-					let config_key =
-						RecordKey::new(format!("{}config:", self.group_prefix).into_bytes());
 					let mut decision = RateLimitDecision::Awaiting;
 					raw.mutate_after_read(
 						tx,
-						&config_key,
+						&self.config_key,
 						&key,
 						|bytes| {
 							let bytes = bytes.ok_or(PgRateLimiterError::InvalidRecord)?;
-							let group: GroupRecord = decode_record(bytes)?;
-							if group.format != 1 {
-								return Err(PgRateLimiterError::InvalidRecord);
-							}
+							let group = GroupRecord::decode(bytes)?;
 							if group.generation != self.generation
 								|| group.rate != RateRecord::from_config(self.config)
 							{
@@ -287,10 +311,7 @@ impl PgRateLimiter {
 									as u64,
 							);
 							let mut prepared = if let Some(bytes) = current.live_value() {
-								let record: BucketRecord = decode_record(bytes)?;
-								if record.format != 1 {
-									return Err(PgRateLimiterError::InvalidRecord);
-								}
+								let record = BucketRecord::decode(bytes)?;
 								if record.generation > self.generation {
 									return Err(PgRateLimiterError::ConfigMismatch);
 								}
@@ -368,7 +389,6 @@ impl PgRateLimiter {
 									let ttl = Ttl::expires_after(ttl.max(Duration::from_secs(1)))
 										.map_err(|_| PgRateLimiterError::InvalidRecord)?;
 									let record = BucketRecord {
-										format: 1,
 										generation: self.generation,
 										rate: group.rate.clone(),
 										credit_units: snapshot.credit_units,
@@ -379,7 +399,7 @@ impl PgRateLimiter {
 											.map_err(|_| PgRateLimiterError::InvalidRecord)?,
 									};
 									AtomicMutation::SetBytes {
-										value: encode_record(&record)?,
+										value: record.encode().to_vec(),
 										ttl,
 									}
 								}
@@ -428,28 +448,112 @@ impl RateRecord {
 	}
 }
 
-fn encode_record(value: &impl Serialize) -> Result<Vec<u8>, PgRateLimiterError> {
-	serde_json::to_vec(value).map_err(|_| PgRateLimiterError::InvalidRecord)
-}
-fn decode_record<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, PgRateLimiterError> {
-	if bytes.len() > 1024 {
-		return Err(PgRateLimiterError::InvalidRecord);
+impl GroupRecord {
+	fn encode(&self) -> [u8; GROUP_RECORD_LEN] {
+		let mut out = [0u8; GROUP_RECORD_LEN];
+		out[0] = RECORD_FORMAT;
+		out[1..9].copy_from_slice(&self.generation.get().to_be_bytes());
+		out[9..13].copy_from_slice(&self.rate.capacity.to_be_bytes());
+		out[13..17].copy_from_slice(&self.rate.refill_tokens.to_be_bytes());
+		out[17..33].copy_from_slice(&self.rate.period_nanos.to_be_bytes());
+		out
 	}
-	serde_json::from_slice(bytes).map_err(|_| PgRateLimiterError::InvalidRecord)
+
+	fn decode(bytes: &[u8]) -> Result<Self, PgRateLimiterError> {
+		let raw: &[u8; GROUP_RECORD_LEN] = bytes
+			.try_into()
+			.map_err(|_| PgRateLimiterError::InvalidRecord)?;
+		if raw[0] != RECORD_FORMAT {
+			return Err(PgRateLimiterError::InvalidRecord);
+		}
+		let generation = NonZeroU64::new(u64::from_be_bytes(
+			raw[1..9].try_into().expect("slice matches u64 length"),
+		))
+		.ok_or(PgRateLimiterError::InvalidRecord)?;
+		let capacity = u32::from_be_bytes(raw[9..13].try_into().expect("slice matches u32 length"));
+		let refill_tokens =
+			u32::from_be_bytes(raw[13..17].try_into().expect("slice matches u32 length"));
+		let period_nanos =
+			u128::from_be_bytes(raw[17..33].try_into().expect("slice matches u128 length"));
+		Ok(Self {
+			generation,
+			rate: RateRecord {
+				capacity,
+				refill_tokens,
+				period_nanos,
+			},
+		})
+	}
 }
+
+impl BucketRecord {
+	fn encode(&self) -> [u8; BUCKET_RECORD_LEN] {
+		let mut out = [0u8; BUCKET_RECORD_LEN];
+		let header = GroupRecord {
+			generation: self.generation,
+			rate: self.rate.clone(),
+		};
+		out[..GROUP_RECORD_LEN].copy_from_slice(&header.encode());
+		out[33..49].copy_from_slice(&self.credit_units.to_be_bytes());
+		out[49..57].copy_from_slice(&self.last_time_micros.to_be_bytes());
+		out
+	}
+
+	fn decode(bytes: &[u8]) -> Result<Self, PgRateLimiterError> {
+		let raw: &[u8; BUCKET_RECORD_LEN] = bytes
+			.try_into()
+			.map_err(|_| PgRateLimiterError::InvalidRecord)?;
+		let header = GroupRecord::decode(&raw[..GROUP_RECORD_LEN])?;
+		let credit_units =
+			u128::from_be_bytes(raw[33..49].try_into().expect("slice matches u128 length"));
+		let last_time_micros =
+			u64::from_be_bytes(raw[49..57].try_into().expect("slice matches u64 length"));
+		Ok(Self {
+			generation: header.generation,
+			rate: header.rate,
+			credit_units,
+			last_time_micros,
+		})
+	}
+}
+
+fn build_group_key_parts(group: &str) -> Result<(RecordKey, Vec<u8>), PgRateLimiterError> {
+	let group_bytes = group.as_bytes();
+	let group_len =
+		u8::try_from(group_bytes.len()).map_err(|_| PgRateLimiterError::InvalidInput)?;
+	let base_len = KEY_PREFIX.len() + 1 + group_bytes.len() + 1;
+	let mut config_bytes = Vec::with_capacity(base_len);
+	config_bytes.extend_from_slice(KEY_PREFIX);
+	config_bytes.push(group_len);
+	config_bytes.extend_from_slice(group_bytes);
+	config_bytes.push(KEY_KIND_CONFIG);
+
+	let mut bucket_prefix = config_bytes.clone();
+	*bucket_prefix
+		.last_mut()
+		.expect("bucket prefix includes kind byte") = KEY_KIND_BUCKET;
+
+	Ok((RecordKey::new(config_bytes), bucket_prefix))
+}
+
+fn build_bucket_key(bucket_key_prefix: &[u8], key: &[u8]) -> RecordKey {
+	let mut hasher = blake3::Hasher::new_derive_key(KEY_HASH_CONTEXT);
+	hasher.update(key);
+	let digest = hasher.finalize();
+	let mut key_bytes = Vec::with_capacity(bucket_key_prefix.len() + digest.as_bytes().len());
+	key_bytes.extend_from_slice(bucket_key_prefix);
+	key_bytes.extend_from_slice(digest.as_bytes());
+	RecordKey::new(key_bytes)
+}
+
 fn storage_error(error: impl std::error::Error + Send + Sync + 'static) -> PgRateLimiterError {
 	PgRateLimiterError::Storage(Box::new(error))
 }
 
 fn mutation_error(error: crate::kv::PgRawError<PgRateLimiterError>) -> PgRateLimiterError {
-	if error.database_error().is_some() {
-		return storage_error(error);
-	}
-	match error.callback_error() {
-		Some(PgRateLimiterError::InvalidInput) => PgRateLimiterError::InvalidInput,
-		Some(PgRateLimiterError::ConfigMismatch) => PgRateLimiterError::ConfigMismatch,
-		Some(PgRateLimiterError::InvalidRecord) => PgRateLimiterError::InvalidRecord,
-		_ => storage_error(error),
+	match error.into_point_error() {
+		Ok(point_error) => native_mutation_error(point_error),
+		Err(other) => storage_error(other),
 	}
 }
 
@@ -457,9 +561,134 @@ fn native_mutation_error(
 	error: crate::kv::raw::engine::store::NativeRawKvError<PgRateLimiterError>,
 ) -> PgRateLimiterError {
 	match error {
+		crate::kv::raw::engine::store::NativeRawKvError::Database(error) => {
+			PgRateLimiterError::Database(error)
+		}
+		crate::kv::raw::engine::store::NativeRawKvError::Protocol(error) => {
+			PgRateLimiterError::Protocol(error)
+		}
+		crate::kv::raw::engine::store::NativeRawKvError::RollbackFailed {
+			operation_error,
+			rollback_error,
+		} => PgRateLimiterError::RollbackFailed {
+			operation_error: Box::new(native_mutation_error(*operation_error)),
+			rollback_error,
+		},
 		crate::kv::raw::engine::store::NativeRawKvError::Mutation(
 			crate::kv::raw::state::RecordMutationError::Callback(error),
 		) => error,
 		error => storage_error(error),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn binary_keys_are_compact_and_injective() {
+		let (config_a, prefix_a) = build_group_key_parts("login:auth").unwrap();
+		let (config_b, prefix_b) = build_group_key_parts("login").unwrap();
+		assert_eq!(config_a.as_bytes().len(), 4 + 1 + 10 + 1);
+		let bucket_a = build_bucket_key(&prefix_a, b"user-1");
+		assert_eq!(bucket_a.as_bytes().len(), 4 + 1 + 10 + 1 + 32);
+		assert_ne!(config_a, bucket_a);
+		assert_ne!(config_a, config_b);
+		assert_ne!(
+			build_bucket_key(&prefix_a, b"user-1"),
+			build_bucket_key(&prefix_a, b"user-2")
+		);
+		assert_ne!(
+			build_bucket_key(&prefix_a, b"user-1"),
+			build_bucket_key(&prefix_b, b"user-1")
+		);
+	}
+
+	#[test]
+	fn binary_records_round_trip_and_reject_corruption() {
+		let group = GroupRecord {
+			generation: NonZeroU64::new(7).unwrap(),
+			rate: RateRecord {
+				capacity: 25,
+				refill_tokens: 5,
+				period_nanos: 60_000_000_000,
+			},
+		};
+		let group_bytes = group.encode();
+		assert_eq!(group_bytes.len(), GROUP_RECORD_LEN);
+		assert_eq!(GroupRecord::decode(&group_bytes).unwrap(), group);
+
+		let mut wrong_format = group_bytes;
+		wrong_format[0] = 2;
+		assert!(matches!(
+			GroupRecord::decode(&wrong_format),
+			Err(PgRateLimiterError::InvalidRecord)
+		));
+
+		let mut zero_generation = group_bytes;
+		zero_generation[1..9].fill(0);
+		assert!(matches!(
+			GroupRecord::decode(&zero_generation),
+			Err(PgRateLimiterError::InvalidRecord)
+		));
+
+		let mut extended = group_bytes.to_vec();
+		extended.push(0);
+		assert!(matches!(
+			GroupRecord::decode(&extended),
+			Err(PgRateLimiterError::InvalidRecord)
+		));
+
+		let bucket = BucketRecord {
+			generation: group.generation,
+			rate: group.rate,
+			credit_units: 123_456_789,
+			last_time_micros: 987_654_321,
+		};
+		let bucket_bytes = bucket.encode();
+		assert_eq!(bucket_bytes.len(), BUCKET_RECORD_LEN);
+		assert_eq!(BucketRecord::decode(&bucket_bytes).unwrap(), bucket);
+		assert!(matches!(
+			BucketRecord::decode(&bucket_bytes[..BUCKET_RECORD_LEN - 1]),
+			Err(PgRateLimiterError::InvalidRecord)
+		));
+	}
+
+	#[test]
+	fn native_mutation_error_preserves_database_protocol_and_rollback_errors() {
+		use crate::db::DatabaseError;
+		use crate::kv::raw::engine::store::{NativeRawKvError, RawKvStorageError};
+		use crate::records::postgres::StateStorageError;
+
+		let commit_error = DatabaseError::transaction_for_tests();
+		let mapped = native_mutation_error(NativeRawKvError::Database(commit_error));
+		assert!(matches!(mapped, PgRateLimiterError::Database(_)));
+		assert!(mapped.database_error().is_some());
+		assert!(mapped.commit_outcome_is_unknown());
+
+		let stmt_error = DatabaseError::query_for_tests(None);
+		let storage_mapped = native_mutation_error(NativeRawKvError::Storage(
+			RawKvStorageError::Native(StateStorageError::Database(stmt_error)),
+		));
+		assert!(storage_mapped.database_error().is_some());
+		assert!(!storage_mapped.commit_outcome_is_unknown());
+
+		let rollback_error = DatabaseError::query_for_tests(None);
+		let rb_mapped = native_mutation_error(NativeRawKvError::RollbackFailed {
+			operation_error: Box::new(NativeRawKvError::Mutation(
+				crate::kv::raw::state::RecordMutationError::Callback(
+					PgRateLimiterError::ConfigMismatch,
+				),
+			)),
+			rollback_error,
+		});
+		assert!(matches!(
+			rb_mapped,
+			PgRateLimiterError::RollbackFailed {
+				ref operation_error,
+				..
+			} if matches!(**operation_error, PgRateLimiterError::ConfigMismatch)
+		));
+		assert!(rb_mapped.database_error().is_some());
 	}
 }

@@ -64,7 +64,7 @@ impl PgNativeObservation {
 	}
 
 	async fn observe(&self, tx: &mut Tx<'_>) -> Result<AdmissionObservation, NativeAdmissionError> {
-		let source_phase = self.installation_binding.pin_source(tx).await?;
+		let source_phase = self.installation_binding.pin_source_if_present(tx).await?;
 		let snapshot = self.control_storage.read_pinned_shared(tx).await?;
 		let control = Arc::new(
 			self.administration

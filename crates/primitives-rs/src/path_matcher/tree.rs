@@ -245,13 +245,12 @@ impl<Value> Tree<Value> {
 		let mut registration_indexes = Vec::new();
 		let mut duplicates = Vec::new();
 		for (later_index, (pattern, value)) in registrations.enumerate() {
-			let pattern = Arc::new(pattern);
-			match tree.insert(Arc::clone(&pattern), value) {
+			match tree.insert(pattern, value) {
 				Ok(()) => registration_indexes.push(later_index),
-				Err(earlier_entry) => duplicates.push(DuplicatePosition {
+				Err((earlier_entry, later_pattern)) => duplicates.push(DuplicatePosition {
 					earlier_pattern: Pattern::clone(&tree.entries[earlier_entry].pattern),
 					earlier_index: registration_indexes[earlier_entry],
-					later_pattern: Pattern::clone(&pattern),
+					later_pattern,
 					later_index,
 				}),
 			}
@@ -265,7 +264,7 @@ impl<Value> Tree<Value> {
 
 	/// Inserts the pattern, or returns the entry index of the earlier pattern
 	/// at its position.
-	fn insert(&mut self, pattern: Arc<Pattern>, value: Value) -> Result<(), usize> {
+	fn insert(&mut self, pattern: Pattern, value: Value) -> Result<(), (usize, Pattern)> {
 		let mut node = 0;
 		for segment in pattern.segments() {
 			// The index that a new child receives.
@@ -302,18 +301,21 @@ impl<Value> Tree<Value> {
 			Terminal::Splat => &mut self.nodes[node].splat,
 		};
 		if let Some(index) = *slot {
-			return Err(index);
+			return Err((index, pattern));
 		}
 		*slot = Some(self.entries.len());
-		self.entries.push(Entry { pattern, value });
+		self.entries.push(Entry {
+			pattern: Arc::new(pattern),
+			value,
+		});
 		Ok(())
 	}
 
 	fn find(&self, segments: &[&str], mode: Mode) -> Option<TreeMatch> {
 		let mut node_index = 0;
 		let mut position = 0;
-		let mut ancestors = Vec::new();
-		let mut alternatives = Vec::new();
+		let mut ancestors: SmallVec<[usize; 8]> = SmallVec::new();
+		let mut alternatives: SmallVec<[Alternative; 8]> = SmallVec::new();
 		loop {
 			let node = &self.nodes[node_index];
 			if position == segments.len() {
@@ -413,7 +415,7 @@ enum Mode {
 }
 
 struct TreeMatch {
-	ancestors: Vec<usize>,
+	ancestors: SmallVec<[usize; 8]>,
 	leaf: usize,
 	splat_start: usize,
 }

@@ -1,5 +1,5 @@
 import { Schema } from "effect";
-import { DEV_ACTIONS, type VormaConfig } from "../../config.ts";
+import { DEV_ACTIONS, type VormaConfig } from "../../config.js";
 
 /** An executable followed by its arguments, run without a shell. */
 const Cmd = Schema.TupleWithRest(Schema.Tuple([Schema.NonEmptyString]), [

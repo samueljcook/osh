@@ -31,7 +31,7 @@ fn identity_validation_refuses_file_and_parent_replacement_after_open() {
 	let options = LockOptions {
 		permissions: Permissions::PlatformDefault,
 	};
-	let (file, _) = open_lock_file(&parent, name, options).unwrap();
+	let file = open_lock_file(&parent, name, options).unwrap();
 	validate_lock_path(&dir, &path, &file).unwrap();
 	file.try_lock().unwrap();
 	std::fs::rename(root.0.join("nested"), root.0.join("moved")).unwrap();
@@ -65,7 +65,7 @@ fn identity_validation_refuses_links_added_after_open() {
 	let dir = Dir::open(&root.0).unwrap();
 	let path = RelativePath::new("update.lock").unwrap();
 	let (parent, name) = dir.open_parent_dir(&path).unwrap();
-	let (file, _) = open_lock_file(
+	let file = open_lock_file(
 		&parent,
 		name,
 		LockOptions {

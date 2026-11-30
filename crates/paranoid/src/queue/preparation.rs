@@ -1,9 +1,8 @@
 use super::{
 	EnqueueOptions, EnqueueRequestError, JobId, JobTimeout, Serialize, StoredJobTimeout, TaskDef,
 };
-use primitives_rs::serialization::json::{
-	self, JsonError, JsonFormat, JsonLimits, SerializeOptions,
-};
+use primitives_rs::serialization::json;
+use primitives_rs::serialization::json::{JsonError, JsonFormat, JsonLimits, SerializeOptions};
 
 const MAX_PAYLOAD_JSON_CONTAINER_DEPTH: usize = 100;
 

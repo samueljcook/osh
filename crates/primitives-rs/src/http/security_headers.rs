@@ -1,8 +1,7 @@
 //! Response security policies and credential-header sensitivity.
 //!
-//! Enable the `security-headers` Cargo feature. [`SecurityHeadersLayer`] applies
-//! a configured policy after the inner service returns a response. It supplies
-//! `X-Content-Type-Options: nosniff` and
+//! [`SecurityHeadersLayer`] applies a configured policy after the inner service
+//! returns a response. It supplies `X-Content-Type-Options: nosniff` and
 //! `X-Permitted-Cross-Domain-Policies: none`, and removes `Server` and
 //! `X-Powered-By`. Applications explicitly select HSTS, referrer, framing,
 //! cross-origin, and browser-permission policies. There is no default profile.

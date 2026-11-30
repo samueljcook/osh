@@ -6,11 +6,11 @@ use super::work::PgRuntimeWorkSnapshot;
 use crate::runtime::local_admission::RuntimeAdmissionSnapshot;
 use crate::runtime::local_admission::lifecycle::{AdmissionLifecycle, StopReason};
 use crate::runtime::participation::{
-	NativeParticipationFenceError, NativeParticipationRemovalResult,
-	NativeParticipationRenewalCompletionError, NativeParticipationRenewalStatus,
-	NativeParticipationRuntimeObserver, NativeParticipationRuntimeSnapshot,
-	NativeParticipationShutdown, NativeParticipationShutdownResult,
-	NativeParticipationShutdownStatus, NativeParticipationShutdownWaitError,
+	NativeParticipationRemovalResult, NativeParticipationRenewalCompletionError,
+	NativeParticipationRenewalStatus, NativeParticipationRuntimeObserver,
+	NativeParticipationRuntimeSnapshot, NativeParticipationShutdown,
+	NativeParticipationShutdownResult, NativeParticipationShutdownStatus,
+	NativeParticipationShutdownWaitError,
 };
 
 /// An observer of a runtime's lifecycle. Keeping an observer does not keep the runtime
@@ -417,15 +417,9 @@ pub(crate) fn shutdown_commit_outcome_is_unknown(
 	outcome: &NativeParticipationShutdownResult,
 ) -> bool {
 	let renewal_uncertain = match &outcome.renewal {
-		Err(NativeParticipationRenewalCompletionError::Fenced(fence)) => match fence.as_ref() {
-			NativeParticipationFenceError::RenewalTimedOut
-			| NativeParticipationFenceError::RenewalCommitUnknown(_)
-			| NativeParticipationFenceError::RenewalTaskAbandoned => true,
-			NativeParticipationFenceError::AuthorityLost(source) => {
-				crate::runtime::participation::commit_outcome_is_unknown(source)
-			}
-			_ => false,
-		},
+		Err(NativeParticipationRenewalCompletionError::Fenced(fence)) => {
+			fence.commit_outcome_is_unknown()
+		}
 		Err(
 			NativeParticipationRenewalCompletionError::TaskAbandoned
 			| NativeParticipationRenewalCompletionError::ShutdownContinuationAbandoned,

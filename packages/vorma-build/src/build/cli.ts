@@ -2,7 +2,6 @@
 import { createRequire } from "node:module";
 import {
 	NodeChildProcessSpawner,
-	NodeCrypto,
 	NodeFileSystem,
 	NodePath,
 	NodeRuntime,
@@ -19,14 +18,14 @@ import {
 	Schema,
 } from "effect";
 import { Argument, Command } from "effect/cli";
-import { checkClientPackageVersion } from "./client-package.ts";
-import { loadVormaConfig } from "./config/load-config.ts";
+import { checkClientPackageVersion } from "./client-package.js";
+import { loadVormaConfig } from "./config/load-config.js";
 import {
 	printBuildIssues,
 	readBuildIssues,
 	toBuildIssues,
 	type VormaBuildIssues,
-} from "./issues.ts";
+} from "./issues.js";
 
 const packageJson = Schema.decodeUnknownSync(
 	Schema.Struct({ version: Schema.NonEmptyString }),
@@ -59,7 +58,7 @@ function loadCmdModule<Module>(
 const buildCmd = Command.make("build", { config: configArg }, ({ config }) => {
 	return Effect.gen(function* () {
 		const { buildVormaApplication } = yield* loadCmdModule(
-			() => import("./build-application.ts"),
+			() => import("./build-application.js"),
 		);
 		const loaded = yield* loadVormaConfig({
 			configPath: config,
@@ -86,7 +85,6 @@ const nodeServices = Layer.provideMerge(
 	NodeChildProcessSpawner.layer,
 	Layer.mergeAll(
 		NodeFileSystem.layer,
-		NodeCrypto.layer,
 		NodePath.layer,
 		NodeStdio.layer,
 		NodeTerminal.layer,
@@ -105,7 +103,7 @@ function reportBuildIssues(issues: VormaBuildIssues): Effect.Effect<void> {
 }
 
 const devCmd = Command.make("dev", { config: configArg }, ({ config }) => {
-	return loadCmdModule(() => import("./dev/session.ts")).pipe(
+	return loadCmdModule(() => import("./dev/session.js")).pipe(
 		Effect.flatMap(({ developApplication }) => developApplication(config)),
 		Effect.catch((failure) => {
 			const issues = readBuildIssues(failure);

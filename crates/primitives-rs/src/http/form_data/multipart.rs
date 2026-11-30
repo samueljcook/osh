@@ -1,8 +1,6 @@
 use std::error::Error;
 use std::io;
 use std::path::PathBuf;
-use std::pin::Pin;
-use std::task::{Context, Poll};
 
 use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt};
@@ -10,12 +8,13 @@ use tempfile::{NamedTempFile, TempPath};
 use tokio::io::AsyncWriteExt;
 
 use super::content_type::FormEncoding;
+use super::framing::MultipartReader;
 use super::{
 	FormContentType, FormData, FormEntry, FormLimit, FormLimitExceeded, FormLimits, FormValue,
 	check_limit,
 };
 
-type BoxError = Box<dyn Error + Send + Sync>;
+pub(super) type BoxError = Box<dyn Error + Send + Sync>;
 
 /// Limits and upload storage for decoding one request body.
 #[derive(Clone, Debug)]
@@ -103,8 +102,12 @@ impl From<FormLimitExceeded> for FormDecodeError {
 /// even when the parameter's value is not valid UTF-8; other parts are text. A
 /// file's name is its `filename` value. Invalid UTF-8 in that value becomes
 /// U+FFFD, and a part with only a `filename*` parameter has an empty file name
-/// because RFC 7578 forbids `filename*` in form data. Repeated and empty names
-/// are preserved in submission order. A part without a name is invalid.
+/// because RFC 7578 forbids `filename*` in form data. Separate parts can have
+/// empty or repeated field names. The decoder preserves their submission order.
+/// Each part requires one Content-Disposition header with the `form-data`
+/// disposition type, one `name` parameter, at most one `filename` parameter,
+/// and at most one `filename*` parameter. Each part permits at most one
+/// Content-Type header and at most 32 headers in total.
 ///
 /// Multipart text uses its `charset` parameter as an Encoding Standard label
 /// and UTF-8 when the parameter is absent. An unknown label makes the body
@@ -123,10 +126,11 @@ impl From<FormLimitExceeded> for FormDecodeError {
 /// cancels reading and drops any uploads. File creation already running on
 /// Tokio's blocking pool finishes independently and drops its result.
 ///
-/// The decoder limits parser read-ahead to chunks of 16 KiB. Multipart headers
-/// and boundary preambles can still occupy up to `limits.max_size` in parser
-/// memory; file and text limits do not limit these structural bytes. Input chunks
-/// themselves are allocated by the caller. Request deadlines belong to the host.
+/// The decoder limits parser read-ahead to chunks of 16 KiB, limits each
+/// part's header section to 16 KiB and 32 header fields, and limits boundary
+/// delimiter transport padding to 16 KiB, independent of `limits.max_size`.
+/// File and text limits apply to part contents. Input chunks themselves are
+/// allocated by the caller. Request deadlines belong to the host.
 pub async fn decode_form_data<S, E>(
 	content_type: FormContentType,
 	body: S,
@@ -136,175 +140,311 @@ where
 	S: Stream<Item = Result<Bytes, E>> + Send,
 	E: Into<BoxError>,
 {
-	let mut body = BoundedBodyChunks {
-		max_size: config.limits.max_size,
-		state: BodyChunkState::Reading(BodyChunkSource {
-			stream: Box::pin(body),
-			pending: Bytes::new(),
-			remaining: config.limits.max_size,
-		}),
-	};
 	match content_type.0 {
 		FormEncoding::UrlEncoded => {
+			let mut stream = std::pin::pin!(body);
 			let mut bytes = BytesMut::new();
-			while let Some(chunk) = body.next().await {
-				bytes.extend_from_slice(&chunk?);
+			while let Some(chunk) = stream.next().await {
+				let chunk = chunk.map_err(|error| FormDecodeError::BodyRead(error.into()))?;
+				check_limit(
+					bytes.len().saturating_add(chunk.len()),
+					Some(config.limits.max_size),
+					FormLimit::InputSize,
+				)?;
+				bytes.extend_from_slice(&chunk);
 			}
 			Ok(FormData::parse_url_encoded(&bytes, config.limits)?)
 		}
 		FormEncoding::Multipart { boundary } => {
-			let form = read_multipart(&mut body, boundary, &config).await?;
-			// Multipart ends at its closing boundary. Read the remaining transport
-			// bytes so that epilogues cannot bypass the request-size limit.
-			while let Some(chunk) = body.next().await {
-				chunk?;
-			}
-			Ok(form)
+			let reader = MultipartReader::new(body, &boundary, config.limits.max_size);
+			read_multipart(reader, &config).await
 		}
 	}
 }
 
-async fn read_multipart<S>(
-	body: S,
-	boundary: String,
+async fn read_multipart<S, E>(
+	mut reader: MultipartReader<S>,
 	config: &FormDecodeConfig,
 ) -> Result<FormData, FormDecodeError>
 where
-	S: Stream<Item = Result<Bytes, FormDecodeError>> + Send,
+	S: Stream<Item = Result<Bytes, E>> + Send,
+	E: Into<BoxError>,
 {
-	let mut multipart = multer::Multipart::new(body, boundary);
 	let mut entries = Vec::new();
-	while let Some(mut field) = multipart.next_field().await.map_err(from_multer)? {
+	while let Some(headers) = reader.next_headers().await? {
 		check_limit(
 			entries.len() + 1,
 			config.limits.max_parts,
 			FormLimit::PartCount,
 		)?;
-		let name = field
-			.name()
-			.ok_or(FormDecodeError::MalformedMultipart)?
-			.to_owned();
-		let file_name = match field.file_name() {
-			Some(file_name) => Some(file_name.to_owned()),
-			None => undecoded_file_name(field.headers()),
-		};
+		let part_content_type = headers
+			.content_type
+			.as_ref()
+			.map(parse_part_content_type)
+			.transpose()?;
+		let PartDisposition { name, file_name } =
+			parse_disposition(headers.disposition.as_bytes())?;
 		let value = if let Some(file_name) = file_name {
-			let content_type = field.content_type().map(ToString::to_string);
-			let temp_path = store_file(&mut field, config).await?;
+			let content_type = part_content_type.map(|media_type| media_type.to_string());
+			let temp_path = store_file(&mut reader, config).await?;
 			FormValue::File(UploadedFile {
 				file_name,
 				content_type,
 				temp_path,
 			})
 		} else {
-			let encoding = match field
-				.content_type()
-				.and_then(|mime| mime.get_param(mime::CHARSET))
-			{
-				Some(charset) => encoding_rs::Encoding::for_label(charset.as_str().as_bytes())
-					.ok_or(FormDecodeError::MalformedMultipart)?,
+			let encoding = match part_content_type.as_ref() {
+				Some(media_type) => {
+					let mut charsets = media_type
+						.params()
+						.iter()
+						.filter(|param| param.name() == "charset");
+					match (charsets.next(), charsets.next()) {
+						(Some(charset), None) => {
+							encoding_rs::Encoding::for_label(charset.value().as_bytes())
+								.ok_or(FormDecodeError::MalformedMultipart)?
+						}
+						(Some(_), Some(_)) => return Err(FormDecodeError::MalformedMultipart),
+						(None, _) => encoding_rs::UTF_8,
+					}
+				}
 				None => encoding_rs::UTF_8,
 			};
-			let mut bytes = BytesMut::new();
-			while let Some(chunk) = field.chunk().await.map_err(from_multer)? {
-				check_limit(
-					bytes.len().saturating_add(chunk.len()),
+			let mut decoder = encoding.new_decoder_without_bom_handling();
+			let mut text = String::new();
+			let mut scratch = String::with_capacity(1024);
+			let mut raw_bytes = 0usize;
+			while let Some(chunk) = reader.next_chunk().await? {
+				raw_bytes = raw_bytes.saturating_add(chunk.len());
+				check_limit(raw_bytes, config.limits.max_text_size, FormLimit::TextSize)?;
+				decode_text_chunk(
+					&mut decoder,
+					&chunk,
+					false,
+					&mut scratch,
+					&mut text,
 					config.limits.max_text_size,
-					FormLimit::TextSize,
 				)?;
-				bytes.extend_from_slice(&chunk);
 			}
-			let text = encoding.decode_without_bom_handling(&bytes).0;
-			check_limit(text.len(), config.limits.max_text_size, FormLimit::TextSize)?;
-			FormValue::Text(text.into_owned())
+			decode_text_chunk(
+				&mut decoder,
+				&[],
+				true,
+				&mut scratch,
+				&mut text,
+				config.limits.max_text_size,
+			)?;
+			FormValue::Text(text)
 		};
 		entries.push(FormEntry { name, value });
 	}
 	Ok(FormData { entries })
 }
 
-/// The file name of a part with a `filename` value that multer does not return,
-/// or `None` when the Content-Disposition has no `filename` or `filename*`
-/// parameter. Multer matches only the lowercase name `filename`, and it returns
-/// no name for a value that is not valid UTF-8 or when a `filename*` parameter
-/// precedes `filename`.
-fn undecoded_file_name(headers: &http::HeaderMap) -> Option<String> {
-	let disposition = headers.get(http::header::CONTENT_DISPOSITION)?.as_bytes();
-	match disposition_parameters(disposition)
-		.find(|(name, _)| name.eq_ignore_ascii_case(b"filename"))
-	{
-		Some((_, value)) => Some(String::from_utf8_lossy(value).replace("\\\"", "\"")),
-		None => disposition_parameters(disposition)
-			.any(|(name, _)| name.eq_ignore_ascii_case(b"filename*"))
-			.then(String::new),
+fn parse_part_content_type(
+	value: &http::HeaderValue,
+) -> Result<crate::http::media_types::MediaType, FormDecodeError> {
+	let text = value
+		.to_str()
+		.map_err(|_| FormDecodeError::MalformedMultipart)?;
+	crate::http::media_types::MediaType::parse(text)
+		.map_err(|_| FormDecodeError::MalformedMultipart)
+}
+
+fn decode_text_chunk(
+	decoder: &mut encoding_rs::Decoder,
+	input: &[u8],
+	last: bool,
+	scratch: &mut String,
+	output: &mut String,
+	max_text_size: Option<usize>,
+) -> Result<(), FormDecodeError> {
+	let mut offset = 0;
+	loop {
+		scratch.clear();
+		let (result, read, _) = decoder.decode_to_string(&input[offset..], scratch, last);
+		offset += read;
+		check_limit(
+			output.len().saturating_add(scratch.len()),
+			max_text_size,
+			FormLimit::TextSize,
+		)?;
+		output.push_str(scratch);
+		if matches!(result, encoding_rs::CoderResult::InputEmpty) {
+			return Ok(());
+		}
 	}
 }
 
-/// The parameters after the disposition type, as raw names and values.
-/// A quoted value excludes its quotes and keeps its backslash escapes. Text
-/// without `=` between two semicolons is skipped.
-fn disposition_parameters(disposition: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
-	let parameters = disposition
-		.iter()
-		.position(|&byte| byte == b';')
-		.map_or(&[][..], |index| &disposition[index + 1..]);
-	let mut rest = parameters;
-	std::iter::from_fn(move || {
-		loop {
-			rest = rest.trim_ascii_start();
-			if rest.is_empty() {
-				return None;
-			}
-			let name_end = rest
-				.iter()
-				.position(|&byte| byte == b'=' || byte == b';')
-				.unwrap_or(rest.len());
-			let name = rest[..name_end].trim_ascii();
-			if rest.get(name_end) != Some(&b'=') {
-				rest = rest.get(name_end + 1..).unwrap_or_default();
-				continue;
-			}
-			let value_start = rest[name_end + 1..].trim_ascii_start();
-			let (value, after_value) = match value_start {
-				[b'"', quoted @ ..] => {
-					let end = quoted_value_len(quoted);
-					(&quoted[..end], quoted.get(end + 1..).unwrap_or_default())
-				}
-				_ => {
-					let end = value_start
-						.iter()
-						.position(|&byte| byte == b';')
-						.unwrap_or(value_start.len());
-					(value_start[..end].trim_ascii(), &value_start[end..])
+struct PartDisposition {
+	name: String,
+	file_name: Option<String>,
+}
+
+fn parse_disposition(disposition: &[u8]) -> Result<PartDisposition, FormDecodeError> {
+	let (disposition_type, mut rest) = match memchr::memchr(b';', disposition) {
+		Some(separator) => (&disposition[..separator], &disposition[separator..]),
+		None => (disposition, &[][..]),
+	};
+	if !trim_ows_bytes(disposition_type).eq_ignore_ascii_case(b"form-data") {
+		return Err(FormDecodeError::MalformedMultipart);
+	}
+	let mut name = None;
+	let mut file_name = None;
+	let mut extended_file_name = false;
+	while let Some(after_separator) = rest.strip_prefix(b";") {
+		let segment = trim_leading_ows_bytes(after_separator);
+		if segment.is_empty() || segment.starts_with(b";") {
+			rest = segment;
+			continue;
+		}
+		let Some(eq_or_semi) = memchr::memchr2(b'=', b';', segment) else {
+			return Err(FormDecodeError::MalformedMultipart);
+		};
+		if segment[eq_or_semi] != b'=' {
+			return Err(FormDecodeError::MalformedMultipart);
+		}
+		let parameter = &segment[..eq_or_semi];
+		if parameter.is_empty() || !parameter.iter().copied().all(is_http_token_byte) {
+			return Err(FormDecodeError::MalformedMultipart);
+		}
+		let value_start = &segment[eq_or_semi + 1..];
+		let value = if let [b'"', quoted @ ..] = value_start {
+			let mut chars = quoted.iter().enumerate();
+			let end = loop {
+				match chars.next() {
+					Some((end, b'"')) => break end,
+					Some((_, b'\\')) => {
+						chars.next();
+					}
+					Some(_) => {}
+					None => return Err(FormDecodeError::MalformedMultipart),
 				}
 			};
-			rest = after_value
-				.iter()
-				.position(|&byte| byte == b';')
-				.map_or(&[][..], |index| &after_value[index + 1..]);
-			return Some((name, value));
+			let trailing = trim_leading_ows_bytes(&quoted[end + 1..]);
+			if !trailing.is_empty() && !trailing.starts_with(b";") {
+				return Err(FormDecodeError::MalformedMultipart);
+			}
+			rest = trailing;
+			DispositionValue::Quoted(&quoted[..end])
+		} else {
+			let end = memchr::memchr(b';', value_start).unwrap_or(value_start.len());
+			let raw_value = trim_trailing_ows_bytes(&value_start[..end]);
+			if raw_value.is_empty()
+				|| raw_value
+					.iter()
+					.any(|byte| matches!(byte, b' ' | b'\t' | b'"' | b'\\' | 0x00..=0x1f | 0x7f))
+			{
+				return Err(FormDecodeError::MalformedMultipart);
+			}
+			rest = &value_start[end..];
+			DispositionValue::Unquoted(raw_value)
+		};
+
+		if parameter.eq_ignore_ascii_case(b"name") {
+			if name.is_some() {
+				return Err(FormDecodeError::MalformedMultipart);
+			}
+			name = Some(value.field_name()?);
+		} else if parameter.eq_ignore_ascii_case(b"filename") {
+			if file_name.is_some() {
+				return Err(FormDecodeError::MalformedMultipart);
+			}
+			file_name = Some(value.file_name());
+		} else if parameter.eq_ignore_ascii_case(b"filename*") {
+			if extended_file_name {
+				return Err(FormDecodeError::MalformedMultipart);
+			}
+			extended_file_name = true;
 		}
+	}
+	Ok(PartDisposition {
+		name: name.ok_or(FormDecodeError::MalformedMultipart)?,
+		file_name: file_name.or_else(|| extended_file_name.then(String::new)),
 	})
 }
 
-/// The length of a quoted value before its closing quote, skipping each byte
-/// after a backslash. An unterminated value extends to the end.
-fn quoted_value_len(quoted: &[u8]) -> usize {
-	let mut index = 0;
-	while let Some(&byte) = quoted.get(index) {
-		match byte {
-			b'"' => return index,
-			b'\\' => index += 2,
-			_ => index += 1,
-		}
-	}
-	quoted.len()
+enum DispositionValue<'a> {
+	Quoted(&'a [u8]),
+	Unquoted(&'a [u8]),
 }
 
-async fn store_file(
-	field: &mut multer::Field<'_>,
+impl DispositionValue<'_> {
+	fn field_name(self) -> Result<String, FormDecodeError> {
+		match self {
+			Self::Quoted(bytes) => String::from_utf8(unescape_quoted_quotes(bytes))
+				.map_err(|_| FormDecodeError::MalformedMultipart),
+			Self::Unquoted(bytes) => std::str::from_utf8(bytes)
+				.map(str::to_owned)
+				.map_err(|_| FormDecodeError::MalformedMultipart),
+		}
+	}
+
+	fn file_name(self) -> String {
+		match self {
+			Self::Unquoted(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+			Self::Quoted(bytes) => {
+				// RFC 7578 and WHATWG HTML preserve literal backslashes (such as Windows
+				// path separators) while unescaping `\"` uniformly across case and order.
+				String::from_utf8_lossy(&unescape_quoted_quotes(bytes)).into_owned()
+			}
+		}
+	}
+}
+
+fn unescape_quoted_quotes(bytes: &[u8]) -> Vec<u8> {
+	let mut unescaped = Vec::with_capacity(bytes.len());
+	let mut index = 0;
+	while index < bytes.len() {
+		if bytes[index] == b'\\' && bytes.get(index + 1) == Some(&b'"') {
+			unescaped.push(b'"');
+			index += 2;
+		} else {
+			unescaped.push(bytes[index]);
+			index += 1;
+		}
+	}
+	unescaped
+}
+
+fn trim_ows_bytes(bytes: &[u8]) -> &[u8] {
+	trim_trailing_ows_bytes(trim_leading_ows_bytes(bytes))
+}
+
+fn trim_leading_ows_bytes(mut bytes: &[u8]) -> &[u8] {
+	while let Some((&first, rest)) = bytes.split_first() {
+		if matches!(first, b' ' | b'\t') {
+			bytes = rest;
+		} else {
+			break;
+		}
+	}
+	bytes
+}
+
+fn trim_trailing_ows_bytes(mut bytes: &[u8]) -> &[u8] {
+	while let Some((&last, rest)) = bytes.split_last() {
+		if matches!(last, b' ' | b'\t') {
+			bytes = rest;
+		} else {
+			break;
+		}
+	}
+	bytes
+}
+
+fn is_http_token_byte(byte: u8) -> bool {
+	byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+}
+
+async fn store_file<S, E>(
+	reader: &mut MultipartReader<S>,
 	config: &FormDecodeConfig,
-) -> Result<TempPath, FormDecodeError> {
+) -> Result<TempPath, FormDecodeError>
+where
+	S: Stream<Item = Result<Bytes, E>>,
+	E: Into<BoxError>,
+{
 	let dir = config.upload_dir.clone();
 	let (handle, temp_path) = tokio::task::spawn_blocking(move || {
 		let temp_file = match dir {
@@ -319,7 +459,7 @@ async fn store_file(
 	.map_err(FormDecodeError::Storage)?;
 	let mut handle = tokio::fs::File::from_std(handle);
 	let mut size = 0usize;
-	while let Some(chunk) = field.chunk().await.map_err(from_multer)? {
+	while let Some(chunk) = reader.next_chunk().await? {
 		size = size.saturating_add(chunk.len());
 		check_limit(size, config.limits.max_file_size, FormLimit::FileSize)?;
 		handle
@@ -332,80 +472,4 @@ async fn store_file(
 	// number of file parts.
 	drop(handle.into_std().await);
 	Ok(temp_path)
-}
-
-fn from_multer(error: multer::Error) -> FormDecodeError {
-	match error {
-		multer::Error::StreamReadFailed(error) => match error.downcast::<FormDecodeError>() {
-			Ok(error) => *error,
-			Err(error) => FormDecodeError::BodyRead(error),
-		},
-		_ => FormDecodeError::MalformedMultipart,
-	}
-}
-
-// Multer reads until Pending before it parses. Yielding between bounded chunks
-// prevents an immediately-ready source from accumulating whole file contents
-// in its internal buffer before file streaming begins.
-struct BoundedBodyChunks<S> {
-	state: BodyChunkState<S>,
-	max_size: usize,
-}
-
-struct BodyChunkSource<S> {
-	stream: Pin<Box<S>>,
-	pending: Bytes,
-	remaining: usize,
-}
-
-enum BodyChunkState<S> {
-	Reading(BodyChunkSource<S>),
-	Yielding(BodyChunkSource<S>),
-	Finished,
-}
-impl<S, E> Stream for BoundedBodyChunks<S>
-where
-	S: Stream<Item = Result<Bytes, E>>,
-	E: Into<BoxError>,
-{
-	type Item = Result<Bytes, FormDecodeError>;
-	fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-		let this = self.get_mut();
-		let mut source = match std::mem::replace(&mut this.state, BodyChunkState::Finished) {
-			BodyChunkState::Finished => return Poll::Ready(None),
-			BodyChunkState::Yielding(source) => {
-				this.state = BodyChunkState::Reading(source);
-				cx.waker().wake_by_ref();
-				return Poll::Pending;
-			}
-			BodyChunkState::Reading(source) => source,
-		};
-		if source.pending.is_empty() {
-			match source.stream.as_mut().poll_next(cx) {
-				Poll::Pending => {
-					this.state = BodyChunkState::Reading(source);
-					return Poll::Pending;
-				}
-				Poll::Ready(None) => return Poll::Ready(None),
-				Poll::Ready(Some(Err(error))) => {
-					return Poll::Ready(Some(Err(FormDecodeError::BodyRead(error.into()))));
-				}
-				Poll::Ready(Some(Ok(chunk))) => {
-					let Some(remaining) = source.remaining.checked_sub(chunk.len()) else {
-						return Poll::Ready(Some(Err(FormLimitExceeded {
-							resource: FormLimit::InputSize,
-							max: this.max_size,
-						}
-						.into())));
-					};
-					source.remaining = remaining;
-					source.pending = chunk;
-				}
-			}
-		}
-		let size = source.pending.len().min(16 * 1024);
-		let chunk = source.pending.split_to(size);
-		this.state = BodyChunkState::Yielding(source);
-		Poll::Ready(Some(Ok(chunk)))
-	}
 }

@@ -1,7 +1,7 @@
 //! The actual lease and source bridge select one complete aggregate invariant.
 
+use crate::contract::{BoundComponentContract, ComponentDeclaration};
 use crate::fleet::lease::{LeaseComponent, LeaseSourceBridge, NativeLeaseBindings};
-use crate::installation::contract::{BoundComponentContract, ComponentDeclaration};
 use crate::runtime::admission::upgrade::contracts::NativeUpgradeContracts;
 use crate::scope::ScopePolicySet;
 use crate::upgrade::work::v10::source_checkpoint::{

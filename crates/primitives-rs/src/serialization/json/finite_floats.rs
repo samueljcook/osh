@@ -27,6 +27,20 @@ use serde::ser::{self, Error as _, Serialize, Serializer};
 /// ```
 pub struct FiniteFloats<'a, T: ?Sized>(pub &'a T);
 
+impl<T: ?Sized> Clone for FiniteFloats<'_, T> {
+	fn clone(&self) -> Self {
+		*self
+	}
+}
+
+impl<T: ?Sized> Copy for FiniteFloats<'_, T> {}
+
+impl<T: std::fmt::Debug + ?Sized> std::fmt::Debug for FiniteFloats<'_, T> {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_tuple("FiniteFloats").field(&self.0).finish()
+	}
+}
+
 impl<T: Serialize + ?Sized> Serialize for FiniteFloats<'_, T> {
 	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
 		self.0.serialize(FiniteFloatSerializer(serializer))
@@ -294,6 +308,15 @@ impl<C: ser::SerializeMap> ser::SerializeMap for FiniteFloatCompound<C> {
 
 	fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), C::Error> {
 		self.0.serialize_value(&FiniteFloats(value))
+	}
+
+	fn serialize_entry<K: Serialize + ?Sized, V: Serialize + ?Sized>(
+		&mut self,
+		key: &K,
+		value: &V,
+	) -> Result<(), C::Error> {
+		self.0
+			.serialize_entry(&FiniteFloats(key), &FiniteFloats(value))
 	}
 
 	fn end(self) -> Result<C::Ok, C::Error> {

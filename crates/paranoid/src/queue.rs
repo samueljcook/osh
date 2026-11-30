@@ -55,7 +55,9 @@
 
 use crate::db::{
 	DatabaseOperationKind, RetryClassification, WritePool, WriteTx,
-	finish_pool_owned_write_transaction_and_preserve_rollback_error, owned_portable_query,
+	finish_pool_owned_write_transaction_and_preserve_rollback_error,
+	finish_pool_owned_write_transaction_rolled_back_and_preserve_rollback_error,
+	owned_portable_query,
 };
 use crate::installation::ComponentSchemaMigrationVersion;
 use primitives_rs::id::time_sortable as id;
@@ -76,7 +78,7 @@ pub(crate) mod v10;
 pub(crate) mod validation;
 pub(crate) mod worker;
 pub(crate) use v10::source_schema::{
-	PublishedV10QueueLayout, QueueSourceSchemaTables,
+	PublishedV10QueueLayout, QueueSourceSchemaTables, queue_source_schema_instance_key,
 	read_published_v10_layout_in_current_transaction,
 	validate_published_v10_physical_in_current_transaction,
 };
@@ -153,3 +155,6 @@ pub use worker::model::{
 use operation_names::*;
 
 pub(crate) use state::upgrade;
+
+#[cfg(test)]
+mod tests;

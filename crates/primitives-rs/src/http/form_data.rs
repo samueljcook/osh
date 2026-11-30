@@ -23,6 +23,8 @@
 mod content_type;
 mod deserialize;
 #[cfg(feature = "form-data-multipart")]
+mod framing;
+#[cfg(feature = "form-data-multipart")]
 mod multipart;
 
 pub use content_type::{FormContentType, FormContentTypeError};

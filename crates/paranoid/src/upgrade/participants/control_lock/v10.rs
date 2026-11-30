@@ -1,15 +1,20 @@
 //! Fixed source-data observations inside the actual canonical exclusive control guard.
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
+use crate::fleet::lease::v10::rekey::rekey_v10_leases_in_transaction;
 use crate::installation::administration::PgNativeAdministration;
+use crate::installation::component_ledger::copy_v10_schema_ledger_rows_in_transaction;
 use crate::installation::control_state::InstallationControlState;
+use crate::installation::creation::PgNativeStorageBindings;
 use crate::installation::v10::{PgV10SourceDataEmptinessStorage, PgV10SourceDescriptor};
 use crate::runtime::admission::bindings::{
 	InstallationStorageRoute, PgInstallationAdmissionBinding,
 };
 use crate::runtime::admission::upgrade::NativeUpgradeInvocation;
 use crate::upgrade::participants::NativeUpgradeParticipantsError;
+use crate::upgrade::participants::target_completion::TargetCompletionError;
 use crate::upgrade::participants::v10::source_data::{
 	SourceDataRetirementCauseError, SourceDataRetirementRequest,
 };
@@ -118,6 +123,68 @@ impl PgParticipantControlLock<'_, '_> {
 			.validate_retained_layout(self.physical.companion_tx())
 			.await
 			.map_err(SourceDataRetirementCauseError::SourceSchema)?;
+		completion.complete();
+		Ok(())
+	}
+
+	/// Copies every remaining non-internal row from the v10 `schema_ledger` table into native
+	/// `paranoid.component-schema-ledger` under this exclusive guard after a complete compatible
+	/// participant inspection.
+	pub(in crate::upgrade) async fn copy_v10_schema_ledger_rows_to_native(
+		&mut self,
+		current: &InstallationControlState,
+		native: &PgNativeStorageBindings,
+		source: &PgV10SourceDescriptor,
+		conflict_attempts: NonZeroU32,
+	) -> Result<(), NativeUpgradeParticipantsError> {
+		if !matches!(self.inspection, super::InspectionState::Compatible) {
+			return Err(NativeUpgradeParticipantsError::InspectionNotCompleted);
+		}
+		let tx = self.physical.companion_tx();
+		let mut completion = tx.track_state_mutation();
+		copy_v10_schema_ledger_rows_in_transaction(tx, current, native, source, conflict_attempts)
+			.await
+			.map_err(|error| TargetCompletionError::SchemaLedgerCopy(Box::new(error)))?;
+		completion.complete();
+		Ok(())
+	}
+
+	/// Atomically rekeys v10-prefixed `PgMutex`, `PgCron`, and `PgOnce` lease records into their
+	/// `NativeFresh` keys under this exclusive guard before committing `NativeFresh`.
+	pub(in crate::upgrade) async fn rekey_v10_leases_to_native(
+		&mut self,
+		native: &PgNativeStorageBindings,
+		source: &PgV10SourceDescriptor,
+		conflict_attempts: NonZeroU32,
+	) -> Result<(), NativeUpgradeParticipantsError> {
+		if !matches!(self.inspection, super::InspectionState::Compatible) {
+			return Err(NativeUpgradeParticipantsError::InspectionNotCompleted);
+		}
+		let tx = self.physical.companion_tx();
+		let mut completion = tx.track_state_mutation();
+		rekey_v10_leases_in_transaction(tx, native, source, conflict_attempts)
+			.await
+			.map_err(|error| TargetCompletionError::LeaseRekey(Box::new(error)))?;
+		completion.complete();
+		Ok(())
+	}
+
+	/// Drops all v10 source tables inside this exclusive guard before writing the final
+	/// `NativeFresh` control record so any table-drop error rolls back the entire transaction
+	/// cleanly without leaving `physical` marked complete.
+	pub(in crate::upgrade) async fn drop_v10_tables(
+		&mut self,
+		source: &PgV10SourceDescriptor,
+	) -> Result<(), NativeUpgradeParticipantsError> {
+		if !matches!(self.inspection, super::InspectionState::Compatible) {
+			return Err(NativeUpgradeParticipantsError::InspectionNotCompleted);
+		}
+		let tx = self.physical.companion_tx();
+		let mut completion = tx.track_state_mutation();
+		source
+			.drop_all_tables(tx)
+			.await
+			.map_err(TargetCompletionError::V10TableDrop)?;
 		completion.complete();
 		Ok(())
 	}

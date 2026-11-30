@@ -16,8 +16,8 @@ use crate::records::{IndexScalar, RecordIdentity, StateTimestampMicros};
 use crate::scope::ScopeReadError;
 
 use super::PgDocument;
+use crate::db::ProtocolError;
 use crate::db::{Database, DatabaseError, TransactionFailure, run_transaction_read};
-use crate::installation::ProtocolError;
 use crate::kv::document::postgres::index::{PgDocumentQueryBinding, PgDocumentQueryBindingFields};
 use crate::kv::document::postgres::selection::{
 	PgDocumentSelectionFields, PgDocumentSelectionRequest, PgPhysicalDocumentSelectionError,

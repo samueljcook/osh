@@ -1,7 +1,7 @@
 use super::{
 	encryption::{self, MAX_ASSOCIATED_DATA_LEN, MIN_ENVELOPE_LEN},
 	hash,
-	keysets::derive_keyset_from_latest_first_keys,
+	keysets::{KeysetError, derive_keyset_from_latest_first_keys},
 	password_derivation::{self, Parameters},
 	password_encryption::{Error, PasswordDecryptInput, PasswordEncryptInput},
 };
@@ -49,8 +49,17 @@ pub(super) fn encrypt(
 	let root = parameters
 		.derive_key(input.password, input.limits)
 		.map_err(Error::Derivation)?;
-	let keyset = derive_keyset_from_latest_first_keys([root], format.key_purpose)
-		.expect("one root and the fixed protocol purpose satisfy keyset bounds");
+	let keyset =
+		derive_keyset_from_latest_first_keys([root], format.key_purpose).map_err(|error| {
+			match error {
+				KeysetError::AllocationFailed => Error::AllocationFailed,
+				other => {
+					unreachable!(
+						"one root and the fixed protocol purpose satisfy keyset bounds: {other}"
+					)
+				}
+			}
+		})?;
 	let mut header = [0; HEADER_LEN];
 	header[..5].copy_from_slice(format.prefix);
 	header[5] = u8::from(input.password.additional_secret.is_some());
@@ -89,8 +98,17 @@ pub(super) fn decrypt(
 	let root = parameters(bytes)
 		.derive_key(input.password, input.limits)
 		.map_err(Error::Derivation)?;
-	let keyset = derive_keyset_from_latest_first_keys([root], format.key_purpose)
-		.expect("one root and the fixed protocol purpose satisfy keyset bounds");
+	let keyset =
+		derive_keyset_from_latest_first_keys([root], format.key_purpose).map_err(|error| {
+			match error {
+				KeysetError::AllocationFailed => Error::AllocationFailed,
+				other => {
+					unreachable!(
+						"one root and the fixed protocol purpose satisfy keyset bounds: {other}"
+					)
+				}
+			}
+		})?;
 	let associated_data = hash_context(
 		ContextHashInput {
 			header: &bytes[..HEADER_LEN],

@@ -25,8 +25,8 @@ export default [
 	}),
 	createView({
 		pattern: "/about",
-		component: () => (
-			<p>The root counter retains its value during navigation.</p>
-		),
+		component: () => {
+			return <p>The root counter retains its value during navigation.</p>;
+		},
 	}),
 ];

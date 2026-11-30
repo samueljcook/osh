@@ -2,6 +2,7 @@
 
 use std::{fmt, num::NonZeroU32};
 
+use crate::contract::ContractStateReadError;
 use crate::fleet::counter::state::CounterRepresentationError;
 use crate::fleet::scalar::FleetScalarCode;
 use crate::fleet::scalar_codec::ScalarStateError;
@@ -10,7 +11,6 @@ use crate::fleet::v10::scalar_source_bridge::{
 	ScalarFleetSourceImport, ScalarFleetSourceImportError, ScalarFleetSourceRecord,
 };
 use crate::fleet::v10::source_state_keys::{FleetSourceFamily, FleetSourceKey, FleetSourceKeyKind};
-use crate::installation::contract::ContractStateReadError;
 use crate::installation::v10::candidate_page::{
 	PgV10SourceCandidateStorage, SourceCandidateKey, SourceCandidatePageError,
 	SourceCandidatePageRequest, SourceCandidateSelection,

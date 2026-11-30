@@ -9,8 +9,8 @@ use primitives_rs::encoding::decimal::parse_canonical_decimal;
 use primitives_rs::id::time_sortable::{SORTABLE_ID_LEN, SortableId};
 use serde::{Deserialize, Serialize};
 
-use crate::installation::contract::policy_wire::ComponentPolicyWire;
-use crate::installation::contract::{ComponentPolicy, StateContractError};
+use crate::contract::policy_wire::ComponentPolicyWire;
+use crate::contract::{ComponentPolicy, StateContractError};
 use crate::scope::wire::{ScopePolicySetWire, ScopeWireError};
 use crate::scope::{ScopeOwner, ScopePolicy, ScopePolicySet};
 
@@ -74,11 +74,12 @@ impl PolicyUpgradeRequest {
 					.policies()
 					.iter()
 					.any(|bound| stored.matches_policy(bound))
-			}) && match (self.scope_replacements(), candidate.scope_replacements()) {
-			(None, None) => true,
-			(Some(stored), Some(bound)) => stored.matches_policies(bound),
-			_ => false,
-		}
+			})
+			&& match (self.scope_replacements(), candidate.scope_replacements()) {
+				(None, None) => true,
+				(Some(stored), Some(bound)) => stored.matches_policies(bound),
+				_ => false,
+			}
 	}
 
 	/// Policy lists are sets by parsed identity; declaration iteration order does not constrain
@@ -93,11 +94,12 @@ impl PolicyUpgradeRequest {
 					.policies
 					.iter()
 					.any(|other| policy.matches_policy(other))
-			}) && match (self.scope_replacements(), other.scope_replacements()) {
-			(None, None) => true,
-			(Some(scopes), Some(other)) => scopes.matches_policies(other),
-			_ => false,
-		}
+			})
+			&& match (self.scope_replacements(), other.scope_replacements()) {
+				(None, None) => true,
+				(Some(scopes), Some(other)) => scopes.matches_policies(other),
+				_ => false,
+			}
 	}
 
 	pub(in crate::upgrade) fn from_wire_parts(

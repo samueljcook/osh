@@ -42,13 +42,13 @@ pub(super) fn normalize_request_origin_header(
 /// `label` names the header or configuration field that the origin came from, and it
 /// appears in the returned error.
 pub fn normalize_exact_origin(origin: &str, label: &'static str) -> Result<String, Error> {
-	validate_origin_size(origin, label)?;
+	validate_origin_size(origin, label, false)?;
 	let authority = origin
 		.split_once("://")
 		.ok_or(Error::OriginContainsNonOriginParts { label })?
 		.1;
-	let authority = authority.strip_suffix('/').unwrap_or(authority);
-	if authority.is_empty() || authority.contains(['/', '?', '#', '@']) {
+	if authority.is_empty() || authority.ends_with(':') || authority.contains(['/', '?', '#', '@'])
+	{
 		return Err(Error::OriginContainsNonOriginParts { label });
 	}
 	let parsed = Url::parse(origin).map_err(|source| Error::OriginParse { label, source })?;
@@ -57,13 +57,17 @@ pub fn normalize_exact_origin(origin: &str, label: &'static str) -> Result<Strin
 }
 
 fn normalize_referer_origin(referer: &str, label: &'static str) -> Result<String, Error> {
-	validate_origin_size(referer, label)?;
+	validate_origin_size(referer, label, true)?;
 	let parsed = Url::parse(referer).map_err(|source| Error::OriginParse { label, source })?;
 	reject_credentials(&parsed, label)?;
 	normalized_scheme_host_port(&parsed, label)
 }
 
-fn validate_origin_size(value: &str, label: &'static str) -> Result<(), Error> {
+fn validate_origin_size(
+	value: &str,
+	label: &'static str,
+	allow_query_or_fragment_backslash: bool,
+) -> Result<(), Error> {
 	if value.len() > MAX_CSRF_ORIGIN_SIZE {
 		return Err(Error::OriginTooLarge {
 			label,
@@ -71,10 +75,15 @@ fn validate_origin_size(value: &str, label: &'static str) -> Result<(), Error> {
 			max: MAX_CSRF_ORIGIN_SIZE,
 		});
 	}
-	if value
-		.bytes()
-		.any(|byte| byte <= 0x20 || byte == 0x7f || byte == b'\\')
-	{
+	if value.bytes().any(|byte| byte <= 0x20 || byte == 0x7f) {
+		return Err(Error::OriginContainsNonOriginParts { label });
+	}
+	let before_query_or_fragment = if allow_query_or_fragment_backslash {
+		value.split(['?', '#']).next().unwrap_or(value)
+	} else {
+		value
+	};
+	if before_query_or_fragment.as_bytes().contains(&b'\\') {
 		return Err(Error::OriginContainsNonOriginParts { label });
 	}
 	let (_, authority_and_path) = value

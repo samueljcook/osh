@@ -1,4 +1,6 @@
-use crate::db::{PgIdentifier, PgQualifiedTableName, migration_object_identifier};
+use crate::db::{
+	MigrationObjectIdentifierInput, PgIdentifier, PgQualifiedTableName, migration_object_identifier,
+};
 use crate::kv::MAX_KEY_LEN;
 
 pub const EXPIRES_AT_INDEX_SUFFIX: &str = "expires_at";
@@ -149,5 +151,9 @@ pub(super) fn migration_index_identifier_for_table(
 	table_name: &PgQualifiedTableName,
 	suffix: &str,
 ) -> PgIdentifier {
-	migration_object_identifier(INDEX_KIND, table_name, suffix)
+	migration_object_identifier(MigrationObjectIdentifierInput {
+		kind: INDEX_KIND,
+		table_name,
+		suffix,
+	})
 }

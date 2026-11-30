@@ -18,11 +18,11 @@ use super::v10::source_bridge::{LeaseSourceBindingError, LeaseSourceBridge, Leas
 use super::v10::source_execution::LeaseSourceExecutionError;
 use super::v10::source_store::{LeaseSourceOrigin, LeaseSourceStorageError, PgLeaseSourceStorage};
 use super::{Claim, ClaimDuration, HolderPrefix, HolderSnapshot, LeaseKey, RandomnessError, Token};
+use crate::db::ProtocolError;
 use crate::db::{
 	Database, DatabaseError, TransactionFailure, WritePool, WriteTx, run_transaction_read,
 	run_transaction_write,
 };
-use crate::installation::ProtocolError;
 use crate::records::postgres::{PgPointStorage, StateStorageError};
 use crate::records::{PointRecordRead, RecordIdentity, RecordKey, RecordNamespace};
 use crate::runtime::admission::bindings::InstallationStorageRoute;
@@ -50,12 +50,47 @@ pub(crate) struct NativeLeaseSourceBindings {
 	pub(crate) bridge: Arc<LeaseSourceBridge>,
 }
 
+/// Logical key mapping for one lease handle across `Imported -> NativeFresh` finalization.
+#[derive(Clone, Eq, PartialEq)]
+enum LeaseKeyBinding {
+	Fixed {
+		key: LeaseKey,
+		identity: RecordIdentity,
+	},
+	Transitioning {
+		imported_key: LeaseKey,
+		imported_identity: RecordIdentity,
+		native_fresh_key: LeaseKey,
+		native_fresh_identity: RecordIdentity,
+	},
+	ImportedOnly {
+		imported_key: LeaseKey,
+		imported_identity: RecordIdentity,
+	},
+}
+
+/// Route-resolved database lease target for one admitted transaction.
+pub(crate) struct ResolvedLeaseTarget {
+	pub(crate) key: LeaseKey,
+	pub(crate) identity: RecordIdentity,
+	pub(crate) accepted_pre_transition_key: Option<LeaseKey>,
+}
+
+impl ResolvedLeaseTarget {
+	fn matches_authority_key(&self, candidate: &LeaseKey) -> bool {
+		candidate == &self.key
+			|| self
+				.accepted_pre_transition_key
+				.as_ref()
+				.is_some_and(|prior| prior == candidate)
+	}
+}
+
 /// One logical lease, retaining admission bindings without owning runtime lifecycle.
 #[derive(Clone)]
 pub(crate) struct PgNativeLease {
 	pub(super) bindings: Arc<NativeLeaseBindings>,
-	key: LeaseKey,
-	identity: RecordIdentity,
+	key_binding: LeaseKeyBinding,
 	sharing: LeaseV10Sharing,
 }
 
@@ -90,6 +125,43 @@ impl PgNativeLease {
 		Self::with_sharing(bindings, key, LeaseV10Sharing::SharedWithV10)
 	}
 
+	/// A lease for `PgMutex`, `PgCron`, or `PgOnce` on an `Imported` runtime that switches
+	/// atomically from its v10 `<fleet_root>:...` key to its `NativeFresh` key once finalization
+	/// commits.
+	pub(crate) fn new_transitioning(
+		bindings: Arc<NativeLeaseBindings>,
+		imported_key: LeaseKey,
+		native_fresh_key: Option<LeaseKey>,
+	) -> Self {
+		let imported_identity = RecordIdentity::new(
+			bindings.namespace.clone(),
+			RecordKey::new(imported_key.as_str().as_bytes().to_vec()),
+		);
+		let key_binding = match native_fresh_key {
+			Some(native_fresh_key) => {
+				let native_fresh_identity = RecordIdentity::new(
+					bindings.namespace.clone(),
+					RecordKey::new(native_fresh_key.as_str().as_bytes().to_vec()),
+				);
+				LeaseKeyBinding::Transitioning {
+					imported_key,
+					imported_identity,
+					native_fresh_key,
+					native_fresh_identity,
+				}
+			}
+			None => LeaseKeyBinding::ImportedOnly {
+				imported_key,
+				imported_identity,
+			},
+		};
+		Self {
+			bindings,
+			key_binding,
+			sharing: LeaseV10Sharing::SharedWithV10,
+		}
+	}
+
 	/// A lease that no v10 deployment takes, such as the computation lease of a cache scope
 	/// that starts with no stored values in v11.
 	pub(crate) fn new_native_only(bindings: Arc<NativeLeaseBindings>, key: LeaseKey) -> Self {
@@ -107,10 +179,60 @@ impl PgNativeLease {
 		);
 		Self {
 			bindings,
-			key,
-			identity,
+			key_binding: LeaseKeyBinding::Fixed { key, identity },
 			sharing,
 		}
+	}
+
+	pub(crate) fn resolve_for_route(
+		&self,
+		route: InstallationStorageRoute,
+	) -> Result<ResolvedLeaseTarget, LeaseBindingError> {
+		match &self.key_binding {
+			LeaseKeyBinding::Fixed { key, identity } => Ok(ResolvedLeaseTarget {
+				key: key.clone(),
+				identity: identity.clone(),
+				accepted_pre_transition_key: None,
+			}),
+			LeaseKeyBinding::Transitioning {
+				imported_key,
+				imported_identity,
+				native_fresh_key,
+				native_fresh_identity,
+			} => {
+				if route == InstallationStorageRoute::NativeFresh {
+					Ok(ResolvedLeaseTarget {
+						key: native_fresh_key.clone(),
+						identity: native_fresh_identity.clone(),
+						accepted_pre_transition_key: Some(imported_key.clone()),
+					})
+				} else {
+					Ok(ResolvedLeaseTarget {
+						key: imported_key.clone(),
+						identity: imported_identity.clone(),
+						accepted_pre_transition_key: None,
+					})
+				}
+			}
+			LeaseKeyBinding::ImportedOnly {
+				imported_key,
+				imported_identity,
+			} => {
+				if route == InstallationStorageRoute::NativeFresh {
+					Err(LeaseBindingError::FinalizedKeyTooLong)
+				} else {
+					Ok(ResolvedLeaseTarget {
+						key: imported_key.clone(),
+						identity: imported_identity.clone(),
+						accepted_pre_transition_key: None,
+					})
+				}
+			}
+		}
+	}
+
+	pub(crate) fn matches_binding(&self, other: &Self) -> bool {
+		self.key_binding == other.key_binding
 	}
 
 	/// The route of this lease's record under `contracts`.
@@ -138,11 +260,23 @@ impl PgNativeLease {
 	}
 
 	pub(crate) fn key(&self) -> &LeaseKey {
-		&self.key
+		match &self.key_binding {
+			LeaseKeyBinding::Fixed { key, .. } => key,
+			LeaseKeyBinding::Transitioning { imported_key, .. }
+			| LeaseKeyBinding::ImportedOnly { imported_key, .. } => imported_key,
+		}
 	}
 
 	pub(crate) fn identity(&self) -> &RecordIdentity {
-		&self.identity
+		match &self.key_binding {
+			LeaseKeyBinding::Fixed { identity, .. } => identity,
+			LeaseKeyBinding::Transitioning {
+				imported_identity, ..
+			}
+			| LeaseKeyBinding::ImportedOnly {
+				imported_identity, ..
+			} => imported_identity,
+		}
 	}
 
 	pub(crate) fn shares_admission(&self, admission: &PgNativeAdmission) -> bool {
@@ -156,10 +290,13 @@ impl PgNativeLease {
 	) -> Result<Option<HolderSnapshot>, NativeLeaseError> {
 		run_transaction_read(database, "fleet.native_lease.fetch_holder", async |tx| {
 			let bindings = Arc::clone(&self.bindings);
-			let key = self.key.clone();
+			let lease = self.clone();
 			self.bindings
 				.admission
 				.execute_read_with_contracts(tx, async move |contracts, tx| {
+					let resolved = lease
+						.resolve_for_route(contracts.storage_route())
+						.map_err(|error| NativeOperationError::Operation(error.into()))?;
 					NativeLeaseReadBindings {
 						component: &bindings.component,
 						storage: &bindings.storage,
@@ -167,7 +304,12 @@ impl PgNativeLease {
 						namespace: &bindings.namespace,
 						installation: bindings.admission.installation_binding(),
 					}
-					.fetch_holder(tx, &contracts, &key, self.storage_route(&contracts))
+					.fetch_holder(
+						tx,
+						&contracts,
+						&resolved.key,
+						lease.storage_route(&contracts),
+					)
 					.await
 				})
 				.await
@@ -255,14 +397,18 @@ impl PgNativeLease {
 		acquisition: LeaseAcquisition,
 	) -> Result<Option<TentativeLeaseAuthority>, NativeLeaseError> {
 		let bindings = Arc::clone(&self.bindings);
-		let identity = self.identity.clone();
-		let key = self.key.clone();
+		let resolved = self.resolve_for_route(contracts.storage_route())?;
+		let key = resolved.key;
+		let identity = resolved.identity;
 		let declaration = bindings.component.declaration();
 		let contract = contracts
 			.bind(&declaration)
 			.map_err(NativeLeaseError::Admission)?;
 		async {
-			let schema = contract.transitions().bind_schema(&contract, key.clone())?;
+			let schema = contract
+				.transitions()
+				.bind_schema(&contract, key.clone())?
+				.with_pre_transition_key(resolved.accepted_pre_transition_key);
 			match self.storage_route(&contracts) {
 				InstallationStorageRoute::NativeFresh
 				| InstallationStorageRoute::NativeImported => {
@@ -320,23 +466,25 @@ impl PgNativeLease {
 		duration: ClaimDuration,
 	) -> Result<Option<TentativeLeaseAuthority>, NativeLeaseError> {
 		let bindings = Arc::clone(&self.bindings);
-		let identity = self.identity.clone();
-		let key = self.key.clone();
+		let resolved = self.resolve_for_route(contracts.storage_route())?;
 		let declaration = bindings.component.declaration();
 		let contract = contracts
 			.bind(&declaration)
 			.map_err(NativeLeaseError::Admission)?;
 		async {
-			let schema = contract.transitions().bind_schema(&contract, key.clone())?;
+			let schema = contract
+				.transitions()
+				.bind_schema(&contract, resolved.key.clone())?
+				.with_pre_transition_key(resolved.accepted_pre_transition_key.clone());
 			match self.storage_route(&contracts) {
 				InstallationStorageRoute::NativeFresh
 				| InstallationStorageRoute::NativeImported => {
-					if authority.key() != &key {
+					if !resolved.matches_authority_key(authority.key()) {
 						return Ok(None);
 					}
 					let lock = bindings
 						.storage
-						.lock(tx, &identity, bindings.conflict_attempts)
+						.lock(tx, &resolved.identity, bindings.conflict_attempts)
 						.await?;
 					schema
 						.renew(lock, authority, next_token, duration)
@@ -353,12 +501,19 @@ impl PgNativeLease {
 						.transitions()
 						.require_sql_execution(&bridge)
 						.map_err(NativeLeaseError::SourceBinding)?;
-					if authority.key() != &key {
+					if !resolved.matches_authority_key(authority.key()) {
 						return Ok(None);
 					}
-					sql.renew(&source.storage, tx, &key, authority, next_token, duration)
-						.await
-						.map_err(NativeLeaseError::SourceExecution)
+					sql.renew(
+						&source.storage,
+						tx,
+						&resolved.key,
+						authority,
+						next_token,
+						duration,
+					)
+					.await
+					.map_err(NativeLeaseError::SourceExecution)
 				}
 				InstallationStorageRoute::SourceRelocation => {
 					let source = self.source()?;
@@ -366,12 +521,12 @@ impl PgNativeLease {
 					let bridge = contracts
 						.bind(&declaration)
 						.map_err(NativeLeaseError::Admission)?;
-					if authority.key() != &key {
+					if !resolved.matches_authority_key(authority.key()) {
 						return Ok(None);
 					}
 					let lock = source
 						.storage
-						.lock(tx, key, bindings.conflict_attempts)
+						.lock(tx, resolved.key, bindings.conflict_attempts)
 						.await?;
 					let point = lock.into_point_lock(&bridge, &schema).await?;
 					schema
@@ -412,23 +567,25 @@ impl PgNativeLease {
 		authority: LeaseReleaseAuthorization<'_>,
 	) -> Result<bool, NativeLeaseError> {
 		let bindings = Arc::clone(&self.bindings);
-		let identity = self.identity.clone();
-		let key = self.key.clone();
+		let resolved = self.resolve_for_route(contracts.storage_route())?;
 		let declaration = bindings.component.declaration();
 		let contract = contracts
 			.bind(&declaration)
 			.map_err(NativeLeaseError::Admission)?;
 		async {
-			let schema = contract.transitions().bind_schema(&contract, key.clone())?;
+			let schema = contract
+				.transitions()
+				.bind_schema(&contract, resolved.key.clone())?
+				.with_pre_transition_key(resolved.accepted_pre_transition_key.clone());
 			match self.storage_route(&contracts) {
 				InstallationStorageRoute::NativeFresh
 				| InstallationStorageRoute::NativeImported => {
-					if authority.key() != &key {
+					if !resolved.matches_authority_key(authority.key()) {
 						return Ok(false);
 					}
 					let lock = bindings
 						.storage
-						.lock(tx, &identity, bindings.conflict_attempts)
+						.lock(tx, &resolved.identity, bindings.conflict_attempts)
 						.await?;
 					match authority {
 						LeaseReleaseAuthorization::Claim(claim) => {
@@ -450,15 +607,16 @@ impl PgNativeLease {
 						.transitions()
 						.require_sql_execution(&bridge)
 						.map_err(NativeLeaseError::SourceBinding)?;
-					if authority.key() != &key {
+					if !resolved.matches_authority_key(authority.key()) {
 						return Ok(false);
 					}
 					match authority {
 						LeaseReleaseAuthorization::Claim(claim) => {
-							sql.release(&source.storage, tx, &key, claim).await
+							sql.release(&source.storage, tx, &resolved.key, claim).await
 						}
 						LeaseReleaseAuthorization::Cleanup(target) => {
-							sql.release_cleanup(&source.storage, tx, &key, target).await
+							sql.release_cleanup(&source.storage, tx, &resolved.key, target)
+								.await
 						}
 					}
 					.map_err(NativeLeaseError::SourceExecution)
@@ -469,12 +627,12 @@ impl PgNativeLease {
 					let bridge = contracts
 						.bind(&declaration)
 						.map_err(NativeLeaseError::Admission)?;
-					if authority.key() != &key {
+					if !resolved.matches_authority_key(authority.key()) {
 						return Ok(false);
 					}
 					let lock = source
 						.storage
-						.lock(tx, key, bindings.conflict_attempts)
+						.lock(tx, resolved.key, bindings.conflict_attempts)
 						.await?;
 					let point = lock.into_point_lock(&bridge, &schema).await?;
 					match authority {

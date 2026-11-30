@@ -41,7 +41,7 @@ pub(crate) const MAX_SCHEMA_LEDGER_COMPONENT_LEN: usize = 128;
 pub(crate) const MAX_SCHEMA_LEDGER_INSTANCE_KEY_LEN: usize = 1024;
 pub(crate) const MAX_SCHEMA_LEDGER_FINGERPRINT_LEN: usize = 256;
 const SCHEMA_LEDGER_C_COLLATION: &str = "C";
-const SCHEMA_LEDGER_SCHEMA_COMPONENT: &str = "schema_ledger";
+pub(crate) const SCHEMA_LEDGER_SCHEMA_COMPONENT: &str = "schema_ledger";
 const SCHEMA_LEDGER_SCHEMA_VERSION: i32 = 1;
 const SCHEMA_LEDGER_SCHEMA_FINGERPRINT: &str = "paranoid.schema_ledger.v1";
 
@@ -330,9 +330,8 @@ fn schema_ledger_column_list(columns: &[SchemaLedgerColumn]) -> String {
 		.join(", ")
 }
 
-#[cfg(feature = "__internal")]
-#[doc(hidden)]
-pub fn schema_ledger_table_name_for_tests() -> PgQualifiedTableName {
+#[cfg(test)]
+pub(crate) fn schema_ledger_table_name_for_tests() -> PgQualifiedTableName {
 	crate::db::table_name_for_tests("__paranoid_test_schema_ledger")
 }
 
@@ -634,7 +633,63 @@ where
 		.join(";")
 }
 
-fn schema_ledger_schema_instance_key(table_name: &PgQualifiedTableName) -> String {
+pub(crate) const SCHEMA_LEDGER_FETCH_ALL_ROWS_LABEL: &str = "db.schema_ledger.fetch_all_rows";
+
+/// One validated row stored in a v10 `schema_ledger` table.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RecordedSchemaLedgerRow {
+	pub(crate) component: String,
+	pub(crate) instance_key: String,
+	pub(crate) version: i32,
+	pub(crate) fingerprint: String,
+}
+
+/// Reads and validates every row in a validated v10 `schema_ledger` table in deterministic key
+/// order.
+pub(crate) async fn fetch_all_component_schema_rows_in_current_transaction(
+	tx: &mut Tx<'_>,
+	table_name: &PgQualifiedTableName,
+) -> Result<Vec<RecordedSchemaLedgerRow>, SchemaError> {
+	let component = SchemaLedgerColumn::Component.name();
+	let instance_key = SchemaLedgerColumn::InstanceKey.name();
+	let schema_version = SchemaLedgerColumn::SchemaVersion.name();
+	let schema_fingerprint = SchemaLedgerColumn::SchemaFingerprint.name();
+	let statement = format!(
+		"SELECT {component}, {instance_key}, {schema_version}, {schema_fingerprint} \
+		 FROM ONLY {} \
+		 ORDER BY {component} ASC, {instance_key} ASC",
+		table_name.quoted()
+	);
+	tx.record_database_operation(
+		DatabaseOperationKind::FetchAll,
+		SCHEMA_LEDGER_FETCH_ALL_ROWS_LABEL,
+		Some(statement.as_str()),
+	);
+	let rows = owned_portable_query_as::<(String, String, i32, String)>(sqlx::AssertSqlSafe(
+		statement.as_str(),
+	))
+	.fetch_all(tx.inner.as_mut())
+	.await
+	.map_err(|error| error.with_operation_label(SCHEMA_LEDGER_FETCH_ALL_ROWS_LABEL))?;
+	let mut recorded = Vec::with_capacity(rows.len());
+	for (component, instance_key, version, fingerprint) in rows {
+		validate_component_schema_version(ComponentSchemaVersion {
+			component: &component,
+			instance_key: &instance_key,
+			version,
+			fingerprint: &fingerprint,
+		})?;
+		recorded.push(RecordedSchemaLedgerRow {
+			component,
+			instance_key,
+			version,
+			fingerprint,
+		});
+	}
+	Ok(recorded)
+}
+
+pub(crate) fn schema_ledger_schema_instance_key(table_name: &PgQualifiedTableName) -> String {
 	schema_instance_key_for_parts([("table", table_name)])
 }
 
@@ -1216,6 +1271,32 @@ mod tests {
 			assert!(
 				!is_concurrent_schema_ledger_create_race(&other),
 				"{other:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn schema_ledger_migration_sql_uses_c_collation_and_no_session_level_pg_features() {
+		let statement =
+			build_create_schema_ledger_table_statement(&schema_ledger_table_name_for_tests());
+		let statement_lowercase = statement.to_lowercase();
+
+		assert!(
+			statement
+				.contains(r#"component pg_catalog.text COLLATE pg_catalog."C" NOT NULL CHECK"#)
+		);
+		assert!(
+			statement
+				.contains(r#"instance_key pg_catalog.text COLLATE pg_catalog."C" NOT NULL CHECK"#)
+		);
+		assert!(statement.contains(
+			r#"schema_fingerprint pg_catalog.text COLLATE pg_catalog."C" NOT NULL CHECK"#
+		));
+		assert!(statement.contains("PRIMARY KEY (component, instance_key)"));
+		for forbidden in ["advisory", "listen", "notify"] {
+			assert!(
+				!statement_lowercase.contains(forbidden),
+				"schema ledger SQL must not contain {forbidden:?}"
 			);
 		}
 	}

@@ -1,15 +1,16 @@
 import { Effect, Order, Result } from "effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
-import type { ApplicationSourceLayout } from "../config/source-layout.ts";
+import { encodeUtf8 } from "primitives-ts/encoding/utf8";
+import type { ApplicationSourceLayout } from "../config/source-layout.js";
 import {
 	encodeContentHash,
 	hashFile,
 	toContentHash,
-} from "../output/content-hash.ts";
-import { ARTIFACT_PROTOCOL } from "../output/dist-dir.ts";
-import { toPosixRelativePath } from "../output/posix-relative-path.ts";
-import { toPublishedFileUrl } from "../output/published-file-url.ts";
+} from "../output/content-hash.js";
+import { ARTIFACT_PROTOCOL } from "../output/dist-dir.js";
+import { toPosixRelativePath } from "../output/posix-relative-path.js";
+import { toPublishedFileUrl } from "../output/published-file-url.js";
 
 /** Names the temporary directory in the public directory through which the assets are copied. */
 const ASSET_COPY_DIR_PREFIX = "_vorma-write-";
@@ -199,10 +200,21 @@ export function collectStaticPublicAssets(
 						fileSystem.copyFile(canonicalPath, copyPath),
 					);
 					const hash = yield* mapPublicationIssue(hashFile(copyPath));
-					const pathBytes = new TextEncoder().encode(sourceKey);
-					const identity = new Uint8Array(pathBytes.length + 1 + 32);
-					identity.set(pathBytes);
-					identity.set(hash, pathBytes.length + 1);
+					const pathBytes = encodeUtf8(sourceKey, {
+						invalidText: "reject",
+					});
+					if (pathBytes.kind === "error") {
+						return yield* Effect.fail({
+							_tag: "StaticPublicAssetIssue",
+							sourcePath,
+							msg: `The static public asset ${JSON.stringify(sourceKey)} cannot be published because its path contains a lone UTF-16 surrogate.`,
+						} satisfies StaticPublicAssetIssue);
+					}
+					const identity = new Uint8Array(
+						pathBytes.value.length + 1 + 32,
+					);
+					identity.set(pathBytes.value);
+					identity.set(hash, pathBytes.value.length + 1);
 					const suffix = toContentHash(identity).slice(0, 12);
 					const basename = path.basename(sourceKey);
 					const dot = basename.lastIndexOf(".");
@@ -219,9 +231,17 @@ export function collectStaticPublicAssets(
 							.replace(/[. ]+$/, (tail) =>
 								"_".repeat(tail.length),
 							);
-					const fileNameBytes = new TextEncoder().encode(
-						fileName,
-					).length;
+					const encodedFileName = encodeUtf8(fileName, {
+						invalidText: "reject",
+					});
+					if (encodedFileName.kind === "error") {
+						return yield* Effect.fail({
+							_tag: "StaticPublicAssetIssue",
+							sourcePath,
+							msg: `The static public asset ${JSON.stringify(sourceKey)} cannot be published because its output file name contains a lone UTF-16 surrogate.`,
+						} satisfies StaticPublicAssetIssue);
+					}
+					const fileNameBytes = encodedFileName.value.length;
 					if (fileNameBytes > MAX_FILE_NAME_BYTES) {
 						return yield* Effect.fail({
 							_tag: "StaticPublicAssetIssue",

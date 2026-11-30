@@ -31,10 +31,12 @@ use crate::crypto::{
 
 use std::fmt;
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq, CtOption};
+use zeroize::Zeroizing;
 
 /// Size of a version byte followed by a 32-byte combined verifier.
 pub const ENCODED_LEN: usize = 33;
 const VERSION: u8 = 1;
+const _: () = assert!(crate::crypto::keysets::MAX_KEYSET_KEYS <= u8::MAX as usize);
 
 /// Secret bytes and the application context that their verifier binds.
 #[derive(Clone, Copy)]
@@ -113,8 +115,10 @@ impl SecretVerifier {
 	/// Checks every rotation key and reports the first matching key's position.
 	pub fn verify(&self, keyset: &Keyset, input: Input<'_>) -> Result<KeyMatch, VerificationError> {
 		let mut selected = CtOption::new(0_u8, Choice::from(0));
-		for (index, candidate) in Self::lookup_candidates(keyset, input).enumerate() {
-			let equal = candidate.0.ct_eq(&self.0);
+		let mut candidate = Zeroizing::new([0_u8; ENCODED_LEN]);
+		for (index, key) in keyset.latest_first_keys().iter().enumerate() {
+			Self::fill_with_key(key, input, &mut candidate);
+			let equal = candidate.as_slice().ct_eq(&self.0);
 			let replace = equal & !selected.is_some();
 			selected.conditional_assign(&CtOption::new(index as u8, Choice::from(1)), replace);
 		}
@@ -126,18 +130,23 @@ impl SecretVerifier {
 	}
 
 	fn with_key(key: &Key32, input: Input<'_>) -> Self {
-		let body = key_derivation::derive_key(
+		let mut bytes = [0_u8; ENCODED_LEN];
+		Self::fill_with_key(key, input, &mut bytes);
+		Self(bytes)
+	}
+
+	fn fill_with_key(key: &Key32, input: Input<'_>, out: &mut [u8; ENCODED_LEN]) {
+		out[0] = VERSION;
+		key_derivation::derive_into(
 			key,
 			key_derivation::Context {
 				salt: b"",
 				purpose: b"primitives-rs/secret-verifier/v1",
 				fields: &[input.context, input.secret],
 			},
-		);
-		let mut bytes = [0_u8; ENCODED_LEN];
-		bytes[0] = VERSION;
-		bytes[1..].copy_from_slice(body.expose_secret());
-		Self(bytes)
+			&mut out[1..],
+		)
+		.expect("32 bytes fit the derivation limit");
 	}
 }
 impl AsRef<[u8]> for SecretVerifier {
@@ -191,7 +200,6 @@ impl fmt::Display for ParseError {
 }
 impl std::error::Error for ParseError {}
 
-#[cfg(feature = "serde")]
 mod serde_impl {
 	use super::*;
 	use serde::{

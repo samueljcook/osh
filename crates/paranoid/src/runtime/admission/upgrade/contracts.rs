@@ -4,14 +4,15 @@ use std::sync::Arc;
 
 use crate::scope::{PrimitivePayloadPolicy, ScopeError, ScopeOwner, ScopePolicy};
 
+use crate::contract::{BoundComponentContract, ComponentDeclaration};
 use crate::fleet::lease::v10::source_store::PgLeaseSourceStorage;
 use crate::fleet::v10::source_state_keys::FleetSourceKey;
-use crate::installation::contract::{BoundComponentContract, ComponentDeclaration};
 use crate::installation::control_state::InstallationControlState;
 use crate::installation::control_storage::ControlLockProof;
 use crate::installation::creation::PgNativeQueueStorage;
 use crate::installation::v10::PgV10SourceDescriptor;
 use crate::kv::Key;
+use crate::participant::ParticipantState;
 use crate::records::RecordNamespace;
 use crate::records::postgres::v10::relocating_point::PgRelocatingPointStorage;
 use crate::records::postgres::v10::relocating_point::RelocatingPointBinding;
@@ -20,7 +21,6 @@ use crate::runtime::admission::bindings::{
 };
 use crate::runtime::admission::queue::NativeQueueSourceBindingError;
 use crate::runtime::admission::{NativeAdmissionError, bind_supported_component};
-use crate::runtime::participation::state::ParticipantState;
 use crate::upgrade::policy::InstallationUpgradeCandidate;
 use crate::upgrade::work::{PgUpgradeStatus, SourceGoal, UpgradeSourceOrigin, UpgradeWork};
 
@@ -243,7 +243,8 @@ impl NativeUpgradeInvocation<'_> {
 			route,
 		) {
 			(
-				PgInstallationAdmissionBinding::Fresh { .. },
+				PgInstallationAdmissionBinding::Fresh { .. }
+				| PgInstallationAdmissionBinding::Imported { .. },
 				InstallationStorageRoute::NativeFresh,
 			) => UpgradeSourceOrigin::Fresh,
 			(

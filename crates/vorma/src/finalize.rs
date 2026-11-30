@@ -26,14 +26,13 @@ use http::header::{CACHE_CONTROL, CONTENT_TYPE, LOCATION, SET_COOKIE, VARY};
 use http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
 use http_body_util::Full;
 use primitives_rs::http::media_types::MediaTypeEssence;
-use serde::Serialize;
 use serde_json::value::RawValue;
 
 use crate::build_output::ClientBuildId;
 use crate::result::{HeaderChange, RedirectStatus};
 use crate::{
 	outcome::{Contribution, PublicError},
-	payload::FailureWire,
+	payload::{EndpointErrorEnvelope, FailureWire},
 };
 
 /// The body of every response that Vorma makes itself.
@@ -321,11 +320,6 @@ pub(crate) fn finalize_not_modified(
 	})
 }
 
-#[derive(Serialize)]
-struct EndpointErrorEnvelope<'a> {
-	failure: FailureWire<'a>,
-}
-
 /// An endpoint's public failure envelope, with the failure's status.
 pub(crate) fn finalize_api_endpoint_failure(
 	status: StatusCode,
@@ -335,7 +329,6 @@ pub(crate) fn finalize_api_endpoint_failure(
 ) -> Result<Response<VormaBody>, FinalizeError> {
 	let envelope = EndpointErrorEnvelope {
 		failure: FailureWire {
-			index: None,
 			status: status.as_u16(),
 			public_error,
 		},

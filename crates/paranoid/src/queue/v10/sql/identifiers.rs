@@ -5,14 +5,18 @@ use super::{
 	JOB_TEXT_CONSTRAINT_SUFFIX, PAUSE_KEY_TASK_CONSTRAINT_SUFFIX, PAUSE_TEXT_CONSTRAINT_SUFFIX,
 	PgIdentifier, PgQualifiedTableName, QueueSchemaTableBinding, QueueTable,
 };
-use crate::db::migration_object_identifier;
+use crate::db::{MigrationObjectIdentifierInput, migration_object_identifier};
 
 pub(in crate::queue) fn migration_index_identifier(
 	kind: &str,
 	table_name: &PgQualifiedTableName,
 	suffix: &str,
 ) -> PgIdentifier {
-	migration_object_identifier(kind, table_name, suffix)
+	migration_object_identifier(MigrationObjectIdentifierInput {
+		kind,
+		table_name,
+		suffix,
+	})
 }
 
 pub(in crate::queue) fn job_status_constraint_identifier(
@@ -109,5 +113,9 @@ pub(in crate::queue) fn migration_check_identifier(
 	table_name: &PgQualifiedTableName,
 	suffix: &str,
 ) -> PgIdentifier {
-	migration_object_identifier(CHECK_KIND, table_name, suffix)
+	migration_object_identifier(MigrationObjectIdentifierInput {
+		kind: CHECK_KIND,
+		table_name,
+		suffix,
+	})
 }

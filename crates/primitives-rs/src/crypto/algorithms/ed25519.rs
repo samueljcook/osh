@@ -36,12 +36,12 @@ impl std::fmt::Debug for SigningKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifyingKey(ed25519_dalek::VerifyingKey);
 impl VerifyingKey {
-	/// Parses a compressed Edwards point and rejects small-order keys.
+	/// Parses a canonically encoded Edwards point and rejects small-order keys.
 	pub fn parse(bytes: &[u8]) -> Result<Self, SignatureError> {
 		let encoded = bytes.try_into().map_err(|_| SignatureError::InvalidInput)?;
 		let key = ed25519_dalek::VerifyingKey::from_bytes(encoded)
 			.map_err(|_| SignatureError::InvalidInput)?;
-		if key.is_weak() {
+		if key.is_weak() || key.to_edwards().compress().as_bytes() != encoded {
 			return Err(SignatureError::InvalidInput);
 		}
 		Ok(Self(key))

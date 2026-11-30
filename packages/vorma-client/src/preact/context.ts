@@ -1,7 +1,7 @@
 import { createContext, type ComponentType } from "preact";
 import { useContext } from "preact/hooks";
-import type { PageError } from "../index.ts";
-import type { DefaultLinkProps } from "./link.tsx";
+import type { PageError } from "../engine/index.js";
+import type { DefaultLinkProps } from "./link.js";
 
 /** An error component as the outlet renders it, with the failure that it received. */
 export type ErrorComponent = ComponentType<{ readonly error: PageError }>;

@@ -4,12 +4,13 @@ use super::transaction_ending::{
 	TransactionEndingDisposition, TransactionEndingPublisher, TransactionEndingReceipt,
 	TransactionEndingResult, TransactionEndingSnapshot,
 };
-use super::transaction_permits::{
-	LeaseCallerPermitHandle, LeaseCallerTransactionAssociationError, TransactionPermitHandle,
-};
 use super::{
 	DatabaseError, DatabaseOperationKind, DatabaseOperationObserver, TransactionPhase,
 	unparameterized_simple_query,
+};
+use crate::runtime::local_admission::RuntimeTransactionPermit;
+use crate::runtime::local_admission::lease_work::{
+	LeaseCallerTransactionAssociationError, RuntimeLeaseCallerWorkPermit,
 };
 use futures_core::future::BoxFuture;
 use futures_core::stream::BoxStream;
@@ -49,8 +50,8 @@ const DISCARDED_CONNECTION_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// its permits.
 pub(crate) struct OwnedTransactionRegistration {
 	publisher: TransactionEndingPublisher,
-	permit: Box<dyn TransactionPermitHandle>,
-	lease_caller: Option<Box<dyn Send + Sync>>,
+	permit: RuntimeTransactionPermit,
+	lease_caller: Option<RuntimeLeaseCallerWorkPermit>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -88,31 +89,31 @@ impl<C> std::error::Error for RetainLeaseCallerError<C> {
 }
 
 impl OwnedTransactionRegistration {
-	pub(crate) fn new(permit: impl TransactionPermitHandle) -> Self {
+	pub(crate) fn new(permit: RuntimeTransactionPermit) -> Self {
 		Self {
 			publisher: TransactionEndingPublisher::new(),
-			permit: Box::new(permit),
+			permit,
 			lease_caller: None,
 		}
 	}
 
 	/// Transfers an existing caller lifetime without incrementing or replacing its count.
-	pub(crate) fn retain_lease_caller<C: LeaseCallerPermitHandle>(
+	pub(crate) fn retain_lease_caller(
 		&mut self,
-		caller: C,
-	) -> Result<(), RetainLeaseCallerError<C>> {
+		caller: RuntimeLeaseCallerWorkPermit,
+	) -> Result<(), RetainLeaseCallerError<RuntimeLeaseCallerWorkPermit>> {
 		let source = if self.lease_caller.is_some() {
 			Some(LeaseCallerRetentionError::AlreadyRetained)
 		} else {
 			caller
-				.check_transaction_association(self.permit.as_ref())
+				.check_transaction_association(&self.permit)
 				.err()
 				.map(LeaseCallerRetentionError::Association)
 		};
 		if let Some(source) = source {
 			return Err(RetainLeaseCallerError { caller, source });
 		}
-		self.lease_caller = Some(Box::new(caller));
+		self.lease_caller = Some(caller);
 		Ok(())
 	}
 
@@ -183,7 +184,7 @@ const IDENTITY_URL_QUERY_PARAMETERS: [&str; 6] =
 /// every statement that takes one second or longer at the warning level, with the statement's
 /// text, and the text of a portable query holds its bound values as literals. An application
 /// observes Paranoid's operations with a
-/// [`DatabaseOperationObserver`](super::DatabaseOperationObserver).
+/// [`DatabaseOperationObserver`].
 #[derive(Clone, Debug)]
 pub struct PoolConfig {
 	/// Postgres connection URL: identity and credentials only.
@@ -227,6 +228,14 @@ pub struct PoolConfig {
 	/// bare `&Pool` outside a transaction: that statement runs without a Paranoid-owned
 	/// transaction, so it keeps the connection's own setting.
 	pub client_connection_check_interval: Duration,
+}
+
+impl PoolConfig {
+	/// Checks that every field and the database URL form a valid pooler-safe pool configuration
+	/// without opening a database connection.
+	pub fn validate(&self) -> Result<(), PoolConfigError> {
+		validate_and_build_connect_options(self).map(|_| ())
+	}
 }
 
 /// The pool configuration cannot produce a connection.
@@ -336,20 +345,6 @@ async fn within_pool_deadline<F: Future>(
 	}
 }
 
-async fn acquire_pool_reserve_permit(
-	pool: &PgPool,
-	connection_reserve: Option<&Arc<tokio::sync::Semaphore>>,
-) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, sqlx::Error> {
-	let Some(connection_reserve) = connection_reserve else {
-		return Ok(None);
-	};
-	let deadline = tokio::time::Instant::now().checked_add(pool.options().get_acquire_timeout());
-	let permit = within_pool_deadline(deadline, Arc::clone(connection_reserve).acquire_owned())
-		.await?
-		.expect("the connection permits of a pool are never closed");
-	Ok(Some(permit))
-}
-
 async fn acquire_pool_connection(
 	pool: &PgPool,
 	connection_reserve: Option<&Arc<tokio::sync::Semaphore>>,
@@ -377,9 +372,14 @@ async fn acquire_pool_connection(
 /// primitives share one conservative connection configuration. A `&Pool` is a
 /// [`sqlx::Executor`], so applications run app-owned SQL on the same pool, one
 /// statement per pooled connection, and may use Paranoid's portable query
-/// constructors or [`unparameterized_simple_query`](crate::db::unparameterized_simple_query).
+/// constructors or [`unparameterized_simple_query`].
 /// Extended-protocol queries and metadata operations require an owned transaction; a pool
 /// rejects them before acquiring a connection.
+///
+/// If an application drops a query future after it sends a statement on a bare pool,
+/// PostgreSQL can finish the statement and commit its writes. The statement can occupy a
+/// pool connection until it finishes. Use an owned transaction when abandoning the work
+/// before commit must roll back its writes.
 ///
 /// Application SQL on a pool must not start or end a transaction, and it must not run a
 /// prepared statement with `EXECUTE`, as in a [`Tx`]: a transaction that the SQL left open
@@ -392,13 +392,14 @@ async fn acquire_pool_connection(
 ///
 /// Paranoid's operations run in transactions, so they need a direct connection to PostgreSQL
 /// or a pooler in transaction pooling mode. A pooler in statement pooling mode does not
-/// support them; see the [`db`](crate::db) module documentation.
+/// support them; see the [`db`](crate) module documentation.
 ///
 /// `Pool` does not imply any particular database privileges. It is the neutral
 /// Paranoid DB handle type.
 #[derive(Clone)]
 pub struct Pool {
 	inner: PgPool,
+	runtime: tokio::runtime::Handle,
 	client_connection_check_interval_millis: u32,
 	transaction_control: Arc<TransactionControlTracker>,
 	operation_observer: Option<DatabaseOperationObserver>,
@@ -565,7 +566,7 @@ impl StateMutationTracker {
 }
 
 /// Completion of one state mutation; abandoning it requires transaction rollback.
-pub(crate) struct StateMutationCompletion {
+pub struct StateMutationCompletion {
 	state: StateMutationCompletionState,
 }
 
@@ -576,7 +577,7 @@ enum StateMutationCompletionState {
 
 impl StateMutationCompletion {
 	/// Confirms that mutation or rejection cleanup has completed.
-	pub(crate) fn complete(&mut self) {
+	pub fn complete(&mut self) {
 		if let StateMutationCompletionState::Pending(tracker) = &self.state {
 			tracker.complete();
 			self.state = StateMutationCompletionState::Completed;
@@ -598,7 +599,7 @@ struct AbandonedStateMutationError;
 
 /// A timeout holder can poison a transaction without retaining its mutable query borrow.
 #[derive(Clone)]
-pub(crate) struct StatementInterruptionMarker {
+pub struct StatementInterruptionMarker {
 	interrupted: Arc<StatementInterruption>,
 }
 
@@ -611,11 +612,11 @@ impl fmt::Debug for StatementInterruptionMarker {
 }
 
 impl StatementInterruptionMarker {
-	pub(crate) fn mark_interrupted(&self) {
+	pub fn mark_interrupted(&self) {
 		self.interrupted.mark_interrupted();
 	}
 
-	pub(crate) fn arm(self) -> StatementInterruptionGuard {
+	pub fn arm(self) -> StatementInterruptionGuard {
 		StatementInterruptionGuard {
 			state: StatementInterruptionGuardState::Armed(self),
 		}
@@ -623,7 +624,7 @@ impl StatementInterruptionMarker {
 }
 
 /// Marks an interrupted borrowed-transaction operation before its query borrow is released.
-pub(crate) struct StatementInterruptionGuard {
+pub struct StatementInterruptionGuard {
 	state: StatementInterruptionGuardState,
 }
 
@@ -633,7 +634,7 @@ enum StatementInterruptionGuardState {
 }
 
 impl StatementInterruptionGuard {
-	pub(crate) fn complete(&mut self) {
+	pub fn complete(&mut self) {
 		self.state = StatementInterruptionGuardState::Completed;
 	}
 }
@@ -664,7 +665,7 @@ pub struct WriteTx<'tx> {
 
 /// A transaction that owns its pooled connection.
 ///
-/// A transaction that ends through [`commit`](Self::commit) or [`rollback`](Self::rollback)
+/// A transaction that ends through `commit` or `rollback`
 /// returns its connection to the pool. A transaction that drops before it ends, such as when
 /// the caller drops the future of an operation while a statement of the application's or of an
 /// operation's work runs, closes its connection instead: the connection may still be running
@@ -684,10 +685,10 @@ pub(crate) struct OwnedTransaction {
 	connection: TransactionConnection,
 	transaction_control: Arc<TransactionControlTracker>,
 	/// Retained by the background ending task, including when the commit caller cancels.
-	runtime_permits: Vec<Box<dyn TransactionPermitHandle>>,
+	runtime_permits: Vec<RuntimeTransactionPermit>,
 	retained_resources: Vec<Box<dyn Send + Sync>>,
 	/// The same caller lifetime follows background BEGIN and ending ownership.
-	lease_caller: Option<Box<dyn Send + Sync>>,
+	lease_caller: Option<RuntimeLeaseCallerWorkPermit>,
 	ending: OnceLock<TransactionEndingPublisher>,
 }
 
@@ -715,13 +716,16 @@ enum TransactionConnectionOwnership {
 ///
 /// It runs each statement on the connection, except a statement that the fault hook of a
 /// [`DatabaseOperationObserver`] failed. In place of that statement it sends
-/// [`STATEMENT_THAT_POSTGRES_REJECTS`], and it returns the fault as the statement's failure.
+/// `STATEMENT_THAT_POSTGRES_REJECTS`, and it returns the fault as the statement's failure.
 /// PostgreSQL's transaction is then in the state that a failed statement leaves, so the
 /// transaction's later statements, its savepoints, and its commit behave as they do after a
 /// statement that failed in the database.
 #[derive(Debug)]
-pub(crate) struct TransactionConnection {
+pub struct TransactionConnection {
 	ownership: TransactionConnectionOwnership,
+	/// Captured from the Tokio runtime that created the pool so dropping outside a runtime
+	/// context or during shutdown never panics in `tokio::spawn` or `sqlx_core::rt::spawn`.
+	runtime: tokio::runtime::Handle,
 	/// The fault hook's decision for the statement that the transaction recorded last. `None`
 	/// when the transaction has no observer.
 	pending_statement_fault: Option<PendingStatementFault>,
@@ -851,12 +855,11 @@ impl Drop for TransactionConnection {
 		if close {
 			pooled.close_on_drop();
 		}
-		let Some(permit) = permit else {
-			return;
-		};
-		// sqlx returns and closes connections asynchronously. The runtime's permit must
-		// cover that work too, or another transaction could take the renewal connection.
-		tokio::spawn(async move {
+		// Enter the captured runtime handle before spawning so both `spawn` and any synchronous
+		// `PoolConnection::drop` fallback during runtime shutdown have a Tokio context and never
+		// panic. The runtime's reserve permit stays held until async close or pool return finishes.
+		let _enter = self.runtime.enter();
+		self.runtime.spawn(async move {
 			if close {
 				let _ =
 					tokio::time::timeout(DISCARDED_CONNECTION_CLOSE_TIMEOUT, pooled.close()).await;
@@ -1081,6 +1084,17 @@ impl TransactionEndingFailure {
 	}
 }
 
+struct BeginOwnedTransactionInput<'a> {
+	pool: &'a PgPool,
+	runtime: tokio::runtime::Handle,
+	transaction_connections: Option<&'a Arc<tokio::sync::Semaphore>>,
+	transaction_control: &'a Arc<TransactionControlTracker>,
+	begin_statement: &'static str,
+	client_connection_check_interval_millis: u32,
+	pending_statement_fault: Option<PendingStatementFault>,
+	registration: Option<OwnedTransactionRegistration>,
+}
+
 impl OwnedTransaction {
 	/// Acquires a connection from `pool`. When `transaction_connections` limits the connections
 	/// that the transactions hold at once, the transaction first takes one of its permits, and
@@ -1107,15 +1121,17 @@ impl OwnedTransaction {
 	/// the caller drops the future after `BEGIN` was sent, the task reads its answer and queues
 	/// rollback before returning the connection. Queued cleanup confirms no server rollback. A
 	/// `BEGIN` that fails closes the connection instead of returning it.
-	async fn begin(
-		pool: &PgPool,
-		transaction_connections: Option<&Arc<tokio::sync::Semaphore>>,
-		transaction_control: &Arc<TransactionControlTracker>,
-		begin_statement: &'static str,
-		client_connection_check_interval_millis: u32,
-		pending_statement_fault: Option<PendingStatementFault>,
-		registration: Option<OwnedTransactionRegistration>,
-	) -> Result<Self, DatabaseError> {
+	async fn begin(input: BeginOwnedTransactionInput<'_>) -> Result<Self, DatabaseError> {
+		let BeginOwnedTransactionInput {
+			pool,
+			runtime,
+			transaction_connections,
+			transaction_control,
+			begin_statement,
+			client_connection_check_interval_millis,
+			pending_statement_fault,
+			registration,
+		} = input;
 		let (connection_permit, pooled) = Self::acquire_connection(pool, transaction_connections)
 			.await
 			.map_err(|driver_error| {
@@ -1136,6 +1152,7 @@ impl OwnedTransaction {
 						statement: begin_statement,
 					},
 				},
+				runtime,
 				pending_statement_fault,
 				statement_failed: StatementFailureTracker::new(),
 			},
@@ -1414,14 +1431,12 @@ impl OwnedTransaction {
 			.map_err(TransactionEndingFailure::from)
 	}
 
-	/// Queued driver cleanup after failure is not a confirmed server rollback.
+	/// Returns the connection to the pool only after a confirmed `COMMIT` or `ROLLBACK`.
+	/// On any error, the connection stays in `Ending` so dropping it closes and discards it.
 	fn finish_connection(&mut self, completed: Result<(), sqlx::Error>) -> Result<(), sqlx::Error> {
-		if completed.is_err() {
-			<Postgres as Database>::TransactionManager::start_rollback(
-				self.connection.connection_mut(),
-			);
+		if completed.is_ok() {
+			self.connection.return_after_control();
 		}
-		self.connection.return_after_control();
 		completed
 	}
 
@@ -1513,7 +1528,7 @@ impl TransactionControlTracker {
 
 /// The transaction-control statements of a pool that were running at one moment, including
 /// statements that their callers stopped awaiting.
-pub(crate) struct RunningTransactionControl {
+pub struct RunningTransactionControl {
 	tracker: Arc<TransactionControlTracker>,
 	first_later_statement_number: u64,
 }
@@ -1536,7 +1551,7 @@ impl RunningTransactionControl {
 	/// already made durable even when the database never answers the statement, and the second
 	/// finds what a statement still in flight makes durable later. `run_fn` must change nothing
 	/// when it finds nothing to clean up.
-	pub(crate) async fn run_now_and_after_they_end<RunFn, RunFuture>(self, run_fn: RunFn)
+	pub async fn run_now_and_after_they_end<RunFn, RunFuture>(self, run_fn: RunFn)
 	where
 		RunFn: Fn() -> RunFuture,
 		RunFuture: Future<Output = ()>,
@@ -1602,10 +1617,11 @@ impl fmt::Debug for OwnedTransaction {
 impl Pool {
 	/// Opens a Paranoid-owned Postgres pool.
 	pub async fn connect(config: PoolConfig) -> Result<Self, ConnectError> {
-		let connect_options = build_pooler_safe_pg_connect_options(&config)?;
-		let pool_options = build_pg_pool_options(&config)?;
+		let connect_options = validate_and_build_connect_options(&config)?;
+		let pool_options = pg_pool_options_from_validated(&config);
 		let client_connection_check_interval_millis =
 			client_connection_check_interval_millis(&config);
+		let runtime = tokio::runtime::Handle::current();
 		let inner = pool_options
 			.connect_with(connect_options)
 			.await
@@ -1620,6 +1636,7 @@ impl Pool {
 		.expect("a connection count fits in usize");
 		Ok(Self {
 			inner,
+			runtime,
 			client_connection_check_interval_millis,
 			transaction_control: Arc::default(),
 			operation_observer: None,
@@ -1690,15 +1707,17 @@ impl Pool {
 		);
 		let begun = match recorded {
 			Ok(()) => {
-				OwnedTransaction::begin(
-					&self.inner,
-					self.connection_reserve.reserved_semaphore(),
-					&self.transaction_control,
+				OwnedTransaction::begin(BeginOwnedTransactionInput {
+					pool: &self.inner,
+					runtime: self.runtime.clone(),
+					transaction_connections: self.connection_reserve.reserved_semaphore(),
+					transaction_control: &self.transaction_control,
 					begin_statement,
-					self.client_connection_check_interval_millis,
+					client_connection_check_interval_millis: self
+						.client_connection_check_interval_millis,
 					pending_statement_fault,
 					registration,
-				)
+				})
 				.await
 			}
 			// The fault hook failed the begin, so Paranoid acquires no connection and no
@@ -1734,6 +1753,7 @@ impl Pool {
 	) -> Self {
 		Self {
 			inner: self.inner.clone(),
+			runtime: self.runtime.clone(),
 			client_connection_check_interval_millis: self.client_connection_check_interval_millis,
 			transaction_control: Arc::clone(&self.transaction_control),
 			operation_observer: Some(operation_observer),
@@ -1893,14 +1913,14 @@ impl<'tx> Tx<'tx> {
 	}
 
 	/// Retains an owned resource until transaction control finishes or the connection is
-	/// discarded. This includes background commit/rollback after the awaiting caller cancels.
+	/// discarded. This includes background commit or rollback after the awaiting caller cancels.
 	/// Savepoint rollback does not release retained resources. Retention does not confirm
-	/// server-side rollback after a connection failure. Resources are never exposed in Debug.
+	/// server-side rollback after a connection failure. Resources are never exposed in `Debug`.
 	pub fn retain_resource(&mut self, resource: impl Send + Sync + 'static) {
 		self.inner.retained_resources.push(Box::new(resource));
 	}
 
-	pub(crate) fn retain_runtime_permit(&mut self, permit: impl TransactionPermitHandle) {
+	pub(crate) fn retain_runtime_permit(&mut self, permit: RuntimeTransactionPermit) {
 		let runtime_identity = permit.runtime_identity();
 		if !self
 			.inner
@@ -1908,7 +1928,7 @@ impl<'tx> Tx<'tx> {
 			.iter()
 			.any(|held| held.runtime_identity() == runtime_identity)
 		{
-			self.inner.runtime_permits.push(Box::new(permit));
+			self.inner.runtime_permits.push(permit);
 		}
 	}
 	/// Selects one sticky generation per installation for this whole transaction.
@@ -2076,21 +2096,6 @@ impl<'tx> Tx<'tx> {
 		}
 	}
 
-	/// Runs `sql` on the transaction's connection as Paranoid's own operations run their
-	/// statements, without the checks of the application executor, and returns its failure.
-	/// Tests use it to fail a statement of the transaction that no application executor runs.
-	#[cfg(feature = "__internal")]
-	#[doc(hidden)]
-	pub async fn execute_on_transaction_connection_for_tests(
-		&mut self,
-		sql: &'static str,
-	) -> Result<(), DatabaseError> {
-		super::owned_portable_query(sql)
-			.execute(self.inner.as_mut())
-			.await
-			.map(drop)
-	}
-
 	/// Rolls this transaction back. A rejected or failed rollback queues driver cleanup,
 	/// without confirming that PostgreSQL has released the transaction's locks.
 	pub async fn rollback(self) -> Result<(), DatabaseError> {
@@ -2174,15 +2179,23 @@ impl DatabaseTls {
 /// `extra_float_digits` startup parameter, and applies the configured identity, application
 /// name, and TLS policy. The URL must name its host, user, and database. Ambient `PGOPTIONS`,
 /// `PGSSLCERT`, `PGSSLKEY`, and `PGSSLROOTCERT` are rejected; `PGPASSWORD` is rejected when
-/// the URL has no password. These settings cannot be cleared through the driver's options API.
+/// the URL has no password; and `PGHOSTADDR` is rejected when the URL has no `hostaddr`
+/// parameter. These settings cannot be cleared through the driver's options API.
 ///
 /// Returns [`PoolConfigError`] for invalid configuration or URL input. To retain
 /// Paranoid's transaction lifecycle and pooler guarantees, use [`Pool::connect`]
 /// or [`WritePool::connect`] rather than creating a raw SQLx pool from these options.
+#[cfg(test)]
 pub fn build_pooler_safe_pg_connect_options(
 	config: &PoolConfig,
 ) -> Result<PgConnectOptions, PoolConfigError> {
-	validate_pg_pool_config(config)?;
+	validate_and_build_connect_options(config)
+}
+
+fn validate_and_build_connect_options(
+	config: &PoolConfig,
+) -> Result<PgConnectOptions, PoolConfigError> {
+	validate_pg_pool_fields(config)?;
 
 	let url = parse_database_url_identity(config.database_url.expose_secret())?;
 	// A statement's text can contain values, and a portable query's text always contains its bound
@@ -2190,7 +2203,7 @@ pub fn build_pooler_safe_pg_connect_options(
 	// statement that takes one second or longer at the warning level, with that text.
 	// A pooler can reject a startup parameter that it does not recognize: PgBouncer rejects
 	// `extra_float_digits` unless its `ignore_startup_parameters` setting names it.
-	let options = connect_options_from_identity_url(&url)?
+	let options = connect_options_from_identity_url(&url, &config.tls)?
 		.statement_cache_capacity(POOLER_SAFE_STATEMENT_CACHE_CAPACITY)
 		.application_name(&config.application_name)
 		.extra_float_digits(None)
@@ -2223,16 +2236,22 @@ const UNCLEARABLE_CONNECTION_ENVIRONMENT_VARIABLES: [(&str, &str); 4] = [
 
 const PGPASSWORD_WITHOUT_URL_PASSWORD_REASON: &str = "the PGPASSWORD environment variable is set and database_url has no password; sqlx would use the variable as the password, so unset it or put the password in database_url";
 
+const PGHOSTADDR_WITHOUT_URL_HOSTADDR_REASON: &str = "the PGHOSTADDR environment variable is set and database_url has no hostaddr parameter; sqlx would connect to PGHOSTADDR, so unset it or pass hostaddr in database_url";
+
 /// Builds `sqlx` connect options from the identity that the URL names, without the `PG*`
 /// environment variables and without the `.pgpass` file as sources of any setting.
 ///
 /// Every setting that `sqlx` fills from the environment is set here from the URL
-/// (`PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGDATABASE`, and `PGPASSWORD` when the URL has
-/// a password) or by the caller of this function (`PGSSLMODE` and `PGAPPNAME`). `PGOPTIONS`,
-/// `PGSSLCERT`, `PGSSLKEY`, `PGSSLROOTCERT`, and `PGPASSWORD` without a URL password cannot be
-/// cleared, so they are rejected. The URL is read as `sqlx` reads it, including the `host`,
-/// `hostaddr`, `port`, `dbname`, `user`, and `password` query parameters.
-fn connect_options_from_identity_url(url: &url::Url) -> Result<PgConnectOptions, PoolConfigError> {
+/// (`PGHOST`, `PGHOSTADDR` when the URL names `hostaddr`, `PGPORT`, `PGUSER`, `PGDATABASE`, and
+/// `PGPASSWORD` when the URL has a password) or by the caller of this function (`PGSSLMODE` and
+/// `PGAPPNAME`). `PGOPTIONS`, `PGSSLCERT`, `PGSSLKEY`, `PGSSLROOTCERT`, `PGPASSWORD` without a
+/// URL password, and `PGHOSTADDR` without a URL `hostaddr` cannot be cleared, so they are
+/// rejected. The URL is read as `sqlx` reads it, including the `host`, `hostaddr`, `port`,
+/// `dbname`, `user`, and `password` query parameters.
+fn connect_options_from_identity_url(
+	url: &url::Url,
+	tls: &DatabaseTls,
+) -> Result<PgConnectOptions, PoolConfigError> {
 	for (variable, reason) in UNCLEARABLE_CONNECTION_ENVIRONMENT_VARIABLES {
 		if std::env::var_os(variable).is_some() {
 			return Err(PoolConfigError::InvalidConfig { reason });
@@ -2246,22 +2265,33 @@ fn connect_options_from_identity_url(url: &url::Url) -> Result<PgConnectOptions,
 			reason: PGPASSWORD_WITHOUT_URL_PASSWORD_REASON,
 		});
 	}
+	let query_hostaddr = url
+		.query_pairs()
+		.any(|(name, _)| name.as_ref() == "hostaddr");
+	if !query_hostaddr && std::env::var_os("PGHOSTADDR").is_some() {
+		return Err(PoolConfigError::InvalidConfig {
+			reason: PGHOSTADDR_WITHOUT_URL_HOSTADDR_REASON,
+		});
+	}
 
 	// An empty host and the default port replace the environment's values; the URL's values
 	// replace these.
 	let mut options = PgConnectOptions::new_without_pgpass().host("").port(5432);
-	let mut host_named = false;
+	let mut dns_host_named = false;
+	let mut socket_host_named = false;
+	let mut hostaddr_named = false;
 	let mut user_named = false;
 	let mut database_named = false;
 
 	if let Some(host) = url.host_str().filter(|host| !host.is_empty()) {
 		let decoded = percent_decode_utf8(host)?;
-		options = if decoded.starts_with('/') {
-			options.socket(decoded.as_ref())
+		if decoded.starts_with('/') {
+			options = options.socket(decoded.as_ref());
+			socket_host_named = true;
 		} else {
-			options.host(host)
-		};
-		host_named = true;
+			options = options.host(decoded.as_ref());
+			dns_host_named = true;
+		}
 	}
 	if let Some(port) = url.port() {
 		options = options.port(port);
@@ -2281,19 +2311,25 @@ fn connect_options_from_identity_url(url: &url::Url) -> Result<PgConnectOptions,
 	for (name, value) in url.query_pairs() {
 		match name.as_ref() {
 			"host" => {
-				options = if value.starts_with('/') {
-					options.socket(value.as_ref())
+				if value.is_empty() {
+					return Err(PoolConfigError::InvalidConfig {
+						reason: "database_url host parameter must not be empty",
+					});
+				}
+				if value.starts_with('/') {
+					options = options.socket(value.as_ref());
+					socket_host_named = true;
 				} else {
-					options.host(&value)
-				};
-				host_named = true;
+					options = options.host(&value);
+					dns_host_named = true;
+				}
 			}
 			"hostaddr" => {
-				value
+				let ip = value
 					.parse::<std::net::IpAddr>()
 					.map_err(PoolConfigError::invalid_database_url)?;
-				options = options.host(&value);
-				host_named = true;
+				options = options.hostaddr(ip);
+				hostaddr_named = true;
 			}
 			"port" => {
 				options = options.port(
@@ -2303,10 +2339,20 @@ fn connect_options_from_identity_url(url: &url::Url) -> Result<PgConnectOptions,
 				);
 			}
 			"dbname" => {
+				if value.is_empty() {
+					return Err(PoolConfigError::InvalidConfig {
+						reason: "database_url dbname parameter must not be empty",
+					});
+				}
 				options = options.database(&value);
 				database_named = true;
 			}
 			"user" => {
+				if value.is_empty() {
+					return Err(PoolConfigError::InvalidConfig {
+						reason: "database_url user parameter must not be empty",
+					});
+				}
 				options = options.username(&value);
 				user_named = true;
 			}
@@ -2315,9 +2361,19 @@ fn connect_options_from_identity_url(url: &url::Url) -> Result<PgConnectOptions,
 		}
 	}
 
-	if !host_named {
+	if !dns_host_named && !socket_host_named && !hostaddr_named {
 		return Err(PoolConfigError::InvalidConfig {
 			reason: "database_url must name the host",
+		});
+	}
+	if hostaddr_named
+		&& !dns_host_named
+		&& matches!(
+			tls,
+			DatabaseTls::VerifyFull { .. } | DatabaseTls::VerifyFullWithPublicRoots
+		) {
+		return Err(PoolConfigError::InvalidConfig {
+			reason: "database_url with hostaddr and VerifyFull TLS must also name a DNS host for certificate verification",
 		});
 	}
 	if !user_named {
@@ -2345,15 +2401,19 @@ fn percent_decode_utf8(text: &str) -> Result<std::borrow::Cow<'_, str>, PoolConf
 /// timeout, idle timeout, and maximum lifetime. This function does not build the
 /// connection identity or TLS options. Returns [`PoolConfigError`] for invalid
 /// configuration or URL input.
+#[cfg(test)]
 pub fn build_pg_pool_options(config: &PoolConfig) -> Result<PgPoolOptions, PoolConfigError> {
-	validate_pg_pool_config(config)?;
+	validate_and_build_connect_options(config)?;
+	Ok(pg_pool_options_from_validated(config))
+}
 
-	Ok(PgPoolOptions::new()
+fn pg_pool_options_from_validated(config: &PoolConfig) -> PgPoolOptions {
+	PgPoolOptions::new()
 		.max_connections(config.max_connections)
 		.min_connections(config.min_connections)
 		.acquire_timeout(config.acquire_timeout)
 		.idle_timeout(config.idle_timeout)
-		.max_lifetime(config.max_lifetime))
+		.max_lifetime(config.max_lifetime)
 }
 
 const MAX_CLIENT_CONNECTION_CHECK_INTERVAL_MILLIS: u32 = i32::MAX as u32;
@@ -2364,7 +2424,7 @@ fn client_connection_check_interval_millis(config: &PoolConfig) -> u32 {
 		.expect("PoolConfig validation bounds the interval")
 }
 
-fn validate_pg_pool_config(config: &PoolConfig) -> Result<(), PoolConfigError> {
+fn validate_pg_pool_fields(config: &PoolConfig) -> Result<(), PoolConfigError> {
 	let interval = config.client_connection_check_interval;
 	if !interval.subsec_nanos().is_multiple_of(1_000_000)
 		|| interval.is_zero()
@@ -2410,7 +2470,6 @@ fn validate_pg_pool_config(config: &PoolConfig) -> Result<(), PoolConfigError> {
 			reason: "database_url must not be empty",
 		});
 	}
-	parse_database_url_identity(config.database_url.expose_secret())?;
 	if config.application_name.trim().is_empty() || config.application_name.as_bytes().contains(&0)
 	{
 		return Err(PoolConfigError::InvalidConfig {
@@ -2487,6 +2546,9 @@ impl fmt::Debug for WriteTx<'_> {
 mod application_executor;
 
 #[cfg(test)]
+mod config_tests;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 	use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2540,5 +2602,35 @@ mod tests {
 			.expect("the cleanup does not panic");
 		assert_eq!(runs.load(Ordering::SeqCst), 2);
 		drop(later);
+	}
+
+	#[test]
+	fn entering_captured_runtime_handle_allows_safe_drop_fallback_outside_tokio() {
+		struct SpawnOnDrop;
+
+		impl Drop for SpawnOnDrop {
+			fn drop(&mut self) {
+				// Mirrors `sqlx_core::pool::PoolConnection::drop` calling `tokio::spawn`.
+				drop(tokio::spawn(async {}));
+			}
+		}
+
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.expect("build runtime");
+		let handle = runtime.handle().clone();
+		drop(runtime);
+
+		// Dropping after runtime shutdown from a plain OS thread must not panic.
+		std::thread::spawn(move || {
+			let guard = SpawnOnDrop;
+			let _enter = handle.enter();
+			handle.spawn(async move {
+				let _keep = guard;
+			});
+		})
+		.join()
+		.expect("drop outside Tokio after runtime shutdown must not panic");
 	}
 }

@@ -31,7 +31,7 @@ LEFT JOIN ONLY {table} record
 
 impl PgPointStorage {
 	/// Observes actual metadata and physical framing only; no body validity is established.
-	pub(crate) async fn read_header(
+	pub async fn read_header(
 		&self,
 		tx: &mut Tx<'_>,
 		identity: &RecordIdentity,
@@ -91,7 +91,7 @@ use super::v10::source_point::{
 };
 
 impl PgSourcePointStorage {
-	pub(crate) async fn read_header(
+	pub async fn read_header(
 		&self,
 		tx: &mut Tx<'_>,
 		key: &crate::records::v10_key::Key,
@@ -108,11 +108,13 @@ impl PgSourcePointStorage {
 			expires_at_valid,
 			updated_at_valid,
 			clock,
-		) = owned_portable_query_as::<(bool, bool, Option<i64>, Option<i64>, bool, bool, i64)>(query)
-			.bind_validated(key.as_str())
-			.fetch_one(tx.inner.as_mut())
-			.await
-			.map_err(|error| error.with_operation_label(LABEL))?;
+		) = owned_portable_query_as::<(bool, bool, Option<i64>, Option<i64>, bool, bool, i64)>(
+			query,
+		)
+		.bind_validated(key.as_str())
+		.fetch_one(tx.inner.as_mut())
+		.await
+		.map_err(|error| error.with_operation_label(LABEL))?;
 		let metadata = present
 			.then(|| {
 				decode_source_header(SourcePhysicalHeaderFields {
@@ -133,7 +135,7 @@ impl PgSourcePointStorage {
 }
 
 impl PgRelocatingPointStorage {
-	pub(crate) async fn read_header(
+	pub async fn read_header(
 		&self,
 		tx: &mut Tx<'_>,
 		binding: &RelocatingPointBinding,

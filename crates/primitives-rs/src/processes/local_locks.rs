@@ -1,10 +1,10 @@
 //! Cooperative local process locks with persistent files and diagnostic records.
 //!
-//! Enable `process-lock` on Unix or Windows. Acquisition attempts an exclusive
-//! OS file lock once and returns [`LockError::Contended`] if another handle holds
-//! that lock. A returned [`ProcessLock`] retains ownership until its last duplicate
-//! closes. Process suspension does not release ownership. Process termination
-//! closes its handles; inherited handles in other processes can retain ownership.
+//! On Unix and Windows, acquisition attempts an exclusive OS file lock once and
+//! returns [`LockError::Contended`] if another handle holds that lock. A
+//! returned [`ProcessLock`] retains ownership until its last duplicate closes.
+//! Process suspension does not release ownership. Process termination closes
+//! its handles; inherited handles in other processes can retain ownership.
 //!
 //! Every participant must use the same dedicated lock file. This module never
 //! deletes or atomically replaces that file: replacement would let participants
@@ -73,7 +73,9 @@ pub enum LockError {
 	/// Another open handle held the OS lock when acquisition was attempted.
 	Contended {
 		/// A PID read from a complete diagnostic record, when available. This
-		/// value can be stale even while the OS lock is held by another process.
+		/// value can be stale even while another process holds the OS lock.
+		/// Windows can deny a competing reader access to the locked file, in
+		/// which case this field is `None`.
 		recorded_process_id: Option<u32>,
 	},
 	/// The entry is not a regular file with exactly one hard link.
@@ -152,7 +154,7 @@ impl ProcessLock {
 		ensure_supported_platform()?;
 		options.permissions.check_supported()?;
 		let (parent, name) = dir.open_parent_dir(path)?;
-		let (mut file, created) = open_lock_file(&parent, name, options)?;
+		let mut file = open_lock_file(&parent, name, options)?;
 		validate_lock_path(dir, path, &file)?;
 		match file.try_lock() {
 			Ok(()) => {}
@@ -170,13 +172,13 @@ impl ProcessLock {
 		if !is_complete_or_partial_record(&record) {
 			return Err(LockError::InvalidRecord);
 		}
-		if created {
-			apply_permissions(&file, options.permissions)?;
-		}
+		let mut serialized = Vec::with_capacity(MAX_RECORD_SIZE);
+		serialized.extend_from_slice(RECORD_PREFIX);
+		writeln!(&mut serialized, "{}", std::process::id())
+			.expect("writing a PID into a Vec does not fail");
 		file.set_len(0)?;
 		file.rewind()?;
-		file.write_all(RECORD_PREFIX)?;
-		writeln!(file, "{}", std::process::id())?;
+		file.write_all(&serialized)?;
 		validate_lock_path(dir, path, &file)?;
 		Ok(Self { file })
 	}
@@ -203,11 +205,7 @@ fn ensure_supported_platform() -> Result<(), LockError> {
 	}
 }
 
-fn open_lock_file(
-	parent: &CapDir,
-	name: &OsStr,
-	policy: LockOptions,
-) -> Result<(File, bool), LockError> {
+fn open_lock_file(parent: &CapDir, name: &OsStr, policy: LockOptions) -> Result<File, LockError> {
 	let mut options = OpenOptions::new();
 	options
 		.read(true)
@@ -220,18 +218,52 @@ fn open_lock_file(
 		use cap_std::fs::OpenOptionsExt;
 		options.mode(mode.bits());
 	}
-	#[cfg(not(unix))]
-	let _ = policy;
-	match parent.open_with(name, &options) {
-		Ok(file) => Ok((file.into_std(), true)),
+	let file = match parent.open_with(name, &options) {
+		Ok(file) => {
+			let file = file.into_std();
+			clear_nonblocking(&file)?;
+			apply_permissions(&file, policy.permissions)?;
+			file
+		}
 		Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-			let metadata = parent.symlink_metadata(name)?;
+			let metadata = match parent.symlink_metadata(name) {
+				Ok(metadata) => metadata,
+				Err(error) if error.kind() == io::ErrorKind::NotFound => {
+					return Err(LockError::PathChanged);
+				}
+				Err(error) => return Err(error.into()),
+			};
 			validate_file_metadata(&metadata)?;
 			options.create_new(false);
-			Ok((parent.open_with(name, &options)?.into_std(), false))
+			let file = match parent.open_with(name, &options) {
+				Ok(file) => file.into_std(),
+				Err(error) if error.kind() == io::ErrorKind::NotFound => {
+					return Err(LockError::PathChanged);
+				}
+				Err(error) => return Err(error.into()),
+			};
+			let opened = cap_std::fs::Metadata::from_file(&file)?;
+			validate_file_metadata(&opened)?;
+			clear_nonblocking(&file)?;
+			file
 		}
-		Err(error) => Err(error.into()),
+		Err(error) => return Err(error.into()),
+	};
+	Ok(file)
+}
+
+fn clear_nonblocking(file: &File) -> io::Result<()> {
+	#[cfg(unix)]
+	{
+		use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+		let flags = fcntl_getfl(file)?;
+		if flags.contains(OFlags::NONBLOCK) {
+			fcntl_setfl(file, flags - OFlags::NONBLOCK)?;
+		}
 	}
+	#[cfg(not(unix))]
+	let _ = file;
+	Ok(())
 }
 
 fn validate_file_metadata(metadata: &cap_std::fs::Metadata) -> Result<(), LockError> {

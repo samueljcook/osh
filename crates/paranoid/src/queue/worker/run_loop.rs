@@ -5,15 +5,17 @@ use super::job::{
 	worker_runtime_shutdown_timeout_result_after_in_flight_abort_and_claimed_job_cleanup,
 };
 use super::model::{
-	RuntimeCancellationSignal, WorkerRunLoopSummary, WorkerRuntime, WorkerShutdownOutcome,
+	RuntimeCancellationSignal, WorkerConfig, WorkerRunLoopSummary, WorkerRuntime,
+	WorkerShutdownOutcome,
 };
 use crate::queue::{
-	TaskName, WorkerClaimError, WorkerRunError, WorkerStepError,
+	ClaimedJob, TaskName, WorkerClaimError, WorkerRunError, WorkerStepError,
 	claim_available_jobs_for_worker_with_database_operation_timeout,
 };
 use primitives_rs::random::jitter::generate_random_unit_f64;
 use primitives_rs::random::secure_bytes as random;
 use primitives_rs::time::duration_from_clamped_secs_f64;
+use std::ops::ControlFlow;
 use std::time::Duration;
 
 pub(super) async fn run_queue_worker_loop(
@@ -29,109 +31,120 @@ pub(super) async fn run_queue_worker_loop(
 		return Ok(WorkerRunLoopSummary::default());
 	}
 
-	let registered_task_names = runtime.task_registry.registered_task_names();
-	let mut in_flight_jobs = WorkerJobs::new();
+	let mut jobs = WorkerJobs::new();
 	let mut summary = WorkerRunLoopSummary::default();
-	let mut claim_error_backoff = runtime.config.claim_error_min_backoff;
-
-	loop {
-		if runtime.worker_shutdown_signal.is_cancellation_requested() {
-			break;
-		}
-
-		match claim_and_spawn_jobs_up_to_worker_capacity(
-			&runtime,
-			&registered_task_names,
-			&mut in_flight_jobs,
-		)
-		.await
-		{
-			Ok(claimed_count) => {
-				claim_error_backoff = runtime.config.claim_error_min_backoff;
-				summary.record_claimed_count(claimed_count)?;
-			}
-			Err(error) if error.is_protocol_failure() => {
-				let (in_flight_errors, cleanup_result) =
-					handle_queue_worker_runtime_error(&runtime, &mut in_flight_jobs).await;
-				return Err(
-					worker_runtime_error_after_in_flight_abort_and_claimed_job_cleanup(
-						WorkerRunError::Claim(error),
-						in_flight_errors,
-						cleanup_result,
-					),
-				);
-			}
-			Err(_) => {
-				wait_for_worker_claim_retry_backoff_or_shutdown(
-					&runtime.worker_shutdown_signal,
-					claim_error_backoff,
-				)
-				.await;
-				claim_error_backoff = claim_error_backoff
-					.saturating_mul(2)
-					.min(runtime.config.claim_error_max_backoff);
-				if runtime.worker_shutdown_signal.is_cancellation_requested() {
-					break;
-				}
-				continue;
-			}
-		}
-
-		if in_flight_jobs.running_count() == 0 {
-			tokio::select! {
-				_ = runtime.worker_shutdown_signal.wait_until_cancellation_requested() => break,
-				_ = tokio::time::sleep(runtime.config.poll_interval) => {}
-			}
-			continue;
-		}
-
-		tokio::select! {
-			joined = in_flight_jobs.join_next() => {
-				if let Some(joined) = joined {
-					handle_queue_worker_joined_job(
-						&runtime,
-						&mut in_flight_jobs,
-						&mut summary,
-						joined,
-					)
-					.await?;
-				}
-			}
-			_ = runtime.worker_shutdown_signal.wait_until_cancellation_requested() => break,
-			_ = tokio::time::sleep(runtime.config.poll_interval) => {}
-		}
+	if let Err(error) = run_claims(&runtime, &mut jobs, &mut summary).await {
+		let (in_flight_errors, cleanup) =
+			handle_queue_worker_runtime_error(&runtime, &mut jobs).await;
+		return Err(
+			worker_runtime_error_after_in_flight_abort_and_claimed_job_cleanup(
+				error,
+				in_flight_errors,
+				cleanup,
+			),
+		);
 	}
-
 	runtime.worker_shutdown_signal.request_cancellation();
-	finish_queue_worker_shutdown(runtime, in_flight_jobs, summary).await
+	finish_queue_worker_shutdown(runtime, jobs, summary).await
 }
 
-pub(super) async fn claim_and_spawn_jobs_up_to_worker_capacity(
-	runtime: &WorkerRuntime,
-	registered_task_names: &[TaskName],
-	in_flight_jobs: &mut WorkerJobs,
-) -> Result<usize, WorkerClaimError> {
-	let in_flight_count = u32::try_from(in_flight_jobs.running_count()).unwrap_or(u32::MAX);
-	let available_capacity = runtime.config.concurrency.saturating_sub(in_flight_count);
-	if available_capacity == 0 || registered_task_names.is_empty() {
-		return Ok(0);
+#[derive(Clone, Copy)]
+enum ClaimSchedule {
+	Poll,
+	RetryAfter(Duration),
+}
+
+impl ClaimSchedule {
+	fn after_failure(self, config: &WorkerConfig) -> Self {
+		Self::RetryAfter(match self {
+			Self::Poll => config.claim_error_min_backoff,
+			Self::RetryAfter(delay) => delay.saturating_mul(2).min(config.claim_error_max_backoff),
+		})
 	}
 
-	let worker_owner_id = runtime.claim_owner.owner_for_next_batch()?;
-	let jobs = claim_available_jobs_for_worker_with_database_operation_timeout(
+	async fn wait(
+		self,
+		runtime: &WorkerRuntime,
+		jobs: &mut WorkerJobs,
+		summary: &mut WorkerRunLoopSummary,
+	) -> Result<(), WorkerRunError> {
+		let delay = match self {
+			Self::Poll => runtime.config.poll_interval,
+			Self::RetryAfter(delay) => delay,
+		};
+		let timer =
+			wait_for_worker_claim_retry_backoff_or_shutdown(&runtime.worker_shutdown_signal, delay);
+		tokio::pin!(timer);
+		loop {
+			tokio::select! {
+				biased;
+				() = &mut timer => return Ok(()),
+				Some(joined) = jobs.join_next() => {
+					if self.after_join(summary, joined)?.is_break() {
+						return Ok(());
+					}
+				}
+			}
+		}
+	}
+
+	fn after_join(
+		self,
+		summary: &mut WorkerRunLoopSummary,
+		joined: JoinedJob,
+	) -> Result<ControlFlow<()>, WorkerRunError> {
+		record_joined_job_outcome(summary, joined)?;
+		Ok(match self {
+			Self::Poll => ControlFlow::Break(()),
+			Self::RetryAfter(_) => ControlFlow::Continue(()),
+		})
+	}
+}
+
+async fn run_claims(
+	runtime: &WorkerRuntime,
+	jobs: &mut WorkerJobs,
+	summary: &mut WorkerRunLoopSummary,
+) -> Result<(), WorkerRunError> {
+	let names = runtime.task_registry.registered_task_names();
+	let mut schedule = ClaimSchedule::Poll;
+	while !runtime.worker_shutdown_signal.is_cancellation_requested() {
+		match claim_up_to_capacity(runtime, &names, jobs.running_count()).await {
+			Ok(claims) => {
+				jobs.accept(runtime, summary, claims)?;
+				schedule = ClaimSchedule::Poll;
+			}
+			Err(error) if !error.permits_worker_retry() => {
+				return Err(WorkerRunError::Claim(error));
+			}
+			Err(_) => schedule = schedule.after_failure(&runtime.config),
+		}
+		schedule.wait(runtime, jobs, summary).await?;
+	}
+	Ok(())
+}
+
+async fn claim_up_to_capacity(
+	runtime: &WorkerRuntime,
+	names: &[TaskName],
+	running_count: usize,
+) -> Result<Vec<ClaimedJob>, WorkerClaimError> {
+	let running_count = u32::try_from(running_count).expect("the worker concurrency fits u32");
+	let capacity = runtime.config.concurrency - running_count;
+	if capacity == 0 || names.is_empty() {
+		return Ok(Vec::new());
+	}
+	let owner = runtime.claim_owner.owner_for_next_batch()?;
+	claim_available_jobs_for_worker_with_database_operation_timeout(
 		&runtime.queue,
 		&runtime.pool,
-		registered_task_names,
-		available_capacity,
-		&worker_owner_id,
+		names,
+		capacity,
+		&owner,
 		runtime.config.database_operation_timeout,
+		&runtime.worker_shutdown_signal,
 	)
-	.await?;
-	let claimed_count = jobs.len();
-	for claimed_job in jobs {
-		in_flight_jobs.spawn(runtime, claimed_job);
-	}
-	Ok(claimed_count)
+	.await
 }
 
 #[doc(hidden)]
@@ -184,27 +197,6 @@ pub async fn wait_for_worker_claim_retry_backoff_or_shutdown(
 		_ = worker_shutdown_signal.wait_until_cancellation_requested() => {}
 		_ = tokio::time::sleep(backoff) => {}
 	}
-}
-
-pub(super) async fn handle_queue_worker_joined_job(
-	runtime: &WorkerRuntime,
-	in_flight_jobs: &mut WorkerJobs,
-	summary: &mut WorkerRunLoopSummary,
-	joined: JoinedJob,
-) -> Result<(), WorkerRunError> {
-	let worker_error = match record_joined_job_outcome(summary, joined) {
-		Ok(()) => return Ok(()),
-		Err(error) => error,
-	};
-	let (in_flight_errors, cleanup_result) =
-		handle_queue_worker_runtime_error(runtime, in_flight_jobs).await;
-	Err(
-		worker_runtime_error_after_in_flight_abort_and_claimed_job_cleanup(
-			worker_error,
-			in_flight_errors,
-			cleanup_result,
-		),
-	)
 }
 
 fn record_joined_job_outcome(
@@ -290,4 +282,26 @@ pub(super) async fn finish_queue_worker_shutdown(
 	.await
 	.map_err(WorkerRunError::ClaimedJobCleanup)?;
 	Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::queue::worker::model::ProcessedJobOutcome;
+
+	#[test]
+	fn successful_jobs_can_trigger_a_regular_poll_but_must_preserve_claim_backoff() {
+		let mut summary = WorkerRunLoopSummary::default();
+		for (schedule, expected) in [
+			(ClaimSchedule::Poll, ControlFlow::Break(())),
+			(
+				ClaimSchedule::RetryAfter(Duration::from_secs(1)),
+				ControlFlow::Continue(()),
+			),
+		] {
+			let joined = Ok(Ok(ProcessedJobOutcome::Succeeded));
+			assert_eq!(schedule.after_join(&mut summary, joined).unwrap(), expected);
+		}
+		assert_eq!(summary.succeeded_count, 2);
+	}
 }

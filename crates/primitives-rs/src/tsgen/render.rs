@@ -40,6 +40,11 @@ pub enum TsContractError {
 		/// Rejected type reference name.
 		name: String,
 	},
+	/// An object contains two fields with the same property name.
+	DuplicatePropertyName {
+		/// The repeated property name.
+		name: String,
+	},
 	/// A Rust integer domain cannot be rendered losslessly as a JS number.
 	IntegerRangeExceedsJsPrecision {
 		/// Rejected Rust integer primitive.
@@ -54,6 +59,9 @@ pub enum TsContractError {
 impl std::fmt::Display for TsContractError {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		match self {
+			Self::DuplicatePropertyName { name } => {
+				write!(f, "duplicate TypeScript property name {name:?}")
+			}
 			Self::InvalidTypeName { name } => write!(f, "invalid TypeScript type name {name:?}"),
 			Self::InvalidTypeReferenceName { name } => {
 				write!(f, "invalid TypeScript type reference name {name:?}")
@@ -181,24 +189,28 @@ fn write_type_ref(
 			source.push_str(name);
 		}
 		TypeRef::Documented { docs, type_ref } => {
-			source.push_str("(\n");
-			render_jsdoc(Some(docs), depth + 1, source);
-			push_indent(depth + 1, source);
-			write_type_ref(type_ref, depth + 1, source)?;
-			source.push('\n');
-			push_indent(depth, source);
-			source.push(')');
+			if docs.trim().is_empty() {
+				write_type_ref(type_ref, depth, source)?;
+			} else {
+				source.push_str("(\n");
+				render_jsdoc(Some(docs), depth + 1, source);
+				push_indent(depth + 1, source);
+				write_type_ref(type_ref, depth + 1, source)?;
+				source.push('\n');
+				push_indent(depth, source);
+				source.push(')');
+			}
 		}
 		TypeRef::Array(element) => {
 			source.push_str("Array<");
 			write_type_ref(element, depth, source)?;
 			source.push('>');
 		}
-		TypeRef::Record(key, value) => {
+		TypeRef::Record(record) => {
 			source.push_str("Record<");
-			write_type_ref(key, depth, source)?;
+			write_type_ref(&record.key, depth, source)?;
 			source.push_str(", ");
-			write_type_ref(value, depth, source)?;
+			write_type_ref(&record.value, depth, source)?;
 			source.push('>');
 		}
 		TypeRef::FormData => source.push_str(FORM_DATA_TYPE_NAME),
@@ -233,9 +245,7 @@ fn write_type_ref(
 				}
 				// `&` binds more tightly than `|`, and raw text can contain
 				// either operator.
-				let parenthesize = matches!(member, TypeRef::Nullable(_) | TypeRef::Raw(_))
-					|| matches!(member, TypeRef::Union(members) if members.len() > 1);
-				write_operand(member, parenthesize, depth, source)?;
+				write_operand(member, needs_intersection_parens(member), depth, source)?;
 			}
 		}
 		TypeRef::Object(fields) => write_object(fields, depth, source)?,
@@ -279,6 +289,19 @@ fn write_operand(
 	Ok(())
 }
 
+fn needs_intersection_parens(member: &TypeRef) -> bool {
+	match member {
+		TypeRef::Nullable(_) | TypeRef::Raw(_) => true,
+		TypeRef::Union(members) => {
+			members.len() > 1 || members.first().is_some_and(needs_intersection_parens)
+		}
+		TypeRef::Documented { docs, type_ref } if docs.trim().is_empty() => {
+			needs_intersection_parens(type_ref)
+		}
+		_ => false,
+	}
+}
+
 fn write_object(
 	fields: &[FieldDef],
 	depth: usize,
@@ -289,7 +312,13 @@ fn write_object(
 		return Ok(());
 	}
 	source.push_str("{\n");
+	let mut names = std::collections::HashSet::with_capacity(fields.len());
 	for field in fields {
+		if !names.insert(field.name()) {
+			return Err(TsContractError::DuplicatePropertyName {
+				name: field.name().to_owned(),
+			});
+		}
 		render_jsdoc(field.docs(), depth + 1, source);
 		push_indent(depth + 1, source);
 		source.push_str(&render_property_name(field.name()));
@@ -332,8 +361,16 @@ fn render_jsdoc(docs: Option<&str>, depth: usize, source: &mut String) {
 	let Some(docs) = docs else {
 		return;
 	};
-	let escaped = docs.replace("*/", "*\\/");
-	let lines: Vec<&str> = escaped.lines().collect();
+	if docs.trim().is_empty() {
+		return;
+	}
+	let escaped = docs.replace("*/", "*\\/").replace("\r\n", "\n");
+	let trimmed = escaped
+		.strip_suffix(['\n', '\r', '\u{2028}', '\u{2029}'])
+		.unwrap_or(&escaped);
+	let lines: Vec<&str> = trimmed
+		.split(['\n', '\r', '\u{2028}', '\u{2029}'])
+		.collect();
 	if lines.len() == 1 && !lines[0].is_empty() && lines[0].len() <= 80 {
 		push_indent(depth, source);
 		source.push_str("/** ");

@@ -1,6 +1,6 @@
 import { getErrorMsg } from "primitives-ts/error-msgs";
 import { resolveRedirectUrl } from "primitives-ts/http/redirects";
-import { callWithResult, mapResultError } from "primitives-ts/results";
+import { callWithResult } from "primitives-ts/results";
 import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
 import {
 	loadDocument,
@@ -11,24 +11,24 @@ import {
 	writeBrowserHistoryEntry,
 	type BrowserHistoryEntry,
 	type DocumentLoad,
-} from "../browser/history.ts";
+} from "../dom/history.js";
+import { createRandomId } from "../dom/random-id.js";
 import {
 	applyScroll,
 	readScrollPosition,
 	type ScrollTarget,
-} from "../browser/scroll.ts";
+} from "../dom/scroll.js";
 import {
 	listStylesheetBundles,
 	prepareStylesheets,
-} from "../browser/stylesheets.ts";
-import { createRandomId } from "../foundation/random-id.ts";
-import type { ClientState, NavResult, NavSource } from "../results.ts";
-import type { BeforePageCommitCtx } from "../views.ts";
-import { reportBuildSkew } from "./build-skew.ts";
-import { getActiveCandidate } from "./candidate-slot.ts";
-import { retainClientOutputs } from "./client-output-resources.ts";
-import { commitFrame, type HistoryEntryWrite } from "./commit.ts";
-import type { Frame } from "./core-state.ts";
+} from "../dom/stylesheets.js";
+import type { ClientState, NavResult, NavSource } from "../protocol/results.js";
+import type { BeforePageCommitCtx } from "../protocol/views.js";
+import { reportBuildSkew } from "./build-skew.js";
+import { getActiveCandidate, transitionNav } from "./candidate-slot.js";
+import { retainClientOutputs } from "./client-output-resources.js";
+import { commitFrame, type HistoryEntryWrite } from "./commit.js";
+import type { Frame } from "./core-state.js";
 import type {
 	ArrivedEntryLocation,
 	Candidate,
@@ -37,41 +37,38 @@ import type {
 	DepartedEntryLocation,
 	NavIntent,
 	NavMachine,
-} from "./ctx.ts";
-import { reloadDocument } from "./document-reload.ts";
-import { reportFailure } from "./events.ts";
+} from "./ctx.js";
+import { reloadDocument } from "./document-reload.js";
+import { reportFailure } from "./events.js";
 import {
 	abandonAttempt,
+	deriveRevalidationSlice,
 	failAttempt,
 	getFreshnessAttempt,
 	retireDemand,
 	satisfyDemand,
 	transferAttempt,
-} from "./freshness.ts";
-import { previewPage, runPageCommit } from "./page-commit.ts";
+} from "./freshness.js";
+import { previewPage, runPageCommit } from "./page-commit.js";
 import {
 	retirePreparationsAndOutputs,
 	takePrefetchForNav,
-} from "./prefetch.ts";
+} from "./prefetch.js";
 import {
 	rerunClientLoaders,
 	startPreparation,
 	type Preparation,
 	type PreparationOutcome,
 	type PreparedPage,
-} from "./prepare.ts";
-import { findRetainedOutputs, retainOutputs } from "./retained-outputs.ts";
-import {
-	applyFreshness,
-	deriveRevalidationSlice,
-	maybeStartAttempt,
-} from "./revalidation.ts";
-import { patchState, updateState } from "./state.ts";
+} from "./prepare.js";
+import { findRetainedOutputs, retainOutputs } from "./retained-outputs.js";
+import { applyFreshness, maybeStartAttempt } from "./revalidation.js";
+import { patchState, updateState } from "./state.js";
 import {
 	checkJavascriptUrl,
 	checkNavigableOrigin,
 	readDestination,
-} from "./targets.ts";
+} from "./targets.js";
 
 /*
 Navigation and revalidation share one machine: at most one candidate occupies
@@ -247,7 +244,14 @@ function deriveNavSlice(input: {
  */
 function activateCandidate(ctx: ClientCtx, candidate: Candidate): void {
 	const previous = getActiveCandidate(ctx);
-	ctx.navMachine = { kind: "running", candidate };
+	ctx.navMachine = transitionNav(ctx.navMachine, {
+		kind: "activate",
+		candidate,
+	});
+	if (ctx.navMachine.kind === "disposed") {
+		endCandidate(candidate, { kind: "client-disposed" });
+		return;
+	}
 	ctx.freshness = transferAttempt(
 		ctx.freshness,
 		candidate.role.kind === "revalidation" ? "revalidation" : "navigation",
@@ -311,13 +315,10 @@ function settleObservers(
  */
 function vacateSlot(ctx: ClientCtx): void {
 	const occupant = getActiveCandidate(ctx);
+	ctx.navMachine = transitionNav(ctx.navMachine, { kind: "vacate" });
 	if (occupant === undefined) {
-		if (ctx.navMachine.kind === "returning-history") {
-			ctx.navMachine = { kind: "idle" };
-		}
 		return;
 	}
-	ctx.navMachine = { kind: "idle" };
 	ctx.freshness = abandonAttempt(ctx.freshness).facts;
 	updateState(ctx, (state) => {
 		const nextNav = deriveNavSlice({
@@ -708,7 +709,7 @@ export function handlePopstate(ctx: ClientCtx): void {
 	const arrived = position.value;
 	if (ctx.navMachine.kind === "returning-history") {
 		const returning = ctx.navMachine;
-		ctx.navMachine = { kind: "idle" };
+		ctx.navMachine = transitionNav(ctx.navMachine, { kind: "vacate" });
 		if (
 			checkReturnedToDepartedEntry({
 				departed: returning.departed,
@@ -877,7 +878,7 @@ export function restartActiveCandidate(ctx: ClientCtx): void {
 /** Closes the active candidate when the client is disposed; its callers receive `client-disposed`. */
 export function closeActiveCandidate(ctx: ClientCtx): void {
 	const occupant = getActiveCandidate(ctx);
-	ctx.navMachine = { kind: "disposed" };
+	ctx.navMachine = transitionNav(ctx.navMachine, { kind: "dispose" });
 	if (occupant === undefined) {
 		return;
 	}
@@ -1061,18 +1062,20 @@ async function runCandidate(
 					buildSkew: true,
 				});
 			case "redirect": {
-				const target = mapResultError(
-					resolveRedirectUrl({
-						location: outcome.href,
-						requestUrl: url,
-					}),
-					(error) => error.cause,
-				);
+				const requestUrl = new URL(outcome.baseUrl.href);
+				const fragmentStart = url.href.indexOf("#");
+				if (fragmentStart !== -1) {
+					requestUrl.hash = url.href.slice(fragmentStart);
+				}
+				const target = resolveRedirectUrl({
+					location: outcome.location,
+					requestUrl,
+				});
 				if (target.kind === "error") {
 					return {
 						kind: "failure",
 						stage: "request",
-						cause: target.error,
+						cause: target.error.cause,
 					};
 				}
 				if (
@@ -1203,7 +1206,9 @@ async function acceptPrepared(
 					// A subscriber can start a successor while the frame publishes,
 					// so the navigation machine returns to idle before publication.
 					if (getActiveCandidate(ctx) === candidate) {
-						ctx.navMachine = { kind: "idle" };
+						ctx.navMachine = transitionNav(ctx.navMachine, {
+							kind: "vacate",
+						});
 					}
 				},
 				href: candidate.intent.href,
@@ -1315,7 +1320,7 @@ function finishCandidate(
 		if (end.kind === "cancelled" && isTraversal) {
 			returnOutcome = initiateReturnToDepartedEntry(ctx, role);
 		} else {
-			ctx.navMachine = { kind: "idle" };
+			ctx.navMachine = transitionNav(ctx.navMachine, { kind: "vacate" });
 		}
 		const attempt = getFreshnessAttempt(ctx.freshness);
 		if (
@@ -1461,30 +1466,27 @@ function initiateReturnToDepartedEntry(
 	const frame = ctx.state.getValue().frame;
 	const distance = measureReturnDistance(role);
 	if (distance !== undefined && checkBrowserAtArrivedEntry(role.arrived)) {
-		ctx.navMachine = {
-			kind: "returning-history",
+		const returning = transitionNav(ctx.navMachine, {
+			kind: "return",
 			departed: {
 				entryKey: frame?.entryKey,
 				position: role.departed.position,
 				navigationIndex: role.departed.navigationIndex,
 			},
-			phase: "initiating",
-		};
+		});
+		ctx.navMachine = returning;
 		const moved = moveHistory(distance);
+		if (ctx.navMachine !== returning) {
+			return { kind: "settled" };
+		}
 		if (moved.kind === "error") {
-			ctx.navMachine = { kind: "idle" };
+			ctx.navMachine = transitionNav(ctx.navMachine, { kind: "vacate" });
 			return { kind: "failed", cause: moved.error };
 		}
-		if (ctx.navMachine.kind === "returning-history") {
-			ctx.navMachine = {
-				...ctx.navMachine,
-				phase: "awaiting-popstate",
-			};
-			return { kind: "moving" };
-		}
-		return { kind: "settled" };
+		ctx.navMachine = transitionNav(returning, { kind: "moved" });
+		return { kind: "moving" };
 	}
-	ctx.navMachine = { kind: "idle" };
+	ctx.navMachine = transitionNav(ctx.navMachine, { kind: "vacate" });
 	if (frame === undefined) {
 		return { kind: "settled" };
 	}
@@ -1543,13 +1545,10 @@ function settleFreshness(
 				candidate.generation === ctx.generation &&
 				leaf !== undefined
 			) {
-				const destination = readDestination(new URL(end.frame.href));
-				if (!ctx.retainedOutputs.has(destination)) {
-					retainOutputs(ctx, {
-						prepared: toPreparedPage(ctx, end.frame),
-						ttlMillis: leaf,
-					});
-				}
+				retainOutputs(ctx, {
+					prepared: toPreparedPage(ctx, end.frame),
+					ttlMillis: leaf,
+				});
 			}
 			return;
 		}

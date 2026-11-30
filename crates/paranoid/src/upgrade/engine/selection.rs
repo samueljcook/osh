@@ -316,9 +316,11 @@ pub(in crate::upgrade) fn select_upgrade_steps(
 		return Err(NativeUpgradeSelectionError::InstallationMismatch);
 	}
 	let origin = match (code.installation().as_ref(), fields.observation.route()) {
-		(PgInstallationAdmissionBinding::Fresh { .. }, InstallationStorageRoute::NativeFresh) => {
-			UpgradeSourceOrigin::Fresh
-		}
+		(
+			PgInstallationAdmissionBinding::Fresh { .. }
+			| PgInstallationAdmissionBinding::Imported { .. },
+			InstallationStorageRoute::NativeFresh,
+		) => UpgradeSourceOrigin::Fresh,
 		(
 			PgInstallationAdmissionBinding::Imported { .. },
 			InstallationStorageRoute::SourceCoexistence

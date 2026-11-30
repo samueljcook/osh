@@ -4,14 +4,14 @@ import {
 	createSuccessResult,
 	type Result,
 } from "primitives-ts/results";
-import { HTTP_PROTOCOL, PATTERN_PROTOCOL } from "./constants.ts";
+import { HTTP_PROTOCOL, PATTERN_PROTOCOL } from "./constants.js";
 import {
 	encodePathSegment,
 	encodeRoutePattern,
 	formatPathWireError,
 	type PathWireError,
-} from "./path.ts";
-import { serializeSearch } from "./search.ts";
+} from "./path.js";
+import { serializeSearch } from "./search.js";
 
 /*
 An href from a pattern literal and its params. The literal is split at

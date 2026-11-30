@@ -17,11 +17,11 @@ use super::source_bridge::{
 	QueueSourceTimestamp,
 };
 use super::source_imports::{QueueSourceImportBindingError, QueueSourceImportDefs};
+use crate::contract::BoundComponentContract;
 use crate::db::{
 	DatabaseError, DatabaseOperationKind, SchemaError, TransactionFailure, WriteTx,
 	owned_portable_query, owned_portable_query_as,
 };
-use crate::installation::contract::BoundComponentContract;
 use crate::installation::creation::PgNativeQueueStorage;
 use crate::installation::v10::{PgV10SourceDescriptor, PgV10SourceRole};
 use crate::queue::auxiliary_state::{AuxiliaryRepresentationError, QueuePauseScope};

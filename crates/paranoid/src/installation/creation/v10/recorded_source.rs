@@ -222,8 +222,8 @@ impl PgRecordedImportedInstallation {
 				}
 				let queue = bindings.queue();
 				queue
-					.storage()
-					.create_queue_selection_indexes(tx, queue.selection_indexes())
+					.selection_indexes()
+					.create(tx, queue.storage().table())
 					.await?;
 				for storage in bindings.raw_record_containers() {
 					storage.create_record_expiry_index(tx).await?;
@@ -332,8 +332,8 @@ impl PgRecordedImportedInstallation {
 				}
 				let queue = bindings.queue();
 				queue
-					.storage()
-					.validate_queue_selection_indexes(tx, queue.selection_indexes())
+					.selection_indexes()
+					.validate(tx, queue.storage().table())
 					.await?;
 				Ok::<_, NativeInstallationError>((component, phase))
 			},

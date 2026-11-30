@@ -4,22 +4,22 @@ import {
 	type SharedResource,
 } from "primitives-ts/shared-resources";
 import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
-import { createRandomId } from "../foundation/random-id.ts";
+import { createRandomId } from "../dom/random-id.js";
 import type {
 	QueryApiEndpointCall,
 	RawApiEndpointCall,
-} from "../generated-types.ts";
+} from "../protocol/generated-types.js";
 import type {
 	ApiEndpointCallResult,
 	MutationResult,
 	WatchedQuery,
 	WatchedQueryState,
-} from "../results.ts";
-import { awaitBoot } from "./client.ts";
-import type { ClientCtx, QueryRuntime } from "./ctx.ts";
-import { buildEndpointRequest, callApiEndpointRaw } from "./endpoints.ts";
-import { acknowledgeQuery, releaseQuery } from "./freshness.ts";
-import { applyFreshness } from "./revalidation.ts";
+} from "../protocol/results.js";
+import { awaitBoot } from "./client.js";
+import type { ClientCtx, QueryRuntime } from "./ctx.js";
+import { buildEndpointRequest, callApiEndpointRaw } from "./endpoints.js";
+import { acknowledgeQuery, releaseQuery } from "./freshness.js";
+import { applyFreshness } from "./revalidation.js";
 
 /*
 A watched query is a read of a query endpoint that stays current while

@@ -2,7 +2,7 @@ import {
 	encodeRoutePattern,
 	formatPathWireError,
 	type PathWireError,
-} from "@vorma/client/unstable";
+} from "@vorma/client/protocol";
 import { Result } from "effect";
 import {
 	compileNestedPattern,
@@ -10,7 +10,7 @@ import {
 	formatPatternCompileError,
 	type PatternCompileError,
 } from "primitives-ts/path-matcher";
-import { NESTED_PATTERN_LANGUAGE } from "./pattern-language.ts";
+import { NESTED_PATTERN_LANGUAGE } from "./pattern-language.js";
 
 /** The step that rejected a route pattern and that step's error. */
 export type RoutePatternError =

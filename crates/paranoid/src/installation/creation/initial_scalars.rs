@@ -1,12 +1,12 @@
 //! Complete initial scalar code binding, independent from participant active uses.
 
 use super::{InitialInstallationMode, InstallationControlState, NativeInstallationError};
+use crate::contract::ComponentDeclaration;
 use crate::fleet::cache::epoch_state::CacheEpochComponent;
 use crate::fleet::once::state::OnceCompletionComponent;
 use crate::fleet::scalar::FleetScalarCode;
 use crate::fleet::topic::state::TopicMetadataComponent;
 use crate::fleet::v10::scalar_source_bridge::ScalarFleetSourceBridge;
-use crate::installation::contract::ComponentDeclaration;
 
 pub(super) struct InitialScalarDeclarationFields<'a, 'mode> {
 	pub(super) code: &'a FleetScalarCode,

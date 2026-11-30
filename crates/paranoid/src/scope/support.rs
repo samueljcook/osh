@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::installation::contract::{RepresentationPolicy, StateStorageEnvelope};
+use crate::contract::{RepresentationPolicy, StateStorageEnvelope};
 use crate::records::state_schema::StateRepresentationFormat;
 
 use super::{
@@ -195,7 +195,7 @@ impl DocumentRoleSupport {
 		};
 		if self.schema_identifier != document.schema().identifier() {
 			return Err(ScopeError::Contract(
-				crate::installation::contract::StateContractError::SchemaNotBound,
+				crate::contract::StateContractError::SchemaNotBound,
 			));
 		}
 		Ok(document)

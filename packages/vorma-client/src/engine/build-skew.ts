@@ -1,6 +1,6 @@
-import type { BuildSkew } from "../results.ts";
-import type { ClientCtx } from "./ctx.ts";
-import { patchState } from "./state.ts";
+import type { BuildSkew } from "../protocol/results.js";
+import type { ClientCtx } from "./ctx.js";
+import { patchState } from "./state.js";
 
 /**
  * Records build skew in the state. The loaded build ID never changes. A skew

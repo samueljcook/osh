@@ -2,7 +2,11 @@ import { fork, type ChildProcess } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { callWithResult, type Result } from "../../../results/index.ts";
-import { getSupervisorModuleUrl, SUPERVISOR_ARG } from "./supervisor.ts";
+import {
+	getSupervisorModuleUrl,
+	runSupervisor,
+	SUPERVISOR_ARG,
+} from "./supervisor.ts";
 import type { SupervisorMsg } from "./supervisor.ts";
 
 /** The command's exit status, before the supervisor terminates its remaining descendants. */
@@ -256,4 +260,11 @@ function observeSupervisor(input: {
 		stop();
 	}
 	return started.promise;
+}
+
+if (
+	process.argv[1] === fileURLToPath(import.meta.url) &&
+	process.argv[2] === SUPERVISOR_ARG
+) {
+	runSupervisor();
 }

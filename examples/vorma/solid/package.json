@@ -10,10 +10,10 @@
 		"@solidjs/vite-plugin": "3.0.0-next.51",
 		"@solidjs/web": "2.0.0-rc.18",
 		"@types/node": "^26.4.0",
-		"@vorma/client": "0.86.0-pre.8",
+		"@vorma/client": "0.86.0-pre.9",
 		"solid-js": "2.0.0-rc.18",
 		"typescript": "^7.0.2",
 		"vite": "^8.3.5",
-		"vorma": "0.86.0-pre.8"
+		"vorma": "0.86.0-pre.9"
 	}
 }

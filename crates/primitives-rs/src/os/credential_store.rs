@@ -39,8 +39,28 @@
 //! # }
 //! ```
 
-use std::sync::Arc;
-use zeroize::{Zeroize, Zeroizing};
+#[cfg(all(target_os = "linux", feature = "credential-store-secret-service"))]
+mod secret_service;
+#[cfg(all(target_os = "linux", feature = "credential-store-secret-service"))]
+use secret_service as platform;
+
+#[cfg(all(target_os = "macos", feature = "credential-store-macos-keychain"))]
+mod keyring;
+#[cfg(all(target_os = "macos", feature = "credential-store-macos-keychain"))]
+use keyring as platform;
+
+#[cfg(not(any(
+	all(target_os = "linux", feature = "credential-store-secret-service"),
+	all(target_os = "macos", feature = "credential-store-macos-keychain"),
+)))]
+mod no_backend;
+#[cfg(not(any(
+	all(target_os = "linux", feature = "credential-store-secret-service"),
+	all(target_os = "macos", feature = "credential-store-macos-keychain"),
+)))]
+use no_backend as platform;
+
+use zeroize::Zeroizing;
 
 use crate::encoding::binary_to_text::{ByteEncoding, DecodeError, DecodeOptions};
 use crate::secret_bytes::SecretBytes;
@@ -49,7 +69,7 @@ const RECORD_PREFIX: &str = "primitives-rs:credential:v1:";
 
 /// An explicit OS backend. Entries retain shared ownership of their backend.
 pub struct Store {
-	backend: Arc<keyring_core::CredentialStore>,
+	backend: platform::Store,
 }
 
 impl Store {
@@ -59,7 +79,7 @@ impl Store {
 	#[cfg(all(target_os = "linux", feature = "credential-store-secret-service"))]
 	pub fn secret_service() -> Result<Self, Error> {
 		Ok(Self {
-			backend: zbus_secret_service_keyring_store::Store::new().map_err(map_error)?,
+			backend: platform::Store::secret_service()?,
 		})
 	}
 
@@ -69,7 +89,7 @@ impl Store {
 	#[cfg(all(target_os = "macos", feature = "credential-store-macos-keychain"))]
 	pub fn macos_keychain() -> Result<Self, Error> {
 		Ok(Self {
-			backend: apple_native_keyring_store::keychain::Store::new().map_err(map_error)?,
+			backend: platform::Store::macos_keychain()?,
 		})
 	}
 
@@ -87,10 +107,7 @@ impl Store {
 		{
 			return Err(Error::InvalidIdentity);
 		}
-		let inner = self
-			.backend
-			.build(identity.service, identity.account, None)
-			.map_err(map_error)?;
+		let inner = self.backend.entry(identity)?;
 		Ok(Entry {
 			inner,
 			max_secret_size: options.max_secret_size,
@@ -124,7 +141,7 @@ pub struct EntryOptions {
 
 /// One credential identity with a bounded byte-value contract.
 pub struct Entry {
-	inner: keyring_core::Entry,
+	inner: platform::Entry,
 	max_secret_size: usize,
 }
 
@@ -144,24 +161,38 @@ impl Entry {
 		if secret.len() > self.max_secret_size {
 			return Err(Error::SecretTooLarge);
 		}
-		let encoded = Zeroizing::new(ByteEncoding::Base64UrlUnpadded.encode(secret));
-		let mut record = Zeroizing::new(String::new());
+		let remainder_chars = match secret.len() % 3 {
+			0 => 0,
+			1 => 2,
+			_ => 3,
+		};
+		let encoded_len = (secret.len() / 3)
+			.checked_mul(4)
+			.and_then(|full| full.checked_add(remainder_chars))
+			.ok_or(Error::AllocationFailed)?;
 		let size = RECORD_PREFIX
 			.len()
-			.checked_add(encoded.len())
+			.checked_add(encoded_len)
 			.ok_or(Error::AllocationFailed)?;
+		let mut record = Zeroizing::new(String::new());
 		record
 			.try_reserve_exact(size)
 			.map_err(|_| Error::AllocationFailed)?;
 		record.push_str(RECORD_PREFIX);
-		record.push_str(&encoded);
-		self.inner.set_secret(record.as_bytes()).map_err(map_error)
+		// Three input bytes produce four Base64url characters without padding.
+		// Aligned chunks keep temporary zeroizing encoder buffers bounded.
+		for chunk in secret.chunks(3 * 1024) {
+			let encoded = ByteEncoding::Base64UrlUnpadded.encode_zeroizing(chunk);
+			record.push_str(&encoded);
+		}
+		debug_assert_eq!(record.len(), size);
+		self.inner.write(record.as_bytes())
 	}
 
 	/// Retrieves and decodes the value into a zeroizing buffer. Missing entries
 	/// return `NotFound`; invalid encodings and excessive lengths remain errors.
 	pub fn read(&self) -> Result<SecretBytes, Error> {
-		let record = Zeroizing::new(self.inner.get_secret().map_err(map_error)?);
+		let record = Zeroizing::new(self.inner.read()?);
 		let text = std::str::from_utf8(&record).map_err(|_| Error::InvalidStoredValue)?;
 		let encoded = text
 			.strip_prefix(RECORD_PREFIX)
@@ -184,7 +215,7 @@ impl Entry {
 	/// Deletes one matching credential. An absent entry returns `NotFound`.
 	/// Deletion is not a guarantee of erasure from OS backups or device storage.
 	pub fn delete(&self) -> Result<(), Error> {
-		self.inner.delete_credential().map_err(map_error)
+		self.inner.delete()
 	}
 }
 
@@ -225,37 +256,4 @@ pub enum Error {
 	/// A record or decoded secret allocation failed.
 	#[error("OS credential buffer allocation failed")]
 	AllocationFailed,
-}
-
-fn map_error(error: keyring_core::Error) -> Error {
-	match error {
-		keyring_core::Error::NoEntry => Error::NotFound,
-		keyring_core::Error::NoStorageAccess(_) => Error::AccessUnavailable,
-		keyring_core::Error::PlatformFailure(source) => {
-			#[cfg(all(target_os = "macos", feature = "credential-store-macos-keychain"))]
-			if let Some(error) = source.downcast_ref::<security_framework::base::Error>()
-				// The native adapter reports these Security.framework access errors
-				// as PlatformFailure rather than NoStorageAccess.
-				// errSecUserCanceled, errSecAuthFailed, errSecNoDefaultKeychain,
-				// errSecInteractionNotAllowed, and errSecInteractionRequired.
-				&& matches!(error.code(), -128 | -25293 | -25307 | -25308 | -25315)
-			{
-				return Error::AccessUnavailable;
-			}
-			let _ = source;
-			Error::BackendFailure
-		}
-		keyring_core::Error::Ambiguous(_) => Error::Ambiguous,
-		keyring_core::Error::BadEncoding(mut bytes)
-		| keyring_core::Error::BadDataFormat(mut bytes, _) => {
-			bytes.zeroize();
-			Error::InvalidStoredValue
-		}
-		keyring_core::Error::BadStoreFormat(_) => Error::InvalidStore,
-		keyring_core::Error::TooLong(_, _) | keyring_core::Error::Invalid(_, _) => {
-			Error::BackendRejectedValue
-		}
-		keyring_core::Error::NotSupportedByStore(_) => Error::Unsupported,
-		_ => Error::BackendFailure,
-	}
 }

@@ -1,9 +1,9 @@
-//! Published v10 Fleet scalar import, separate from native scalar schemas.
+//! Paranoid 0.0.0-pre.10 Fleet scalar import, separate from native scalar schemas.
 //!
 //! The adapter supplies the actual classified lookup identity and coherent source record.
 //! Bytes alone prove neither identity nor lock ownership. Import creates no grant or write.
 
-use crate::installation::contract::{
+use crate::contract::{
 	BoundComponentContract, ComponentDeclaration, ComponentDeclarationFields, ComponentPolicy,
 	ComponentPolicyFields, ComponentSettings, ComponentSettingsDeclaration,
 	ComponentSettingsRequirement, SemanticContractDef,
@@ -129,11 +129,7 @@ impl BoundScalarFleetSourceBridge<'_> {
 		let body = postcard::to_allocvec(&value).map_err(|_| {
 			ScalarStateError::Source(invalid_value("published cache epoch encoding failed"))
 		})?;
-		EncodedRecord::derive(body, metadata, |bytes, actual_metadata| {
-			require_permanent(actual_metadata)?;
-			decode_source_cache_epoch(bytes).map_err(ScalarStateError::Source)?;
-			Ok(IndexFields::new())
-		})
+		Ok(EncodedRecord::new(body, metadata, IndexFields::new()))
 	}
 	/// Selects the actual family reader from the exact parsed key, without probing native JSON.
 	pub(crate) fn import(

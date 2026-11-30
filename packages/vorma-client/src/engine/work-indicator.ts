@@ -5,10 +5,10 @@ import {
 	type ActivitySource,
 } from "primitives-ts/async-work/activity-indicator";
 import { createSuccessResult, type Result } from "primitives-ts/results";
-import type { CoreState } from "./core-state.ts";
-import type { ClientCtx } from "./ctx.ts";
-import { reportFailure } from "./events.ts";
-import { patchState } from "./state.ts";
+import type { CoreState } from "./core-state.js";
+import type { ClientCtx } from "./ctx.js";
+import { reportFailure } from "./events.js";
+import { patchState } from "./state.js";
 
 // Application work can begin before a client exists and outlive that client.
 const applicationActivity = createActivityTracker({
@@ -40,7 +40,8 @@ function checkIncludedWork(ctx: ClientCtx, state: CoreState): boolean {
 			state.nav !== undefined &&
 			!state.nav.skipWorkIndicator) ||
 		(options.skipRevalidations !== true &&
-			state.revalidation.phase !== undefined &&
+			(state.revalidation.phase === "scheduled" ||
+				state.revalidation.phase === "running") &&
 			!state.revalidation.skipWorkIndicator) ||
 		(options.skipApiEndpointCalls !== true &&
 			state.apiEndpointCalls.some((call) => !call.skipWorkIndicator))

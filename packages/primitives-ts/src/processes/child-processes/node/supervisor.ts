@@ -31,7 +31,7 @@ export function getSupervisorModuleUrl(): URL {
 }
 
 /** The supervisor remains the group leader until its final group-wide SIGKILL. */
-function runSupervisor(): void {
+export function runSupervisor(): void {
 	type ShutdownState =
 		| { readonly kind: "open" }
 		| { readonly kind: "requested"; readonly timer: NodeJS.Timeout };
@@ -177,12 +177,4 @@ function runSupervisor(): void {
 	if (!process.connected) {
 		stop();
 	}
-}
-
-// This module also serves as the supervisor executable after bundling.
-if (
-	process.argv[1] === fileURLToPath(import.meta.url) &&
-	process.argv[2] === SUPERVISOR_ARG
-) {
-	runSupervisor();
 }

@@ -643,22 +643,13 @@ pub(crate) struct RuntimeTransactionPermit {
 	work: Option<RuntimeOwnedWorkId>,
 }
 
-impl crate::db::transaction_permits::TransactionPermitHandle for RuntimeTransactionPermit {
-	fn runtime_identity(&self) -> usize {
+impl RuntimeTransactionPermit {
+	pub(crate) fn runtime_identity(&self) -> usize {
 		Arc::as_ptr(&self.shared) as usize
 	}
 
-	fn work_owner(&self) -> Option<crate::db::transaction_permits::TransactionWorkOwner> {
-		self.work.map(|id| match id {
-			RuntimeOwnedWorkId::Lease(lease_id) => {
-				crate::db::transaction_permits::TransactionWorkOwner::Lease(lease_id.0)
-			}
-			RuntimeOwnedWorkId::Upgrade(_)
-			| RuntimeOwnedWorkId::Throttler(_)
-			| RuntimeOwnedWorkId::Semaphore(_) => {
-				crate::db::transaction_permits::TransactionWorkOwner::Other
-			}
-		})
+	pub(crate) fn work_owner(&self) -> Option<RuntimeOwnedWorkId> {
+		self.work
 	}
 }
 

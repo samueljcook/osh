@@ -1,8 +1,6 @@
 /*
 The protocol facts that the browser, the build, and generated code share.
-Anything exported from `@vorma/client/unstable` is not public API: it is
-unsanctioned to build on, outside semantic versioning, and can change in any
-release.
+Vorma Build checks that the installed client uses the same release version.
 */
 
 /** Request and response vocabulary shared by the browser and the server. */

@@ -39,7 +39,7 @@ mod execution;
 mod finalize;
 mod form;
 mod href;
-mod json_objects;
+mod inputs;
 mod outcome;
 mod pattern;
 mod payload;
@@ -68,7 +68,9 @@ pub use document::{
 pub use form::{FormInput, UploadedFile};
 pub use href::{HrefError, PageHrefs};
 pub use pattern::{ApiPatternParams, MissingParamError, ViewPatternParams};
+pub use plan::UnavailableBuildError;
 pub use primitives_rs::async_work::memoized_tasks;
+pub use primitives_rs::http::cross_origin_protection::{TrustedOrigin, TrustedOriginError};
 pub use result::{
 	ApiEndpointRedirect, ApiEndpointResult, ApiEndpointTarget, Continue, Failure,
 	InvalidResultError, NoDeclaredError, NotModified, PageTarget, Redirect, RedirectStatus,
@@ -84,7 +86,12 @@ pub use vorma_macros::{api_pattern, view_pattern};
 /// generated TypeScript, and the `TsGen` derive. One import of
 /// `vorma::tsgen::TsGen` brings in the trait and the derive.
 pub mod tsgen {
-	pub use primitives_rs::tsgen::*;
+	pub use primitives_rs::tsgen::declarations::TsGen;
+	pub use primitives_rs::tsgen::{
+		Error, FieldDef, FieldPresence, IntegerString, ModuleError, PhaseNaming, RawTsPart,
+		RecordType, Result, TypeDef, TypeGraph, TypeIdentity, TypeModule, TypePhase, TypeRef,
+		TypeRegistry, WideInteger, declarations, render,
+	};
 	pub use vorma_macros::TsGen;
 }
 
@@ -95,17 +102,4 @@ pub mod __private {
 	pub use crate::declarations::{ApiEndpointInputKind, ApiEndpointInputSource, InputError};
 	pub use crate::form::FormBody;
 	pub use crate::pattern::DecodedMatch;
-}
-
-/// Items that only Vorma's own tests use. No stability promise attaches to
-/// them.
-#[cfg(feature = "__internal")]
-#[doc(hidden)]
-pub mod __internal {
-	pub use crate::build_output::BUILD_METADATA_FORMAT_VERSION;
-	pub use crate::search::{
-		DEPLOYMENT_QUERY_KEY, PermittedStrings, SearchField, SearchParamsError, SearchScalar,
-		SearchScalarKind, SearchSerializeError, SearchShape, SearchShapeError,
-		VIEW_PAYLOAD_QUERY_KEY, derive_search_shape, parse_search_params, serialize_search_params,
-	};
 }

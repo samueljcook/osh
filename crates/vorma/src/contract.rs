@@ -18,7 +18,8 @@ use primitives_rs::tsgen::{ModuleError, PhaseNaming, TypeModule, TypeRef, TypeRe
 use serde::Serialize;
 
 use crate::declarations::{ApiEndpointInputKind, ApiEndpointKind, HandlerTypeRefs};
-use crate::{plan::Declarations, search::SearchShape};
+use crate::plan::Declarations;
+use crate::search::SearchShape;
 
 /// The file to which the server binary writes its declaration contract.
 pub(crate) const CONTRACT_FILE_ENV_VAR: &str = "__VORMA_DECLARATION_CONTRACT_FILE";

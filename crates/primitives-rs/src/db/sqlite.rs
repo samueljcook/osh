@@ -147,16 +147,21 @@ pub struct QueryOptions {
 pub struct Connection {
 	ownership: ConnectionOwnership,
 	read_only: bool,
+}
+
+struct OpenConnection {
+	raw: rusqlite::Connection,
 	library_control: Arc<SqlAuthorization>,
 	#[cfg(feature = "sqlite-records")]
 	record_authorization: Arc<records::TableAuthorization>,
 	/// The database file path that SQLite opened, with a canonical parent dir.
+
 	#[cfg(all(feature = "sqlite-backup", any(unix, windows)))]
 	path: std::path::PathBuf,
 }
 
 enum ConnectionOwnership {
-	Open(rusqlite::Connection),
+	Open(Box<OpenConnection>),
 	Discarded,
 }
 
@@ -179,20 +184,10 @@ impl Connection {
 			flags |= OpenFlags::SQLITE_OPEN_CREATE;
 		}
 		let (connection, path) = open_database(path.as_ref(), flags, options.busy_timeout)?;
-		if let Some(requested) = options.auto_vacuum {
-			connection.pragma_update(None, "auto_vacuum", requested.as_sqlite_value())?;
-			let actual = maintenance::read_auto_vacuum_mode(&connection)?;
-			if actual != requested {
-				return Err(OpenError::AutoVacuumChangeRequiresRewrite { requested, actual });
-			}
-		}
 		let (journal_mode, synchronization) = match options.journal_mode {
 			JournalMode::Wal => ("wal", 2i32),
 			JournalMode::Rollback => ("delete", 3i32),
 		};
-		connection.pragma_update(None, "journal_mode", journal_mode)?;
-		connection.pragma_update(None, "synchronous", synchronization)?;
-		connection.pragma_update(None, "foreign_keys", options.foreign_keys)?;
 		#[cfg(target_vendor = "apple")]
 		{
 			connection.pragma_update(None, "fullfsync", true)?;
@@ -204,6 +199,16 @@ impl Connection {
 				});
 			}
 		}
+		connection.pragma_update(None, "synchronous", synchronization)?;
+		if let Some(requested) = options.auto_vacuum {
+			connection.pragma_update(None, "auto_vacuum", requested.as_sqlite_value())?;
+			let actual = maintenance::read_auto_vacuum_mode(&connection)?;
+			if actual != requested {
+				return Err(OpenError::AutoVacuumChangeRequiresRewrite { requested, actual });
+			}
+		}
+		connection.pragma_update(None, "journal_mode", journal_mode)?;
+		connection.pragma_update(None, "foreign_keys", options.foreign_keys)?;
 		let actual_journal: String =
 			connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
 		let actual_synchronization: i32 =
@@ -265,7 +270,7 @@ impl Connection {
 	}
 
 	fn with_transaction_control(
-		connection: rusqlite::Connection,
+		mut connection: rusqlite::Connection,
 		path: std::path::PathBuf,
 		read_only: bool,
 	) -> Result<Self, OpenError> {
@@ -304,13 +309,16 @@ impl Connection {
 			}
 		}))?;
 		Ok(Self {
-			ownership: ConnectionOwnership::Open(connection),
+			ownership: ConnectionOwnership::Open(Box::new(OpenConnection {
+				raw: connection,
+				library_control,
+				#[cfg(feature = "sqlite-records")]
+				record_authorization,
+
+				#[cfg(all(feature = "sqlite-backup", any(unix, windows)))]
+				path,
+			})),
 			read_only,
-			library_control,
-			#[cfg(feature = "sqlite-records")]
-			record_authorization,
-			#[cfg(all(feature = "sqlite-backup", any(unix, windows)))]
-			path,
 		})
 	}
 
@@ -348,7 +356,7 @@ impl Connection {
 		writable: bool,
 		callback: impl FnOnce(&mut Transaction<'_>) -> Result<T, E>,
 	) -> Result<T, TransactionError<E>> {
-		let ConnectionOwnership::Open(connection) = &self.ownership else {
+		let ConnectionOwnership::Open(open) = &self.ownership else {
 			return Err(TransactionError::Begin {
 				source: BeginError::ConnectionDiscarded,
 				completion: FailureCompletion {
@@ -366,7 +374,7 @@ impl Connection {
 				},
 			});
 		}
-		if !connection.is_autocommit() {
+		if !open.raw.is_autocommit() {
 			self.ownership = ConnectionOwnership::Discarded;
 			return Err(TransactionError::Begin {
 				source: BeginError::UnexpectedTransaction,
@@ -377,7 +385,7 @@ impl Connection {
 			});
 		}
 		#[cfg(feature = "sqlite-records")]
-		self.record_authorization.reset();
+		open.record_authorization.reset();
 		let begin = self.with_library_control(|connection| {
 			connection.pragma_update(None, "query_only", !writable)?;
 			connection.execute_batch(if writable {
@@ -437,21 +445,35 @@ impl Connection {
 		}
 	}
 
-	fn raw(&self) -> &rusqlite::Connection {
+	fn open_ref(&self) -> &OpenConnection {
 		match &self.ownership {
-			ConnectionOwnership::Open(connection) => connection,
+			ConnectionOwnership::Open(open) => open,
 			ConnectionOwnership::Discarded => {
 				unreachable!("an active transaction owns its connection")
 			}
 		}
 	}
 
+	fn raw(&self) -> &rusqlite::Connection {
+		&self.open_ref().raw
+	}
+
+	fn library_control(&self) -> &SqlAuthorization {
+		&self.open_ref().library_control
+	}
+
+	#[cfg(feature = "sqlite-records")]
+	fn record_authorization(&self) -> &Arc<records::TableAuthorization> {
+		&self.open_ref().record_authorization
+	}
+
 	fn with_library_control<T>(
 		&self,
 		operation_fn: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
 	) -> rusqlite::Result<T> {
-		let _guard = LibraryControlGuard::new(&self.library_control);
-		operation_fn(self.raw())
+		let open = self.open_ref();
+		let _guard = LibraryControlGuard::new(&open.library_control);
+		operation_fn(&open.raw)
 	}
 
 	fn rollback(&mut self, certainty: RollbackCertainty) -> FailureCompletion {
@@ -474,7 +496,7 @@ impl Connection {
 			self.ownership = ConnectionOwnership::Discarded;
 		}
 		FailureCompletion {
-			outcome: if ended {
+			outcome: if result.is_ok() && ended {
 				FailureOutcome::RolledBack
 			} else {
 				FailureOutcome::Unknown
@@ -639,7 +661,8 @@ impl Transaction<'_> {
 	}
 
 	/// Executes one statement that returns no rows and reports its affected row count.
-	/// Transaction control, savepoints, PRAGMA, ATTACH, and DETACH are rejected.
+	/// Transaction control, savepoints, `ATTACH`, `DETACH`, and `PRAGMA` statements
+	/// other than the read-only `PRAGMA quick_check` that `ALTER TABLE` uses are rejected.
 	pub fn execute(&mut self, sql: &str, params: impl Params) -> Result<usize, OperationError> {
 		self.require_active()?;
 		self.state = TransactionState::ExecutingStatement;

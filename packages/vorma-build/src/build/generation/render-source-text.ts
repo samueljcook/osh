@@ -1,5 +1,5 @@
 import type * as Path from "effect/Path";
-import { toPosixRelativePath } from "../output/posix-relative-path.ts";
+import { toPosixRelativePath } from "../output/posix-relative-path.js";
 
 /*
 The text conventions of every generated file: a reader sees each object and

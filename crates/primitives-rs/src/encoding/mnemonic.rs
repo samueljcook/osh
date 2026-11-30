@@ -19,8 +19,8 @@
 //! Decoding checks spelling, version, byte alignment, zero padding, checksum,
 //! and an explicit output limit. Returned strings and vectors are ordinary owned
 //! values. Applications must protect encodings of secret material as secrets.
-use crate::{
-	encoding::binary_to_text::{DecodeError, DecodeOptions},
+use crate::encoding::{
+	binary_to_text::{DecodeError, DecodeOptions},
 	english_words::ENGLISH_WORDS,
 };
 use std::fmt;
@@ -107,13 +107,16 @@ fn for_each_word(bytes: &[u8], checksum: u32, mut visit_fn: impl FnMut(&'static 
 
 /// Decodes a mnemonic with an explicit maximum result size in bytes.
 pub fn decode(text: &str, options: DecodeOptions) -> Result<Vec<u8>, MnemonicDecodeError> {
-	let size = decoded_size(text, options.max_decoded_size)?;
+	let (size, word_count) = decoded_size(text, options.max_decoded_size)?;
 	let mut output = Vec::new();
 	output
 		.try_reserve_exact(size)
 		.map_err(|_| MnemonicDecodeError::Output(DecodeError::AllocationFailed))?;
 	output.resize(size, 0);
-	decode_into(text, &mut output)?;
+	if let Err(error) = decode_into_sized(text, size, word_count, &mut output) {
+		output.zeroize();
+		return Err(error);
+	}
 	Ok(output)
 }
 
@@ -121,14 +124,15 @@ pub fn decode(text: &str, options: DecodeOptions) -> Result<Vec<u8>, MnemonicDec
 /// The entire supplied buffer is zeroized on failure. Bytes after the result
 /// are unchanged on success.
 pub fn decode_into(text: &str, output: &mut [u8]) -> Result<usize, MnemonicDecodeError> {
-	let result = decode_into_inner(text, output);
+	let result = decoded_size(text, output.len())
+		.and_then(|(size, word_count)| decode_into_sized(text, size, word_count, output));
 	if result.is_err() {
 		output.zeroize();
 	}
 	result
 }
 
-fn decoded_size(text: &str, limit: usize) -> Result<usize, MnemonicDecodeError> {
+fn decoded_size(text: &str, limit: usize) -> Result<(usize, usize), MnemonicDecodeError> {
 	let max_text_size = limit
 		.saturating_mul(8)
 		.div_ceil(11)
@@ -148,8 +152,8 @@ fn decoded_size(text: &str, limit: usize) -> Result<usize, MnemonicDecodeError> 
 	if header >= 11 {
 		return Err(MnemonicDecodeError::UnsupportedVersion);
 	}
-	let data_words = words
-		.count()
+	let remaining_words = words.count();
+	let data_words = remaining_words
 		.checked_sub(2)
 		.ok_or(MnemonicDecodeError::InvalidFormat)?;
 	let bits = data_words
@@ -162,12 +166,15 @@ fn decoded_size(text: &str, limit: usize) -> Result<usize, MnemonicDecodeError> 
 	if bits / 8 > limit {
 		return Err(MnemonicDecodeError::Output(DecodeError::OutputTooSmall));
 	}
-	Ok(bits / 8)
+	Ok((bits / 8, remaining_words + 1))
 }
 
-fn decode_into_inner(text: &str, output: &mut [u8]) -> Result<usize, MnemonicDecodeError> {
-	let size = decoded_size(text, output.len())?;
-	let word_count = text.split(' ').count();
+fn decode_into_sized(
+	text: &str,
+	size: usize,
+	word_count: usize,
+	output: &mut [u8],
+) -> Result<usize, MnemonicDecodeError> {
 	let mut accumulator = Zeroizing::new(0_u32);
 	let mut bits = 0;
 	let mut written = 0;

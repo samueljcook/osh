@@ -1,5 +1,5 @@
 import { useRef, useSyncExternalStore } from "react";
-import { createClientStateHook } from "../adapter-shared/client-state.ts";
+import { createClientStateHook } from "../engine/adapter-shared/client-state.js";
 /**
  * Selects committed client state and subscribes for the component's lifetime.
  * Equal selections retain their identity. Comparison inspects own enumerable

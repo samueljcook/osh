@@ -1,13 +1,13 @@
 use super::{DecryptedValue, EncryptedValue};
-use crate::{
-	crypto::{
-		encryption as envelope,
-		encryption::{
-			DecryptError, EncryptError, EncryptInput, MAX_ASSOCIATED_DATA_LEN, MAX_PLAINTEXT_LEN,
-		},
-		keysets::Keyset,
+use crate::crypto::{
+	encryption as envelope,
+	encryption::{
+		DecryptError, EncryptError, EncryptInput, MAX_ASSOCIATED_DATA_LEN, MAX_PLAINTEXT_LEN,
 	},
-	serialization::json::{self, JsonError, JsonFormat, JsonLimits, SerializeOptions},
+	keysets::Keyset,
+};
+use crate::serialization::json::{
+	self as json, JsonError, JsonFormat, JsonLimits, SerializeOptions,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::fmt;
@@ -39,12 +39,14 @@ impl<T: Serialize> EncryptedValue<T> {
 				},
 			));
 		}
+		// Match serde_json's default container recursion limit (127 nested containers)
+		// so that encrypt_json does not produce ciphertexts that decrypt_json rejects.
 		let plaintext = json::serialize_to_secret_bytes(
 			input.value,
 			SerializeOptions {
 				limits: JsonLimits {
 					max_size: MAX_PLAINTEXT_LEN,
-					max_depth: usize::MAX,
+					max_depth: 127,
 				},
 				format: JsonFormat::Compact,
 			},

@@ -55,7 +55,7 @@ impl PgInstallationAdmissionBinding {
 		&self,
 		source_storage: &PgRelocatingPointStorage,
 	) -> Result<(), InstallationAdmissionBindingError> {
-		let Self::Imported { source, native } = self else {
+		let Self::Imported { source, native, .. } = self else {
 			return Err(InstallationAdmissionBindingError::SourceMappingMismatch {
 				role: "Fleet scalar",
 			});

@@ -98,6 +98,7 @@ impl LeaseCleanupTarget {
 	pub(super) fn matches(
 		&self,
 		key: &LeaseKey,
+		accepted_pre_transition_key: Option<&LeaseKey>,
 		holder: &HolderId,
 		fence: FencingToken,
 		token: &Token,
@@ -106,7 +107,9 @@ impl LeaseCleanupTarget {
 		if let Some(second) = self.second_token() {
 			token_matches |= second == token;
 		}
-		key == &self.key
+		let key_matches =
+			key == &self.key || accepted_pre_transition_key.is_some_and(|prior| prior == &self.key);
+		key_matches
 			&& holder == &self.holder_id
 			&& self
 				.fencing_token()

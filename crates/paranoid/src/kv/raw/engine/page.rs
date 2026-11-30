@@ -7,7 +7,8 @@ use crate::db::{Database, DatabaseError, Tx, run_transaction_read};
 use crate::kv::raw::postgres::delete::RawDeleteLayout;
 use crate::kv::raw::postgres::key_headers::KeyHeaderPage;
 use crate::kv::raw::postgres::page::{
-	RawPageStorageError, RawPhysicalPage, RawPhysicalPageRequest,
+	RawKeyPagePointStorage as _, RawPagePointStorage as _, RawPageStorageError, RawPhysicalPage,
+	RawPhysicalPageRequest,
 };
 use crate::records::RecordIdentity;
 use crate::records::postgres::PgPointStorage;

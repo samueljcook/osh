@@ -336,6 +336,7 @@ async fn execute(
 					invocation,
 					resolved,
 					participant_budget,
+					source_lock_wait_timeout: limits.source_lock_wait_timeout(),
 					completion_wait_timeout: protected_work_wait_timeout,
 				})
 				.await

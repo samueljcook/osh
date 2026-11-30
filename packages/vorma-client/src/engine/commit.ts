@@ -5,24 +5,24 @@ import {
 	type Result,
 } from "primitives-ts/results";
 import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
-import { applyDocumentAttrs } from "../browser/document-attrs.ts";
-import { applyHead } from "../browser/head.ts";
+import { applyDocumentAttrs } from "../dom/document-attrs.js";
+import { applyHead } from "../dom/head.js";
 import {
 	readBrowserHistoryEntry,
 	writeBrowserHistoryEntry,
 	type BrowserHistoryEntry,
 	type HistoryStateError,
-} from "../browser/history.ts";
-import type { ScrollTarget } from "../browser/scroll.ts";
-import { applyStylesheets } from "../browser/stylesheets.ts";
-import { createRandomId } from "../foundation/random-id.ts";
-import type { AnyPatternMatch } from "../generated-types.ts";
-import type { CommitReason } from "../results.ts";
-import { retainClientOutputs } from "./client-output-resources.ts";
-import type { CoreSlices, Frame, RouteEntry } from "./core-state.ts";
-import type { ClientCtx } from "./ctx.ts";
-import type { PreparedPage } from "./prepare.ts";
-import { updateState } from "./state.ts";
+} from "../dom/history.js";
+import { createRandomId } from "../dom/random-id.js";
+import type { ScrollTarget } from "../dom/scroll.js";
+import { applyStylesheets } from "../dom/stylesheets.js";
+import type { AnyPatternMatch } from "../protocol/generated-types.js";
+import type { CommitReason } from "../protocol/results.js";
+import { retainClientOutputs } from "./client-output-resources.js";
+import type { CoreSlices, Frame, RouteEntry } from "./core-state.js";
+import type { ClientCtx } from "./ctx.js";
+import type { PreparedPage } from "./prepare.js";
+import { updateState } from "./state.js";
 
 export type CommitFailure = {
 	readonly stage: "commit" | "document";

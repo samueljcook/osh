@@ -3,7 +3,8 @@ use std::fmt;
 
 use crate::crypto::{KEY32_LEN, KEY32_TEXT_LEN};
 
-pub use crate::{random::secure_bytes::RandomError, secret_bytes::AllocationFailedError};
+pub use crate::random::secure_bytes::RandomError;
+pub(crate) use crate::secret_bytes::AllocationFailedError;
 
 /// A derivation requested more output than its algorithm permits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

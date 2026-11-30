@@ -147,7 +147,7 @@ impl PgNativeUpgradeParticipants {
 		if source_phase != NativeSourceGatePhase::Retired {
 			return Err(SourceDataRetirementCauseError::SourceWritersNotRetired.into());
 		}
-		let PgInstallationAdmissionBinding::Imported { native, source } =
+		let PgInstallationAdmissionBinding::Imported { native, source, .. } =
 			self.config.installation_binding.as_ref()
 		else {
 			return Err(NativeUpgradeParticipantsError::ImportedInstallationRequired);
@@ -395,7 +395,7 @@ impl PgNativeUpgradeParticipants {
 			.prepare_transaction()
 			.map_err(NativeUpgradeParticipantsError::from)
 			.map_err(NativeSourceRetirementError::Controller)?;
-		run_registered_transaction_write(
+		let result = run_registered_transaction_write(
 			&self.config.control_pool,
 			"db.native_source_gate.retire_source_data",
 			registration,
@@ -444,6 +444,8 @@ impl PgNativeUpgradeParticipants {
 				Ok(result)
 			},
 		)
-		.await
+		.await?;
+		self.config.installation_binding.record_data_retired();
+		Ok(result)
 	}
 }

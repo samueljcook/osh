@@ -657,19 +657,14 @@ fn raw_record(
 	updated_at: StateTimestampMicros,
 	expires_at: Option<StateTimestampMicros>,
 ) -> EncodedRecord {
-	EncodedRecord::derive(
+	EncodedRecord::new(
 		body,
 		RecordMetadata {
 			expires_at,
 			updated_at,
 		},
-		no_index_fields,
+		IndexFields::new(),
 	)
-	.expect("raw KV has no derived index fields")
-}
-
-fn no_index_fields(_: &[u8], _: RecordMetadata) -> Result<IndexFields, Infallible> {
-	Ok(IndexFields::new())
 }
 
 async fn clean_after_rejection<C, S>(

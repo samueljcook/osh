@@ -4,8 +4,8 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
-use crate::installation::contract::policy_wire::{ComponentPolicyWire, SchemaPolicyWire};
-use crate::installation::contract::{RepresentationPolicy, StateStorageEnvelope};
+use crate::contract::policy_wire::{ComponentPolicyWire, SchemaPolicyWire};
+use crate::contract::{RepresentationPolicy, StateStorageEnvelope};
 use crate::kv::document::schema::{
 	IndexContract, IndexContractIdentity, IndexFieldDef, IndexScalarType,
 };

@@ -136,7 +136,7 @@ type SearchAlternative<Payload extends object> =
 	  };
 
 const EMPTY_FIELDS = {};
-const EMPTY_STRING_ARRAY: ReadonlyArray<string> = [];
+const EMPTY_STRING_ARRAY: ReadonlyArray<string> = Object.freeze([]);
 
 /**
  * A registered pattern that occupies the matching position of an earlier
@@ -722,24 +722,7 @@ function normalizeInputPath(input: {
 	readonly inputPath: string;
 	readonly kind: MatcherKind;
 }): NormalizedInputPath {
-	let startIndex = 0;
-	let endIndex = input.inputPath.length;
-	while (
-		startIndex < endIndex &&
-		testJsWhitespaceCodeUnit(input.inputPath.charCodeAt(startIndex))
-	) {
-		startIndex++;
-	}
-	while (
-		endIndex > startIndex &&
-		testJsWhitespaceCodeUnit(input.inputPath.charCodeAt(endIndex - 1))
-	) {
-		endIndex--;
-	}
-	let normalizedPath =
-		startIndex === 0 && endIndex === input.inputPath.length
-			? input.inputPath
-			: input.inputPath.slice(startIndex, endIndex);
+	let normalizedPath = input.inputPath.trim();
 	if (!normalizedPath.startsWith("/")) {
 		normalizedPath = "/" + normalizedPath;
 	}
@@ -786,20 +769,4 @@ function normalizeInputPath(input: {
 		path: normalizedPath,
 		segments,
 	};
-}
-
-function testJsWhitespaceCodeUnit(codeUnit: number): boolean {
-	return (
-		(codeUnit >= 0x0009 && codeUnit <= 0x000d) ||
-		codeUnit === 0x0020 ||
-		codeUnit === 0x00a0 ||
-		codeUnit === 0x1680 ||
-		(codeUnit >= 0x2000 && codeUnit <= 0x200a) ||
-		codeUnit === 0x2028 ||
-		codeUnit === 0x2029 ||
-		codeUnit === 0x202f ||
-		codeUnit === 0x205f ||
-		codeUnit === 0x3000 ||
-		codeUnit === 0xfeff
-	);
 }

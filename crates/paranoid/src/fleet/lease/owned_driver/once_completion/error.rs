@@ -1,10 +1,10 @@
 //! Exact ordinary Once finish causes with complete placed diagnostic identities.
 
 use super::{Arc, NativeLeaseCloseObserver, NativeLeaseDriverError};
+use crate::db::ProtocolError;
 use crate::db::{DatabaseError, TransactionFailure};
 use crate::fleet::lease::state::LeaseBindingError;
 use crate::fleet::scalar_codec::ScalarStateError;
-use crate::installation::ProtocolError;
 use crate::records::postgres::record_set::{RecordSetError, RecordSetRejectionError};
 use crate::runtime::admission::{NativeAdmissionError, lease::LeaseRegistrationError};
 

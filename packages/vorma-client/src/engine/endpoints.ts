@@ -2,6 +2,7 @@ import { awaitWithAbort } from "primitives-ts/async-work/cancellation";
 import { getErrorMsg } from "primitives-ts/error-msgs";
 import { fetchWithResult } from "primitives-ts/http/fetch";
 import { createFormData, type FormFields } from "primitives-ts/http/form-data";
+import { resolveRedirectUrl } from "primitives-ts/http/redirects";
 import { type ResourceScope } from "primitives-ts/resource-scopes";
 import {
 	callWithResult,
@@ -9,35 +10,35 @@ import {
 	createSuccessResult,
 	type Result,
 } from "primitives-ts/results";
-import { createRandomId } from "../foundation/random-id.ts";
-import type { RawApiEndpointCall } from "../generated-types.ts";
-import { HTTP_PROTOCOL } from "../protocol/constants.ts";
-import { buildHref, type HrefSearch } from "../protocol/href.ts";
-import {
-	encodeSearchKeySegment,
-	escapeSearchScalarText,
-} from "../protocol/search.ts";
-import {
-	readEndpointFailureEnvelope,
-	readRedirectStatus,
-} from "../protocol/wire.ts";
+import { createRandomId } from "../dom/random-id.js";
+import { HTTP_PROTOCOL } from "../protocol/constants.js";
+import type { RawApiEndpointCall } from "../protocol/generated-types.js";
+import { buildHref, type HrefSearch } from "../protocol/href.js";
 import type {
 	ApiEndpointCallId,
 	ApiEndpointCallResult,
 	MutationResult,
 	NavResult,
 	RevalidationResult,
-} from "../results.ts";
-import { awaitBootMetadata, getBootMetadata } from "./boot-metadata.ts";
-import { reportBuildSkew } from "./build-skew.ts";
-import { awaitBoot } from "./client.ts";
-import type { ClientCtx, EndpointInterruption, EndpointRun } from "./ctx.ts";
-import { publishEvent } from "./events.ts";
-import { startNav, type NavInput } from "./nav.ts";
-import { retirePreparationsAndOutputs } from "./prefetch.ts";
-import { registerRevalidationDemand } from "./revalidation.ts";
-import { updateState } from "./state.ts";
-import { checkNavigableOrigin } from "./targets.ts";
+} from "../protocol/results.js";
+import {
+	encodeSearchKeySegment,
+	escapeSearchScalarText,
+} from "../protocol/search.js";
+import {
+	readEndpointFailureEnvelope,
+	readRedirectStatus,
+} from "../protocol/wire.js";
+import { awaitBootMetadata, getBootMetadata } from "./boot-metadata.js";
+import { reportBuildSkew } from "./build-skew.js";
+import { awaitBoot } from "./client.js";
+import type { ClientCtx, EndpointInterruption, EndpointRun } from "./ctx.js";
+import { publishEvent } from "./events.js";
+import { startNav, type NavInput } from "./nav.js";
+import { retirePreparationsAndOutputs } from "./prefetch.js";
+import { registerRevalidationDemand } from "./revalidation.js";
+import { updateState } from "./state.js";
+import { checkNavigableOrigin } from "./targets.js";
 
 /*
 Endpoint calls. A call has a kind, a method, and a pattern; the generated types
@@ -291,16 +292,20 @@ export function callApiEndpointRaw(
 	scope.addCleanup(() =>
 		call.signal?.removeEventListener("abort", handleCallerAbort),
 	);
-	if (call.supersedeKey !== undefined) {
-		ctx.runsBySupersedeKey.get(call.supersedeKey)?.interrupt("superseded");
-		ctx.runsBySupersedeKey.set(call.supersedeKey, run);
-	}
 	ctx.endpointRuns.add(run);
+	if (call.supersedeKey !== undefined) {
+		const previous = ctx.runsBySupersedeKey.get(call.supersedeKey);
+		ctx.runsBySupersedeKey.set(call.supersedeKey, run);
+		previous?.interrupt("superseded");
+	}
 	const shouldRegisterRevalidationDemand =
 		lifecycleAtCall === "ready" &&
 		call.kind === "mutation" &&
 		call.skipAutoRevalidate !== true;
 	updateState(ctx, (state) => {
+		if (scope.signal.aborted) {
+			return state;
+		}
 		const started = {
 			callId,
 			kind: call.kind,
@@ -395,6 +400,10 @@ export function callApiEndpointRaw(
 	}
 
 	async function runCallPipeline(): Promise<ApiEndpointCallResult> {
+		const interrupted = getInterruptedResult();
+		if (interrupted !== undefined) {
+			return interrupted;
+		}
 		if (lifecycleAtCall === "pre-boot" || lifecycleAtCall === "booting") {
 			// Every request names the build that the document carries, so a call
 			// made before boot waits until boot has read it.
@@ -461,6 +470,7 @@ export function callApiEndpointRaw(
 			call,
 			callId,
 			requestHref: built.value.href,
+			sentRequestUrl: request.url,
 			scope,
 			getInterruptedResultFn: getInterruptedResult,
 			registerCallRevalidationDemandFn: shouldRegisterRevalidationDemand
@@ -504,6 +514,7 @@ async function classifyResponse(
 		readonly call: RawApiEndpointCall;
 		readonly callId: ApiEndpointCallId;
 		readonly requestHref: string;
+		readonly sentRequestUrl: string;
 		readonly scope: ResourceScope;
 		readonly getInterruptedResultFn: () =>
 			| ApiEndpointCallResult
@@ -572,20 +583,53 @@ async function classifyResponse(
 		const status = readRedirectStatus(
 			response.headers.get(RESPONSE_HEADERS.clientRedirectStatus),
 		);
-		const target = callWithResult(
-			() => new URL(redirectTarget, responseUrl),
-		);
+		if (status.kind === "error") {
+			return {
+				kind: "transport-failure",
+				callId,
+				msg: "The redirect response is malformed.",
+				cause: status.error,
+			};
+		}
+		const requestUrl = callWithResult(() => {
+			const parsed = new URL(responseUrl);
+			const fragmentStart = input.sentRequestUrl.indexOf("#");
+			if (!parsed.href.includes("#") && fragmentStart !== -1) {
+				parsed.hash = input.sentRequestUrl.slice(fragmentStart);
+			}
+			return parsed;
+		});
+		if (requestUrl.kind === "error") {
+			return {
+				kind: "transport-failure",
+				callId,
+				msg: "The redirect response is malformed.",
+				cause: requestUrl.error,
+			};
+		}
+		const target = resolveRedirectUrl({
+			location: redirectTarget,
+			requestUrl: requestUrl.value,
+		});
+		if (target.kind === "error") {
+			return {
+				kind: "transport-failure",
+				callId,
+				msg: "The redirect response is malformed.",
+				cause: target.error.cause,
+			};
+		}
 		if (
-			status.kind === "error" ||
-			target.kind === "error" ||
-			(target.value.protocol !== "http:" &&
-				target.value.protocol !== "https:")
+			target.value.protocol !== "http:" &&
+			target.value.protocol !== "https:"
 		) {
 			return {
 				kind: "transport-failure",
 				callId,
 				msg: "The redirect response is malformed.",
-				cause: status.kind === "error" ? status.error : target,
+				cause: new Error(
+					`A redirect named a non-HTTP target: ${target.value.href}`,
+				),
 			};
 		}
 		return startRedirect(ctx, {

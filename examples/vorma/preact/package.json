@@ -9,10 +9,10 @@
 	"devDependencies": {
 		"@prefresh/vite": "4.0.1",
 		"@types/node": "^26.4.0",
-		"@vorma/client": "0.86.0-pre.8",
+		"@vorma/client": "0.86.0-pre.9",
 		"preact": "11.1.0",
 		"typescript": "^7.0.2",
 		"vite": "^8.3.5",
-		"vorma": "0.86.0-pre.8"
+		"vorma": "0.86.0-pre.9"
 	}
 }

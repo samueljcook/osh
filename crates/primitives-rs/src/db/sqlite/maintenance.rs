@@ -205,14 +205,14 @@ impl Transaction<'_> {
 			report(progress)?;
 			let sql = format!("PRAGMA main.incremental_vacuum({limit})");
 			{
-				let permission = LibraryControlGuard::new(&tx.owner.library_control);
+				let permission = LibraryControlGuard::new(tx.owner.library_control());
 				let mut statement = tx.owner.raw().prepare(&sql)?;
 				drop(permission);
 				let mut rows = statement.query([])?;
 				loop {
 					check_timeout()?;
 					let more = {
-						let _permission = LibraryControlGuard::new(&tx.owner.library_control);
+						let _permission = LibraryControlGuard::new(tx.owner.library_control());
 						rows.next()?.is_some()
 					};
 					if !more {
@@ -232,11 +232,13 @@ impl Transaction<'_> {
 pub(super) fn read_auto_vacuum_mode(
 	connection: &rusqlite::Connection,
 ) -> rusqlite::Result<AutoVacuumMode> {
-	connection.pragma_query_value(None, "auto_vacuum", |row| match row.get::<_, i64>(0)? {
-		0 => Ok(AutoVacuumMode::None),
-		1 => Ok(AutoVacuumMode::Full),
-		2 => Ok(AutoVacuumMode::Incremental),
-		value => Err(rusqlite::Error::IntegralValueOutOfRange(0, value)),
+	connection.pragma_query_value(Some("main"), "auto_vacuum", |row| {
+		match row.get::<_, i64>(0)? {
+			0 => Ok(AutoVacuumMode::None),
+			1 => Ok(AutoVacuumMode::Full),
+			2 => Ok(AutoVacuumMode::Incremental),
+			value => Err(rusqlite::Error::IntegralValueOutOfRange(0, value)),
+		}
 	})
 }
 

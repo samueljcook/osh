@@ -1,11 +1,11 @@
 //! Identified publication causes preserve arbitrary application encoding errors.
 
 use super::super::*;
+use crate::db::ProtocolError;
 use crate::db::{DatabaseError, TransactionFailure};
 use crate::fleet::cache::engine::publication_identity::NativeCachePublicationIdentityError;
 use crate::fleet::lease::state::{LeaseBindingError, LeaseRepresentationError};
 use crate::fleet::payload::scope::{PayloadScopeError, PayloadScopeValueError};
-use crate::installation::ProtocolError;
 use crate::records::postgres::record_set::{RecordSetError, RecordSetRejectionError};
 use crate::runtime::admission::NativeAdmissionError;
 use crate::runtime::admission::lease::LeaseRegistrationError;

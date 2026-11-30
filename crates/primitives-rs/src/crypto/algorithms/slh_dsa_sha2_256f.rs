@@ -43,7 +43,7 @@ impl SigningKey {
 			.map_err(SignatureError::Random)?;
 		self.0
 			.try_sign_with_context(input.msg, input.context, Some(randomizer.as_ref()))
-			.map(Signature)
+			.map(|sig| Signature(Box::new(sig)))
 			.map_err(|_| SignatureError::InvalidInput)
 	}
 }
@@ -84,12 +84,12 @@ impl VerifyingKey {
 }
 /// A structurally parsed FIPS 205 detached signature.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Signature(slh_dsa::Signature<Sha2_256f>);
+pub struct Signature(Box<slh_dsa::Signature<Sha2_256f>>);
 impl Signature {
 	/// Parses an exact-length FIPS 205 signature without verifying it.
 	pub fn parse(bytes: &[u8]) -> Result<Self, SignatureError> {
 		slh_dsa::Signature::try_from(bytes)
-			.map(Self)
+			.map(|sig| Self(Box::new(sig)))
 			.map_err(|_| SignatureError::InvalidInput)
 	}
 	/// Encodes this signature using FIPS 205.

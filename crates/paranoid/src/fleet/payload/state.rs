@@ -7,8 +7,8 @@ use std::{borrow::Cow, fmt};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use crate::installation::contract::role_binding::BoundSchemaReader;
-use crate::installation::contract::{
+use crate::contract::role_binding::BoundSchemaReader;
+use crate::contract::{
 	BoundStateSchema, ContractStateReadError, RepresentationPolicy, StateStorageEnvelope,
 };
 use crate::records::state_schema::{NativeDocumentError, NativeStateDocument, StateSchemaError};
@@ -94,29 +94,6 @@ impl FleetPayload {
 			FleetPayloadBody::NativeSchemaDocument(document) => {
 				FleetPayloadRef::NativeSchemaDocument(document)
 			}
-		}
-	}
-	pub(crate) fn matches_payload(&self, other: &Self) -> bool {
-		match (self.as_ref(), other.as_ref()) {
-			(FleetPayloadRef::OpaqueJson(a), FleetPayloadRef::OpaqueJson(b)) => a.get() == b.get(),
-			(FleetPayloadRef::OpaqueBytes(a), FleetPayloadRef::OpaqueBytes(b)) => a == b,
-			(
-				FleetPayloadRef::SourceSchema {
-					identifier: a,
-					version: av,
-					bytes: ab,
-				},
-				FleetPayloadRef::SourceSchema {
-					identifier: b,
-					version: bv,
-					bytes: bb,
-				},
-			) => a == b && av == bv && ab == bb,
-			(
-				FleetPayloadRef::NativeSchemaDocument(a),
-				FleetPayloadRef::NativeSchemaDocument(b),
-			) => a.matches_document(b),
-			_ => false,
 		}
 	}
 }

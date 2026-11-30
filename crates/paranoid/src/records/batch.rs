@@ -30,7 +30,7 @@ pub enum ManyRecordRequestError {
 	},
 }
 
-pub(crate) fn check_many_record_keys(
+pub fn check_many_record_keys(
 	keys: &[RecordKey],
 	max: usize,
 ) -> Result<(), ManyRecordRequestError> {

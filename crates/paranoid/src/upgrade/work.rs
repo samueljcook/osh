@@ -286,18 +286,21 @@ impl UpgradeWork {
 			&& document_checkpoint::matches_checkpoints(
 				self.document_conversion_checkpoints(),
 				other.document_conversion_checkpoints(),
-			) && document_verification::matches_checkpoints(
-			self.document_verification_checkpoints(),
-			other.document_verification_checkpoints(),
-		) && payload_checkpoint::matches_checkpoints(
-			payload_checkpoint::PayloadCheckpointComparisonFields {
-				left: self.payload_checkpoints(),
-				right: other.payload_checkpoints(),
-			},
-		) && v10::source_checkpoint::matches_checkpoints(
-			self.source_checkpoints(),
-			other.source_checkpoints(),
-		)
+			)
+			&& document_verification::matches_checkpoints(
+				self.document_verification_checkpoints(),
+				other.document_verification_checkpoints(),
+			)
+			&& payload_checkpoint::matches_checkpoints(
+				payload_checkpoint::PayloadCheckpointComparisonFields {
+					left: self.payload_checkpoints(),
+					right: other.payload_checkpoints(),
+				},
+			)
+			&& v10::source_checkpoint::matches_checkpoints(
+				self.source_checkpoints(),
+				other.source_checkpoints(),
+			)
 	}
 
 	/// Checks actual origin, installation, and owned generation without asserting executable

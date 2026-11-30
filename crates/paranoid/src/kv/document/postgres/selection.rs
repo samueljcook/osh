@@ -163,23 +163,21 @@ pub(in crate::kv) async fn select_opaque<T, C, P>(
 		request.statement_wait_timeout,
 	)
 	.map_err(|_| PgPhysicalDocumentSelectionError::InvalidStatementWaitTimeout)?;
-	let interruption = tx.statement_interruption_marker();
+	let mut interruption = tx.track_statement_interruption();
 	let mut completion = tx.track_state_mutation();
 	tx.record_database_operation(
 		DatabaseOperationKind::FetchAll,
 		SELECT_LABEL,
 		Some(query.as_str()),
 	);
-	let rows = tokio::time::timeout_at(
+	let fetched = tokio::time::timeout_at(
 		tokio::time::Instant::from_std(deadline.instant()),
 		owned_portable_query_as::<SelectionRow>(query).fetch_all(tx.inner.as_mut()),
 	)
 	.await
-	.map_err(|_| {
-		interruption.mark_interrupted();
-		PgPhysicalDocumentSelectionError::StatementWaitElapsed
-	})?
-	.map_err(|error| error.with_operation_label(SELECT_LABEL))?;
+	.map_err(|_| PgPhysicalDocumentSelectionError::StatementWaitElapsed)?;
+	interruption.complete();
+	let rows = fetched.map_err(|error| error.with_operation_label(SELECT_LABEL))?;
 	let page = parse_selection(request, rows)?;
 	completion.complete();
 	Ok(page)

@@ -12,6 +12,7 @@ use crate::io::bounded_reads::{ReadError, ReadOptions, read_to_end};
 
 /// An open dir for operations that refuse symlink traversal beneath it.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Dir {
 	pub(crate) inner: CapDir,
 }
@@ -65,10 +66,23 @@ impl Dir {
 		path: &RelativePath,
 		options: CreateDirOptions,
 	) -> io::Result<Self> {
+		let mut deferred = Vec::new();
+		let dir = self.create_dir_all_with_deferred(path, options, &mut deferred)?;
+		finalize_deferred_dirs(deferred, options)?;
+		Ok(dir)
+	}
+
+	pub(super) fn create_dir_all_with_deferred(
+		&self,
+		path: &RelativePath,
+		options: CreateDirOptions,
+		deferred: &mut Vec<File>,
+	) -> io::Result<Self> {
 		options.permissions.check_supported()?;
 		if options.synchronize {
 			Durability::FileAndDir.check_supported()?;
 		}
+		let defer_permissions = needs_deferred_dir_permissions(options.permissions);
 		let mut dir = self.inner.try_clone()?;
 		for name in path.as_path().iter() {
 			let child = match dir.open_dir_nofollow(name) {
@@ -89,11 +103,24 @@ impl Dir {
 					};
 					let child = dir.open_dir_nofollow(name)?;
 					if created {
-						let handle = open_dir_for_io(&child)?;
-						apply_permissions(&handle, options.permissions)?;
-						if options.synchronize {
-							handle.sync_all()?;
+						if defer_permissions {
+							let handle = open_dir_for_io(&child)?;
+							if options.synchronize {
+								handle.sync_all()?;
+							}
+							deferred.push(handle);
 							ChildDirPreparation::Synchronized(child)
+						} else if !matches!(options.permissions, Permissions::PlatformDefault)
+							|| options.synchronize
+						{
+							let handle = open_dir_for_io(&child)?;
+							apply_permissions(&handle, options.permissions)?;
+							if options.synchronize {
+								handle.sync_all()?;
+								ChildDirPreparation::Synchronized(child)
+							} else {
+								ChildDirPreparation::NeedsSync(child)
+							}
 						} else {
 							ChildDirPreparation::NeedsSync(child)
 						}
@@ -128,7 +155,7 @@ impl Dir {
 	}
 
 	/// Reads a regular file with an explicit byte limit. A read failure returns no
-	/// partial result; use [`Self::open_file`] and [`crate::io::bounded_reads::read_to_end`] when
+	/// partial result; use [`Self::open_file`] and [`primitives_rs::io::bounded_reads::read_to_end`] when
 	/// the application needs access to partial data.
 	pub fn read_file(
 		&self,
@@ -200,7 +227,55 @@ pub(super) fn open_regular_file(
 	if !file.metadata()?.is_file() {
 		return Err(super::invalid_entry());
 	}
+	#[cfg(unix)]
+	{
+		use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+		let flags = fcntl_getfl(&file)?;
+		if flags.contains(OFlags::NONBLOCK) {
+			fcntl_setfl(&file, flags - OFlags::NONBLOCK)?;
+		}
+	}
 	Ok(file)
+}
+
+fn needs_deferred_dir_permissions(permissions: Permissions) -> bool {
+	#[cfg(unix)]
+	{
+		matches!(permissions, Permissions::Unix(mode) if mode.bits() & 0o700 != 0o700)
+	}
+	#[cfg(not(unix))]
+	{
+		let _ = permissions;
+		false
+	}
+}
+
+pub(super) fn finalize_deferred_dirs(
+	deferred: Vec<File>,
+	options: CreateDirOptions,
+) -> io::Result<()> {
+	for handle in deferred.into_iter().rev() {
+		apply_permissions(&handle, options.permissions)?;
+		if options.synchronize {
+			handle.sync_all()?;
+		}
+	}
+	Ok(())
+}
+
+pub(super) fn apply_cap_permissions(
+	file: &cap_std::fs::File,
+	permissions: Permissions,
+) -> io::Result<()> {
+	permissions.check_supported()?;
+	#[cfg(unix)]
+	if let Permissions::Unix(mode) = permissions {
+		use cap_std::fs::PermissionsExt;
+		file.set_permissions(cap_std::fs::Permissions::from_mode(mode.bits()))?;
+	}
+	#[cfg(not(unix))]
+	let _ = file;
+	Ok(())
 }
 
 pub(super) fn sync_dir(dir: &CapDir) -> io::Result<()> {

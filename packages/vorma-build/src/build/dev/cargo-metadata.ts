@@ -1,7 +1,7 @@
 import { dirname } from "node:path";
 import { Effect, Schema, Stream } from "effect";
-import { describeCause } from "../issues.ts";
-import { startBuildProcess } from "../process.ts";
+import { describeCause } from "../issues.js";
+import { startBuildProcess } from "../process.js";
 
 /** What Cargo reports for the server's manifest that development reads. */
 export type CargoMetadata = {

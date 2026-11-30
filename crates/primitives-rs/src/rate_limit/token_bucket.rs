@@ -54,7 +54,14 @@ impl std::fmt::Display for RestoreError {
 		}
 	}
 }
-impl std::error::Error for RestoreError {}
+impl std::error::Error for RestoreError {
+	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		match self {
+			Self::Config(error) => Some(error),
+			Self::CreditExceedsCapacity => None,
+		}
+	}
+}
 
 impl TokenBucket {
 	/// Restores exact fractional credit and the recorded time without adding credit.
@@ -68,6 +75,7 @@ impl TokenBucket {
 	}
 
 	/// Returns exact state without advancing the bucket's time.
+	#[must_use]
 	pub fn snapshot(&self) -> Snapshot {
 		Snapshot {
 			credit_units: self.credit,
@@ -76,12 +84,13 @@ impl TokenBucket {
 	}
 
 	/// Returns the time needed to refill completely, measured from the recorded time.
+	#[must_use]
 	pub fn time_until_full(&self) -> Duration {
 		let capacity =
 			u128::from(self.config.capacity.get()) * self.config.refill_period.as_nanos();
 		let nanos = (capacity - self.credit).div_ceil(u128::from(self.config.refill_tokens.get()));
 		crate::time::duration_from_nanos_u128(nanos)
-			.expect("Config::new bounds refill duration to Duration::MAX")
+			.expect("TokenBucket::new bounds refill duration to Duration::MAX")
 	}
 
 	/// Constructs a full bucket at the supplied monotonic elapsed time.
@@ -146,6 +155,7 @@ pub struct TakeInput {
 
 /// A local admission result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use = "Check the admission result before proceeding with the rate-limited work."]
 pub enum Admission {
 	/// The bucket consumed the requested tokens.
 	Allowed,

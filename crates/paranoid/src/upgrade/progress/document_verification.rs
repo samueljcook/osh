@@ -9,8 +9,8 @@ use std::num::NonZeroU32;
 
 use primitives_rs::time::Deadline;
 
+use crate::contract::StateContractError;
 use crate::db::TransactionFailure;
-use crate::installation::contract::StateContractError;
 use crate::installation::creation::{DocumentIndexLedgerSlot, NativeInstallationError};
 use crate::kv::document::postgres::index::managed::{
 	PgManagedDocumentIndexBinding, PgManagedDocumentIndexBindingFields, PgManagedDocumentIndexError,

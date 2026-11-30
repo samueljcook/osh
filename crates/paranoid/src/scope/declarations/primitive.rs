@@ -19,8 +19,8 @@ use crate::fleet::primitive_scope::{
 use crate::fleet::semaphore::state::{SemaphoreComponent, SemaphoreComponentFields};
 use crate::fleet::throttler::state::{ThrottlerComponent, ThrottlerComponentFields};
 use crate::fleet::topic::event_state::{TopicEventComponent, TopicEventComponentFields};
+use crate::participant::catalog::ParticipantUseReference;
 use crate::records::state_schema::StateSchema;
-use crate::runtime::participation::state::catalog::ParticipantUseReference;
 use crate::scope::payload::managed::{
 	ManagedPayloadRegistration, TypedManagedPayloadSchema, TypedManagedPayloadSchemaFields,
 };

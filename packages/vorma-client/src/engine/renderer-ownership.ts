@@ -4,7 +4,7 @@ import {
 	createSuccessResult,
 	type Result,
 } from "primitives-ts/results";
-import type { ClientCtx, RendererOwnership } from "./ctx.ts";
+import type { ClientCtx, RendererOwnership } from "./ctx.js";
 
 function getRendererOwnership(ctx: ClientCtx): RendererOwnership {
 	return ctx.rendererOwnership;

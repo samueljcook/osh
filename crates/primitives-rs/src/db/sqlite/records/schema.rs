@@ -45,7 +45,7 @@ pub(super) fn open(
 			return Err(RecordError::WriteTransactionRequired);
 		}
 		let instance_id: [u8; 32] = generate_random_byte_array()?;
-		let _permission = TableAccessGuard::new(&tx.owner.record_authorization);
+		let _permission = TableAccessGuard::new(tx.owner.record_authorization());
 		tx.execute(
 			&format!("CREATE TABLE main.{STORE_TABLE} {STORE_DEFINITION}"),
 			[],
@@ -61,17 +61,21 @@ pub(super) fn open(
 		return Err(RecordError::IncompatibleSchema);
 	}
 	let metadata = tx.query(
-		"SELECT singleton = 1 AND format_magic = ?1, format_version,
-		 CASE WHEN length(instance_id) = 32 THEN instance_id ELSE NULL END
+		"SELECT typeof(singleton) = 'integer' AND singleton = 1
+		 AND typeof(format_magic) = 'blob' AND format_magic = ?1
+		 AND typeof(format_version) = 'integer'
+		 AND typeof(instance_id) = 'blob',
+		 format_version,
+		 CASE WHEN typeof(instance_id) = 'blob' AND length(instance_id) = 32 THEN instance_id ELSE NULL END
 		 FROM main.primitives_record_store LIMIT 2",
 		[FORMAT_MAGIC],
 		QueryOptions { max_rows: 2 },
 		|row| {
-			Ok((
-				row.get::<_, bool>(0)?,
-				row.get::<_, i64>(1)?,
-				row.get::<_, Option<Vec<u8>>>(2)?,
-			))
+			let instance_id = match row.get_ref(2)? {
+				rusqlite::types::ValueRef::Blob(bytes) => bytes.try_into().ok(),
+				_ => None,
+			};
+			Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?, instance_id))
 		},
 	)?;
 	if metadata.len() != 1 {
@@ -84,7 +88,5 @@ pub(super) fn open(
 	if version != FORMAT_VERSION {
 		return Err(RecordError::UnsupportedFormat { version });
 	}
-	instance_id
-		.and_then(|id| id.try_into().ok())
-		.ok_or(RecordError::InvalidMetadata)
+	instance_id.ok_or(RecordError::InvalidMetadata)
 }

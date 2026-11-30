@@ -203,16 +203,12 @@ where
 	/// resumes the panic. The run is neither memoized nor retained, and the
 	/// other callers start or join a replacement run.
 	pub async fn run(&self, ctx: &TaskCtx<State>, input: Input) -> Result<Arc<Output>, Failure> {
-		let mut observation = ObservationGuard::new(
+		let observation = ObservationGuard::new(
 			&ctx.state.runtime.events,
 			self.info(),
 			ObservationKind::Call,
 		);
-		let outcome = self.run_inner(ctx, input).await;
-		if let Some(observation) = &mut observation {
-			observation.finish(classify_outcome(&outcome));
-		}
-		outcome
+		self.run_inner(ctx, input, observation).await
 	}
 
 	/// Returns process-local identity and source metadata for telemetry filtering.
@@ -223,7 +219,12 @@ where
 		}
 	}
 
-	async fn run_inner(&self, ctx: &TaskCtx<State>, input: Input) -> Result<Arc<Output>, Failure> {
+	async fn run_inner(
+		&self,
+		ctx: &TaskCtx<State>,
+		input: Input,
+		observation: Option<ObservationGuard>,
+	) -> Result<Arc<Output>, Failure> {
 		let span = Span::current();
 		loop {
 			let outcome = match &ctx.role {
@@ -234,6 +235,9 @@ where
 				}
 				CtxRole::Run(run) => {
 					if run.cancel.is_cancelled() {
+						if let Some(observation) = observation {
+							observation.finish(ObservedOutcome::Cancelled);
+						}
 						return Err(Error::Cancelled);
 					}
 					let selection = self.select_local_run(ctx, &input, &span);
@@ -242,18 +246,34 @@ where
 					let outcome = tokio::select! {
 						biased;
 						outcome = selection.into_outcome(self.location) => outcome,
-						() = run.cancel.cancelled() => return Err(Error::Cancelled),
+						() = run.cancel.cancelled() => {
+							if let Some(observation) = observation {
+								observation.finish(ObservedOutcome::Cancelled);
+							}
+							return Err(Error::Cancelled);
+						}
 					};
 					if matches!(outcome, RunOutcome::Settled(_)) && run.cancel.is_cancelled() {
+						if let Some(observation) = observation {
+							observation.finish(ObservedOutcome::Cancelled);
+						}
 						return Err(Error::Cancelled);
 					}
 					outcome
 				}
 			};
 			match outcome {
-				RunOutcome::Settled(outcome) => return outcome,
+				RunOutcome::Settled(outcome) => {
+					if let Some(observation) = observation {
+						observation.finish(classify_outcome(&outcome));
+					}
+					return outcome;
+				}
 				RunOutcome::Panicked(panic) => {
 					if let Some(payload) = panic.take() {
+						if let Some(observation) = observation {
+							observation.finish(ObservedOutcome::Panicked);
+						}
 						std::panic::resume_unwind(payload);
 					}
 				}
@@ -367,14 +387,6 @@ where
 		mut predicate_fn: impl FnMut(&Input) -> bool,
 	) {
 		let mut selections = HashMap::new();
-		let mut predicate_fn = |input: &Input| {
-			if let Some(&selected) = selections.get(input) {
-				return selected;
-			}
-			let selected = predicate_fn(input);
-			selections.insert(input.clone(), selected);
-			selected
-		};
 		if let Some(shared) = ctx
 			.state
 			.runtime
@@ -382,14 +394,26 @@ where
 			.find::<Mutex<SharedCache<Input, Output, Failure>>>(self.identity.id)
 		{
 			let mut shared = lock(&shared);
-			shared.remove_where(&mut predicate_fn);
+			shared.remove_where(|input| {
+				if let Some(&selected) = selections.get(input) {
+					return selected;
+				}
+				let selected = predicate_fn(input);
+				selections.insert(input.clone(), selected);
+				selected
+			});
 		}
 		if let Some(local) = ctx
 			.state
 			.caches
 			.find::<LocalCache<Input, Output, Failure>>(self.identity.id)
 		{
-			lock(&local).retain(|input, _| !predicate_fn(input));
+			lock(&local).retain(|input, _| {
+				!selections
+					.get(input)
+					.copied()
+					.unwrap_or_else(|| predicate_fn(input))
+			});
 		}
 		emit(
 			&ctx.state.runtime.events,
@@ -576,7 +600,7 @@ where
 	Failure: Send + Sync + 'static,
 {
 	async move {
-		let mut cleanup = LocalRunGuard {
+		let cleanup = LocalRunGuard {
 			state: LocalRunGuardState::Running {
 				cache: Arc::clone(&run.cache),
 				input: run.input.clone(),
@@ -612,16 +636,18 @@ where
 			}
 		};
 		if let RunOutcome::Settled(settled) = &outcome
-			&& !matches!(settled, Err(Error::Cancelled))
+			&& !matches!(settled, Err(Error::Cancelled | Error::Cycle { .. }))
 		{
-			let mut cache = lock(&run.cache);
-			if matches!(
-				cache.get(&run.input),
-				Some(LocalEntry::Running(entry)) if entry.run_id == run.run_id
-			) {
-				cache.insert(run.input, LocalEntry::Done(settled.clone()));
+			{
+				let mut cache = lock(&run.cache);
+				if matches!(
+					cache.get(&run.input),
+					Some(LocalEntry::Running(entry)) if entry.run_id == run.run_id
+				) {
+					cache.insert(run.input, LocalEntry::Done(settled.clone()));
+				}
 			}
-			cleanup.state = LocalRunGuardState::Completed;
+			cleanup.complete();
 		}
 		outcome
 	}
@@ -651,9 +677,12 @@ where
 	if runtime.shared_execution_is_closed() {
 		return RunOutcome::Settled(Err(Error::Cancelled));
 	}
-	let cache = runtime
+	let Some(cache) = runtime
 		.shared_caches
-		.get_or_create::<Mutex<SharedCache<Input, Output, Failure>>>(&call.identity);
+		.get_or_create::<Mutex<SharedCache<Input, Output, Failure>>>(&call.identity)
+	else {
+		return RunOutcome::Settled(Err(Error::Cancelled));
+	};
 	let selection = {
 		let mut state = lock(&cache);
 		if runtime.shared_execution_is_closed() {
@@ -761,13 +790,13 @@ where
 	if let (TaskSharing::RetainResults { ttl, result_limit }, RunOutcome::Settled(Ok(value))) =
 		(run.sharing, &outcome)
 	{
+		let mut cache = lock(&run.cache);
 		let now = Instant::now();
 		let expires_at = match ttl {
 			// An expiry beyond the clock's range never arrives.
 			RetentionTtl::ExpiresAfter(ttl) => now.checked_add(ttl),
 			RetentionTtl::Forever => None,
 		};
-		let mut cache = lock(&run.cache);
 		if !runtime.shared_execution_is_closed()
 			&& let Some((expired, evicted)) = cache.retain_result(
 				run.run_id,
@@ -822,7 +851,7 @@ where
 {
 	let cancel_on_abort = run.ctx.run.cancel.clone();
 	let span = run.span.clone();
-	let mut owned = BodyExecution {
+	let owned = BodyExecution {
 		state: BodyExecutionState::Running {
 			join: tokio::spawn(execute_body(run).instrument(span)),
 			cancel: cancel_on_abort,
@@ -850,7 +879,7 @@ where
 	if run.ctx.run.cancel.is_cancelled() {
 		return RunOutcome::Settled(Err(Error::Cancelled));
 	}
-	let mut observation = ObservationGuard::new(
+	let observation = ObservationGuard::new(
 		&run.ctx.state.runtime.events,
 		run.task,
 		ObservationKind::Execution {
@@ -879,7 +908,7 @@ where
 		Ok(_) if cancel.is_cancelled() => RunOutcome::Settled(Err(Error::Cancelled)),
 		Ok(outcome) => RunOutcome::Settled(outcome.map(Arc::new)),
 	};
-	if let Some(observation) = &mut observation {
+	if let Some(observation) = observation {
 		observation.finish(match &outcome {
 			RunOutcome::Panicked(_) => ObservedOutcome::Panicked,
 			RunOutcome::Settled(result) => classify_outcome(result),
@@ -901,7 +930,7 @@ enum BodyExecutionState<Output> {
 }
 
 impl<Output> BodyExecution<Output> {
-	async fn join(&mut self) -> std::result::Result<Output, tokio::task::JoinError> {
+	async fn join(mut self) -> std::result::Result<Output, tokio::task::JoinError> {
 		let BodyExecutionState::Running { join, .. } = &mut self.state else {
 			unreachable!("a task body is joined once");
 		};
@@ -922,6 +951,12 @@ impl<Output> Drop for BodyExecution<Output> {
 
 struct LocalRunGuard<Input: Eq + Hash, Output, Failure> {
 	state: LocalRunGuardState<Input, Output, Failure>,
+}
+
+impl<Input: Eq + Hash, Output, Failure> LocalRunGuard<Input, Output, Failure> {
+	fn complete(mut self) {
+		self.state = LocalRunGuardState::Completed;
+	}
 }
 
 enum LocalRunGuardState<Input: Eq + Hash, Output, Failure> {

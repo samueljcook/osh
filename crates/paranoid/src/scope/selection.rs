@@ -2,13 +2,12 @@
 
 use std::fmt;
 
+use crate::contract::{RepresentationPolicy, SchemaPolicy, StateStorageEnvelope};
 use crate::fleet::primitive_scope::PrimitiveScopeDeclaration;
-use crate::installation::contract::{RepresentationPolicy, SchemaPolicy, StateStorageEnvelope};
 use crate::kv::document::schema::IndexContract;
+mod binding;
 use crate::records::state_schema::{StateRepresentationFormat, StateSchemaCapabilities};
-use crate::upgrade::policy::scope::{
-	CandidateDocumentScopePolicy, CandidateScopePolicy, ScopeUpgradeCandidatePolicies,
-};
+pub(crate) use binding::{CandidateDocumentScopePolicy, ScopeBindingError};
 
 use super::{
 	ComponentScopeDeclaration, ComponentScopeKind, DocumentScopeDeclaration, DocumentScopePolicy,
@@ -59,7 +58,7 @@ pub(crate) struct RawScopeSelectionFields<'a> {
 
 /// A requested scope policy checked against actual code, without installed authority.
 pub(crate) struct ScopeSelection {
-	candidate: CandidateScopePolicy,
+	policy: ScopePolicy,
 }
 
 impl ScopeSelection {
@@ -109,9 +108,7 @@ impl ScopeSelection {
 			ScopePolicy::new(scope.clone(), ScopeOwner::Document(selected)),
 		)
 		.map_err(|error| fail(ScopeSelectionInnerError::Candidate(error), None, None))?;
-		Ok(Self {
-			candidate: CandidateScopePolicy::from_document(candidate),
-		})
+		Ok(Self::from_document(candidate))
 	}
 
 	/// Selects the actual Raw primitive's fixed opaque-byte contract.
@@ -132,16 +129,11 @@ impl ScopeSelection {
 			.map_err(|error| fail(ScopeSelectionInnerError::Contract(error)))?;
 		let declaration = component.declaration();
 		let scoped = ComponentScopeDeclaration::new(scope, &declaration, ComponentScopeKind::Raw);
-		let candidate = CandidateScopePolicy::from_component(
+		Self::from_component(
 			&scoped,
 			ScopePolicy::new(scope.clone(), ScopeOwner::Raw(policy)),
 		)
-		.map_err(|error| fail(ScopeSelectionInnerError::Candidate(error)))?;
-		Ok(Self { candidate })
-	}
-
-	pub(crate) fn from_candidate(candidate: CandidateScopePolicy) -> Self {
-		Self { candidate }
+		.map_err(|error| fail(ScopeSelectionInnerError::Candidate(error)))
 	}
 
 	/// The initial selection of a document scope: the newest representation that the code
@@ -361,12 +353,12 @@ impl ScopeSelection {
 
 	/// Borrows the exact logical identity of this requested scope.
 	pub(crate) fn identity(&self) -> &ScopeIdentity {
-		self.candidate.policy().identity()
+		self.policy.identity()
 	}
 
 	/// The selected policy.
 	pub(crate) fn into_policy(self) -> ScopePolicy {
-		self.candidate.into_policy()
+		self.policy
 	}
 }
 
@@ -457,13 +449,6 @@ fn representation(
 	})
 }
 
-/// Explicit scope choices for an initial installation or requested replacements.
-pub(crate) struct ScopeSelectionsFields {
-	/// Checked Document, Raw, and Primitive selections; an initial installation may supply an empty
-	/// vector.
-	pub(crate) scopes: Vec<ScopeSelection>,
-}
-
 /// A parsed set of distinct logical scopes; selection alone installs nothing.
 pub(crate) struct ScopeSelections {
 	scopes: Vec<ScopeSelection>,
@@ -471,9 +456,9 @@ pub(crate) struct ScopeSelections {
 
 impl ScopeSelections {
 	/// Rejects repeated logical identities without creating an installation or upgrade.
-	pub(crate) fn new(fields: ScopeSelectionsFields) -> Result<Self, ScopeSelectionError> {
-		for (index, scope) in fields.scopes.iter().enumerate() {
-			if fields.scopes[..index]
+	pub(crate) fn new(scopes: Vec<ScopeSelection>) -> Result<Self, ScopeSelectionError> {
+		for (index, scope) in scopes.iter().enumerate() {
+			if scopes[..index]
 				.iter()
 				.any(|prior| prior.identity() == scope.identity())
 			{
@@ -486,9 +471,7 @@ impl ScopeSelections {
 				}));
 			}
 		}
-		Ok(Self {
-			scopes: fields.scopes,
-		})
+		Ok(Self { scopes })
 	}
 
 	/// Returns the number of explicitly selected scopes.
@@ -507,22 +490,14 @@ impl ScopeSelections {
 		ScopePolicySet::new(
 			self.scopes
 				.into_iter()
-				.map(|scope| scope.candidate.into_policy())
+				.map(|scope| scope.into_policy())
 				.collect(),
 		)
 		.map_err(ScopeSelectionError::from_scope)
 	}
 
-	pub(crate) fn into_upgrade_candidate_policies(
-		self,
-	) -> Result<ScopeUpgradeCandidatePolicies, ScopeSelectionError> {
-		ScopeUpgradeCandidatePolicies::new(
-			self.scopes
-				.into_iter()
-				.map(|scope| scope.candidate)
-				.collect(),
-		)
-		.map_err(ScopeSelectionError::from_candidate)
+	pub(crate) fn into_candidates(self) -> impl Iterator<Item = ScopeSelection> {
+		self.scopes.into_iter()
 	}
 }
 

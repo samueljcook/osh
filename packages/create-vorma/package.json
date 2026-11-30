@@ -3,12 +3,16 @@
 	"version": "0.86.0-pre.8",
 	"private": true,
 	"release": {
-		"family": "vorma",
+		"standalone": true,
 		"status": "implemented",
 		"readme": false
 	},
+	"scripts": {
+		"build": "tsc --project tsconfig.json"
+	},
+	"description": "Deprecation notice CLI for the retired Vorma project scaffolder.",
 	"type": "module",
-	"license": "(MIT OR Apache-2.0)",
+	"license": "MIT OR Apache-2.0",
 	"author": "Samuel J. Cook",
 	"repository": {
 		"type": "git",
@@ -27,7 +31,6 @@
 	"devDependencies": {
 		"@sjcx/repo-tooling": "workspace:*",
 		"@types/node": "^26.4.0",
-		"tsdown": "^0.22.14",
 		"typescript": "^7.0.2"
 	}
 }

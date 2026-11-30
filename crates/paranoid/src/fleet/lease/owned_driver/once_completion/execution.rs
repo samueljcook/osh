@@ -105,13 +105,18 @@ impl NativeLeaseOnceCompletion {
 		let lease_contract = contracts
 			.bind(&lease_declaration)
 			.map_err(|error| Error::new(Cause::Admission(error)))?;
+		let resolved = once
+			.lease()
+			.resolve_for_route(contracts.storage_route())
+			.map_err(|error| Error::new(Cause::LeaseBinding(error)))?;
 		let lease_schema = lease_contract
 			.transitions()
-			.bind_schema(&lease_contract, once.lease().key().clone())
-			.map_err(|error| Error::new(Cause::LeaseBinding(error)))?;
+			.bind_schema(&lease_contract, resolved.key)
+			.map_err(|error| Error::new(Cause::LeaseBinding(error)))?
+			.with_pre_transition_key(resolved.accepted_pre_transition_key);
 		let lease_target = PgRecordTarget::new(PgRecordTargetFields {
 			storage: &bindings.storage,
-			record: once.lease().identity().clone(),
+			record: resolved.identity,
 		});
 		let completion_target = PgRecordTarget::new(PgRecordTargetFields {
 			storage: once.completion_storage(),

@@ -57,7 +57,7 @@ pub enum ByteEncoding {
 }
 
 /// An explicit allocation limit for a decoding operation.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DecodeOptions {
 	/// The maximum permitted decoded length in bytes.
 	pub max_decoded_size: usize,
@@ -131,7 +131,8 @@ impl ByteEncoding {
 
 	/// Encodes bytes directly into a zeroizing string without leaving an unzeroized heap copy.
 	///
-	/// Fixed-radix encodings (`HexLower`, `Base32*`, `Base64*`) encode in constant time;
+	/// Fixed-radix encodings (`HexLower`, `HexUpper`, `Base32*`, `CrockfordBase32`, `Base64*`)
+	/// encode with branchless arithmetic and no secret-indexed lookup tables;
 	/// [`Self::Base58Bitcoin`] runs in time that varies with input magnitude and leading zero bytes.
 	pub fn encode_zeroizing(self, bytes: &[u8]) -> Zeroizing<String> {
 		match self {
@@ -149,9 +150,12 @@ impl ByteEncoding {
 			_ => {
 				let encoding = self.encoding();
 				let mut output =
-					Zeroizing::new(String::with_capacity(encoding.encode_len(bytes.len())));
-				encoding.encode_append(bytes, &mut output);
-				output
+					Zeroizing::new(Vec::with_capacity(encoding.encode_len(bytes.len())));
+				encode_fixed_radix_constant_time(self, bytes, &mut output);
+				Zeroizing::new(
+					String::from_utf8(std::mem::take(&mut *output))
+						.expect("fixed-radix encoding output is ASCII"),
+				)
 			}
 		}
 	}
@@ -165,7 +169,13 @@ impl ByteEncoding {
 			.try_reserve_exact(size)
 			.map_err(|_| DecodeError::AllocationFailed)?;
 		output.resize(size, 0);
-		let written = self.decode_into(text, &mut output)?;
+		let written = match self.decode_into_sized(text, size, &mut output) {
+			Ok(written) => written,
+			Err(error) => {
+				output.zeroize();
+				return Err(error);
+			}
+		};
 		output.truncate(written);
 		Ok(output)
 	}
@@ -174,15 +184,21 @@ impl ByteEncoding {
 	/// Bytes beyond the returned length are unchanged on success. The entire
 	/// supplied buffer is zeroized on failure; no partial result is returned.
 	pub fn decode_into(self, text: &str, output: &mut [u8]) -> Result<usize, DecodeError> {
-		let result = self.decode_into_inner(text, output);
+		let result = self
+			.buffer_size(text, output.len())
+			.and_then(|size| self.decode_into_sized(text, size, output));
 		if result.is_err() {
 			output.zeroize();
 		}
 		result
 	}
 
-	fn decode_into_inner(self, text: &str, output: &mut [u8]) -> Result<usize, DecodeError> {
-		let size = self.buffer_size(text, output.len())?;
+	fn decode_into_sized(
+		self,
+		text: &str,
+		size: usize,
+		output: &mut [u8],
+	) -> Result<usize, DecodeError> {
 		if self == Self::Base58Bitcoin {
 			return bs58::decode(text)
 				.onto(output)
@@ -269,5 +285,160 @@ fn map_decode_error(error: data_encoding::DecodeError) -> DecodeError {
 			index: error.position,
 		},
 		DecodeKind::Padding => DecodeError::InvalidPadding,
+	}
+}
+
+fn encode_fixed_radix_constant_time(encoding: ByteEncoding, bytes: &[u8], output: &mut Vec<u8>) {
+	match encoding {
+		ByteEncoding::HexLower => encode_hex_ct(bytes, true, output),
+		ByteEncoding::HexUpper => encode_hex_ct(bytes, false, output),
+		ByteEncoding::Base64 => encode_base64_ct(bytes, false, true, output),
+		ByteEncoding::Base64Unpadded => encode_base64_ct(bytes, false, false, output),
+		ByteEncoding::Base64Url => encode_base64_ct(bytes, true, true, output),
+		ByteEncoding::Base64UrlUnpadded => encode_base64_ct(bytes, true, false, output),
+		ByteEncoding::Base32 => encode_base32_ct(bytes, ct_base32_upper, true, output),
+		ByteEncoding::Base32Unpadded => encode_base32_ct(bytes, ct_base32_upper, false, output),
+		ByteEncoding::Base32LowerUnpadded => {
+			encode_base32_ct(bytes, ct_base32_lower, false, output);
+		}
+		ByteEncoding::CrockfordBase32 => {
+			encode_base32_ct(bytes, ct_crockford_base32, false, output);
+		}
+		ByteEncoding::Base58Bitcoin => unreachable!("Base58 uses its own integer codec"),
+	}
+}
+
+fn ct_hex_nibble(nibble: u8, lower: bool) -> u8 {
+	let value = i16::from(nibble);
+	let alpha_offset = if lower {
+		i16::from(b'a' - b'0' - 10)
+	} else {
+		i16::from(b'A' - b'0' - 10)
+	};
+	let is_alpha = (9 - value) >> 8;
+	(value + i16::from(b'0') + (is_alpha & alpha_offset)) as u8
+}
+
+fn encode_hex_ct(bytes: &[u8], lower: bool, output: &mut Vec<u8>) {
+	for &byte in bytes {
+		output.push(ct_hex_nibble(byte >> 4, lower));
+		output.push(ct_hex_nibble(byte & 0x0f, lower));
+	}
+}
+
+fn ct_base64_sextet(sextet: u8, url_safe: bool) -> u8 {
+	let value = i16::from(sextet);
+	let ge_26 = (25 - value) >> 8;
+	let ge_52 = (51 - value) >> 8;
+	let ge_62 = (61 - value) >> 8;
+	let is_63 = (62 - value) >> 8;
+	let (offset_62, offset_63) = if url_safe { (13, 49) } else { (15, 3) };
+	(value + 65 + (ge_26 & 6) - (ge_52 & 75) - (ge_62 & offset_62) + (is_63 & offset_63)) as u8
+}
+
+fn encode_base64_ct(bytes: &[u8], url_safe: bool, padded: bool, output: &mut Vec<u8>) {
+	let (chunks, remainder) = bytes.as_chunks::<3>();
+	for &[b0, b1, b2] in chunks {
+		output.push(ct_base64_sextet(b0 >> 2, url_safe));
+		output.push(ct_base64_sextet(((b0 & 0x03) << 4) | (b1 >> 4), url_safe));
+		output.push(ct_base64_sextet(((b1 & 0x0f) << 2) | (b2 >> 6), url_safe));
+		output.push(ct_base64_sextet(b2 & 0x3f, url_safe));
+	}
+	match *remainder {
+		[] => {}
+		[b0] => {
+			output.push(ct_base64_sextet(b0 >> 2, url_safe));
+			output.push(ct_base64_sextet((b0 & 0x03) << 4, url_safe));
+			if padded {
+				output.extend_from_slice(b"==");
+			}
+		}
+		[b0, b1] => {
+			output.push(ct_base64_sextet(b0 >> 2, url_safe));
+			output.push(ct_base64_sextet(((b0 & 0x03) << 4) | (b1 >> 4), url_safe));
+			output.push(ct_base64_sextet((b1 & 0x0f) << 2, url_safe));
+			if padded {
+				output.push(b'=');
+			}
+		}
+		_ => unreachable!("remainder of 3-byte chunks has at most two bytes"),
+	}
+}
+
+fn ct_base32_upper(quintet: u8) -> u8 {
+	let value = i16::from(quintet);
+	let ge_26 = (25 - value) >> 8;
+	(value + 65 - (ge_26 & 41)) as u8
+}
+
+fn ct_base32_lower(quintet: u8) -> u8 {
+	let value = i16::from(quintet);
+	let ge_26 = (25 - value) >> 8;
+	(value + 97 - (ge_26 & 73)) as u8
+}
+
+fn ct_crockford_base32(quintet: u8) -> u8 {
+	let value = i16::from(quintet);
+	let ge_10 = (9 - value) >> 8;
+	let ge_18 = (17 - value) >> 8;
+	let ge_20 = (19 - value) >> 8;
+	let ge_22 = (21 - value) >> 8;
+	let ge_27 = (26 - value) >> 8;
+	(value + 48 + (ge_10 & 7) + (ge_18 & 1) + (ge_20 & 1) + (ge_22 & 1) + (ge_27 & 1)) as u8
+}
+
+fn encode_base32_ct(bytes: &[u8], map_fn: fn(u8) -> u8, padded: bool, output: &mut Vec<u8>) {
+	let (chunks, remainder) = bytes.as_chunks::<5>();
+	for &[b0, b1, b2, b3, b4] in chunks {
+		output.push(map_fn(b0 >> 3));
+		output.push(map_fn(((b0 & 0x07) << 2) | (b1 >> 6)));
+		output.push(map_fn((b1 >> 1) & 0x1f));
+		output.push(map_fn(((b1 & 0x01) << 4) | (b2 >> 4)));
+		output.push(map_fn(((b2 & 0x0f) << 1) | (b3 >> 7)));
+		output.push(map_fn((b3 >> 2) & 0x1f));
+		output.push(map_fn(((b3 & 0x03) << 3) | (b4 >> 5)));
+		output.push(map_fn(b4 & 0x1f));
+	}
+	match *remainder {
+		[] => {}
+		[b0] => {
+			output.push(map_fn(b0 >> 3));
+			output.push(map_fn((b0 & 0x07) << 2));
+			if padded {
+				output.extend_from_slice(b"======");
+			}
+		}
+		[b0, b1] => {
+			output.push(map_fn(b0 >> 3));
+			output.push(map_fn(((b0 & 0x07) << 2) | (b1 >> 6)));
+			output.push(map_fn((b1 >> 1) & 0x1f));
+			output.push(map_fn((b1 & 0x01) << 4));
+			if padded {
+				output.extend_from_slice(b"====");
+			}
+		}
+		[b0, b1, b2] => {
+			output.push(map_fn(b0 >> 3));
+			output.push(map_fn(((b0 & 0x07) << 2) | (b1 >> 6)));
+			output.push(map_fn((b1 >> 1) & 0x1f));
+			output.push(map_fn(((b1 & 0x01) << 4) | (b2 >> 4)));
+			output.push(map_fn((b2 & 0x0f) << 1));
+			if padded {
+				output.extend_from_slice(b"===");
+			}
+		}
+		[b0, b1, b2, b3] => {
+			output.push(map_fn(b0 >> 3));
+			output.push(map_fn(((b0 & 0x07) << 2) | (b1 >> 6)));
+			output.push(map_fn((b1 >> 1) & 0x1f));
+			output.push(map_fn(((b1 & 0x01) << 4) | (b2 >> 4)));
+			output.push(map_fn(((b2 & 0x0f) << 1) | (b3 >> 7)));
+			output.push(map_fn((b3 >> 2) & 0x1f));
+			output.push(map_fn((b3 & 0x03) << 3));
+			if padded {
+				output.push(b'=');
+			}
+		}
+		_ => unreachable!("remainder of 5-byte chunks has at most four bytes"),
 	}
 }

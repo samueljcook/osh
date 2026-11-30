@@ -22,8 +22,8 @@ use primitives_rs::encoding::binary_to_text::ByteEncoding;
 use crate::db::PgIdentifier;
 use crate::db::bytea::Bytea;
 use crate::db::{
-	AuditedSql, DatabaseError, DatabaseOperationKind, PgQualifiedTableName, SchemaError, Tx,
-	WriteTx, owned_portable_query, owned_portable_query_as,
+	AuditedSql, DatabaseError, DatabaseOperationKind, PgQualifiedTableName, SchemaError,
+	SimpleQuery, Tx, WriteTx, owned_portable_query_as,
 };
 use crate::records::postgres::{PgPointStorage, StateStorageError, decode_physical_record};
 
@@ -42,14 +42,13 @@ const VALIDATE_QUEUE_SELECTION_INDEX_LABEL: &str =
 /// Due pending jobs of the given tasks, excluding every job while the queue is paused and the
 /// jobs of a paused task. A pause is a record in the pause namespace `$5`, under the key
 /// `0x0100` for the queue or `0x0101` followed by the task name's bytes for a task. The pause
-/// reads take no lock, as v10's claim reads its pauses. The selection locks inside a
-/// savepoint that it rolls back: `SKIP LOCKED` leaves out the jobs that another transaction
-/// holds, and the rollback releases the locks that the selection took, which means that the
-/// claim then acquires each job's records in their canonical order.
+/// reads take no lock, as v10's claim reads its pauses. Callers run this query in a dedicated
+/// rolled-back transaction so that `SKIP LOCKED` leaves out jobs that another transaction holds
+/// and the rollback releases all locks without `SAVEPOINT` subtransaction XIDs before the claim
+/// transaction acquires each job's records in canonical order.
 fn due_query(table: &PgQualifiedTableName) -> AuditedSql {
 	crate::audited_sql!(
 		r#"
-SAVEPOINT paranoid_due_selection;
 SELECT key
 FROM ONLY {table} AS job
 WHERE namespace OPERATOR(pg_catalog.=) $1::pg_catalog.bytea
@@ -78,9 +77,7 @@ ORDER BY ((index_fields OPERATOR(pg_catalog.->) '72756e5f61745f6f725f6166746572'
       OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text))::pg_catalog.int8,
   key USING OPERATOR(pg_catalog.<)
 LIMIT $4::pg_catalog.int8
-FOR UPDATE OF job SKIP LOCKED;
-ROLLBACK TO SAVEPOINT paranoid_due_selection;
-RELEASE SAVEPOINT paranoid_due_selection
+FOR UPDATE OF job SKIP LOCKED
 "#,
 		table = table
 	)
@@ -232,16 +229,9 @@ pub(crate) fn task_due_index_statement(
 	index: &PgIdentifier,
 	allow_existing: bool,
 ) -> AuditedSql {
-	let mut statement = crate::db::AuditedSqlBuilder::new();
-	statement.push_text("CREATE INDEX ");
 	if allow_existing {
-		statement.push_text("IF NOT EXISTS ");
-	}
-	statement.push_argument(index);
-	statement.push_text(" ON ONLY ");
-	statement.push_argument(table);
-	statement.push_text(
-		r#"
+		crate::audited_sql!(
+			r#"CREATE INDEX IF NOT EXISTS {index} ON ONLY {table}
  USING btree (
     namespace,
     (index_fields OPERATOR(pg_catalog.->) '7461736b5f6e616d65'::pg_catalog.text OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text),
@@ -252,8 +242,26 @@ pub(crate) fn task_due_index_statement(
         OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)
         OPERATOR(pg_catalog.=) '70656e64696e67'::pg_catalog.text
 "#,
-	);
-	statement.finish()
+			index = index,
+			table = table
+		)
+	} else {
+		crate::audited_sql!(
+			r#"CREATE INDEX {index} ON ONLY {table}
+ USING btree (
+    namespace,
+    (index_fields OPERATOR(pg_catalog.->) '7461736b5f6e616d65'::pg_catalog.text OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text),
+    ((index_fields OPERATOR(pg_catalog.->) '72756e5f61745f6f725f6166746572'::pg_catalog.text OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)::pg_catalog.int8),
+    key
+) WHERE body IS NOT NULL
+    AND (index_fields OPERATOR(pg_catalog.->) '737461747573'::pg_catalog.text
+        OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)
+        OPERATOR(pg_catalog.=) '70656e64696e67'::pg_catalog.text
+"#,
+			index = index,
+			table = table
+		)
+	}
 }
 
 pub(crate) fn task_due_index_validation_check(
@@ -373,9 +381,18 @@ CREATE INDEX {index} ON ONLY {table} USING btree (
 	)
 }
 
-const INDEX_OF_TABLE_SQL: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_index \
-	WHERE indexrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1) \
-	AND indrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($2))";
+const VALIDATE_SELECTION_INDEXES_SQL: &str = "
+SELECT NOT EXISTS (
+    SELECT 1 FROM pg_catalog.unnest($1::pg_catalog.text[]) AS expected(name)
+    WHERE NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_index
+        WHERE indexrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass(expected.name)
+          AND indrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($2)
+          AND indisvalid
+          AND indisready
+          AND indislive
+    )
+)";
 
 /// The indexes that Queue job selection uses.
 pub(crate) struct QueueSelectionIndexes<'a> {
@@ -393,69 +410,126 @@ impl<'a> QueueSelectionIndexes<'a> {
 	pub(crate) fn all(&self) -> [&'a PgIdentifier; 4] {
 		[self.due, self.running, self.finished, self.dead_letters]
 	}
-}
-
-impl PgPointStorage {
-	/// Creates the Queue selection indexes in the table's schema.
-	pub(crate) async fn create_queue_selection_indexes(
+	/// Creates the Queue indexes together in the caller's installation transaction.
+	pub(crate) async fn create(
 		&self,
 		tx: &mut WriteTx<'_>,
-		indexes: QueueSelectionIndexes<'_>,
+		table: &PgQualifiedTableName,
 	) -> Result<(), SchemaError> {
-		for statement in [
-			due_index_statement(self.table(), indexes.due),
-			task_due_index_statement(self.table(), &task_due_index_name(), false),
-			super::list_index::create_index_statement(self.table(), false),
-			running_index_statement(self.table(), indexes.running),
-			finished_index_statement(self.table(), indexes.finished),
-			dead_letters_index_statement(self.table(), indexes.dead_letters),
-		] {
-			tx.record_database_operation(
-				DatabaseOperationKind::Execute,
-				CREATE_QUEUE_SELECTION_INDEX_LABEL,
-				Some(statement.as_str()),
-			);
-			owned_portable_query(statement)
-				.execute(tx.inner.as_mut())
-				.await
-				.map_err(|error| error.with_operation_label(CREATE_QUEUE_SELECTION_INDEX_LABEL))?;
+		let statements = [
+			due_index_statement(table, self.due),
+			task_due_index_statement(table, &task_due_index_name(), false),
+			super::list_index::create_index_statement(table, false),
+			running_index_statement(table, self.running),
+			finished_index_statement(table, self.finished),
+			dead_letters_index_statement(table, self.dead_letters),
+		];
+		let mut batch = SimpleQuery::new();
+		for statement in statements {
+			batch = batch.push_sql(statement).push_sql(crate::audited_sql!(";"));
 		}
+		tx.record_database_operation(
+			DatabaseOperationKind::Execute,
+			CREATE_QUEUE_SELECTION_INDEX_LABEL,
+			Some(batch.as_sql()),
+		);
+		batch
+			.clone()
+			.into_raw_sql()
+			.execute(tx.inner.as_mut())
+			.await
+			.map_err(|error| {
+				DatabaseError::for_statement(
+					CREATE_QUEUE_SELECTION_INDEX_LABEL,
+					batch.as_sql(),
+					error,
+				)
+			})?;
 		Ok(())
 	}
 
-	/// Checks that every Queue selection index exists on this table.
-	pub(crate) async fn validate_queue_selection_indexes(
+	/// Checks all four required index names and their table in one catalog read.
+	pub(crate) async fn validate(
 		&self,
 		tx: &mut Tx<'_>,
-		indexes: QueueSelectionIndexes<'_>,
+		table: &PgQualifiedTableName,
 	) -> Result<(), SchemaError> {
-		for index in indexes.all() {
-			let qualified = PgQualifiedTableName::new(self.table().schema().clone(), index.clone());
-			tx.record_database_operation(
-				DatabaseOperationKind::FetchOne,
-				VALIDATE_QUEUE_SELECTION_INDEX_LABEL,
-				Some(INDEX_OF_TABLE_SQL),
-			);
-			let present = owned_portable_query_as::<(bool,)>(INDEX_OF_TABLE_SQL)
-				.bind_validated(qualified.quoted().to_string())
-				.bind_validated(self.table().quoted().to_string())
-				.fetch_one(tx.inner.as_mut())
-				.await
-				.map_err(|error| {
-					error.with_operation_label(VALIDATE_QUEUE_SELECTION_INDEX_LABEL)
-				})?;
-			if !present.0 {
-				return Err(SchemaError::mismatch(
-					"a configured Queue selection index is absent from the Queue table",
-				));
-			}
+		let names = self.all().map(|index| {
+			PgQualifiedTableName::new(table.schema().clone(), index.clone())
+				.quoted()
+				.to_string()
+		});
+		tx.record_database_operation(
+			DatabaseOperationKind::FetchOne,
+			VALIDATE_QUEUE_SELECTION_INDEX_LABEL,
+			Some(VALIDATE_SELECTION_INDEXES_SQL),
+		);
+		let (present,) = owned_portable_query_as::<(bool,)>(VALIDATE_SELECTION_INDEXES_SQL)
+			.bind_validated(Vec::from(names))
+			.bind_validated(table.quoted().to_string())
+			.fetch_one(tx.inner.as_mut())
+			.await
+			.map_err(|error| error.with_operation_label(VALIDATE_QUEUE_SELECTION_INDEX_LABEL))?;
+		if !present {
+			return Err(SchemaError::mismatch(
+				"a configured Queue selection index is absent from the Queue table",
+			));
 		}
 		Ok(())
 	}
+}
 
+pub(in crate::queue) trait QueueDuePointStorage {
+	fn select_due_queue_job_keys(
+		&self,
+		tx: &mut Tx<'_>,
+		jobs: &RecordNamespace,
+		pauses: &RecordNamespace,
+		task_names: &[&str],
+		limit: u32,
+	) -> impl std::future::Future<Output = Result<Vec<RecordKey>, DatabaseError>> + Send;
+	fn select_running_queue_job_keys(
+		&self,
+		tx: &mut Tx<'_>,
+		jobs: &RecordNamespace,
+		limit: u32,
+		stale_threshold_micros: i64,
+	) -> impl std::future::Future<Output = Result<Vec<RecordKey>, DatabaseError>> + Send;
+	fn select_finished_queue_job_keys(
+		&self,
+		tx: &mut Tx<'_>,
+		jobs: &RecordNamespace,
+		status: &str,
+		retention_micros: i64,
+		limit: u32,
+	) -> impl std::future::Future<Output = Result<Vec<RecordKey>, DatabaseError>> + Send;
+	fn select_expired_queue_dead_letter_keys(
+		&self,
+		tx: &mut Tx<'_>,
+		dead_letters: &RecordNamespace,
+		retention_micros: i64,
+		limit: u32,
+	) -> impl std::future::Future<Output = Result<Vec<RecordKey>, DatabaseError>> + Send;
+	fn select_running_queue_job_keys_by_owner(
+		&self,
+		tx: &mut Tx<'_>,
+		jobs: &RecordNamespace,
+		owner: &str,
+	) -> impl std::future::Future<Output = Result<Vec<RecordKey>, DatabaseError>> + Send;
+}
+
+pub(in crate::queue) trait QueueJobListStorage {
+	fn list_queue_job_records(
+		&self,
+		tx: &mut Tx<'_>,
+		request: QueueJobListRequest<'_>,
+	) -> impl std::future::Future<Output = Result<Vec<QueueJobListRecord>, StateStorageError>> + Send;
+}
+
+impl QueueDuePointStorage for PgPointStorage {
 	/// Returns at most `limit` keys of pending jobs of `task_names` that are due now, by the
 	/// database clock, earliest first.
-	pub(in crate::queue) async fn select_due_queue_job_keys(
+	async fn select_due_queue_job_keys(
 		&self,
 		tx: &mut Tx<'_>,
 		jobs: &RecordNamespace,
@@ -486,7 +560,7 @@ impl PgPointStorage {
 	}
 
 	/// Returns at most `limit` keys of stale running jobs, the oldest heartbeat first.
-	pub(in crate::queue) async fn select_running_queue_job_keys(
+	async fn select_running_queue_job_keys(
 		&self,
 		tx: &mut Tx<'_>,
 		jobs: &RecordNamespace,
@@ -512,7 +586,7 @@ impl PgPointStorage {
 
 	/// Returns at most `limit` keys of jobs with `status` that finished at least `retention_micros`
 	/// before now, by the database clock, the earliest finish first.
-	pub(in crate::queue) async fn select_finished_queue_job_keys(
+	async fn select_finished_queue_job_keys(
 		&self,
 		tx: &mut Tx<'_>,
 		jobs: &RecordNamespace,
@@ -539,7 +613,7 @@ impl PgPointStorage {
 
 	/// Returns at most `limit` keys of dead letters created at least `retention_micros` before
 	/// now, by the database clock, the oldest first.
-	pub(in crate::queue) async fn select_expired_queue_dead_letter_keys(
+	async fn select_expired_queue_dead_letter_keys(
 		&self,
 		tx: &mut Tx<'_>,
 		dead_letters: &RecordNamespace,
@@ -563,7 +637,7 @@ impl PgPointStorage {
 	}
 
 	/// Returns the keys of running jobs with a claim that carries the owner label `owner`.
-	pub(in crate::queue) async fn select_running_queue_job_keys_by_owner(
+	async fn select_running_queue_job_keys_by_owner(
 		&self,
 		tx: &mut Tx<'_>,
 		jobs: &RecordNamespace,
@@ -617,10 +691,10 @@ type QueueJobListRow = (
 	Option<String>,
 );
 
-impl PgPointStorage {
+impl QueueJobListStorage for PgPointStorage {
 	/// Returns at most `limit` job records with one of `statuses`, and of `task_name` when it is
 	/// given, in key order after `after`.
-	pub(in crate::queue) async fn list_queue_job_records(
+	async fn list_queue_job_records(
 		&self,
 		tx: &mut Tx<'_>,
 		request: QueueJobListRequest<'_>,

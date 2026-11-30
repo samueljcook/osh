@@ -6,7 +6,7 @@ use super::{
 	Protocol, SOURCE_BINDING_VERSION, SchemaError, Serialize, SourceRoleKind, Tx,
 	V10SourceBindingError, fmt, kv,
 };
-use crate::db::{PgIdentifier, PgSchemaName};
+use crate::db::{PgIdentifier, PgSchemaName, WriteTx};
 use crate::fleet::RootKey;
 use primitives_rs::crypto::algorithms::blake3;
 
@@ -172,6 +172,9 @@ impl PgV10SourceDescriptor {
 	pub(crate) fn protocol_ledger(&self) -> &PgQualifiedTableName {
 		self.location.protocol_ledger()
 	}
+	pub(crate) fn ledger_tables(&self) -> Vec<&PgQualifiedTableName> {
+		self.location.ledger_tables()
+	}
 	pub(crate) fn fingerprint(&self) -> blake3::Hash {
 		self.location.fingerprint()
 	}
@@ -195,6 +198,12 @@ impl PgV10SourceDescriptor {
 		tx: &mut Tx<'_>,
 	) -> Result<(), SchemaError> {
 		self.require_layout(self.location.read_retained_layout(tx).await?)
+	}
+	pub(crate) fn internal_ledger_entries(&self) -> Vec<(&'static str, String)> {
+		self.location.internal_ledger_entries()
+	}
+	pub(crate) async fn drop_all_tables(&self, tx: &mut WriteTx<'_>) -> Result<(), SchemaError> {
+		self.location.drop_all_tables(tx).await
 	}
 	pub(crate) fn counter_source_key(
 		&self,

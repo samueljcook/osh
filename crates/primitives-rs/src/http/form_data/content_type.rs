@@ -56,7 +56,9 @@ impl FormContentType {
 		if values.next().is_some() {
 			return Err(FormContentTypeError::Invalid);
 		}
-		let text = value.to_str().map_err(|_| FormContentTypeError::Invalid)?;
+		let text = value
+			.to_str()
+			.map_err(|_| FormContentTypeError::Unsupported)?;
 		let essence =
 			MediaTypeEssence::parse(text).map_err(|_| FormContentTypeError::Unsupported)?;
 		let is_url_encoded = essence.as_str() == "application/x-www-form-urlencoded";

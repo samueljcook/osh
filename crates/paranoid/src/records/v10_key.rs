@@ -72,14 +72,15 @@ impl Key {
 		&self.0
 	}
 
-	pub(crate) fn into_string(self) -> String {
+	/// Returns the persisted key text as an owned `String`.
+	pub fn into_string(self) -> String {
 		self.0
 	}
 
 	/// Reads key text from a stored row, which is canonical only when it consists of the parts that
 	/// `from_parts` would join: each part nonempty, with no colon and no NUL byte, and the
 	/// separator after every part including the last.
-	pub(crate) fn from_persisted_text(text: String) -> Result<Self, KeyError> {
+	pub fn from_persisted_text(text: String) -> Result<Self, KeyError> {
 		let parts = text
 			.strip_suffix(KEY_SEPARATOR)
 			.ok_or(KeyError::MissingFinalSeparator)?;
@@ -97,7 +98,7 @@ impl From<&Key> for RecordKey {
 
 impl KeyPrefix {
 	/// Parses the exact persisted parts grammar through the published complete-key parser.
-	pub(crate) fn from_persisted_text(text: String) -> Result<Self, KeyError> {
+	pub fn from_persisted_text(text: String) -> Result<Self, KeyError> {
 		Key::from_persisted_text(text).map(|key| Self(key.0))
 	}
 

@@ -155,7 +155,15 @@ impl CookieManager {
 		{
 			return Err(CookieError::InvalidName);
 		}
-		let secure = self.config.security == CookieSecurity::Https;
+		let transport = match self.config.security {
+			CookieSecurity::Https => CookieTransportPolicy::Https {
+				partitioned: config
+					.partitioned
+					.unwrap_or(self.config.default_partitioned),
+			},
+			CookieSecurity::LoopbackHttp => CookieTransportPolicy::LoopbackHttp,
+		};
+		let secure = transport.is_secure();
 		let same_site = config.same_site.unwrap_or(self.config.default_same_site);
 		if !secure && same_site == SameSite::None {
 			return Err(CookieError::SameSiteRequiresSecure);
@@ -181,13 +189,17 @@ impl CookieManager {
 							.unwrap_or(&domain)
 							.to_ascii_lowercase();
 						if domain.is_empty()
-							|| domain.len() > 253 || domain.split('.').any(|label| {
-							label.is_empty()
-								|| label.len() > 63 || label.starts_with('-')
-								|| label.ends_with('-') || !label
-								.bytes()
-								.all(|b| b.is_ascii_alphanumeric() || b == b'-')
-						}) {
+							|| domain.len() > 253
+							|| domain.parse::<std::net::Ipv4Addr>().is_ok()
+							|| domain.split('.').any(|label| {
+								label.is_empty()
+									|| label.len() > 63
+									|| label.starts_with('-')
+									|| label.ends_with('-')
+									|| !label
+										.bytes()
+										.all(|b| b.is_ascii_alphanumeric() || b == b'-')
+							}) {
 							return Err(CookieError::InvalidDomain);
 						}
 						Ok(domain)
@@ -200,16 +212,20 @@ impl CookieManager {
 			name,
 			path,
 			domain,
-			secure,
+			transport,
 			same_site,
 			http_only: config.http_only.unwrap_or(self.config.default_http_only),
-			partitioned: secure
-				&& config
-					.partitioned
-					.unwrap_or(self.config.default_partitioned),
 			max_age: config.max_age,
 		};
 		definition.check_size(&definition.deletion_cookie())?;
+		if matches!(
+			definition.transport,
+			CookieTransportPolicy::Https { partitioned: false }
+		) {
+			let mut partitioned_deletion = definition.deletion_cookie();
+			partitioned_deletion.set_partitioned(true);
+			definition.check_size(&partitioned_deletion)?;
+		}
 		definition.check_size(&definition.build_cookie(String::new()))?;
 		Ok(definition)
 	}
@@ -250,16 +266,31 @@ pub struct CookieConfig {
 	pub partitioned: Option<bool>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CookieTransportPolicy {
+	LoopbackHttp,
+	Https { partitioned: bool },
+}
+
+impl CookieTransportPolicy {
+	fn is_secure(self) -> bool {
+		matches!(self, Self::Https { .. })
+	}
+
+	fn is_partitioned(self) -> bool {
+		matches!(self, Self::Https { partitioned: true })
+	}
+}
+
 /// Validated, immutable attributes shared by creation, reading, and deletion.
 #[derive(Clone, Debug)]
 pub struct CookieDefinition {
 	name: String,
 	path: String,
 	domain: Option<String>,
-	secure: bool,
+	transport: CookieTransportPolicy,
 	same_site: SameSite,
 	http_only: bool,
-	partitioned: bool,
 	max_age: Option<CookieMaxAge>,
 }
 impl CookieDefinition {
@@ -296,15 +327,21 @@ impl CookieDefinition {
 	pub fn read_value<'a>(&self, headers: &'a HeaderMap) -> Result<Option<&'a str>, CookieError> {
 		RequestCookies::parse(headers)?.value(&self.name)
 	}
-	/// Returns Max-Age=0 cookies for the unpartitioned and the partitioned
-	/// variant of this cookie, which share its other attributes.
+	/// Returns an unpartitioned deletion cookie for loopback HTTP. For HTTPS it
+	/// also returns a partitioned deletion cookie.
 	///
 	/// A browser can hold both variants after an application changes the
 	/// cookie's partition setting, and it then sends two cookies with this name,
 	/// which [`Self::read_value`] reports as [`CookieError::DuplicateCookie`]. A
 	/// response that sets both deletion cookies removes both variants.
-	pub fn deletion_cookies_for_both_partition_modes(&self) -> [Cookie<'static>; 2] {
-		[false, true].map(|partitioned| {
+	pub fn deletion_cookies_for_both_partition_modes(
+		&self,
+	) -> impl ExactSizeIterator<Item = Cookie<'static>> {
+		let modes: &[bool] = match self.transport {
+			CookieTransportPolicy::Https { .. } => &[false, true],
+			CookieTransportPolicy::LoopbackHttp => &[false],
+		};
+		modes.iter().map(|&partitioned| {
 			let mut cookie = self.deletion_cookie();
 			cookie.set_partitioned(partitioned);
 			cookie
@@ -316,10 +353,10 @@ impl CookieDefinition {
 		if let Some(domain) = &self.domain {
 			cookie.set_domain(domain.clone());
 		}
-		cookie.set_secure(self.secure);
+		cookie.set_secure(self.transport.is_secure());
 		cookie.set_same_site(self.same_site);
 		cookie.set_http_only(self.http_only);
-		cookie.set_partitioned(self.partitioned);
+		cookie.set_partitioned(self.transport.is_partitioned());
 		if let Some(age) = self.max_age {
 			cookie.set_max_age(cookie::time::Duration::seconds(age.as_secs() as i64));
 		}
@@ -331,10 +368,23 @@ impl CookieDefinition {
 		}
 		validate_set_cookie(cookie)
 	}
+	#[cfg(feature = "csrf")]
+	fn check_size_for_ascii_value_len(&self, value_len: usize) -> Result<(), CookieError> {
+		let empty = self.build_cookie(String::new());
+		let total_len = empty
+			.to_string()
+			.len()
+			.checked_add(value_len)
+			.ok_or(CookieError::OutputTooLarge)?;
+		if total_len > MAX_SET_COOKIE_SIZE {
+			return Err(CookieError::OutputTooLarge);
+		}
+		Ok(())
+	}
 	fn associated_data(&self) -> Vec<u8> {
 		let prefix_and_partition = [
 			u8::from(self.name.starts_with("__Host-") || self.name.starts_with("__Dev-")),
-			u8::from(self.partitioned),
+			u8::from(self.transport.is_partitioned()),
 		];
 		crate::bytes::encode_length_prefixed([
 			b"primitives-rs/cookies/v1/scope".as_slice(),

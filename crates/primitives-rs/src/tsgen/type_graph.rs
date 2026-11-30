@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::declarations::{FieldPresence, RawTsPart};
-use super::{Error, Result, TypeDef, TypeRef, TypeRegistry};
+use super::{Error, Result, TypeDef, TypeIdentity, TypeRef, TypeRegistry};
 
 /// A concrete root and the definitions reachable from it.
 ///
@@ -38,17 +38,23 @@ impl TypeGraph {
 			active_constructors: BTreeSet::new(),
 		};
 		let root = resolver.resolve(&root)?;
+		let resolved_defs: BTreeMap<String, TypeDef> = resolver
+			.applications
+			.into_iter()
+			.map(|(key, application)| match application {
+				ApplicationResolution::Resolved(definition) => (key, definition),
+				ApplicationResolution::Resolving => {
+					unreachable!("a successful graph has no unresolved applications")
+				}
+			})
+			.collect();
+		let mut reachable = BTreeSet::new();
+		collect_reachable_keys(&root, &resolved_defs, &mut reachable);
 		Ok(Self {
 			root,
-			type_defs: resolver
-				.applications
-				.into_values()
-				.map(|application| match application {
-					ApplicationResolution::Resolved(definition) => definition,
-					ApplicationResolution::Resolving => {
-						unreachable!("a successful graph has no unresolved applications")
-					}
-				})
+			type_defs: resolved_defs
+				.into_iter()
+				.filter_map(|(key, definition)| reachable.contains(&key).then_some(definition))
 				.collect(),
 		})
 	}
@@ -85,6 +91,14 @@ impl GraphResolver {
 						def.name()
 					)));
 				}
+				if type_args.len() != def.type_params().len() {
+					return Err(Error::new(format!(
+						"{} expects {} type arguments, received {}",
+						def.name(),
+						def.type_params().len(),
+						type_args.len()
+					)));
+				}
 				let type_args: Vec<TypeRef> = type_args.iter().map(remove_docs).collect();
 				// Resolve arguments before their enclosing application so that a finite
 				// nested application, such as Page<Page<T>>, has its own definition.
@@ -92,14 +106,19 @@ impl GraphResolver {
 					self.resolve(argument)?;
 				}
 				let identity = if type_args.is_empty() {
-					key.clone()
+					format!("C:{key}")
 				} else {
-					let mut identity = format!("{key}<");
+					let mut identity = String::from("A:");
+					write_identity_text(key, &mut identity);
+					identity.push('<');
 					write_identity_list(&type_args, &mut identity);
 					identity.push('>');
 					identity
 				};
-				let resolved = TypeRef::named_with_key(&identity, name);
+				let resolved = TypeRef::named_with_key(TypeIdentity {
+					registry_key: &identity,
+					export_name: name,
+				});
 				if self.applications.contains_key(&identity) {
 					return Ok(resolved);
 				}
@@ -118,7 +137,13 @@ impl GraphResolver {
 					Ok(body) => {
 						self.applications.insert(
 							identity.clone(),
-							ApplicationResolution::Resolved(TypeDef::new(identity, name, body)),
+							ApplicationResolution::Resolved(TypeDef::new(
+								TypeIdentity {
+									registry_key: &identity,
+									export_name: name,
+								},
+								body,
+							)),
 						);
 						Ok(resolved)
 					}
@@ -141,6 +166,21 @@ fn remove_docs(reference: &TypeRef) -> TypeRef {
 		TypeRef::Documented { type_ref, .. } => Some(remove_docs(type_ref)),
 		_ => None,
 	})
+}
+
+fn collect_reachable_keys(
+	reference: &TypeRef,
+	resolved: &BTreeMap<String, TypeDef>,
+	reachable: &mut BTreeSet<String>,
+) {
+	reference.visit(&mut |nested| {
+		if let TypeRef::Named { key, .. } = nested
+			&& reachable.insert(key.clone())
+			&& let Some(def) = resolved.get(key)
+		{
+			collect_reachable_keys(def.type_ref(), resolved, reachable);
+		}
+	});
 }
 
 /*
@@ -184,10 +224,10 @@ fn write_identity(reference: &TypeRef, identity: &mut String) {
 			identity.push('A');
 			write_identity(item, identity);
 		}
-		TypeRef::Record(key, value) => {
+		TypeRef::Record(record) => {
 			identity.push('R');
-			write_identity(key, identity);
-			write_identity(value, identity);
+			write_identity(&record.key, identity);
+			write_identity(&record.value, identity);
 		}
 		TypeRef::FormData => identity.push('F'),
 		TypeRef::Blob => identity.push('B'),

@@ -86,7 +86,17 @@ impl PgNativeUpgradeRequests {
 			.map(UpgradeWork::decode_json)
 			.transpose()?;
 		if let Some(work) = &work {
-			work.require_control_context(current, self.work_origin())?;
+			let origin = match observed.route {
+				InstallationStorageRoute::NativeFresh => {
+					crate::upgrade::work::UpgradeSourceOrigin::Fresh
+				}
+				InstallationStorageRoute::SourceCoexistence
+				| InstallationStorageRoute::SourceRelocation
+				| InstallationStorageRoute::NativeImported => {
+					crate::upgrade::work::UpgradeSourceOrigin::Imported
+				}
+			};
+			work.require_control_context(current, origin)?;
 			let identity = work.target().request().identity();
 			let expected = enrollment.identity();
 			if identity.installation_id != expected.installation_id

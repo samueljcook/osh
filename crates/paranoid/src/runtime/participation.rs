@@ -14,24 +14,25 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
+use crate::participant::{
+	ParticipantComponentSupport, ParticipantStateError, ParticipationDuration,
+};
 use crate::runtime::local_admission::{
 	RuntimeAdmissionError, RuntimeAdmissionFenceReason, RuntimeAdmissionSnapshot,
 	RuntimeAdmissionStop, RuntimeAdmissionTracker,
 };
-use crate::runtime::participation::state::{
-	ParticipantComponentSupport, ParticipantStateError, ParticipationDuration,
-};
 use crate::scope::payload::PayloadRoleSupport;
 use crate::scope::{DocumentRoleSupport, PrimitiveScopeSupport, RawRoleSupport};
 
-use crate::runtime::participation::state::catalog::ParticipantUseReference;
+use crate::participant::catalog::ParticipantUseReference;
 use transactions::{
 	CommittedParticipation, NativeParticipationError, NativeRegistrationOptions,
 	PgNativeParticipation,
 };
 
-pub(crate) mod state;
+mod renewal;
 pub(super) mod transactions;
+use renewal::{RenewalReply, RenewalWindow};
 
 /// Required lifecycle inputs. No interval, duration, or deadline is inferred.
 /// Explicit participant lifetime, renewal cadence, and control-operation timeout. A renewal
@@ -115,6 +116,8 @@ pub(crate) enum NativeParticipationFenceError {
 	ConfirmedLifetimeElapsed,
 	#[error("native participation renewal exceeded its operation deadline")]
 	RenewalTimedOut,
+	#[error("native participation renewal finished after its operation deadline")]
+	RenewalReplyLate,
 	#[error("native participation renewal commit completion is unknown")]
 	RenewalCommitUnknown(#[source] Arc<NativeParticipationError>),
 	#[error("native participation private authority is unavailable")]
@@ -650,39 +653,23 @@ async fn run_renewal(mut task: RenewalTask) -> Result<(), Arc<NativeParticipatio
 				NativeParticipationFenceError::LocalClockDomain,
 			));
 		};
+		let window = RenewalWindow {
+			confirmed_until: task.confirmed_until,
+			operation_until,
+		};
 		let renewal = timeout_at(
-			operation_until.min(task.confirmed_until),
+			window.deadline(),
 			task.participation
 				.renew(&task.registration, task.timing.database_duration),
 		)
 		.await;
-		match renewal {
-			Err(_) => {
-				break Err(task.shared.fence(
-					&task.admission,
-					NativeParticipationFenceError::RenewalTimedOut,
-				));
-			}
-			Ok(Err(error)) => {
-				let error = Arc::new(error);
-				let failure = if commit_outcome_is_unknown(&error) {
-					Some(NativeParticipationFenceError::RenewalCommitUnknown(
-						Arc::clone(&error),
-					))
-				} else if authority_lost(&error) {
-					Some(NativeParticipationFenceError::AuthorityLost(Arc::clone(
-						&error,
-					)))
-				} else if Instant::now() >= task.confirmed_until {
-					Some(NativeParticipationFenceError::ConfirmedLifetimeElapsed)
-				} else if Instant::now() >= operation_until {
-					Some(NativeParticipationFenceError::RenewalTimedOut)
-				} else {
-					None
-				};
-				if let Some(failure) = failure {
-					break Err(task.shared.fence(&task.admission, failure));
-				}
+		let reply = match renewal {
+			Ok(result) => window.observe(result, Instant::now()),
+			Err(_) => Err(NativeParticipationFenceError::RenewalTimedOut),
+		};
+		match reply {
+			Err(error) => break Err(task.shared.fence(&task.admission, error)),
+			Ok(RenewalReply::Retry(error)) => {
 				let mut state = task.shared.lock();
 				if !matches!(state.renewal, NativeParticipationRenewalStatus::Fenced(_)) {
 					state.renewal = NativeParticipationRenewalStatus::Running {
@@ -690,19 +677,7 @@ async fn run_renewal(mut task: RenewalTask) -> Result<(), Arc<NativeParticipatio
 					};
 				}
 			}
-			Ok(Ok(_)) => {
-				if Instant::now() >= task.confirmed_until {
-					break Err(task.shared.fence(
-						&task.admission,
-						NativeParticipationFenceError::ConfirmedLifetimeElapsed,
-					));
-				}
-				if Instant::now() >= operation_until {
-					break Err(task.shared.fence(
-						&task.admission,
-						NativeParticipationFenceError::RenewalTimedOut,
-					));
-				}
+			Ok(RenewalReply::Confirmed) => {
 				let Some(confirmed_until) = request_start.checked_add(task.timing.duration) else {
 					break Err(task.shared.fence(
 						&task.admission,

@@ -4,7 +4,7 @@ import {
 	createSuccessResult,
 	type Result,
 } from "primitives-ts/results";
-import { PATTERN_PROTOCOL } from "./constants.ts";
+import { PATTERN_PROTOCOL } from "./constants.js";
 
 /*
 Path wire encoding. A request pathname, a route pattern, and a param each

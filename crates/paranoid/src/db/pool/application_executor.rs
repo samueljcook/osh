@@ -6,9 +6,10 @@ use super::{
 	InterruptedStatementDiscardError, PgPool, PgQueryResult, PgRow, PgStatement, PgTypeInfo, Pool,
 	Postgres, SqlStr, StatementInterruptionGuard, StatementInterruptionMarker,
 	TransactionConnection, Tx, WritePool, WriteTx, acquire_pool_connection,
-	acquire_pool_reserve_permit,
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 /// Owns the query fields because SQLx consumes a query when extracting its SQL text.
 struct ApplicationStatement {
@@ -103,7 +104,7 @@ enum ApplicationConnection<'a> {
 }
 
 #[derive(Debug)]
-pub(crate) struct ApplicationExecutor<'a> {
+pub struct ApplicationExecutor<'a> {
 	connection: ApplicationConnection<'a>,
 	observer: Option<DatabaseOperationObserver>,
 	label: Option<&'static str>,
@@ -143,10 +144,7 @@ impl Tx<'_> {
 	}
 
 	/// Component migrations use application SQL checks and their own operation labels.
-	pub(crate) fn labeled_application_executor(
-		&mut self,
-		label: &'static str,
-	) -> ApplicationExecutor<'_> {
+	pub fn labeled_application_executor(&mut self, label: &'static str) -> ApplicationExecutor<'_> {
 		ApplicationExecutor {
 			label: Some(label),
 			..self.application_executor()
@@ -261,6 +259,78 @@ macro_rules! observed_query_future {
 	};
 }
 
+/// Drives an owned connection-backed SQLx stream without spawning a background task so that
+/// reserve permit wait and pool checkout share one `acquire_timeout` deadline and dropping
+/// the stream cancels and releases the connection immediately.
+enum OwnedConnectionStreamState<'e, T> {
+	Active {
+		producer: BoxFuture<'e, ()>,
+		receiver: tokio::sync::mpsc::Receiver<Result<T, sqlx::Error>>,
+	},
+	Draining {
+		receiver: tokio::sync::mpsc::Receiver<Result<T, sqlx::Error>>,
+	},
+	Finished,
+}
+
+struct OwnedConnectionStream<'e, T> {
+	state: OwnedConnectionStreamState<'e, T>,
+}
+
+impl<'e, T> OwnedConnectionStream<'e, T> {
+	fn new(
+		producer: BoxFuture<'e, ()>,
+		receiver: tokio::sync::mpsc::Receiver<Result<T, sqlx::Error>>,
+	) -> Self {
+		Self {
+			state: OwnedConnectionStreamState::Active { producer, receiver },
+		}
+	}
+}
+
+impl<'e, T> futures_core::Stream for OwnedConnectionStream<'e, T> {
+	type Item = Result<T, sqlx::Error>;
+
+	fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+		loop {
+			match &mut self.state {
+				OwnedConnectionStreamState::Finished => return Poll::Ready(None),
+				OwnedConnectionStreamState::Draining { receiver } => {
+					let next = std::task::ready!(receiver.poll_recv(cx));
+					if next.is_none() {
+						self.state = OwnedConnectionStreamState::Finished;
+					}
+					return Poll::Ready(next);
+				}
+				OwnedConnectionStreamState::Active { producer, receiver } => {
+					if let Poll::Ready(Some(item)) = receiver.poll_recv(cx) {
+						return Poll::Ready(Some(item));
+					}
+					match producer.as_mut().poll(cx) {
+						Poll::Ready(()) => {
+							let OwnedConnectionStreamState::Active { receiver, .. } =
+								std::mem::replace(
+									&mut self.state,
+									OwnedConnectionStreamState::Finished,
+								)
+							else {
+								unreachable!("state was just matched as Active");
+							};
+							self.state = OwnedConnectionStreamState::Draining { receiver };
+						}
+						Poll::Pending => {
+							if let Poll::Ready(Some(item)) = receiver.poll_recv(cx) {
+								return Poll::Ready(Some(item));
+							}
+							return Poll::Pending;
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
 macro_rules! observed_query_stream {
 	($method:ident, $kind:ident, $output:ty) => {
 		fn $method<'e, 'q: 'e, E>(self, query: E) -> BoxStream<'e, Result<$output, sqlx::Error>>
@@ -275,17 +345,28 @@ macro_rules! observed_query_stream {
 						pool,
 						connection_reserve,
 					} => {
-						let permit = acquire_pool_reserve_permit(
-							&pool,
-							connection_reserve.reserved_semaphore(),
-						)
-						.await?;
-						(&pool)
-							.$method(query)
-							.inspect(move |_| {
-								let _keep_alive = &permit;
-							})
-							.boxed()
+						let (sender, receiver) = tokio::sync::mpsc::channel(1);
+						let producer: BoxFuture<'e, ()> = Box::pin(async move {
+							let (_permit, mut pooled) = match acquire_pool_connection(
+								&pool,
+								connection_reserve.reserved_semaphore(),
+							)
+							.await
+							{
+								Ok(acquired) => acquired,
+								Err(error) => {
+									let _ = sender.send(Err(error)).await;
+									return;
+								}
+							};
+							let mut inner = (&mut *pooled).$method(query);
+							while let Some(item) = inner.next().await {
+								if sender.send(item).await.is_err() {
+									return;
+								}
+							}
+						});
+						OwnedConnectionStream::new(producer, receiver).boxed()
 					}
 					ApplicationConnection::Transaction(state) => {
 						state.expect_ready_stream().$method(query)
@@ -419,4 +500,51 @@ impl<'c> Executor<'c> for &'c mut Tx<'_> {
 }
 impl<'c> Executor<'c> for &'c mut WriteTx<'_> {
 	forward_executor!(tx, tx.tx.application_executor());
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::sync::Arc;
+	use std::sync::atomic::{AtomicBool, Ordering};
+
+	struct DropFlag(Arc<AtomicBool>);
+
+	impl Drop for DropFlag {
+		fn drop(&mut self) {
+			self.0.store(true, Ordering::SeqCst);
+		}
+	}
+
+	#[tokio::test]
+	async fn owned_connection_stream_yields_all_items_and_cancels_producer_on_drop() {
+		let (sender, receiver) = tokio::sync::mpsc::channel(1);
+		let producer = Box::pin(async move {
+			for value in [1_u32, 2, 3] {
+				if sender.send(Ok(value)).await.is_err() {
+					return;
+				}
+				tokio::task::yield_now().await;
+			}
+		});
+		let items = OwnedConnectionStream::new(producer, receiver)
+			.try_collect::<Vec<_>>()
+			.await
+			.expect("stream items");
+		assert_eq!(items, vec![1, 2, 3]);
+
+		let dropped = Arc::new(AtomicBool::new(false));
+		let drop_flag = DropFlag(Arc::clone(&dropped));
+		let (sender, receiver) = tokio::sync::mpsc::channel(1);
+		let producer = Box::pin(async move {
+			let _guard = drop_flag;
+			let _ = sender.send(Ok(10_u32)).await;
+			std::future::pending::<()>().await;
+		});
+		let mut stream = OwnedConnectionStream::new(producer, receiver);
+		assert_eq!(stream.next().await.expect("first item").expect("ok"), 10);
+		assert!(!dropped.load(Ordering::SeqCst));
+		drop(stream);
+		assert!(dropped.load(Ordering::SeqCst));
+	}
 }

@@ -4,22 +4,10 @@ use crate::queue::WorkerRunError;
 
 impl WorkerRunLoopSummary {
 	/// Adds one claim batch's size to this summary's claimed total.
-	#[cfg(not(feature = "__internal"))]
 	pub(in crate::queue) fn record_claimed_count(
 		&mut self,
 		claimed_count: usize,
 	) -> Result<(), WorkerRunError> {
-		self.record_claimed_count_inner(claimed_count)
-	}
-
-	/// Adds one claim batch's size to this summary's claimed total.
-	#[cfg(feature = "__internal")]
-	#[doc(hidden)]
-	pub fn record_claimed_count(&mut self, claimed_count: usize) -> Result<(), WorkerRunError> {
-		self.record_claimed_count_inner(claimed_count)
-	}
-
-	fn record_claimed_count_inner(&mut self, claimed_count: usize) -> Result<(), WorkerRunError> {
 		let claimed_count: u32 = claimed_count
 			.try_into()
 			.expect("a worker claims at most its concurrency, which is below 2^32");
@@ -31,25 +19,7 @@ impl WorkerRunLoopSummary {
 	}
 
 	/// Folds one processed job's outcome into this summary's counters.
-	#[cfg(not(feature = "__internal"))]
 	pub(in crate::queue) fn record_processed_job_outcome(
-		&mut self,
-		outcome: ProcessedJobOutcome,
-	) -> Result<(), WorkerRunError> {
-		self.record_processed_job_outcome_inner(outcome)
-	}
-
-	/// Folds one processed job's outcome into this summary's counters.
-	#[cfg(feature = "__internal")]
-	#[doc(hidden)]
-	pub fn record_processed_job_outcome(
-		&mut self,
-		outcome: ProcessedJobOutcome,
-	) -> Result<(), WorkerRunError> {
-		self.record_processed_job_outcome_inner(outcome)
-	}
-
-	fn record_processed_job_outcome_inner(
 		&mut self,
 		outcome: ProcessedJobOutcome,
 	) -> Result<(), WorkerRunError> {

@@ -10,7 +10,8 @@
 //! A guarded task's result types keep the task's own error separate from Paranoid's failures.
 
 use super::lease::CoordinationKeyError;
-use crate::{db::database_work_error, kv};
+use crate::db::database_work_error;
+use crate::kv;
 use primitives_rs::random::secure_bytes as random;
 
 /// Secure random generation for a Fleet value failed.

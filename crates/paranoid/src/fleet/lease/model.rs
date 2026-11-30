@@ -122,14 +122,6 @@ impl HolderId {
 		Ok(Self(input.as_ref().to_owned()))
 	}
 
-	/// Validates and copies holder text that Fleet did not generate. Tests use it to exercise
-	/// claims that share a label.
-	#[cfg(feature = "__internal")]
-	#[doc(hidden)]
-	pub fn from_text_for_tests(input: impl AsRef<str>) -> Result<Self, HolderIdError> {
-		Self::new(input)
-	}
-
 	/// Returns the holder identifier text.
 	pub fn as_str(&self) -> &str {
 		&self.0

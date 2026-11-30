@@ -6,22 +6,23 @@ import {
 	createSuccessResult,
 	type Result,
 } from "primitives-ts/results";
-import type { ClientState, RevalidationResult } from "../results.ts";
-import { checkNavIdle, getActiveCandidate } from "./candidate-slot.ts";
-import type { ClientCtx, FreshnessFacts, Waiter } from "./ctx.ts";
-import { reportFailure } from "./events.ts";
+import type { RevalidationResult } from "../protocol/results.js";
+import { checkNavIdle, getActiveCandidate } from "./candidate-slot.js";
+import type { ClientCtx, Waiter } from "./ctx.js";
+import { reportFailure } from "./events.js";
 import {
 	checkStartableAttempt,
+	deriveRevalidationSlice,
 	getFreshnessAttempt,
 	getFreshnessDemand,
 	expectQueries,
 	registerDemand,
 	startAttempt,
 	type FreshnessTransition,
-} from "./freshness.ts";
-import { startRevalidationCandidate } from "./nav.ts";
-import { retirePreparationsAndOutputs } from "./prefetch.ts";
-import { updateState } from "./state.ts";
+} from "./freshness.js";
+import { startRevalidationCandidate } from "./nav.js";
+import { retirePreparationsAndOutputs } from "./prefetch.js";
+import { updateState } from "./state.js";
 
 /*
 Revalidation: demands for fresh data and the attempts that satisfy them.
@@ -34,37 +35,6 @@ reads again.
 const REQUEST_DEBOUNCE_MILLIS = 8;
 
 const recordedResults = new WeakSet<RevalidationResult>();
-
-/** Derives the public revalidation state slice from the freshness facts, keeping identity when unchanged. */
-export function deriveRevalidationSlice(input: {
-	readonly facts: FreshnessFacts;
-	readonly current: ClientState["revalidation"];
-}): ClientState["revalidation"] {
-	const { facts, current } = input;
-	const demand = getFreshnessDemand(facts);
-	const attempt = getFreshnessAttempt(facts);
-	const phase: "scheduled" | "running" | undefined =
-		attempt.phase === "running"
-			? "running"
-			: demand !== null && checkStartableAttempt(facts)
-				? "scheduled"
-				: undefined;
-	const required = demand !== null;
-	const skipWorkIndicator = demand?.skipWorkIndicator ?? false;
-	if (
-		current.required === required &&
-		current.phase === phase &&
-		current.skipWorkIndicator === skipWorkIndicator
-	) {
-		return current;
-	}
-	return {
-		...current,
-		required,
-		phase,
-		skipWorkIndicator,
-	};
-}
 
 /** Writes the public revalidation state from the freshness facts. */
 function syncRevalidationState(ctx: ClientCtx): void {
@@ -134,11 +104,13 @@ export function registerRevalidationDemand(
 		readonly afterSequence?: number;
 	},
 ): void {
+	if (ctx.state.getValue().lifecycle === "ready") {
+		retirePreparationsAndOutputs(ctx);
+	}
 	if (ctx.state.getValue().lifecycle !== "ready") {
 		input.waiter?.({ kind: "client-disposed" });
 		return;
 	}
-	retirePreparationsAndOutputs(ctx);
 	function waiter(result: RevalidationResult): void {
 		// Every waiter of a batch receives the same result object.
 		if (!recordedResults.has(result)) {
@@ -219,9 +191,11 @@ function startAttemptNow(ctx: ClientCtx): void {
 			: "navigation",
 	);
 	syncRevalidationState(ctx);
-	if (active !== undefined) {
-		// The candidate in the slot settles the attempt with its commit, or
-		// returns the attempt to its demand.
+	// A subscriber can start a navigation or dispose the client during publication.
+	if (
+		!checkNavIdle(ctx) ||
+		getFreshnessAttempt(ctx.freshness).phase !== "running"
+	) {
 		return;
 	}
 	startRevalidationCandidate(ctx, {

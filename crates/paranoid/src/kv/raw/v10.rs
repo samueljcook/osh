@@ -1,4 +1,4 @@
-const KV_SCHEMA_COMPONENT: &str = "kv";
+pub(crate) const KV_SCHEMA_COMPONENT: &str = "kv";
 const KV_SCHEMA_VERSION: i32 = 1;
 const KV_SCHEMA_FINGERPRINT: &str = "paranoid.kv.v1";
 mod operation_names;
@@ -17,7 +17,7 @@ mod schema;
 mod sql;
 
 pub(crate) use schema::{
-	KvPhysicalSchemaBinding, RecordedKvSchemaBinding,
+	KvPhysicalSchemaBinding, RecordedKvSchemaBinding, kv_schema_instance_key_for_table,
 	validate_kv_physical_schema_in_current_transaction,
 	validate_recorded_kv_schema_in_current_transaction,
 };

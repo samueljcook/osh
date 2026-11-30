@@ -49,12 +49,12 @@ impl std::error::Error for ReadError {
 	}
 }
 
-/// A synchronous reader that reuses one maximum-chunk-size buffer.
+/// A synchronous reader that reuses one bounded buffer.
 ///
 /// A chunk borrows this buffer until its next mutable use. Copy a chunk only
 /// when its contents must outlive that borrow. No chunk bytes are copied or
 /// allocated merely to return them.
-/// The internal input buffer is zeroized on drop, including after failure.
+/// The internal input buffer is zeroized and released on EOF, failure, or drop.
 ///
 /// The reader may read ahead by up to the configured maximum chunk size.
 /// Previously returned chunks are partial results until [`Self::read_chunk`]
@@ -65,42 +65,68 @@ pub struct ChunkReader<'c, R> {
 	chunker: &'c Chunker,
 	reader: R,
 	options: ReadOptions,
-	buffer: Zeroizing<Vec<u8>>,
-	start: usize,
-	end: usize,
-	bytes_read: u64,
-	bytes_emitted: u64,
 	state: ChunkReaderState,
 }
 
 enum ChunkReaderState {
-	Reading,
+	Reading {
+		buffer: Zeroizing<Vec<u8>>,
+		start: usize,
+		end: usize,
+		bytes_read: u64,
+		bytes_emitted: u64,
+	},
 	InputUnconfirmed,
-	Draining,
+	Draining {
+		buffer: Zeroizing<Vec<u8>>,
+		start: usize,
+		end: usize,
+		bytes_emitted: u64,
+	},
 	Finished,
 	Failed,
 }
+
+enum FillOutcome {
+	Reading {
+		buffer: Zeroizing<Vec<u8>>,
+		end: usize,
+		bytes_read: u64,
+		bytes_emitted: u64,
+	},
+	Draining {
+		buffer: Zeroizing<Vec<u8>>,
+		end: usize,
+		bytes_emitted: u64,
+	},
+}
+
 impl<'c, R: io::Read> ChunkReader<'c, R> {
 	pub(super) fn new(
 		chunker: &'c Chunker,
 		reader: R,
 		options: ReadOptions,
 	) -> Result<Self, ReadError> {
+		let buffer_len = chunker
+			.options
+			.max_size
+			.min(usize::try_from(options.max_input_size).unwrap_or(usize::MAX));
 		let mut buffer = Vec::new();
 		buffer
-			.try_reserve_exact(chunker.options.max_size)
+			.try_reserve_exact(buffer_len)
 			.map_err(|_| ReadError::AllocationFailed)?;
-		buffer.resize(chunker.options.max_size, 0);
+		buffer.resize(buffer_len, 0);
 		Ok(Self {
 			chunker,
 			reader,
 			options,
-			buffer: Zeroizing::new(buffer),
-			start: 0,
-			end: 0,
-			bytes_read: 0,
-			bytes_emitted: 0,
-			state: ChunkReaderState::Reading,
+			state: ChunkReaderState::Reading {
+				buffer: Zeroizing::new(buffer),
+				start: 0,
+				end: 0,
+				bytes_read: 0,
+				bytes_emitted: 0,
+			},
 		})
 	}
 
@@ -111,48 +137,119 @@ impl<'c, R: io::Read> ChunkReader<'c, R> {
 	/// reader. Calls after failure return [`ReadError::AlreadyFailed`] without reading.
 	/// Calls after successful EOF keep returning `None` without reading.
 	pub fn read_chunk(&mut self) -> Result<Option<Chunk<'_>>, ReadError> {
-		match self.state {
-			ChunkReaderState::InputUnconfirmed | ChunkReaderState::Failed => {
-				self.state = ChunkReaderState::Failed;
-				return Err(ReadError::AlreadyFailed);
-			}
-			ChunkReaderState::Finished => return Ok(None),
-			ChunkReaderState::Reading | ChunkReaderState::Draining => {}
-		}
-		loop {
-			let available = self.end - self.start;
-			if available != 0 {
-				let size = self.chunker.boundary(&self.buffer[self.start..self.end]);
-				// A cut strictly inside a partial window cannot change when more
-				// bytes arrive. Otherwise, only EOF or a full window fixes its end.
-				if size < available
-					|| matches!(self.state, ChunkReaderState::Draining)
-					|| available == self.buffer.len()
-				{
-					let start = self.start;
-					let offset = self.bytes_emitted;
-					self.start += size;
-					self.bytes_emitted += size as u64;
-					return Ok(Some(Chunk {
-						offset,
-						bytes: &self.buffer[start..self.start],
-					}));
+		let (offset, chunk_start, chunk_end) = loop {
+			match &mut self.state {
+				ChunkReaderState::InputUnconfirmed | ChunkReaderState::Failed => {
+					self.state = ChunkReaderState::Failed;
+					return Err(ReadError::AlreadyFailed);
 				}
-			} else if matches!(self.state, ChunkReaderState::Draining) {
-				self.state = ChunkReaderState::Finished;
-				return Ok(None);
+				ChunkReaderState::Finished => return Ok(None),
+				ChunkReaderState::Draining {
+					buffer,
+					start,
+					end,
+					bytes_emitted,
+				} => {
+					let available = *end - *start;
+					if available == 0 {
+						self.state = ChunkReaderState::Finished;
+						return Ok(None);
+					}
+					let size = self.chunker.boundary(&buffer[*start..*end]);
+					let chunk_start = *start;
+					let offset = *bytes_emitted;
+					*start += size;
+					*bytes_emitted += size as u64;
+					break (offset, chunk_start, *start);
+				}
+				ChunkReaderState::Reading {
+					buffer,
+					start,
+					end,
+					bytes_emitted,
+					..
+				} => {
+					let available = *end - *start;
+					if available != 0 {
+						let size = self.chunker.boundary(&buffer[*start..*end]);
+						// A cut strictly inside a partial window cannot change when more
+						// bytes arrive. Otherwise, only EOF or a full max-chunk window fixes its end.
+						if size < available || available == self.chunker.options.max_size {
+							let chunk_start = *start;
+							let offset = *bytes_emitted;
+							*start += size;
+							*bytes_emitted += size as u64;
+							break (offset, chunk_start, *start);
+						}
+					}
+				}
 			}
 			// Caller-owned Read code can unwind after consuming unknown input.
-			// Unconfirmed input cannot resume unless this fill completes.
-			self.state = ChunkReaderState::InputUnconfirmed;
-			if let Err(error) = self.fill_buffer() {
-				self.state = ChunkReaderState::Failed;
-				return Err(error);
+			// Moving the active buffer out guarantees immediate zeroization on unwind or error.
+			let ChunkReaderState::Reading {
+				buffer,
+				start,
+				end,
+				bytes_read,
+				bytes_emitted,
+			} = std::mem::replace(&mut self.state, ChunkReaderState::InputUnconfirmed)
+			else {
+				unreachable!("non-Reading states return before filling the buffer");
+			};
+			match fill_buffer(
+				&mut self.reader,
+				self.options,
+				buffer,
+				start,
+				end,
+				bytes_read,
+				bytes_emitted,
+			) {
+				Ok(FillOutcome::Reading {
+					buffer,
+					end,
+					bytes_read,
+					bytes_emitted,
+				}) => {
+					self.state = ChunkReaderState::Reading {
+						buffer,
+						start: 0,
+						end,
+						bytes_read,
+						bytes_emitted,
+					};
+				}
+				Ok(FillOutcome::Draining {
+					buffer,
+					end,
+					bytes_emitted,
+				}) => {
+					self.state = ChunkReaderState::Draining {
+						buffer,
+						start: 0,
+						end,
+						bytes_emitted,
+					};
+				}
+				Err(error) => {
+					self.state = ChunkReaderState::Failed;
+					return Err(error);
+				}
 			}
-			if matches!(self.state, ChunkReaderState::InputUnconfirmed) {
-				self.state = ChunkReaderState::Reading;
+		};
+		let buffer = match &self.state {
+			ChunkReaderState::Reading { buffer, .. }
+			| ChunkReaderState::Draining { buffer, .. } => buffer.as_slice(),
+			ChunkReaderState::InputUnconfirmed
+			| ChunkReaderState::Finished
+			| ChunkReaderState::Failed => {
+				unreachable!("break occurs only when Reading or Draining holds the active buffer");
 			}
-		}
+		};
+		Ok(Some(Chunk {
+			offset,
+			bytes: &buffer[chunk_start..chunk_end],
+		}))
 	}
 
 	/// Returns the input reader, discarding any unread buffered bytes.
@@ -163,50 +260,70 @@ impl<'c, R: io::Read> ChunkReader<'c, R> {
 	pub fn into_inner(self) -> R {
 		self.reader
 	}
+}
 
-	fn fill_buffer(&mut self) -> Result<(), ReadError> {
-		if self.start != 0 {
-			self.buffer.copy_within(self.start..self.end, 0);
-			self.end -= self.start;
-			self.start = 0;
-		}
-		while self.end < self.buffer.len()
-			&& matches!(self.state, ChunkReaderState::InputUnconfirmed)
-		{
-			let remaining = self.options.max_input_size - self.bytes_read;
-			if remaining == 0 {
-				let mut probe = Zeroizing::new([0]);
-				match self.reader.read(probe.as_mut()) {
-					Ok(0) => self.state = ChunkReaderState::Draining,
-					Ok(_) => {
-						return Err(ReadError::InputTooLarge {
-							max_input_size: self.options.max_input_size,
-						});
-					}
-					Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-					Err(error) => return Err(ReadError::Io(error)),
+fn fill_buffer<R: io::Read>(
+	reader: &mut R,
+	options: ReadOptions,
+	mut buffer: Zeroizing<Vec<u8>>,
+	start: usize,
+	mut end: usize,
+	mut bytes_read: u64,
+	bytes_emitted: u64,
+) -> Result<FillOutcome, ReadError> {
+	if start != 0 {
+		buffer.copy_within(start..end, 0);
+		end -= start;
+	}
+	loop {
+		let remaining = options.max_input_size - bytes_read;
+		if remaining == 0 {
+			let mut probe = Zeroizing::new([0]);
+			match reader.read(probe.as_mut()) {
+				Ok(0) => {
+					return Ok(FillOutcome::Draining {
+						buffer,
+						end,
+						bytes_emitted,
+					});
 				}
-				continue;
-			}
-			let capacity = self.buffer.len() - self.end;
-			let capacity = remaining.min(capacity as u64) as usize;
-			match self
-				.reader
-				.read(&mut self.buffer[self.end..self.end + capacity])
-			{
-				Ok(0) => self.state = ChunkReaderState::Draining,
-				Ok(count) => {
-					assert!(
-						count <= capacity,
-						"Read returned a size greater than its destination"
-					);
-					self.end += count;
-					self.bytes_read += count as u64;
+				Ok(_) => {
+					return Err(ReadError::InputTooLarge {
+						max_input_size: options.max_input_size,
+					});
 				}
 				Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
 				Err(error) => return Err(ReadError::Io(error)),
 			}
 		}
-		Ok(())
+		if end == buffer.len() {
+			return Ok(FillOutcome::Reading {
+				buffer,
+				end,
+				bytes_read,
+				bytes_emitted,
+			});
+		}
+		let capacity = buffer.len() - end;
+		let capacity = remaining.min(capacity as u64) as usize;
+		match reader.read(&mut buffer[end..end + capacity]) {
+			Ok(0) => {
+				return Ok(FillOutcome::Draining {
+					buffer,
+					end,
+					bytes_emitted,
+				});
+			}
+			Ok(count) => {
+				assert!(
+					count <= capacity,
+					"Read returned a size greater than its destination"
+				);
+				end += count;
+				bytes_read += count as u64;
+			}
+			Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+			Err(error) => return Err(ReadError::Io(error)),
+		}
 	}
 }

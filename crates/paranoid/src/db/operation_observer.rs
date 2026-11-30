@@ -370,14 +370,14 @@ impl DatabaseOperationObserver {
 /// operation would be, which means that the failure takes the path of a failure in the database.
 /// [`DatabaseError`](super::DatabaseError) recognizes it there.
 #[derive(Debug)]
-pub(crate) struct OperationFaultError {
+pub struct OperationFaultError {
 	label: &'static str,
 	retry: RetryClassification,
 	abort_statement_error: Option<DatabaseError>,
 }
 
 impl OperationFaultError {
-	pub(crate) fn with_abort_statement_error(mut self, error: DatabaseError) -> Self {
+	pub fn with_abort_statement_error(mut self, error: DatabaseError) -> Self {
 		self.abort_statement_error = Some(error);
 		self
 	}
@@ -389,7 +389,7 @@ impl OperationFaultError {
 		}
 	}
 
-	pub(crate) fn abort_statement_error_in_driver_error(
+	pub fn abort_statement_error_in_driver_error(
 		driver_error: &sqlx::Error,
 	) -> Option<&DatabaseError> {
 		Self::in_driver_error(driver_error)?
@@ -397,19 +397,19 @@ impl OperationFaultError {
 			.as_ref()
 	}
 
-	pub(crate) fn into_driver_error(self) -> sqlx::Error {
+	pub fn into_driver_error(self) -> sqlx::Error {
 		sqlx::Error::Configuration(Box::new(self))
 	}
 
 	/// The label of the operation that a fault hook failed, when `driver_error` is such a
 	/// failure.
-	pub(crate) fn label_in_driver_error(driver_error: &sqlx::Error) -> Option<&'static str> {
+	pub fn label_in_driver_error(driver_error: &sqlx::Error) -> Option<&'static str> {
 		Self::in_driver_error(driver_error).map(|fault| fault.label)
 	}
 
 	/// The retry classification that the fault hook chose, when `driver_error` is a failure
 	/// that a fault hook injected.
-	pub(crate) fn retry_in_driver_error(driver_error: &sqlx::Error) -> Option<RetryClassification> {
+	pub fn retry_in_driver_error(driver_error: &sqlx::Error) -> Option<RetryClassification> {
 		Self::in_driver_error(driver_error).map(|fault| fault.retry)
 	}
 }
@@ -429,7 +429,7 @@ impl StdError for OperationFaultError {}
 /// The fault hook's decision for the statement that one transaction recorded last, until the
 /// transaction's connection runs that statement.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct PendingStatementFault(Arc<Mutex<StatementFaultState>>);
+pub struct PendingStatementFault(Arc<Mutex<StatementFaultState>>);
 
 #[derive(Debug, Default)]
 enum StatementFaultState {
@@ -443,14 +443,15 @@ impl PendingStatementFault {
 		*self
 			.0
 			.lock()
-			.expect("no code panics while it holds the pending statement fault's lock") = match fault {
-			Some(fault) => StatementFaultState::FailNextStatement(fault),
-			None => StatementFaultState::Clear,
-		};
+			.expect("no code panics while it holds the pending statement fault's lock") =
+			match fault {
+				Some(fault) => StatementFaultState::FailNextStatement(fault),
+				None => StatementFaultState::Clear,
+			};
 	}
 
 	/// Takes the fault of the statement that the transaction is about to run.
-	pub(crate) fn take(&self) -> Option<OperationFaultError> {
+	pub fn take(&self) -> Option<OperationFaultError> {
 		let mut state = self
 			.0
 			.lock()
@@ -462,7 +463,7 @@ impl PendingStatementFault {
 	}
 }
 
-pub(crate) fn record_database_operation(
+pub fn record_database_operation(
 	observer: Option<&DatabaseOperationObserver>,
 	kind: DatabaseOperationKind,
 	label: &'static str,

@@ -151,7 +151,8 @@ impl AttemptState {
 	}
 	pub(super) fn ordering_mut(
 		&mut self,
-	) -> Result<&mut OriginOrderingProgress<OwnedPrimitiveOriginOrdering>, NativeThrottlerError> {
+	) -> Result<&mut OriginOrderingProgress<OwnedPrimitiveOriginOrdering>, NativeThrottlerError>
+	{
 		match self {
 			Self::Unregistered => Err(NativeThrottlerError::OperationState),
 			Self::Registered { ordering, .. } => Ok(ordering),

@@ -26,6 +26,8 @@ mod point;
 mod selection;
 mod slot;
 
+pub(crate) use point::database_error as point_database_error;
+
 pub(super) struct PgRawErrorFields<'a, C> {
 	pub(super) scope: Option<&'a ScopeIdentity>,
 	pub(super) record: RecordIdentity,
@@ -306,6 +308,18 @@ impl<C> PgRawError<C> {
 	pub fn timing_error(&self) -> Option<&RawCleanupTimingError> {
 		self.view().timing
 	}
+	pub(crate) fn into_point_error(self) -> Result<NativeRawKvError<C>, Self> {
+		match self.diagnostic.source {
+			RawOperationCause::Point(error) => Ok(error),
+			source => Err(Self {
+				diagnostic: Box::new(RawDiagnostic {
+					context: self.diagnostic.context,
+					source,
+				}),
+			}),
+		}
+	}
+
 	/// The database error of the operation, or of its cleanup or rollback when the operation
 	/// itself has none.
 	pub fn database_error(&self) -> Option<&DatabaseError> {

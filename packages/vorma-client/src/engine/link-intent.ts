@@ -1,7 +1,7 @@
 import { callWithResult } from "primitives-ts/results";
-import { getCurrentCtx } from "./current.ts";
-import { holdPrefetch } from "./prefetch.ts";
-import { checkNavigableOrigin } from "./targets.ts";
+import { getCurrentCtx } from "./current.js";
+import { holdPrefetch } from "./prefetch.js";
+import { checkNavigableOrigin } from "./targets.js";
 
 /*
 The intent that holds a prefetch while a pointer or focus rests on a link,

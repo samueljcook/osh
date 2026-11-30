@@ -27,22 +27,22 @@ const DELETE_SOURCE_LABEL: &str = "db.state_storage.relocating_point.delete_sour
 /// Explicit library-owned mapping from one parsed source key to one canonical identity.
 /// Construction selects no namespace, key convention, primitive, or source decoder.
 #[derive(Clone)]
-pub(crate) struct RelocatingPointBinding {
+pub struct RelocatingPointBinding {
 	source_key: Key,
 	identity: RecordIdentity,
 }
 
 impl RelocatingPointBinding {
-	pub(crate) fn new(source_key: Key, identity: RecordIdentity) -> Self {
+	pub fn new(source_key: Key, identity: RecordIdentity) -> Self {
 		Self {
 			source_key,
 			identity,
 		}
 	}
-	pub(crate) fn source_key(&self) -> &Key {
+	pub fn source_key(&self) -> &Key {
 		&self.source_key
 	}
-	pub(crate) fn identity(&self) -> &RecordIdentity {
+	pub fn identity(&self) -> &RecordIdentity {
 		&self.identity
 	}
 }
@@ -57,7 +57,7 @@ impl fmt::Debug for RelocatingPointBinding {
 	}
 }
 
-pub(crate) use super::source_point::SourceTimestampField;
+pub use super::source_point::SourceTimestampField;
 use super::source_point::{
 	SourcePhysicalError, SourcePhysicalHeaderFields, SourcePhysicalRow, SourceSnapshotQueryKind,
 	decode_source_header, decode_source_record, source_delete_query, source_snapshot_query,
@@ -66,7 +66,7 @@ use super::source_point::{
 
 /// Default formatting redacts key bytes and all source/native payloads.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum RelocatingPointError {
+pub enum RelocatingPointError {
 	#[error("relocating point database work failed")]
 	Database(#[from] DatabaseError),
 	#[error("relocating point physical layout is incompatible")]
@@ -91,7 +91,7 @@ pub(crate) enum RelocatingPointError {
 
 impl RelocatingPointError {
 	/// Returns an actual retained driver cause without replacing the primary typed failure.
-	pub(crate) fn database_error(&self) -> Option<&crate::db::DatabaseError> {
+	pub fn database_error(&self) -> Option<&crate::db::DatabaseError> {
 		match self {
 			Self::Database(error) => Some(error),
 			Self::Schema(error) => error.database_error(),
@@ -101,7 +101,7 @@ impl RelocatingPointError {
 		}
 	}
 
-	pub(crate) fn involves_database_failure(&self) -> bool {
+	pub fn involves_database_failure(&self) -> bool {
 		match self {
 			Self::Database(_) => true,
 			Self::Schema(error) => crate::db::TransactionFailure::involves_database_failure(error),
@@ -111,7 +111,7 @@ impl RelocatingPointError {
 		}
 	}
 
-	pub(crate) fn commit_outcome_is_unknown(&self) -> bool {
+	pub fn commit_outcome_is_unknown(&self) -> bool {
 		match self {
 			Self::Database(error) => error.commit_outcome_is_unknown(),
 			Self::Schema(error) => crate::db::TransactionFailure::commit_outcome_is_unknown(error),
@@ -127,7 +127,7 @@ impl RelocatingPointError {
 /// A catalog-validated binding to an explicit source table and native container.
 /// Installation must validate it under post-retirement admission before operations.
 #[derive(Clone, Debug)]
-pub(crate) struct PgRelocatingPointStorage {
+pub struct PgRelocatingPointStorage {
 	native: PgPointStorage,
 	source_table: PgQualifiedTableName,
 	queries: RelocatingPointQueries,
@@ -201,7 +201,7 @@ impl RelocationAuthority {
 }
 
 /// One outer tracker covers canonical native locking, source locking, and both mutations.
-pub(crate) struct PgRelocatingPointRecordLock<'a, 'tx, Observation = RelocationRead> {
+pub struct PgRelocatingPointRecordLock<'a, 'tx, Observation = RelocationRead> {
 	storage: &'a PgRelocatingPointStorage,
 	tx: &'a mut WriteTx<'tx>,
 	authority: RelocationAuthority,
@@ -211,21 +211,21 @@ pub(crate) struct PgRelocatingPointRecordLock<'a, 'tx, Observation = RelocationR
 
 impl PgRelocatingPointStorage {
 	/// Reuses this adapter's exact source catalog proof and fixed source operation builders.
-	pub(crate) fn source_point_storage(&self) -> super::source_point::PgSourcePointStorage {
+	pub fn source_point_storage(&self) -> super::source_point::PgSourcePointStorage {
 		super::source_point::PgSourcePointStorage::from_validated_table(self.source_table.clone())
 	}
 
-	pub(crate) fn native_storage(&self) -> &PgPointStorage {
+	pub fn native_storage(&self) -> &PgPointStorage {
 		&self.native
 	}
 
-	pub(crate) fn source_table(&self) -> &PgQualifiedTableName {
+	pub fn source_table(&self) -> &PgQualifiedTableName {
 		&self.source_table
 	}
 
 	/// Reuses the exact validated source relation and validates only a distinct native container.
 	/// The owning startup retains its source/control pins and source relation lock throughout.
-	pub(crate) async fn rebind_existing_native(
+	pub async fn rebind_existing_native(
 		&self,
 		native: PgPointStorage,
 		tx: &mut Tx<'_>,
@@ -264,7 +264,7 @@ impl PgRelocatingPointStorage {
 
 	/// Validates existing shapes without creating or repairing either table.
 	/// Catalog validation does not establish source writer retirement.
-	pub(crate) async fn validate_existing(
+	pub async fn validate_existing(
 		native: PgPointStorage,
 		source_table: PgQualifiedTableName,
 		tx: &mut Tx<'_>,
@@ -302,7 +302,7 @@ impl PgRelocatingPointStorage {
 
 	/// One SQL snapshot covers both representations, so a committed move cannot look absent.
 	/// No source codec is selected on a native decoding failure.
-	pub(crate) async fn read(
+	pub async fn read(
 		&self,
 		tx: &mut Tx<'_>,
 		binding: &RelocatingPointBinding,
@@ -368,7 +368,7 @@ impl PgRelocatingPointStorage {
 
 	/// Locks native identity first and source row second, then observes authoritative time.
 	/// Every after-retirement writer must use this same canonical identity mapping.
-	pub(crate) async fn lock<'a, 'tx>(
+	pub async fn lock<'a, 'tx>(
 		&'a self,
 		tx: &'a mut WriteTx<'tx>,
 		binding: &RelocatingPointBinding,
@@ -438,10 +438,10 @@ impl PgRelocatingPointStorage {
 	}
 }
 
-pub(crate) type PgRelocatingPointRecordHeaderLock<'a, 'tx> =
+pub type PgRelocatingPointRecordHeaderLock<'a, 'tx> =
 	PgRelocatingPointRecordLock<'a, 'tx, RecordHeaderObservation>;
 impl PgRelocatingPointStorage {
-	pub(crate) async fn lock_header<'a, 'tx>(
+	pub async fn lock_header<'a, 'tx>(
 		&'a self,
 		tx: &'a mut WriteTx<'tx>,
 		binding: &RelocatingPointBinding,
@@ -451,7 +451,7 @@ impl PgRelocatingPointStorage {
 			AcquiredNativeRecord, NativeRecordAcquisitionFields, NativeRecordProjection,
 		};
 		let completion = tx.track_state_mutation();
-		let native = self
+		let (native, _) = self
 			.native
 			.acquire_projected_identity(NativeRecordAcquisitionFields {
 				tx,
@@ -518,16 +518,16 @@ impl PgRelocatingPointStorage {
 	}
 }
 impl PgRelocatingPointRecordHeaderLock<'_, '_> {
-	pub(crate) fn header(&self) -> RecordHeaderObservation {
+	pub fn header(&self) -> RecordHeaderObservation {
 		self.snapshot
 	}
-	pub(crate) async fn delete(self) -> Result<bool, RelocatingPointError> {
+	pub async fn delete(self) -> Result<bool, RelocatingPointError> {
 		let existed = self.snapshot.metadata().is_some();
 		self.delete_value().await?;
 		Ok(existed)
 	}
 
-	pub(in crate::records) async fn update_value_metadata(
+	pub async fn update_value_metadata(
 		mut self,
 		update: EncodedMetadataUpdate,
 	) -> Result<(), RelocatingPointError> {
@@ -660,10 +660,7 @@ pub(in crate::records::postgres) fn source_error(
 }
 
 impl<Observation> PgRelocatingPointRecordLock<'_, '_, Observation> {
-	pub(in crate::records) async fn write_value(
-		mut self,
-		record: EncodedRecord,
-	) -> Result<(), RelocatingPointError> {
+	pub async fn write_value(mut self, record: EncodedRecord) -> Result<(), RelocatingPointError> {
 		let indexes = encode_index_fields(record.record().index_fields());
 		self.storage
 			.native
@@ -675,7 +672,7 @@ impl<Observation> PgRelocatingPointRecordLock<'_, '_, Observation> {
 		self.completion.complete();
 		Ok(())
 	}
-	pub(in crate::records) async fn keep_value(mut self) -> Result<(), RelocatingPointError> {
+	pub async fn keep_value(mut self) -> Result<(), RelocatingPointError> {
 		if matches!(self.authority.reservation(), ReservationOwnership::Inserted) {
 			self.storage
 				.native
@@ -685,7 +682,7 @@ impl<Observation> PgRelocatingPointRecordLock<'_, '_, Observation> {
 		self.completion.complete();
 		Ok(())
 	}
-	pub(in crate::records) async fn delete_value(mut self) -> Result<(), RelocatingPointError> {
+	pub async fn delete_value(mut self) -> Result<(), RelocatingPointError> {
 		self.storage
 			.native
 			.delete_record(self.tx, self.authority.identity(), false)

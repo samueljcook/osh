@@ -949,9 +949,10 @@ impl NativeThrottlerOperation {
 			&& matches!(
 				attempt.snapshot(),
 				crate::db::transaction_ending::TransactionEndingSnapshot::Terminal(_)
-			) && self.owner.snapshot().is_ok_and(|entry| {
-			!entry.continuation.is_retained() && entry.pending_caller_work_count == 0
-		})
+			)
+			&& self.owner.snapshot().is_ok_and(|entry| {
+				!entry.continuation.is_retained() && entry.pending_caller_work_count == 0
+			})
 	}
 	pub(super) fn finish_unresolved(
 		&mut self,

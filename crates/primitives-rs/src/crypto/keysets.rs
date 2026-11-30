@@ -124,19 +124,7 @@ impl Keyset {
 	}
 
 	/// Returns the newest rotation key in this keyset.
-	#[cfg(not(feature = "__internal"))]
 	pub(crate) fn latest_key(&self) -> &Key32 {
-		self.latest_key_inner()
-	}
-
-	/// Returns the newest rotation key in this keyset.
-	#[cfg(feature = "__internal")]
-	#[doc(hidden)]
-	pub fn latest_key(&self) -> &Key32 {
-		self.latest_key_inner()
-	}
-
-	fn latest_key_inner(&self) -> &Key32 {
 		&self.latest_first_keys[0]
 	}
 

@@ -1,11 +1,11 @@
 import { constants } from "node:fs";
 import { lstat } from "node:fs/promises";
 import nodePath from "node:path";
+import { readErrorCode, testSameFile } from "../../../fs/node/file-metadata.ts";
 import { callWithResultAsync } from "../../../results/index.ts";
 import {
 	closeDescriptor,
 	openDescriptor,
-	readErrorCode,
 	statDescriptor,
 	toIoFailure,
 	type OwnershipAttempt,
@@ -122,19 +122,16 @@ export async function tryOwnThroughExclusiveOpen(input: {
 			}),
 		};
 	}
-	const openedDev = isWindows
-		? BigInt.asUintN(32, openedStats.value.dev)
-		: openedStats.value.dev;
-	const currentDev = isWindows
-		? BigInt.asUintN(32, currentStats.value.dev)
-		: currentStats.value.dev;
 	if (
 		!openedStats.value.isFile() ||
 		!currentStats.value.isFile() ||
 		currentStats.value.isSymbolicLink() ||
 		openedStats.value.nlink !== 1n ||
-		openedDev !== currentDev ||
-		openedStats.value.ino !== currentStats.value.ino
+		currentStats.value.nlink !== 1n ||
+		!testSameFile({
+			opened: openedStats.value,
+			current: currentStats.value,
+		})
 	) {
 		await closeDescriptor(fd);
 		return {

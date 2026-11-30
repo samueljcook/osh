@@ -8,7 +8,9 @@ use crate::kv::raw::model::aggregate::{
 	RawAggregateInputError, RecordLiveCount, require_source_selection,
 };
 use crate::kv::raw::model::page::RecordKeySelection;
-use crate::kv::raw::postgres::aggregate::{RawAggregateStorageError, RawCountSelection};
+use crate::kv::raw::postgres::aggregate::{
+	RawAggregateStorageError, RawCountPointStorage as _, RawCountSelection,
+};
 use crate::records::RecordIdentity;
 use crate::records::postgres::PgPointStorage;
 use crate::runtime::admission::bindings::InstallationStorageRoute;

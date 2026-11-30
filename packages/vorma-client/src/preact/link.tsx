@@ -2,18 +2,18 @@
 
 import type { ComponentChildren, ComponentProps, JSX, VNode } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { reportLinkFailure } from "../adapter-api.ts";
-import { pickDefinedFields } from "../adapter-shared/defined-fields.ts";
+import { reportLinkFailure } from "../engine/adapter-api.js";
+import { pickDefinedFields } from "../engine/adapter-shared/defined-fields.js";
 import {
 	computeLinkStateAttrs,
 	createLinkInteraction,
 	selectLinkSelection,
 	type LinkBehavior,
 	type LinkBehaviorProps,
-} from "../adapter-shared/link.ts";
-import { toHref, type NavTarget } from "../index.ts";
-import { useClientState } from "./client-state.ts";
-import { useAdapterCtx } from "./context.ts";
+} from "../engine/adapter-shared/link.js";
+import { toHref, type NavTarget } from "../engine/index.js";
+import { useClientState } from "./client-state.js";
+import { useAdapterCtx } from "./context.js";
 
 /*
 Links project active and pending state. Intent prefetch is opt-in and holds a

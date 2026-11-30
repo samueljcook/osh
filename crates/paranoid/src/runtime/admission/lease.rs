@@ -596,7 +596,7 @@ impl PgNativeAdmission {
 			});
 		}
 		let source_phase = self
-			.pin_source(tx)
+			.pin_source_if_present(tx)
 			.await
 			.map_err(NativeAdmissionError::from)
 			.map_err(NativeLeaseError::Admission)?;

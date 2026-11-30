@@ -20,15 +20,15 @@ use super::throttler::state::{
 	ThrottlerSettings, ThrottlerStateError,
 };
 use super::{SemaphoreKey, SemaphoreStatus, ThrottlerKey, ThrottlerStatus};
-use crate::installation::contract::{
+use crate::contract::{
 	BoundComponentContract, BoundComponentReader, ComponentDeclaration, ComponentPolicy,
 };
+use crate::participant::ParticipantComponentSupport;
 use crate::records::{RecordIdentity, StateTimestampMicros, StoredRecord};
-use crate::runtime::participation::state::ParticipantComponentSupport;
+use crate::scope::selection::ScopeSelection;
 use crate::scope::{
 	ComponentScopeDeclaration, ComponentScopeKind, ScopeError, ScopeIdentity, ScopePolicy,
 };
-use crate::upgrade::policy::scope::CandidateScopePolicy;
 use std::sync::Arc;
 
 /// Selects actual local codec functions; this does not choose an installed writer.
@@ -605,12 +605,11 @@ impl ManagedPrimitiveRegistration {
 	pub(crate) fn bind_final_candidate(
 		&self,
 		policy: ScopePolicy,
-	) -> Result<CandidateScopePolicy, RetainedPayloadError> {
+	) -> Result<ScopeSelection, RetainedPayloadError> {
 		match self {
-			Self::Semaphore(_) | Self::Throttler(_) => Ok(CandidateScopePolicy::from_primitive(
-				&self.declaration(),
-				policy,
-			)?),
+			Self::Semaphore(_) | Self::Throttler(_) => {
+				Ok(ScopeSelection::from_primitive(&self.declaration(), policy)?)
+			}
 			Self::CacheEntry(code) => code.bind_final_candidate(policy),
 			Self::TopicEvent(code) => code.bind_final_candidate(policy),
 		}

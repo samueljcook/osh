@@ -3,8 +3,8 @@
 
 use std::{error::Error, fmt};
 
+use crate::db::ProtocolError;
 use crate::db::{DatabaseError, TransactionFailure};
-use crate::installation::ProtocolError;
 use crate::kv::raw::postgres::slot::RawRejectionSettlement;
 use crate::records::RecordIdentity;
 use crate::runtime::admission::{NativeAdmissionError, NativeOperationError};

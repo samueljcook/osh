@@ -1,15 +1,15 @@
 import { awaitWithAbort } from "primitives-ts/async-work/cancellation";
 import { callWithResultAsync, type Result } from "primitives-ts/results";
-import type { CommitReason, PageState } from "../results.ts";
+import type { CommitReason, PageState } from "../protocol/results.js";
 import {
 	CancelPageCommit,
 	type BeforePageCommitCtx,
 	type RendererNeutralViewDef,
-} from "../views.ts";
-import type { CommitFailure } from "./commit.ts";
-import type { Frame } from "./core-state.ts";
-import type { Candidate, ClientCtx } from "./ctx.ts";
-import type { PreparedPage } from "./prepare.ts";
+} from "../protocol/views.js";
+import type { CommitFailure } from "./commit.js";
+import type { Frame } from "./core-state.js";
+import type { Candidate, ClientCtx } from "./ctx.js";
+import type { PreparedPage } from "./prepare.js";
 
 /*
 The step between a prepared page and its commit. Every view in the current page

@@ -1,6 +1,6 @@
 //! Dir-relative file operations and atomic publication.
 //!
-//! Enable `fs` on Unix or Windows. [`Dir::open`](crate::fs::Dir::open) selects a trusted dir
+//! [`Dir::open`] selects a trusted dir
 //! through an ordinary path, which may contain links. Every subsequent relative
 //! operation refuses symbolic links in dir components and file opens. Open
 //! handles retain their dir identity if an ancestor is renamed. These
@@ -34,8 +34,6 @@ mod path;
 mod publication;
 #[cfg(feature = "fs-secret")]
 mod secret;
-#[cfg(feature = "fs-secret")]
-pub use secret::PermissionChangeOptions;
 
 pub use copy::{CopyDirError, CopyDirOptions, CopyDirOutcome, CopyFileOptions, FileCopySource};
 pub use dir::Dir;
@@ -48,6 +46,8 @@ pub use options::{
 	WriteFromReaderOptions, WriteMode, WriteOptions, WriteOutcome,
 };
 pub use path::{InvalidRelativePath, RelativePath};
+#[cfg(feature = "fs-secret")]
+pub use secret::PermissionChangeOptions;
 
 pub(crate) fn invalid_entry() -> std::io::Error {
 	std::io::Error::new(

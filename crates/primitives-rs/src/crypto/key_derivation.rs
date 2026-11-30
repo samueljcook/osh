@@ -6,13 +6,11 @@
 //! establish that assumption. SHA-2 and Keccak provide distinct hash families.
 //! This protocol does not stretch passwords or add entropy to weak input keys.
 
-use crate::{
-	crypto::{
-		Key32, OutputLengthError,
-		algorithms::{hkdf_sha512, kmac256},
-	},
-	secret_bytes::SecretBytes,
+use crate::crypto::{
+	Key32, OutputLengthError,
+	algorithms::{hkdf_sha512, kmac256},
 };
+use crate::secret_bytes::SecretBytes;
 use cshake::digest::XofReader;
 use zeroize::Zeroizing;
 

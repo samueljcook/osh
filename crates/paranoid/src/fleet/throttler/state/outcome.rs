@@ -7,14 +7,14 @@ use std::{collections::BTreeSet, fmt};
 
 use primitives_rs::random::secure_bytes::{RandomError, generate_random_byte_array};
 
+use crate::contract::{
+	ContractStateReadError, RepresentationPolicy, SchemaPolicy, StateContractError,
+	StateStorageEnvelope,
+};
 use crate::fleet::throttler::model::ThrottlerTaskOutcome;
 use crate::fleet::{AcquisitionCapability, HolderId, ThrottlerKey};
 use crate::fleet::{
 	private_capability_wire::PrivateCapabilityWireError, resource::NativeFleetResource,
-};
-use crate::installation::contract::{
-	ContractStateReadError, RepresentationPolicy, SchemaPolicy, StateContractError,
-	StateStorageEnvelope,
 };
 use crate::records::state_schema::{
 	StateRepresentationFormat, StateSchema, StateSchemaError, StateVersion,
@@ -504,23 +504,14 @@ impl ThrottlerSchemaBinding<'_> {
 			return Err(ThrottlerStateError::NativeWriterRequired.into());
 		}
 		let body = self.outcome_schema.encode(anchor)?;
-		EncodedRecord::derive(
+		Ok(EncodedRecord::new(
 			body,
 			RecordMetadata {
 				expires_at: None,
 				updated_at: now,
 			},
-			|body, metadata| {
-				if metadata.expires_at.is_some() {
-					return Err(ThrottlerGroupPreparationError::AnchorEnvelope);
-				}
-				let (_, actual) = self.outcome_schema.decode_document(body)?;
-				if !actual.matches_anchor(anchor) {
-					return Err(ThrottlerGroupPreparationError::AnchorMismatch);
-				}
-				Ok(IndexFields::new())
-			},
-		)
+			IndexFields::new(),
+		))
 	}
 }
 
@@ -554,13 +545,6 @@ impl NativeThrottlerOutcomeAnchor {
 			&& Some(&self.holder) == permit.holder()
 			&& Some(&self.capability) == permit.capability()
 			&& Some(&self.epoch) == permit.epoch()
-	}
-	fn matches_anchor(&self, other: &Self) -> bool {
-		self.key == other.key
-			&& self.outcome_id == other.outcome_id
-			&& self.holder == other.holder
-			&& self.capability == other.capability
-			&& self.epoch == other.epoch
 	}
 }
 

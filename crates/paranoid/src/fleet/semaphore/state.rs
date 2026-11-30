@@ -3,14 +3,14 @@
 //! The immortal resource retains settings and all possible slot material. Tentative grants
 //! require the owning executor's known commit before delivery. Source conversion grants none.
 
-use crate::fleet::primitive_scope::NativePrimitiveCodeAccess;
-use crate::installation::contract::role_binding::BoundSchemaReader;
-use crate::installation::contract::{
+use crate::contract::role_binding::BoundSchemaReader;
+use crate::contract::{
 	BoundComponentContract, BoundStateSchema, ComponentDeclaration, ComponentDeclarationFields,
 	ComponentPolicy, ComponentPolicyFields, ComponentSettings, ComponentSettingsDeclaration,
 	ComponentSettingsRequirement, ContractStateReadError, RepresentationPolicy, SchemaPolicy,
 	SemanticContractDef, StateContractError, StateStorageEnvelope,
 };
+use crate::fleet::primitive_scope::NativePrimitiveCodeAccess;
 use crate::records::state_schema::{
 	StateRepresentationFormat, StateSchema, StateSchemaError, StateVersion,
 };
@@ -274,12 +274,7 @@ impl SemaphoreSchemaBinding<'_> {
 		require_permanent(metadata)?;
 		self.require_state(state)?;
 		let body = self.schema.encode(state)?;
-		EncodedRecord::derive(body, metadata, |body, actual_metadata| {
-			require_permanent(actual_metadata)?;
-			let (_, exact) = self.schema.decode_document(body)?;
-			self.require_state(&exact)?;
-			Ok(IndexFields::new())
-		})
+		Ok(EncodedRecord::new(body, metadata, IndexFields::new()))
 	}
 	/// Refuses capacity exhaustion before RNG; every fallible preparation precedes mutation.
 	pub(crate) fn acquire(

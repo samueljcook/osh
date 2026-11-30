@@ -1,10 +1,10 @@
 import { readFileSync, statSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
-import { parse } from "@babel/parser";
 import { Effect, Equal, Result } from "effect";
 import { encodeBytes } from "primitives-ts/encoding/binary-to-text";
 import { fillRandomBytes } from "primitives-ts/random/secure-bytes";
 import { RolldownMagicString } from "rolldown";
+import { parseSync, Visitor } from "rolldown/utils";
 import {
 	createServer,
 	normalizePath,
@@ -12,32 +12,40 @@ import {
 	type ResolvedConfig,
 	type ViteDevServer,
 } from "vite";
-import { checkVormaPlugin } from "../../vite/plugin-api.ts";
-import { createCssStaticPublicAssets } from "../assets/css-static-public-assets.ts";
-import { createStaticPublicAssetPlugin } from "../assets/static-public-asset-plugin.ts";
-import { createViteConfigCheckPlugin } from "../config/load-config.ts";
-import { createDevViteOptions } from "../config/vite-options.ts";
-import { describeCause } from "../issues.ts";
-import { toDevModuleUrl } from "./artifacts.ts";
+import { checkVormaPlugin } from "../../vite/plugin-api.js";
+import { createCssStaticPublicAssets } from "../assets/css-static-public-assets.js";
+import { createStaticPublicAssetPlugin } from "../assets/static-public-asset-plugin.js";
+import { createViteConfigCheckPlugin } from "../config/load-config.js";
+import { createDevViteOptions } from "../config/vite-options.js";
+import { describeCause } from "../issues.js";
+import { toDevModuleUrl } from "./artifacts.js";
 import {
 	DEV_BROWSER_MODULE,
 	DEV_INVALIDATION_ACK_EVENT,
 	DEV_RECONNECT_PATHNAME,
 	renderDevBrowserSource,
 	type DevUpdateOutcome,
-} from "./browser-source.ts";
-import type { DevClientInputs } from "./client-inputs.ts";
+} from "./browser-source.js";
+import type { DevClientInputs } from "./client-inputs.js";
 import {
 	INDEX_HTML_TEMPLATE,
-	splitIndexHtml,
-	toModuleServerHtml,
+	readIndexHtmlParts,
 	type IndexHtmlParts,
-} from "./index-html.ts";
+} from "./index-html.js";
 import {
 	createDevModuleServer,
 	type DevModuleServerAddress,
-} from "./module-server.ts";
-import { testIgnoredDirPath } from "./watcher.ts";
+} from "./module-server.js";
+import {
+	beginViteRestart,
+	completeViteStartup,
+	configureViteServer,
+	replaceViteServer,
+	getViteCandidates,
+	getViteRestartOutcome,
+	type ViteServerState,
+} from "./vite-restart.js";
+import { testIgnoredDirPath } from "./watcher.js";
 
 /** Vite failed to start, to restart, to transform the development document, or to close. */
 export type DevClientIssue = {
@@ -115,16 +123,6 @@ function readViteFacts(config: ResolvedConfig): ViteFacts {
 	};
 }
 
-/**
- * One pass of a restart: Vite creates a server and, when nothing fails, puts
- * it in place of its server. Vite's `restart` runs another pass when a restart
- * is requested during one.
- */
-type RestartPass = {
-	/** The servers that `configureServer` received since Vite last had one server in place, in order. */
-	readonly createdServers: ReadonlyArray<ViteDevServer>;
-};
-
 /** Starts Vite for one inspected application; the surrounding Effect scope closes it. */
 export function startDevClient(input: {
 	readonly inputs: DevClientInputs;
@@ -153,46 +151,20 @@ export function startDevClient(input: {
 		 * WebSocket upgrades only to the server that Vorma activated, so a
 		 * server of a failed pass never receives a connection.
 		 */
-		type ViteServerState =
-			| { readonly kind: "creating" }
-			| { readonly kind: "active" }
-			| {
-					readonly kind: "vorma-restart-creating";
-					readonly pass: RestartPass;
-					/** An earlier pass of the same restart of Vorma's replaced the server. */
-					readonly replacedServer: boolean;
-			  }
-			| { readonly kind: "vorma-restart-replacing" }
-			| { readonly kind: "plugin-restarting"; readonly pass: RestartPass }
-			| { readonly kind: "closing" }
-			| { readonly kind: "closed" };
-		let serverState: ViteServerState = { kind: "creating" };
-		/**
-		 * Every server that `configureServer` received and that Vorma has not
-		 * closed. A server that a restart put in place forwards to the server
-		 * that `createServer` returned; the server of a failed pass stays
-		 * separate until Vorma ends the pass.
-		 */
-		const observedServers = new Set<ViteDevServer>();
-		/**
-		 * Ends a restart pass: closes every server that the pass created except
-		 * `replacement`, which Vite puts in place.
-		 */
-		function endRestartPass(endedPass: {
-			readonly pass: RestartPass;
-			readonly replacement: ViteDevServer | undefined;
-		}): void {
-			for (const created of endedPass.pass.createdServers) {
-				if (created === endedPass.replacement) {
-					continue;
+		let serverState: ViteServerState<ViteDevServer> = {
+			kind: "creating",
+		};
+		const closingCandidates = new Set<Promise<void>>();
+		function closeCandidate(candidate: ViteDevServer) {
+			const closing = closeObservedServer(candidate).then((issue) => {
+				if (issue !== undefined) {
+					candidate.config.logger.error(issue.msg);
 				}
-				observedServers.delete(created);
-				void closeObservedServer(created).then((issue) => {
-					if (issue !== undefined) {
-						created.config.logger.error(issue.msg);
-					}
-				});
-			}
+			});
+			closingCandidates.add(closing);
+			void closing.then(() => {
+				closingCandidates.delete(closing);
+			});
 		}
 		/**
 		 * What the latest resolved Vite configuration tells Vorma. When the last
@@ -223,16 +195,18 @@ export function startDevClient(input: {
 				]),
 			};
 		}
-		type InspectionResult = {
-			readonly shouldReload: boolean;
-			readonly failed: boolean;
-		};
+		type InspectionResult =
+			| { readonly kind: "hot-update" }
+			| { readonly kind: "reload" }
+			| { readonly kind: "failed" }
+			| { readonly kind: "failed-after-reload" }
+			| { readonly kind: "closed" };
 		type InspectionState =
 			| { readonly kind: "idle" }
 			| {
 					readonly kind: "waiting";
 					readonly completion: PromiseWithResolvers<InspectionResult>;
-					readonly reload: boolean;
+					readonly reloaded: boolean;
 					/** The files for which Vite's loads or watcher found changed text. */
 					readonly requestedFiles: ReadonlySet<string>;
 			  }
@@ -248,7 +222,7 @@ export function startDevClient(input: {
 			filePath: string,
 		): Promise<InspectionResult> {
 			if (inspection.kind === "closed") {
-				return Promise.resolve({ shouldReload: true, failed: true });
+				return Promise.resolve({ kind: "closed" });
 			}
 			sourceRevision += 1;
 			const file = normalizePath(filePath);
@@ -258,7 +232,7 @@ export function startDevClient(input: {
 							kind: "waiting",
 							completion:
 								Promise.withResolvers<InspectionResult>(),
-							reload: false,
+							reloaded: false,
 							requestedFiles: new Set([file]),
 						}
 					: {
@@ -281,28 +255,48 @@ export function startDevClient(input: {
 				void requestInspection(filePath);
 			}
 		}
-		function resumeInspection(
-			result: InspectionResult & { readonly revision: number },
-		) {
+		function resumeInspection(result: {
+			readonly revision: number;
+			readonly kind: "hot-update" | "reload" | "failed";
+		}) {
 			if (inspection.kind !== "waiting") {
 				return;
 			}
+			const reloaded = inspection.reloaded || result.kind === "reload";
 			inspection = {
 				...inspection,
-				reload: inspection.reload || result.shouldReload,
+				reloaded,
 			};
 			if (result.revision !== sourceRevision) {
 				return;
 			}
 			const pending = inspection;
 			inspection = { kind: "idle" };
-			pending.completion.resolve({
-				shouldReload: pending.reload,
-				failed: result.failed,
-			});
+			pending.completion.resolve(
+				result.kind === "failed"
+					? reloaded
+						? { kind: "failed-after-reload" }
+						: { kind: "failed" }
+					: reloaded
+						? { kind: "reload" }
+						: { kind: "hot-update" },
+			);
 		}
 		function logIssue(issue: DevClientIssue) {
 			return Effect.logError(issue.msg);
+		}
+		async function beginClientClose() {
+			const pending = inspection;
+			inspection = { kind: "closed" };
+			if (pending.kind === "waiting") {
+				pending.completion.resolve({ kind: "closed" });
+			}
+			const candidates = getViteCandidates(serverState);
+			serverState = { kind: "closing" };
+			for (const candidate of candidates) {
+				closeCandidate(candidate);
+			}
+			await Promise.all(closingCandidates);
 		}
 		function closeObservedServer(server: ViteDevServer) {
 			return server.close().then(
@@ -423,50 +417,22 @@ export function startDevClient(input: {
 				};
 			},
 			configureServer(server) {
+				const previous = serverState;
+				serverState = configureViteServer(previous, server);
 				if (
 					serverState.kind === "closing" ||
 					serverState.kind === "closed"
 				) {
-					// A restart that began before the close created this server.
-					void closeObservedServer(server).then((issue) => {
-						if (issue !== undefined) {
-							server.config.logger.error(issue.msg);
-						}
-					});
+					closeCandidate(server);
 					return;
 				}
-				observedServers.add(server);
-				if (serverState.kind === "active") {
-					serverState = {
-						kind: "plugin-restarting",
-						pass: { createdServers: [server] },
-					};
-					// The restart closes every browser's connection when it
-					// replaces the server, and the update that follows tells
-					// those browsers when to reload.
-					moduleServer.holdReconnects();
-				} else if (serverState.kind === "vorma-restart-replacing") {
-					// A plugin restarted Vite during Vorma's restart, so Vite
-					// runs another pass before the restart ends.
-					serverState = {
-						kind: "vorma-restart-creating",
-						pass: { createdServers: [server] },
-						replacedServer: true,
-					};
+				if (previous.kind === "creating") {
+					moduleServer.activateUpgradeCandidate();
 				} else if (
-					serverState.kind === "vorma-restart-creating" ||
-					serverState.kind === "plugin-restarting"
+					previous.kind === "starting" ||
+					previous.kind === "active"
 				) {
-					serverState = {
-						...serverState,
-						pass: {
-							...serverState.pass,
-							createdServers: [
-								...serverState.pass.createdServers,
-								server,
-							],
-						},
-					};
+					moduleServer.holdReconnects();
 				}
 				server.environments.client.hot.on(
 					"vite:invalidate",
@@ -501,26 +467,18 @@ export function startDevClient(input: {
 				if (reason !== "restart") {
 					return;
 				}
-				if (
-					serverState.kind !== "vorma-restart-creating" &&
-					serverState.kind !== "plugin-restarting"
-				) {
+				const replacement = replaceViteServer(serverState);
+				if (replacement === undefined) {
 					return;
 				}
-				const { pass } = serverState;
-				endRestartPass({
-					pass,
-					replacement: pass.createdServers.at(-1),
-				});
-				// Vite closed the old server, which removed its WebSocket
-				// listener, and the replacement registered the latest one.
+				serverState = replacement.state;
+				for (const candidate of replacement.abandoned) {
+					closeCandidate(candidate);
+				}
 				moduleServer.activateUpgradeCandidate();
-				if (serverState.kind === "vorma-restart-creating") {
-					serverState = { kind: "vorma-restart-replacing" };
-					return;
+				if (serverState.kind === "active") {
+					onPluginRestartFn();
 				}
-				serverState = { kind: "active" };
-				onPluginRestartFn();
 			},
 			configResolved: {
 				order: "post",
@@ -572,7 +530,12 @@ export function startDevClient(input: {
 				return null;
 			},
 			async hotUpdate() {
-				if ((await getInspection())?.shouldReload) {
+				const outcome = await getInspection();
+				if (
+					outcome?.kind === "reload" ||
+					outcome?.kind === "failed-after-reload" ||
+					outcome?.kind === "closed"
+				) {
 					return [];
 				}
 			},
@@ -621,14 +584,19 @@ export function startDevClient(input: {
 			getStaticPublicAssetPluginInput(inputs),
 			{
 				kind: "development",
-				inspectChangedSourceFn: async (filePath) =>
-					!(await requestInspection(filePath)).failed,
+				inspectChangedSourceFn: async (filePath) => {
+					const outcome = await requestInspection(filePath);
+					return (
+						outcome.kind === "hot-update" ||
+						outcome.kind === "reload"
+					);
+				},
 			},
 		);
 		const server = yield* Effect.acquireRelease(
 			Effect.tryPromise({
-				try: () => {
-					return createServer({
+				try: async () => {
+					const created = await createServer({
 						configFile: inputs.viteConfigFilePath,
 						plugins: [
 							createViteConfigCheckPlugin({
@@ -640,6 +608,10 @@ export function startDevClient(input: {
 							staticPublicAssetPlugin,
 						],
 					});
+					// The acquisition now owns the active server, including when a
+					// sibling build fails before the session starts listening.
+					serverState = completeViteStartup(serverState);
+					return created;
 				},
 				catch: (cause): DevClientIssue => {
 					return {
@@ -649,14 +621,14 @@ export function startDevClient(input: {
 						cause,
 					};
 				},
-			}),
+			}).pipe(Effect.tapCause(() => Effect.promise(beginClientClose))),
 			(server) => {
 				return Effect.gen(function* () {
 					// The session's updates have ended, so no restart of Vorma's
 					// runs. A plugin's restart can fail without an end, so the
 					// close does not wait for it, and it closes every server
 					// that a restart created.
-					serverState = { kind: "closing" };
+					const closing = beginClientClose();
 					// Vite's optimizer must finish its initial import crawl before close cancels that crawl.
 					yield* Effect.tryPromise({
 						try: () => {
@@ -677,18 +649,12 @@ export function startDevClient(input: {
 							};
 						},
 					}).pipe(Effect.catch(logIssue));
-					const issues = yield* Effect.promise(() => {
-						return Promise.all(
-							[...new Set([server, ...observedServers])].map(
-								closeObservedServer,
-							),
-						);
-					});
-					yield* Effect.forEach(
-						issues.filter((issue) => issue !== undefined),
-						logIssue,
-						{ discard: true },
+					const [issue] = yield* Effect.promise(() =>
+						Promise.all([closeObservedServer(server), closing]),
 					);
+					if (issue !== undefined) {
+						yield* logIssue(issue);
+					}
 				}).pipe(
 					Effect.ensuring(
 						Effect.sync(() => {
@@ -698,20 +664,6 @@ export function startDevClient(input: {
 				);
 			},
 		);
-		moduleServer.activateUpgradeCandidate();
-		serverState = { kind: "active" };
-		yield* Effect.addFinalizer(() => {
-			return Effect.sync(() => {
-				const pending = inspection;
-				inspection = { kind: "closed" };
-				if (pending.kind === "waiting") {
-					pending.completion.resolve({
-						shouldReload: true,
-						failed: true,
-					});
-				}
-			});
-		});
 		moduleServer.setHandler((request, response) => {
 			server.middlewares(request, response, () =>
 				response.writeHead(404).end(),
@@ -719,6 +671,7 @@ export function startDevClient(input: {
 		});
 		return {
 			server,
+			holdReconnects: moduleServer.holdReconnects,
 			/**
 			 * Restarts Vite through its public `restart`, which reads the Vite
 			 * configuration file again and creates new plugin instances. The
@@ -741,10 +694,8 @@ export function startDevClient(input: {
 			 */
 			restart: Effect.suspend(() => {
 				const current = serverState;
-				if (
-					current.kind !== "active" &&
-					current.kind !== "plugin-restarting"
-				) {
+				const next = beginViteRestart(current);
+				if (next === undefined) {
 					return Effect.die(
 						new Error(
 							`Vorma restarted Vite while Vite's server was ${current.kind}`,
@@ -752,14 +703,7 @@ export function startDevClient(input: {
 					);
 				}
 				moduleServer.holdRequests();
-				serverState = {
-					kind: "vorma-restart-creating",
-					pass:
-						current.kind === "active"
-							? { createdServers: [] }
-							: current.pass,
-					replacedServer: false,
-				};
+				serverState = next;
 				return Effect.tryPromise({
 					try: () => server.restart(),
 					catch: (cause): DevClientIssue => {
@@ -774,14 +718,11 @@ export function startDevClient(input: {
 					Effect.flatMap(() => {
 						// Vite logs a failure to create the new server and keeps the
 						// server in place.
-						const ended = serverState;
-						if (ended.kind === "vorma-restart-replacing") {
+						const outcome = getViteRestartOutcome(serverState);
+						if (outcome === "completed") {
 							return Effect.void;
 						}
-						if (
-							ended.kind === "vorma-restart-creating" &&
-							ended.replacedServer
-						) {
+						if (outcome === "last-pass-failed") {
 							return Effect.logWarning(
 								`Vite restarted with ${inputs.viteConfigFilePath} and runs the configuration of that restart. A further restart that a plugin requested during it failed, and Vite printed the reason above.`,
 							);
@@ -802,10 +743,9 @@ export function startDevClient(input: {
 							} else if (
 								serverState.kind === "vorma-restart-creating"
 							) {
-								endRestartPass({
-									pass: serverState.pass,
-									replacement: undefined,
-								});
+								for (const candidate of serverState.candidates) {
+									closeCandidate(candidate);
+								}
 								restoreActiveViteFacts(server.config);
 								serverState = { kind: "active" };
 							}
@@ -879,7 +819,10 @@ export function startDevClient(input: {
 				},
 			}).pipe(
 				Effect.flatMap((html) => {
-					const parts = splitIndexHtml(html);
+					const parts = readIndexHtmlParts({
+						html,
+						moduleServerOrigin: moduleServer.origin,
+					});
 					return Result.isFailure(parts)
 						? Effect.fail({
 								_tag: "DevClientIssue",
@@ -895,20 +838,11 @@ export function startDevClient(input: {
 						root: server.config.root,
 						id: DEV_BROWSER_MODULE,
 					});
-					function toModuleServerParts(html: string) {
-						return toModuleServerHtml({
-							html,
-							moduleServerOrigin: moduleServer.origin,
-						});
-					}
 					return {
+						...parts,
 						headHtml:
-							toModuleServerParts(parts.headHtml) +
+							parts.headHtml +
 							`<script type="module" src="${browserModuleUrl}"></script>`,
-						bodyPrependHtml: toModuleServerParts(
-							parts.bodyPrependHtml,
-						),
-						bodyHtml: toModuleServerParts(parts.bodyHtml),
 					};
 				}),
 			),
@@ -959,6 +893,127 @@ const LOCAL_CONFIG_EXTENSIONS = [
 	".jsx",
 ] as const;
 
+function inferConfigParserLanguage(
+	filePath: string,
+): "js" | "jsx" | "ts" | "tsx" {
+	const extension = extname(filePath).toLowerCase();
+	if (extension === ".tsx") {
+		return "tsx";
+	}
+	if (extension === ".ts" || extension === ".mts" || extension === ".cts") {
+		return "ts";
+	}
+	if (extension === ".jsx") {
+		return "jsx";
+	}
+	return "js";
+}
+
+function unquoteConfigSpecifier(raw: string): string | undefined {
+	const trimmed = raw.trim();
+	if (trimmed.length < 2) {
+		return undefined;
+	}
+	const quote = trimmed[0];
+	if (quote === '"' && trimmed.endsWith('"')) {
+		const parsed = Result.try(() => JSON.parse(trimmed) as unknown);
+		return Result.isSuccess(parsed) && typeof parsed.success === "string"
+			? parsed.success
+			: undefined;
+	}
+	if (quote === "'" && trimmed.endsWith("'")) {
+		const inner = trimmed.slice(1, -1);
+		if (!inner.includes("\\")) {
+			return inner;
+		}
+		const normalized = `"${inner.replaceAll('"', '\\"').replaceAll("\\'", "'")}"`;
+		const parsed = Result.try(() => JSON.parse(normalized) as unknown);
+		return Result.isSuccess(parsed) && typeof parsed.success === "string"
+			? parsed.success
+			: undefined;
+	}
+	if (quote === "`" && trimmed.endsWith("`") && !trimmed.includes("${")) {
+		return trimmed.slice(1, -1);
+	}
+	return undefined;
+}
+
+/**
+ * Fallback specifier scan used when OXC stops at a syntax error in a broken
+ * config file so relative imports below the broken expression stay watched.
+ */
+function scanFallbackModuleSpecifiers(
+	sourceText: string,
+): ReadonlyArray<string> {
+	const stripped = sourceText.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, " ");
+	const specifiers = new Set<string>();
+	const pattern =
+		/\b(?:import|export)\s+(?:[^;"']*?\s+from\s+)?(["'])([^"'\r\n]+)\1|\b(?:import|require)\s*\(\s*(["'])([^"'\r\n]+)\3\s*\)/g;
+	for (const match of stripped.matchAll(pattern)) {
+		const specifier = match[2] ?? match[4];
+		if (specifier !== undefined) {
+			specifiers.add(specifier);
+		}
+	}
+	return [...specifiers];
+}
+
+function collectModuleSpecifiers(input: {
+	readonly filePath: string;
+	readonly sourceText: string;
+}): ReadonlyArray<string> {
+	const specifiers = new Set<string>();
+	const parsed = Result.try(() => {
+		return parseSync(input.filePath, input.sourceText, {
+			lang: inferConfigParserLanguage(input.filePath),
+			sourceType: "unambiguous",
+		});
+	});
+	if (Result.isFailure(parsed)) {
+		return scanFallbackModuleSpecifiers(input.sourceText);
+	}
+	const { module: mod, program, errors } = parsed.success;
+	for (const imp of mod.staticImports) {
+		specifiers.add(imp.moduleRequest.value);
+	}
+	for (const exp of mod.staticExports) {
+		for (const entry of exp.entries) {
+			if (entry.moduleRequest !== null) {
+				specifiers.add(entry.moduleRequest.value);
+			}
+		}
+	}
+	for (const dyn of mod.dynamicImports) {
+		const raw = input.sourceText.slice(
+			dyn.moduleRequest.start,
+			dyn.moduleRequest.end,
+		);
+		const value = unquoteConfigSpecifier(raw);
+		if (value !== undefined) {
+			specifiers.add(value);
+		}
+	}
+	new Visitor({
+		CallExpression(node) {
+			const [firstArg] = node.arguments;
+			if (
+				node.callee.type === "Identifier" &&
+				node.callee.name === "require" &&
+				firstArg?.type === "Literal" &&
+				typeof firstArg.value === "string"
+			) {
+				specifiers.add(firstArg.value);
+			}
+		},
+	}).visit(program);
+	if (errors.length > 0) {
+		for (const fallback of scanFallbackModuleSpecifiers(input.sourceText)) {
+			specifiers.add(fallback);
+		}
+	}
+	return [...specifiers];
+}
+
 /**
  * Scans relative module imports reachable on disk from the Vite configuration
  * file without throwing so that a newly imported broken helper file is still
@@ -985,20 +1040,11 @@ function scanViteConfigLocalImports(input: {
 		if (Result.isFailure(sourceText)) {
 			continue;
 		}
-		const parsed = Result.try(() => {
-			return parse(sourceText.success, {
-				sourceType: "unambiguous",
-				errorRecovery: true,
-				plugins: ["typescript", "jsx"],
-			});
-		});
-		if (Result.isFailure(parsed)) {
-			continue;
-		}
 		const currentDir = dirname(currentFile);
-		for (const specifier of collectModuleSpecifiers(
-			parsed.success.program,
-		)) {
+		for (const specifier of collectModuleSpecifiers({
+			filePath: currentFile,
+			sourceText: sourceText.success,
+		})) {
 			const cleanSpecifier = specifier.replace(/[?#].*$/s, "");
 			if (
 				!cleanSpecifier.startsWith("./") &&
@@ -1018,77 +1064,6 @@ function scanViteConfigLocalImports(input: {
 		}
 	}
 	return resolvedImports;
-}
-
-type ParsedAstNode = {
-	readonly type?: unknown;
-	readonly source?: unknown;
-	readonly value?: unknown;
-	readonly name?: unknown;
-	readonly callee?: unknown;
-	readonly arguments?: unknown;
-};
-
-function collectModuleSpecifiers(program: unknown): ReadonlyArray<string> {
-	const specifiers: Array<string> = [];
-	const stack: Array<unknown> = [program];
-	for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
-		if (typeof node !== "object" || node === null) {
-			continue;
-		}
-		if (Array.isArray(node)) {
-			for (const element of node) {
-				stack.push(element);
-			}
-			continue;
-		}
-		const record = node as ParsedAstNode;
-		const { type } = record;
-		if (
-			(type === "ImportDeclaration" ||
-				type === "ExportNamedDeclaration" ||
-				type === "ExportAllDeclaration") &&
-			typeof record.source === "object" &&
-			record.source !== null &&
-			(record.source as ParsedAstNode).type === "StringLiteral" &&
-			typeof (record.source as ParsedAstNode).value === "string"
-		) {
-			specifiers.push((record.source as ParsedAstNode).value as string);
-		} else if (
-			type === "CallExpression" &&
-			typeof record.callee === "object" &&
-			record.callee !== null &&
-			Array.isArray(record.arguments)
-		) {
-			const callee = record.callee as ParsedAstNode;
-			const firstArg = record.arguments[0] as ParsedAstNode | undefined;
-			if (
-				(callee.type === "Import" ||
-					(callee.type === "Identifier" &&
-						callee.name === "require")) &&
-				typeof firstArg === "object" &&
-				firstArg !== null &&
-				firstArg.type === "StringLiteral" &&
-				typeof firstArg.value === "string"
-			) {
-				specifiers.push(firstArg.value);
-			}
-		}
-		for (const [key, value] of Object.entries(record)) {
-			if (
-				key !== "loc" &&
-				key !== "comments" &&
-				key !== "leadingComments" &&
-				key !== "trailingComments" &&
-				key !== "innerComments" &&
-				typeof value === "object" &&
-				value !== null
-			) {
-				stack.push(value);
-			}
-		}
-	}
-	return specifiers;
 }
 
 function resolveLocalModulePath(input: {

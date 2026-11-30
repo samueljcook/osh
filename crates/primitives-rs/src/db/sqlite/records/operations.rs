@@ -164,7 +164,7 @@ impl RecordStore<'_, '_> {
 			} {
 				return Ok(RecordMutationOutcome::Unchanged);
 			}
-			let _permission = TableAccessGuard::new(&tx.owner.record_authorization);
+			let _permission = TableAccessGuard::new(tx.owner.record_authorization());
 			match request.mutation {
 				RecordMutation::Delete => {
 					tx.execute(

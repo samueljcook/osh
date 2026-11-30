@@ -7,7 +7,7 @@ import {
 import {
 	checkRendererNeutralView,
 	type RendererNeutralViewDef,
-} from "../views.ts";
+} from "../protocol/views.js";
 
 /*
 View modules load through native dynamic `import`. A view file's default

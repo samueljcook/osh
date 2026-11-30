@@ -5,7 +5,7 @@ use crate::harness::{
 	PgTestHarnessEndpoint, PgTestHarnessPoolSettings, PgTestHarnessRole, create_pool_config,
 };
 use paranoid::db::{PgIdentifier, PoolConfig};
-use paranoid::sqlx::{AssertSqlSafe, PgConnection, raw_sql};
+use paranoid::sqlx::{AssertSqlSafe, PgConnection, query_as, query_scalar, raw_sql};
 use secrecy::SecretString;
 use std::sync::Arc;
 
@@ -143,23 +143,67 @@ impl PgTestHarnessDatabase {
 				format!("template0 {}", locale.create_database_clauses())
 			}
 			PgTestHarnessDatabaseTemplate::Database(template) => {
+				// PostgreSQL 14+ supports the 2-argument synchronous `pg_terminate_backend(pid, timeout)`
+				// form, which waits up to `timeout` milliseconds for each terminated backend to exit.
+				// A `false` return also occurs when a concurrent copy or the peer already ended that
+				// backend after `pg_stat_activity` was scanned, so re-check whether any unconfirmed
+				// PID remains connected to the template database before failing.
 				// The name is a validated identifier, so it is also a valid string literal.
+				let timeout_millis = i64::try_from(self.client.query_timeout.as_millis())
+					.unwrap_or(i64::MAX)
+					.max(1);
 				let disconnect = format!(
-					"SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity \
+					"SELECT pid, pg_catalog.pg_terminate_backend(pid, {timeout_millis}::pg_catalog.int8) \
+					 FROM pg_catalog.pg_stat_activity \
 					 WHERE datname OPERATOR(pg_catalog.=) '{}' AND pid OPERATOR(pg_catalog.<>) pg_catalog.pg_backend_pid()",
 					template.name.as_str()
 				);
-				self.client
+				let terminated: Vec<(i32, bool)> = self
+					.client
 					.run_query(
 						phase,
 						"could not end the sessions of the template database",
 						async {
-							raw_sql(AssertSqlSafe(disconnect))
-								.execute(&mut *connection)
+							query_as::<_, (i32, bool)>(AssertSqlSafe(disconnect))
+								.fetch_all(&mut *connection)
 								.await
 						},
 					)
 					.await?;
+				let unconfirmed_pids: Vec<i32> = terminated
+					.into_iter()
+					.filter_map(|(pid, exited)| (!exited).then_some(pid))
+					.collect();
+				if !unconfirmed_pids.is_empty() {
+					let still_connected_query = format!(
+						"SELECT EXISTS ( \
+						 SELECT 1 \
+						 FROM pg_catalog.pg_stat_activity \
+						 WHERE datname OPERATOR(pg_catalog.=) '{}' \
+						   AND pid OPERATOR(pg_catalog.=) ANY($1) \
+						 )",
+						template.name.as_str()
+					);
+					let still_connected: bool = self
+						.client
+						.run_query(
+							phase,
+							"could not verify whether sessions of the template database exited",
+							async {
+								query_scalar::<_, bool>(AssertSqlSafe(still_connected_query))
+									.bind(&unconfirmed_pids)
+									.fetch_one(&mut *connection)
+									.await
+							},
+						)
+						.await?;
+					if still_connected {
+						return Err(PgTestHarnessError::new(
+							phase,
+							"a session connected to the template database did not exit before termination timed out",
+						));
+					}
+				}
 				template.name.quoted().to_string()
 			}
 		};

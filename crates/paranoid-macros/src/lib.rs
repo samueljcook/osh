@@ -303,6 +303,7 @@ mod tests {
 			r#""{a}""#,
 			r#""SELECT {a}""#,
 			r#""SELECT\t{a}\n""#,
+			r#""SELECT\x0b{a}\x0b""#,
 			r#""f({a},{a})""#,
 			r#""x[{a}:1]""#,
 			r#""x={a};""#,
@@ -472,6 +473,66 @@ mod tests {
 		assert!(error_message(r#""SELECT 'a\\b'""#).contains("backslash in a string constant"));
 		assert!(expansion(r#""SELECT E'a\\b'""#).is_ok());
 		assert!(expansion(r#""SELECT U&'d\\0061t'""#).is_ok());
+	}
+
+	#[test]
+	fn string_constants_continue_across_newlines_and_line_comments_with_identical_escape_rules() {
+		for input in [
+			"\"SELECT 'a'\n'b' || {a}\", a = &x",
+			r#""SELECT 'a'\r'b' || {a}", a = &x"#,
+			"\"SELECT 'a' -- comment with \\\\ backslash\n\x0b'b' || {a}\", a = &x",
+			"\"SELECT E'a'\n'\\\\n' || {a}\", a = &x",
+			"\"SELECT E'a' -- comment\n '\\\\n' || {a}\", a = &x",
+			"\"SELECT U&'a'\n'\\\\0061' || {a}\", a = &x",
+			"\"SELECT 'a' -- $1\n|| {a}\", a = &x",
+		] {
+			assert!(
+				expansion(input).is_ok(),
+				"{input}: {}",
+				error_message(input)
+			);
+		}
+		for (input, message) in [
+			(
+				"\"SELECT 'a'\n' {a} '\", a = &x",
+				"`{a}` is inside a string constant",
+			),
+			(
+				"\"SELECT 'a' -- comment\n ' {a} '\", a = &x",
+				"`{a}` is inside a string constant",
+			),
+			(
+				"\"SELECT 'a' -- {a}\n 'b'\", a = &x",
+				"`{a}` is inside a comment",
+			),
+			(
+				"\"SELECT 'a'\n'unterminated\"",
+				"template ends inside a string constant",
+			),
+			(
+				"\"SELECT 'a'\n'b\\\\c'\"",
+				"backslash in a string constant without the E prefix",
+			),
+			(
+				"\"SELECT E'a' '\\\\n'\"",
+				"backslash in a string constant without the E prefix",
+			),
+			(
+				"\"SELECT U&'a' '\\\\0061'\"",
+				"backslash in a string constant without the E prefix",
+			),
+			(
+				"\"SELECT E'a' /*\n*/ '\\\\n'\"",
+				"backslash in a string constant without the E prefix",
+			),
+			("\"SELECT E'a'\n'\\\\'''\"", "backslash_quote"),
+		] {
+			assert!(
+				error_message(input).contains(message),
+				"{input}: {}",
+				error_message(input)
+			);
+		}
 	}
 
 	#[test]

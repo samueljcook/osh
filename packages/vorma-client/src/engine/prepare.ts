@@ -1,36 +1,36 @@
 import { awaitWithAbort } from "primitives-ts/async-work/cancellation";
 import { type ResourceScope } from "primitives-ts/resource-scopes";
 import { createSuccessResult } from "primitives-ts/results";
-import { preloadModules } from "../browser/module-preload.ts";
-import { preloadStaticPublicAssets } from "../browser/static-public-assets.ts";
+import { preloadModules } from "../dom/module-preload.js";
+import { preloadStaticPublicAssets } from "../dom/static-public-assets.js";
 import {
 	prepareStylesheets,
 	type PageStylesheets,
-} from "../browser/stylesheets.ts";
-import type { AnyPatternMatch } from "../generated-types.ts";
-import type { RedirectStatus } from "../protocol/constants.ts";
+} from "../dom/stylesheets.js";
+import type { RedirectStatus } from "../protocol/constants.js";
+import type { AnyPatternMatch } from "../protocol/generated-types.js";
+import type { BuildSkew, RequestKind } from "../protocol/results.js";
+import type { RendererNeutralViewDef } from "../protocol/views.js";
 import type {
 	DocumentAttrs,
 	HeadSections,
 	PageServerFailure,
 	RouteRecord,
-} from "../protocol/wire.ts";
-import type { BuildSkew, RequestKind } from "../results.ts";
-import type { RendererNeutralViewDef } from "../views.ts";
-import { getBootMetadata } from "./boot-metadata.ts";
+} from "../protocol/wire.js";
+import { getBootMetadata } from "./boot-metadata.js";
 import {
 	createConfirmation,
 	startClientLoader,
 	toKnownMatch,
 	type RunningLoader,
-} from "./client-loaders.ts";
-import type { FrameError, RouteEntry } from "./core-state.ts";
-import type { ClientCtx } from "./ctx.ts";
-import { reportFailure } from "./events.ts";
-import { loadView } from "./modules.ts";
-import { toBrowserPageError, toServerPageError } from "./page-error.ts";
-import { readPage } from "./read-page.ts";
-import { readDestination } from "./targets.ts";
+} from "./client-loaders.js";
+import type { FrameError, RouteEntry } from "./core-state.js";
+import type { ClientCtx } from "./ctx.js";
+import { reportFailure } from "./events.js";
+import { loadView } from "./modules.js";
+import { toBrowserPageError, toServerPageError } from "./page-error.js";
+import { readPage } from "./read-page.js";
+import { readDestination } from "./targets.js";
 
 /*
 Preparation: everything that a page needs before it can replace the committed
@@ -71,7 +71,8 @@ export type PreparationOutcome =
 	| PreparedPage
 	| {
 			readonly kind: "redirect";
-			readonly href: string;
+			readonly location: string;
+			readonly baseUrl: URL;
 			readonly status: RedirectStatus;
 	  }
 	| { readonly kind: "build-skew"; readonly skew: BuildSkew }

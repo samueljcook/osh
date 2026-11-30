@@ -21,6 +21,7 @@
 /// assert_eq!(exclusive_upper_bound(&[0xff]), None);
 /// assert_eq!(exclusive_upper_bound(b""), None);
 /// ```
+#[must_use]
 pub fn exclusive_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
 	let last = prefix.iter().rposition(|byte| *byte != u8::MAX)?;
 	let mut upper = prefix[..=last].to_vec();

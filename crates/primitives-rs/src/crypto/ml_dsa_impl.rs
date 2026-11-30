@@ -11,16 +11,17 @@ macro_rules! define_ml_dsa {
 		/// The FIPS 204 signature length in bytes.
 		pub const SIGNATURE_LEN: usize = $signature_len;
 		/// A signing key with zeroizing secret storage and redacted diagnostics.
-		pub struct SigningKey(ml_dsa::SigningKey<$params>);
+		pub struct SigningKey(Box<ml_dsa::SigningKey<$params>>);
 		impl SigningKey {
 			/// Derives a key from the exact 32-byte FIPS 204 seed.
 			pub fn from_seed(seed: &Key32) -> Self {
-				let bytes = Zeroizing::new(ml_dsa::Seed::from(*seed.expose_secret()));
-				Self(ml_dsa::SigningKey::from_seed(&bytes))
+				Self(Box::new(ml_dsa::SigningKey::from_seed(
+					seed.expose_secret().into(),
+				)))
 			}
 			/// Returns this signing key's public verification key.
 			pub fn verifying_key(&self) -> VerifyingKey {
-				VerifyingKey(self.0.verifying_key())
+				VerifyingKey(Box::new(self.0.verifying_key()))
 			}
 			/// Signs with fresh platform randomness and an explicit FIPS context.
 			pub fn sign(&self, input: SignatureMsg<'_>) -> Result<Signature, SignatureError> {
@@ -28,15 +29,15 @@ macro_rules! define_ml_dsa {
 				let mut randomizer = Zeroizing::new([0; 32]);
 				crate::random::secure_bytes::fill_random_bytes(randomizer.as_mut())
 					.map_err(SignatureError::Random)?;
-				self.0
+				let mut rng = FixedRandomness(randomizer.as_ref());
+				let signature = self
+					.0
 					.expanded_key()
-					.sign_randomized(
-						input.msg,
-						input.context,
-						&mut FixedRandomness(randomizer.as_ref()),
-					)
-					.map(Signature)
-					.map_err(|_| SignatureError::InvalidInput)
+					.sign_randomized(input.msg, input.context, &mut rng)
+					.map(|sig| Signature(Box::new(sig)))
+					.map_err(|_| SignatureError::InvalidInput)?;
+				assert!(rng.0.is_empty(), "ML-DSA randomizer consumption");
+				Ok(signature)
 			}
 		}
 		impl std::fmt::Debug for SigningKey {
@@ -46,14 +47,14 @@ macro_rules! define_ml_dsa {
 		}
 		/// A parsed FIPS 204 public verification key.
 		#[derive(Clone, Debug, PartialEq)]
-		pub struct VerifyingKey(ml_dsa::VerifyingKey<$params>);
+		pub struct VerifyingKey(Box<ml_dsa::VerifyingKey<$params>>);
 		impl Eq for VerifyingKey {}
 		impl VerifyingKey {
 			/// Parses an exact-length FIPS 204 public key.
 			pub fn parse(bytes: &[u8]) -> Result<Self, SignatureError> {
 				let encoded = ml_dsa::EncodedVerifyingKey::<$params>::try_from(bytes)
 					.map_err(|_| SignatureError::InvalidInput)?;
-				Ok(Self(ml_dsa::VerifyingKey::decode(&encoded)))
+				Ok(Self(Box::new(ml_dsa::VerifyingKey::decode(&encoded))))
 			}
 			/// Encodes this public key using FIPS 204.
 			pub fn to_bytes(&self) -> [u8; PUBLIC_KEY_LEN] {
@@ -82,7 +83,7 @@ macro_rules! define_ml_dsa {
 		}
 		/// A structurally parsed FIPS 204 detached signature.
 		#[derive(Clone, Debug, PartialEq)]
-		pub struct Signature(ml_dsa::Signature<$params>);
+		pub struct Signature(Box<ml_dsa::Signature<$params>>);
 		impl Eq for Signature {}
 		impl Signature {
 			/// Rejects malformed length and noncanonical FIPS 204 encodings.
@@ -90,7 +91,7 @@ macro_rules! define_ml_dsa {
 				let encoded = ml_dsa::EncodedSignature::<$params>::try_from(bytes)
 					.map_err(|_| SignatureError::InvalidInput)?;
 				ml_dsa::Signature::decode(&encoded)
-					.map(Self)
+					.map(|sig| Self(Box::new(sig)))
 					.ok_or(SignatureError::InvalidInput)
 			}
 			/// Encodes this signature using FIPS 204.

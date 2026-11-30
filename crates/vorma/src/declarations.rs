@@ -12,13 +12,13 @@ use bytes::Bytes;
 use futures_util::future::{self, BoxFuture, FutureExt};
 use http::Method;
 use primitives_rs::async_work::memoized_tasks::TaskCtx;
-use primitives_rs::tsgen::{self, TsGen, TypePhase, TypeRef, TypeRegistry};
+use primitives_rs::tsgen::{self as tsgen, TsGen, TypePhase, TypeRef, TypeRegistry};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::ctx::{ApiEndpointCtx, HandlerFacts, RequestFacts, TaskMiddlewareCtx, ViewLoaderCtx};
 use crate::form::{FormBody, FormInput};
-use crate::json_objects::JsonObjectPositions;
+use crate::inputs::json_objects::JsonObjectPositions;
 use crate::outcome::{
 	ApiEndpointTypes, HandlerLabel, Outcome, RedirectingApiEndpoint, from_api_endpoint_result,
 	from_task_middleware_result, from_view_loader_result, invalid_input_outcome,
@@ -468,13 +468,16 @@ fn is_length_limit_error(error: &(dyn std::error::Error + 'static)) -> bool {
 /// a body that nests arrays and objects deeper than 128 levels where the
 /// input type declares a value.
 ///
-/// That rule does not protect an endpoint without JSON input from a cross-site
-/// request. An endpoint with input `()` reads no body and checks no media type,
-/// and a form endpoint reads the media types that a cross-site form sends, so
-/// both run for a cross-site form request. Vorma checks neither `Origin` nor
-/// `Sec-Fetch-Site`. An application that authenticates requests by a cookie
-/// must make that check itself, in the host's middleware or in a task
-/// middleware.
+/// Every [`ApiEndpointKind::Mutation`] endpoint enforces stateless cross-origin
+/// protection by default before task middleware, body decoding, and the handler
+/// run, including endpoints with `()` or [`FormInput`] input. Vorma checks
+/// `Sec-Fetch-Site` (allowing `"same-origin"` and `"none"`) and falls back to
+/// comparing `Origin` against the request authority when `Sec-Fetch-Site` is
+/// absent. Requests that omit both headers (such as non-browser clients) are
+/// allowed. Cross-origin browser requests receive HTTP 403 unless the origin is
+/// listed in [`App::trusted_origins`](crate::App::trusted_origins) or the
+/// endpoint opts out with [`ApiEndpoint::allow_cross_origin`]. A mutation
+/// endpoint cannot use `GET`.
 ///
 /// A `GET`
 /// endpoint's search shape cannot declare a top-level field named
@@ -581,6 +584,9 @@ pub struct ApiEndpoint<State> {
 	pub(crate) max_request_body_size: Option<usize>,
 	/// `None` until [`Self::set_form_input_limits`] sets them.
 	pub(crate) form_input_limits: Option<FormInputLimits>,
+	/// `false` until [`Self::allow_cross_origin`] opts a mutation out of default
+	/// same-origin protection.
+	pub(crate) allow_cross_origin: bool,
 	pub(crate) types: ApiEndpointTypes,
 	pub(crate) collect_types_fn: CollectTypes,
 	pub(crate) invoke_handler_fn: HandlerInvoker<Invocation<State, ApiEndpointInputSource>>,
@@ -598,6 +604,7 @@ impl<State> Clone for ApiEndpoint<State> {
 			is_search_input_valid_fn: self.is_search_input_valid_fn,
 			max_request_body_size: self.max_request_body_size,
 			form_input_limits: self.form_input_limits.clone(),
+			allow_cross_origin: self.allow_cross_origin,
 			types: self.types,
 			collect_types_fn: self.collect_types_fn,
 			invoke_handler_fn: Arc::clone(&self.invoke_handler_fn),
@@ -714,6 +721,7 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 			is_search_input_valid_fn: Input::__is_search_input_valid,
 			max_request_body_size: None,
 			form_input_limits: None,
+			allow_cross_origin: false,
 			types,
 			collect_types_fn: collect_types::<Input, Output, DeclaredError>,
 			invoke_handler_fn: Arc::new(invoke_handler),
@@ -741,6 +749,18 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 	/// limits apply in addition to the endpoint's body limit.
 	pub fn set_form_input_limits(mut self, limits: FormInputLimits) -> Self {
 		self.form_input_limits = Some(limits);
+		self
+	}
+
+	/// Opts this [`ApiEndpointKind::Mutation`] endpoint out of Vorma's default
+	/// `Sec-Fetch-Site` and `Origin` cross-origin protection.
+	///
+	/// Use this only for endpoints that intentionally accept cross-origin
+	/// browser requests, such as public webhooks or cross-origin form targets.
+	/// Calling this on an [`ApiEndpointKind::Query`] endpoint fails when loading
+	/// the app.
+	pub fn allow_cross_origin(mut self) -> Self {
+		self.allow_cross_origin = true;
 		self
 	}
 }

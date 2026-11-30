@@ -4,11 +4,11 @@
 		"composite": true,
 		"declaration": true,
 		"declarationMap": true,
-		"emitDeclarationOnly": true,
 		"lib": ["ES2022"],
 		"module": "Preserve",
 		"moduleResolution": "Bundler",
 		"noEmit": false,
+		"rewriteRelativeImportExtensions": true,
 		"target": "ES2022",
 		"types": []
 	}

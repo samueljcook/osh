@@ -67,7 +67,7 @@ impl PgNativeUpgradeParticipants {
 		request: &SourceWriterRetirementRequest<'_>,
 	) -> Result<SourceWriterRetirementResult, NativeUpgradeParticipantsError> {
 		let source_phase = pinned_gate.phase();
-		let PgInstallationAdmissionBinding::Imported { native, source } =
+		let PgInstallationAdmissionBinding::Imported { native, source, .. } =
 			self.config.installation_binding.as_ref()
 		else {
 			return Err(NativeUpgradeParticipantsError::ImportedInstallationRequired);

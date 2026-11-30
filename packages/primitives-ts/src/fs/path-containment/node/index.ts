@@ -105,7 +105,7 @@ export async function resolveCanonicalPath(input: {
 /** Describes why `checkPathContained` rejected or could not resolve a path. */
 export type PathContainmentError =
 	| {
-			/** The path is outside the directory as text. */
+			/** The lexical or canonical path is outside the directory. */
 			readonly kind: "outside-dir";
 			readonly msg: string;
 	  }

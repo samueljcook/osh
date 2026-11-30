@@ -1,3 +1,19 @@
 [workspace]
-members = ["crates/*"]
+members = [
+	"crates/labs-rs",
+	"crates/paranoid",
+	"crates/paranoid-macros",
+	"crates/paranoid-sql-lexer",
+	"crates/paranoid-testing",
+	"crates/primitives-rs",
+	"crates/primitives-rs-macros",
+	"crates/primitives-rs-macros-core",
+	"crates/vorma",
+	"crates/vorma-macros",
+	"crates/vorma-path-wire",
+	"examples/vorma/server",
+]
 resolver = "3"
+
+[patch.crates-io]
+vorma = { path = "crates/vorma" }

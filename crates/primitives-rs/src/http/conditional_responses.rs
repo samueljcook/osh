@@ -1,11 +1,10 @@
 //! Bounded ETag generation and `If-None-Match` handling for ordinary HTTP services.
 //!
-//! Enable the `conditional-responses` Cargo feature. [`EtagLayer`] runs on a
-//! Tokio runtime with timers enabled. Applications retain cache policy,
-//! authentication, authorization, date-based validation, and mutation
-//! preconditions. Date-based validation must ignore If-Modified-Since when a
-//! request has If-None-Match, as [`EtagLayer`] describes. Body-derived ETags
-//! save transfer after the handler runs; [`if_none_match_matches`] also
+//! [`EtagLayer`] runs on a Tokio runtime with timers enabled. Applications retain
+//! cache policy, authentication, authorization, date-based validation, and
+//! mutation preconditions. Date-based validation must ignore If-Modified-Since
+//! when a request has If-None-Match, as [`EtagLayer`] describes. Body-derived
+//! ETags save transfer after the handler runs; [`if_none_match_matches`] also
 //! supports cheap handler-level validation.
 //!
 //! ```
@@ -286,11 +285,10 @@ where
 			let tag = generate_etag(&bytes, &parts.headers, &config);
 			let matches = if_none_match_matches(&request_headers, &tag);
 			parts.headers.insert(ETAG, tag);
-			let response = Response::from_parts(parts, EtagBody::buffered(bytes));
 			Ok(if matches {
-				not_modified(response.into_parts().0)
+				not_modified(parts)
 			} else {
-				response
+				Response::from_parts(parts, EtagBody::buffered(bytes))
 			})
 		})
 	}
@@ -412,6 +410,8 @@ fn prepare_not_modified(parts: &mut http::response::Parts) {
 		"content-md5",
 		"content-range",
 		"content-disposition",
+		"content-digest",
+		"repr-digest",
 		"digest",
 		"transfer-encoding",
 		"trailer",

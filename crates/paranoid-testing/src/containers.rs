@@ -41,12 +41,16 @@ const PGBOUNCER_CONFIG_PATH: &str = "/tmp/paranoid-pgbouncer.ini";
 const SUPERUSER_PASSWORD_PATH: &str = "/tmp/paranoid-superuser-password";
 const PGBOUNCER_USERLIST_PATH: &str = "/tmp/paranoid-userlist.txt";
 
-/// This struct pairs the end of a lifecycle budget with the name of the configuration setting
-/// that defines that budget so that an error can name the setting to raise.
+/// This struct pairs a [`primitives_rs::time::Deadline`] with the name of the configuration
+/// setting that defines that budget so that an error can name the setting to raise.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Deadline {
-	end: Instant,
+	end: primitives_rs::time::Deadline,
 	setting: &'static str,
+}
+
+fn runtime_now() -> std::time::Instant {
+	Instant::now().into_std()
 }
 
 impl Deadline {
@@ -54,10 +58,9 @@ impl Deadline {
 		budget: Duration,
 		setting: &'static str,
 	) -> Result<Self, PgTestHarnessError> {
-		Instant::now()
-			.checked_add(budget)
+		primitives_rs::time::Deadline::new_from_base(runtime_now(), budget)
 			.map(|end| Self { end, setting })
-			.ok_or_else(|| {
+			.map_err(|_| {
 				PgTestHarnessError::new(
 					PgTestHarnessPhase::Config,
 					format!("{setting} exceeds the runtime's clock range"),
@@ -70,20 +73,15 @@ impl Deadline {
 		if other.end < self.end { other } else { self }
 	}
 
-	pub(crate) fn remaining(self) -> Option<Duration> {
-		self.end.checked_duration_since(Instant::now())
-	}
-
 	pub(crate) fn has_passed(self) -> bool {
-		Instant::now() >= self.end
+		self.end.check_at(runtime_now()).is_err()
 	}
 
 	pub(crate) fn check(self, phase: PgTestHarnessPhase) -> Result<(), PgTestHarnessError> {
-		if self.has_passed() {
-			Err(self.elapsed_error(phase))
-		} else {
-			Ok(())
-		}
+		self.end
+			.check_at(runtime_now())
+			.map(|_| ())
+			.map_err(|_| self.elapsed_error(phase))
 	}
 
 	pub(crate) fn elapsed_error(self, phase: PgTestHarnessPhase) -> PgTestHarnessError {
@@ -97,7 +95,7 @@ pub(crate) async fn until<T>(
 	work: impl Future<Output = Result<T, PgTestHarnessError>>,
 ) -> Result<T, PgTestHarnessError> {
 	deadline.check(phase)?;
-	tokio::time::timeout_at(deadline.end, work)
+	tokio::time::timeout_at(Instant::from_std(deadline.end.instant()), work)
 		.await
 		.unwrap_or_else(|_| Err(deadline.elapsed_error(phase)))
 }
@@ -126,16 +124,10 @@ impl RuntimeAddress {
 		}
 	}
 
-	/// Whether a reservation record names this runtime. A record with a three-part identifier
-	/// names its runtime by its process's `DOCKER_HOST`, or by an empty text when that process
-	/// had none and therefore used the first default socket that existed.
+	/// Whether a reservation record names this runtime.
 	pub(crate) fn is_recorded_as(&self, recorded: &RecordedRuntime) -> bool {
 		match recorded {
 			RecordedRuntime::Address(url) => url == self.url(),
-			RecordedRuntime::DockerHost(value) => match self {
-				Self::DockerHost(url) => url == value,
-				Self::DefaultSocket(_) => value.is_empty(),
-			},
 		}
 	}
 }
@@ -363,7 +355,7 @@ fn stop_phase(target: CreationTarget) -> PgTestHarnessPhase {
 	}
 }
 
-fn container_name(run_id: &str, target: CreationTarget) -> String {
+pub(crate) fn container_name(run_id: &str, target: CreationTarget) -> String {
 	format!("paranoid-testing-{run_id}-{}", container_server(target))
 }
 
@@ -619,6 +611,25 @@ fn establishes_non_creation(error: &DockerError) -> bool {
 	}
 }
 
+/// Ensures `image` is present locally in `docker`, pulling it once if absent.
+pub(crate) async fn ensure_image(
+	docker: &Docker,
+	image: &ImageReference,
+	end: Deadline,
+	phase: PgTestHarnessPhase,
+) -> Result<(), PgTestHarnessError> {
+	until(end, phase, async {
+		match docker.inspect_image(&image.reference).await {
+			Ok(_) => Ok(()),
+			Err(DockerError::DockerResponseServerError {
+				status_code: 404, ..
+			}) => pull_image(docker, image, phase).await,
+			Err(error) => Err(operation_error(phase, "could not inspect the image", error)),
+		}
+	})
+	.await
+}
+
 async fn pull_image(
 	docker: &Docker,
 	image: &ImageReference,
@@ -651,7 +662,7 @@ struct ContainerFile<'a> {
 	content: &'a str,
 }
 
-/// Copies `files` into the container as files of the user root with the mode 0600. The body of
+/// Copies private files into the container with mode 0600 and the configured container user as owner. The body of
 /// the request is a stream, so the client's request log, which shows a complete body, does not
 /// show the files, which contain passwords.
 async fn upload_files(
@@ -670,7 +681,12 @@ async fn upload_files(
 	docker
 		.upload_to_container(
 			&container.id,
-			Some(UploadToContainerOptionsBuilder::new().path("/").build()),
+			Some(
+				UploadToContainerOptionsBuilder::new()
+					.path("/")
+					.copy_uidgid("true")
+					.build(),
+			),
 			body_stream(futures_util::stream::iter([archive.into()])),
 		)
 		.await
@@ -966,18 +982,13 @@ pub(crate) async fn remove_uncertain_container_by_name(
 	settle_budget: Duration,
 	deadline: Deadline,
 ) -> Result<NameRemoval, DockerError> {
-	let settle_end = Instant::now()
-		.checked_add(settle_budget)
-		.filter(|&candidate| candidate < deadline.end);
+	let poll_deadline = primitives_rs::time::Deadline::new_from_base(runtime_now(), settle_budget)
+		.map_or(deadline.end, |candidate| candidate.min(deadline.end));
 	loop {
 		match remove_container_by_name(docker, run_id, target).await? {
 			NameRemoval::Removed => return Ok(NameRemoval::Removed),
 			NameRemoval::NoContainer => {
-				let remaining = match settle_end {
-					Some(candidate) => candidate.checked_duration_since(Instant::now()),
-					None => deadline.remaining(),
-				};
-				let Some(remaining) = remaining.filter(|duration| !duration.is_zero()) else {
+				let Some(remaining) = poll_deadline.remaining_at(runtime_now()) else {
 					return Ok(NameRemoval::NoContainer);
 				};
 				tokio::time::sleep(remaining.min(UNCERTAIN_CREATION_POLL_INTERVAL)).await;

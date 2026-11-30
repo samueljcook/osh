@@ -1,6 +1,6 @@
 //! The complete initial opaque-byte policy derives from the actual raw component.
 
-use crate::installation::contract::{
+use crate::contract::{
 	ComponentPolicy, ComponentPolicyFields, ComponentSettings, StateContractError,
 };
 

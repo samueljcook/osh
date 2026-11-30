@@ -30,48 +30,45 @@ type MaximumRow = (Option<Bytea>, Option<Bytea>, i64);
 
 /// An inclusive upper bound with the existing exclusive lower cursor and row limit.
 /// Parsing excludes an exhausted or reversed range; this request grants no verification authority.
-pub(crate) struct RecordVerificationPageRequest {
+pub struct RecordVerificationPageRequest {
 	page: NamespacePageRequest,
 	upper_key: RecordKey,
 }
 impl RecordVerificationPageRequest {
-	pub(crate) fn new(
-		page: NamespacePageRequest,
-		upper_key: RecordKey,
-	) -> Result<Self, RecordPageError> {
+	pub fn new(page: NamespacePageRequest, upper_key: RecordKey) -> Result<Self, RecordPageError> {
 		if page.after_key().is_some_and(|after| after >= &upper_key) {
 			return Err(RecordPageError::InvalidVerificationRange);
 		}
 		Ok(Self { page, upper_key })
 	}
-	pub(crate) fn page(&self) -> &NamespacePageRequest {
+	pub fn page(&self) -> &NamespacePageRequest {
 		&self.page
 	}
-	pub(crate) fn upper_key(&self) -> &RecordKey {
+	pub fn upper_key(&self) -> &RecordKey {
 		&self.upper_key
 	}
 }
 
 /// Empty differs from an actual empty byte key. Neither observation supplies a writer barrier.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum RecordMaximumValuedKey {
+pub enum RecordMaximumValuedKey {
 	Empty,
 	Key(RecordKey),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct RecordMaximumRead {
+pub struct RecordMaximumRead {
 	maximum: RecordMaximumValuedKey,
 }
 impl RecordMaximumRead {
-	pub(crate) fn maximum(&self) -> &RecordMaximumValuedKey {
+	pub fn maximum(&self) -> &RecordMaximumValuedKey {
 		&self.maximum
 	}
 }
 
 /// Page failures expose no raw identity, body, projection values, or driver parameters.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum RecordPageError {
+pub enum RecordPageError {
 	#[error("native record page database work failed")]
 	Database(#[from] DatabaseError),
 	#[error("native record page physical parsing failed")]
@@ -93,7 +90,7 @@ pub(crate) enum RecordPageError {
 impl PgPointStorage {
 	/// Discovers valued keys for conversion. Callers must acquire and decode every selected
 	/// record before changing it; this observation supplies no metadata or mutation authority.
-	pub(crate) async fn read_conversion_keys(
+	pub async fn read_conversion_keys(
 		&self,
 		tx: &mut Tx<'_>,
 		request: &NamespacePageRequest,
@@ -134,7 +131,7 @@ impl PgPointStorage {
 	}
 
 	/// Reads one bounded namespace page, including expired values and excluding reservations.
-	pub(crate) async fn read_page(
+	pub async fn read_page(
 		&self,
 		tx: &mut Tx<'_>,
 		request: &NamespacePageRequest,
@@ -146,7 +143,7 @@ impl PgPointStorage {
 	/// Reads a closed verification range through one full-row statement and its materialized clock.
 	/// No body refetch, projector, encoder, writer exclusion or durable checkpoint is supplied
 	/// here.
-	pub(crate) async fn read_verification_page(
+	pub async fn read_verification_page(
 		&self,
 		tx: &mut Tx<'_>,
 		request: &RecordVerificationPageRequest,
@@ -218,7 +215,7 @@ ORDER BY record.key USING OPERATOR(pg_catalog.<)
 
 	/// Observes at most one maximum valued key and one clock in the exact namespace.
 	/// Expired values are included. Empty observations exclude only rows visible to this statement.
-	pub(crate) async fn read_maximum_valued_key(
+	pub async fn read_maximum_valued_key(
 		&self,
 		tx: &mut Tx<'_>,
 		namespace: &RecordNamespace,

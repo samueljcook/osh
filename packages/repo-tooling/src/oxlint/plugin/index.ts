@@ -3,7 +3,7 @@ import * as convertibleNamingConvention from "../rules/convertible-naming-conven
 import * as noCommonBooleanFunctionPrefixes from "../rules/no-common-boolean-function-prefixes.ts";
 import * as noComplexImplicitReturn from "../rules/no-complex-implicit-return.ts";
 
-export const PLUGIN_NAME = "vorma";
+export const PLUGIN_NAME = "repo-tooling";
 
 export default definePlugin({
 	meta: { name: PLUGIN_NAME },

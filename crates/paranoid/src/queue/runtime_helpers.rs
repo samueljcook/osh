@@ -1,4 +1,5 @@
 use super::engine::{OwnedJobMutation, RequiredExecutionState};
+use super::error::FromNativeQueueError;
 use super::{
 	ClaimedJob, DatabaseOperationKind, DeadLetterReason, Duration, HeartbeatError, JobId,
 	JobTimeout, MAX_RETRY_BACKOFF, MAX_WORKER_CONCURRENCY, MIN_RETRY_BACKOFF, OwnedJobUpdate,
@@ -6,8 +7,9 @@ use super::{
 	RetryPolicyError, StoredJobTimeout, TaskError, TaskName, UndeliveredClaimRelease,
 	WorkerClaimError, WorkerClaimToken, WorkerConfigError, WorkerOwnerId, WorkerPersistenceError,
 	WorkerQueue, WorkerRequeueError, WorkerStepError, WorkerStepFailure, WritePool, WriteTx,
-	finish_pool_owned_write_transaction_and_preserve_rollback_error, is_error_msg_storable,
-	owned_portable_query, validate_retry_schedule, worker,
+	finish_pool_owned_write_transaction_and_preserve_rollback_error,
+	finish_pool_owned_write_transaction_rolled_back_and_preserve_rollback_error,
+	is_error_msg_storable, owned_portable_query, validate_retry_schedule, worker,
 };
 use primitives_rs::random::jitter::{SymmetricJitter, generate_random_unit_f64};
 use primitives_rs::random::secure_bytes as random;
@@ -87,22 +89,40 @@ pub(super) async fn run_worker_step<T, Failure: WorkerStepFailure>(
 	timeout: Duration,
 	work: impl AsyncFnOnce(&mut WriteTx<'_>) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
+	run_worker_step_until(pool, operation, timeout, std::future::pending(), work).await
+}
+
+/// A stop can interrupt acquisition or statements. Once the worker starts ending the
+/// transaction, it observes the outcome under the same database operation deadline.
+async fn run_worker_step_until<T, Failure: WorkerStepFailure>(
+	pool: &WritePool,
+	operation: &'static str,
+	timeout: Duration,
+	on_stop: impl Future<Output = T>,
+	work: impl AsyncFnOnce(&mut WriteTx<'_>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
 	if Deadline::new_after(timeout).is_err() {
 		return Err(Failure::timed_out(operation, timeout));
 	}
 	let Some(tokio_deadline) = tokio::time::Instant::now().checked_add(timeout) else {
 		return Err(Failure::timed_out(operation, timeout));
 	};
-	let mut tx = begin_worker_database_operation(pool, operation, timeout, tokio_deadline).await?;
-	let marker = tx.statement_interruption_marker();
-	let result = match tokio::time::timeout_at(tokio_deadline, work(&mut tx)).await {
-		Ok(result) => result,
-		Err(_) => {
-			marker.mark_interrupted();
-			drop(tx);
-			return Err(Failure::timed_out(operation, timeout));
-		}
+	let prepare = async {
+		let mut tx =
+			begin_worker_database_operation(pool, operation, timeout, tokio_deadline).await?;
+		let mut guard = tx.track_statement_interruption();
+		let result = tokio::time::timeout_at(tokio_deadline, work(&mut tx))
+			.await
+			.map_err(|_| Failure::timed_out(operation, timeout))?;
+		guard.complete();
+		Ok::<_, Failure>((tx, result))
 	};
+	let (mut tx, result) = tokio::select! {
+		biased;
+		stopped = on_stop => return Ok(stopped),
+		prepared = prepare => prepared?,
+	};
+	let marker = tx.statement_interruption_marker();
 	let committing = result.is_ok();
 	match tokio::time::timeout_at(
 		tokio_deadline,
@@ -122,10 +142,57 @@ pub(super) async fn run_worker_step<T, Failure: WorkerStepFailure>(
 	}
 }
 
-/// Claims due pending jobs in one worker step. When the step ends without a delivered result
-/// and its `COMMIT` may have succeeded (the caller drops the future, or the `COMMIT` fails or
-/// its answer is lost), the claim is released by its token in the background and on a
-/// best-effort basis.
+/// Runs `work` in a write transaction that always rolls back on completion so that
+/// `FOR UPDATE ... SKIP LOCKED` candidate locks end cleanly without `SAVEPOINT` subtransactions.
+async fn run_worker_step_rolled_back_until<T, Failure: WorkerStepFailure>(
+	pool: &WritePool,
+	operation: &'static str,
+	timeout: Duration,
+	on_stop: impl Future<Output = T>,
+	work: impl AsyncFnOnce(&mut WriteTx<'_>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+	if Deadline::new_after(timeout).is_err() {
+		return Err(Failure::timed_out(operation, timeout));
+	}
+	let Some(tokio_deadline) = tokio::time::Instant::now().checked_add(timeout) else {
+		return Err(Failure::timed_out(operation, timeout));
+	};
+	let prepare = async {
+		let mut tx =
+			begin_worker_database_operation(pool, operation, timeout, tokio_deadline).await?;
+		let mut guard = tx.track_statement_interruption();
+		let result = tokio::time::timeout_at(tokio_deadline, work(&mut tx))
+			.await
+			.map_err(|_| Failure::timed_out(operation, timeout))?;
+		guard.complete();
+		Ok::<_, Failure>((tx, result))
+	};
+	let (mut tx, result) = tokio::select! {
+		biased;
+		stopped = on_stop => return Ok(stopped),
+		prepared = prepare => prepared?,
+	};
+	let marker = tx.statement_interruption_marker();
+	match tokio::time::timeout_at(
+		tokio_deadline,
+		finish_worker_rollback_operation(tx, operation, timeout, result),
+	)
+	.await
+	{
+		Ok(finished) => finished,
+		Err(_) => {
+			marker.mark_interrupted();
+			Err(Failure::timed_out(operation, timeout))
+		}
+	}
+}
+
+/// Claims due pending jobs in one worker step. Candidate selection runs in a rolled-back
+/// transaction so that `FOR UPDATE SKIP LOCKED` locks release cleanly without `SAVEPOINT`
+/// subtransaction XIDs before claiming in canonical order. When the claim step ends without a
+/// delivered result and its `COMMIT` may have succeeded (the caller drops the future, or the
+/// `COMMIT` fails or its answer is lost), the claim is released by its token in the background
+/// and on a best-effort basis.
 pub(super) async fn claim_available_jobs_for_worker_with_database_operation_timeout(
 	queue: &WorkerQueue,
 	pool: &WritePool,
@@ -133,23 +200,51 @@ pub(super) async fn claim_available_jobs_for_worker_with_database_operation_time
 	claim_limit: u32,
 	worker_owner_id: &WorkerOwnerId,
 	timeout: Duration,
+	shutdown: &worker::model::RuntimeCancellationSignal,
 ) -> Result<Vec<ClaimedJob>, WorkerClaimError> {
+	let names: Vec<&str> = registered_task_names.iter().map(TaskName::as_str).collect();
+	let candidates: Vec<JobId> = run_worker_step_rolled_back_until(
+		pool,
+		"select due jobs",
+		timeout,
+		async {
+			shutdown.wait_until_cancellation_requested().await;
+			Vec::new()
+		},
+		async |tx| {
+			queue
+				.select_due(tx, &names, claim_limit)
+				.await
+				.map_err(WorkerClaimError::from_native_queue_error)
+		},
+	)
+	.await?;
+	if candidates.is_empty() {
+		return Ok(Vec::new());
+	}
 	let worker_claim_token = WorkerClaimToken::generate()?;
 	let mut undelivered_claim =
 		UndeliveredClaimRelease::arm(queue, pool, worker_owner_id, &worker_claim_token, timeout);
-	let result: Result<Vec<ClaimedJob>, WorkerClaimError> =
-		run_worker_step(pool, "claim available jobs", timeout, async |tx| {
+	let result: Result<Vec<ClaimedJob>, WorkerClaimError> = run_worker_step_until(
+		pool,
+		"claim available jobs",
+		timeout,
+		async {
+			shutdown.wait_until_cancellation_requested().await;
+			Vec::new()
+		},
+		async |tx| {
 			queue
-				.worker_claim(
+				.worker_claim_candidates(
 					tx,
-					registered_task_names,
-					claim_limit,
+					&candidates,
 					worker_owner_id,
 					worker_claim_token.clone(),
 				)
 				.await
-		})
-		.await;
+		},
+	)
+	.await;
 	let commit_outcome_unknown = result
 		.as_ref()
 		.err()
@@ -473,6 +568,30 @@ async fn finish_worker_database_operation<T, Failure: WorkerStepFailure>(
 	});
 
 	finish_pool_owned_write_transaction_and_preserve_rollback_error(
+		operation,
+		tx,
+		result,
+		Failure::from_database_error,
+		|_operation, error, rollback_error| Failure::from_rollback_failure(error, rollback_error),
+	)
+	.await
+}
+
+async fn finish_worker_rollback_operation<T, Failure: WorkerStepFailure>(
+	tx: WriteTx<'_>,
+	operation: &'static str,
+	timeout: Duration,
+	result: Result<T, Failure>,
+) -> Result<T, Failure> {
+	let result = result.map_err(|error| {
+		if is_error_pg_statement_timeout(&error) {
+			Failure::timed_out(operation, timeout)
+		} else {
+			error
+		}
+	});
+
+	finish_pool_owned_write_transaction_rolled_back_and_preserve_rollback_error(
 		operation,
 		tx,
 		result,

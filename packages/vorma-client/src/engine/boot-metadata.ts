@@ -1,4 +1,4 @@
-import type { BootMetadata, ClientCtx } from "./ctx.ts";
+import type { BootMetadata, ClientCtx } from "./ctx.js";
 
 /**
  * The document's build metadata. Every caller runs after boot has read it:

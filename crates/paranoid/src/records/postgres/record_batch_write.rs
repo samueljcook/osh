@@ -25,7 +25,7 @@ struct PreparedBatch {
 impl PgPointStorage {
 	/// The caller owns acquisition, rollback, and progress. All values are prepared before any
 	/// mutation, and each returned identity must occur exactly once in the requested batch.
-	pub(in crate::records) async fn write_records(
+	pub async fn write_records(
 		&self,
 		tx: &mut WriteTx<'_>,
 		records: Vec<(RecordIdentity, EncodedRecord)>,

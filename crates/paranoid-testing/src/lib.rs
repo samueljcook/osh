@@ -98,9 +98,9 @@
 //! use std::time::Duration;
 //!
 //! let harness = PgTestHarness::start(PgTestHarnessConfig {
-//!     pg_image: "docker.io/library/postgres:16".to_owned(),
-//!     pgbouncer_image: "docker.io/hyperized/pgbouncer@sha256:7948b561791a7888f69e6d94b763c11847f63a0092ab5bd446108d5ce2c4b192".to_owned(),
-//!     expected_pgbouncer_version: "1.25.2".to_owned(),
+//!     pg_image: "docker.io/library/postgres@sha256:07abc3f43c9395b0bdbbab36bc25ddb0e8d83cd4fcafb5fb7d6abe14ff156dd8".to_owned(),
+//!     pgbouncer_image: "ghcr.io/cloudnative-pg/pgbouncer@sha256:2fa259d22b8ffc0218a2421298909fb36bf45ceff7652f36bcf7b63197103fb0".to_owned(),
+//!     expected_pgbouncer_version: "1.26.1".to_owned(),
 //!     startup_timeout: Duration::from_secs(300),
 //!     cleanup_timeout: Duration::from_secs(60),
 //!     pg_startup_timeout: Duration::from_secs(60),

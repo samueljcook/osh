@@ -4,18 +4,18 @@
 //! validate an existing one. This adapter supplies no runtime or legacy protocol admission.
 
 mod acquisition;
-pub(crate) use acquisition::{HeldNativeRow, ReservationOwnership};
-pub(crate) mod attempt_boundary;
-pub(crate) mod group;
-pub(crate) mod group_attempt;
+pub use acquisition::{HeldNativeRow, ReservationOwnership};
+pub mod attempt_boundary;
+pub mod group;
+pub mod group_attempt;
 mod point_header;
-pub(crate) mod projection;
+pub mod projection;
 mod record_batch_write;
-pub(crate) mod record_many;
-pub(crate) mod record_set;
-pub(crate) mod reservation_cleanup;
-pub(crate) mod scan;
-pub(crate) mod v10;
+pub mod record_many;
+pub mod record_set;
+pub mod reservation_cleanup;
+pub mod scan;
+pub mod v10;
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
@@ -36,7 +36,7 @@ use crate::db::{
 };
 use group::PreparedPgRecordGroupMutation;
 use projection::decode_index_fields;
-pub(crate) use projection::encode_index_fields;
+pub use projection::encode_index_fields;
 
 const CREATE_FRESH_LABEL: &str = "db.state_storage.create_fresh";
 const VALIDATE_TABLE_LABEL: &str = "db.state_storage.validate_table";
@@ -122,7 +122,7 @@ SELECT EXISTS (
 /// A point-storage failure. Default formatting exposes no body, projection, or key bytes.
 /// Typed identities retain explicit accessors for deliberate inspection and recovery.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum StateStorageError {
+pub enum StateStorageError {
 	#[error("native record database work failed")]
 	Database(#[from] DatabaseError),
 	#[error("native record mutation exhausted its conflict-attempt budget")]
@@ -141,7 +141,7 @@ pub(crate) enum StateStorageError {
 }
 
 impl StateStorageError {
-	pub(crate) fn database_error(&self) -> Option<&DatabaseError> {
+	pub fn database_error(&self) -> Option<&DatabaseError> {
 		match self {
 			Self::Database(error) => Some(error),
 			Self::ConflictBudgetExhausted
@@ -155,7 +155,7 @@ impl StateStorageError {
 
 /// A physical container binding. Admission and physical readiness belong to its caller.
 #[derive(Clone, Debug)]
-pub(crate) struct PgPointStorage {
+pub struct PgPointStorage {
 	table: PgQualifiedTableName,
 	queries: PointQueries,
 }
@@ -181,7 +181,7 @@ struct PointQueries {
 /// Dropping this guard or abandoning acquisition/completion requires transaction rollback;
 /// the transaction must not send a commit. No destructor executes asynchronous SQL.
 /// Existing migration reservations are preserved by `keep`.
-pub(crate) struct PgPointRecordLock<'a, 'tx, Observation = PointRecordRead> {
+pub struct PgPointRecordLock<'a, 'tx, Observation = PointRecordRead> {
 	storage: &'a PgPointStorage,
 	tx: &'a mut WriteTx<'tx>,
 	identity: RecordIdentity,
@@ -190,13 +190,12 @@ pub(crate) struct PgPointRecordLock<'a, 'tx, Observation = PointRecordRead> {
 	completion: StateMutationCompletion,
 }
 
-pub(crate) type PgPointRecordHeaderLock<'a, 'tx> =
-	PgPointRecordLock<'a, 'tx, RecordHeaderObservation>;
+pub type PgPointRecordHeaderLock<'a, 'tx> = PgPointRecordLock<'a, 'tx, RecordHeaderObservation>;
 
 /// All canonical row locks retained by one borrowed write transaction and one tracker.
 /// The tracker remains unfinished until every action and reservation cleanup succeeds.
 /// The snapshot records which reservation rows the acquisition inserted.
-pub(crate) struct PgRecordMutationGroup<'a, 'tx> {
+pub struct PgRecordMutationGroup<'a, 'tx> {
 	storage: &'a PgPointStorage,
 	tx: &'a mut WriteTx<'tx>,
 	snapshot: RecordGroupRead,
@@ -206,21 +205,21 @@ pub(crate) struct PgRecordMutationGroup<'a, 'tx> {
 type PhysicalPointRow = (Option<Bytea>, Option<i64>, Option<i64>, String);
 
 impl PgPointStorage {
-	pub(crate) fn table(&self) -> &PgQualifiedTableName {
+	pub fn table(&self) -> &PgQualifiedTableName {
 		&self.table
 	}
 
-	pub(crate) fn shares_container(&self, other: &Self) -> bool {
+	pub fn shares_container(&self, other: &Self) -> bool {
 		self.table == other.table
 	}
 
-	pub(crate) fn new(table: PgQualifiedTableName) -> Self {
+	pub fn new(table: PgQualifiedTableName) -> Self {
 		let queries = PointQueries::new(&table);
 		Self { table, queries }
 	}
 
 	/// Creates a new container. An existing relation is an error.
-	pub(crate) async fn create_fresh(&self, tx: &mut WriteTx<'_>) -> Result<(), SchemaError> {
+	pub async fn create_fresh(&self, tx: &mut WriteTx<'_>) -> Result<(), SchemaError> {
 		let statement = crate::audited_sql!(
 			r#"
 CREATE TABLE {table} (
@@ -253,7 +252,7 @@ CREATE TABLE {table} (
 	}
 
 	/// Checks the actual container without creating or repairing a recorded relation.
-	pub(crate) async fn validate_existing(&self, tx: &mut Tx<'_>) -> Result<(), SchemaError> {
+	pub async fn validate_existing(&self, tx: &mut Tx<'_>) -> Result<(), SchemaError> {
 		let table_name = self.table.quoted().to_string();
 		tx.record_database_operation(
 			DatabaseOperationKind::FetchOptional,
@@ -356,7 +355,7 @@ CREATE TABLE {table} (
 	}
 
 	/// Reads one committed snapshot without reserving or converting its identity.
-	pub(crate) async fn read(
+	pub async fn read(
 		&self,
 		tx: &mut Tx<'_>,
 		identity: &RecordIdentity,
@@ -367,7 +366,7 @@ CREATE TABLE {table} (
 
 	/// Retains a shared lock on an existing row and samples time after lock acquisition.
 	/// Absence is an observation, not exclusion of a later insert.
-	pub(crate) async fn read_locked(
+	pub async fn read_locked(
 		&self,
 		tx: &mut WriteTx<'_>,
 		identity: &RecordIdentity,
@@ -416,19 +415,26 @@ CREATE TABLE {table} (
 		Ok(snapshot)
 	}
 
-	/// Locks an existing identity or inserts an absent reservation, then observes time.
-	pub(crate) async fn lock<'a, 'tx>(
+	/// Locks an existing identity or inserts an absent reservation and observes post-lock time.
+	pub async fn lock<'a, 'tx>(
 		&'a self,
 		tx: &'a mut WriteTx<'tx>,
 		identity: &RecordIdentity,
 		conflict_attempts: NonZeroU32,
 	) -> Result<PgPointRecordLock<'a, 'tx>, StateStorageError> {
 		let completion = tx.track_state_mutation();
-		let (record, reservation) = self
-			.acquire_identity(tx, identity, conflict_attempts)
-			.await?
-			.into_point();
-		let observed_at = Self::observe_time(tx).await?;
+		let (acquired, observed_at) = self
+			.acquire_projected_identity(acquisition::NativeRecordAcquisitionFields {
+				tx,
+				identity,
+				conflict_attempts,
+				projection: acquisition::NativeRecordProjection::Full,
+			})
+			.await?;
+		let acquisition::AcquiredNativeRecord::Full(row) = acquired else {
+			unreachable!("Full acquisition selects full physical rows")
+		};
+		let (record, reservation) = row.into_point();
 		Ok(PgPointRecordLock {
 			storage: self,
 			tx,
@@ -440,14 +446,14 @@ CREATE TABLE {table} (
 	}
 
 	/// Acquires and validates a physical header without transferring the stored body.
-	pub(crate) async fn lock_header<'a, 'tx>(
+	pub async fn lock_header<'a, 'tx>(
 		&'a self,
 		tx: &'a mut WriteTx<'tx>,
 		identity: &RecordIdentity,
 		conflict_attempts: NonZeroU32,
 	) -> Result<PgPointRecordHeaderLock<'a, 'tx>, StateStorageError> {
 		let completion = tx.track_state_mutation();
-		let acquired = self
+		let (acquired, observed_at) = self
 			.acquire_projected_identity(acquisition::NativeRecordAcquisitionFields {
 				tx,
 				identity,
@@ -459,7 +465,6 @@ CREATE TABLE {table} (
 			unreachable!("header acquisition returns a physical header")
 		};
 		let (header, reservation) = row.into_point();
-		let observed_at = Self::observe_time(tx).await?;
 		Ok(PgPointRecordLock {
 			storage: self,
 			tx,
@@ -473,7 +478,7 @@ CREATE TABLE {table} (
 	/// Acquires the complete identity set in bytewise namespace/key order.
 	/// Every member shares one time observed after all locks and reservation waits.
 	/// The conflict budget bounds retries per identity; it does not bound lock wait time.
-	pub(crate) async fn lock_group<'a, 'tx>(
+	pub async fn lock_group<'a, 'tx>(
 		&'a self,
 		tx: &'a mut WriteTx<'tx>,
 		identities: Vec<RecordIdentity>,
@@ -493,7 +498,7 @@ CREATE TABLE {table} (
 		})
 	}
 
-	pub(crate) async fn observe_time(
+	pub async fn observe_time(
 		tx: &mut WriteTx<'_>,
 	) -> Result<StateTimestampMicros, StateStorageError> {
 		tx.record_database_operation(
@@ -509,7 +514,7 @@ CREATE TABLE {table} (
 	}
 
 	/// Internal aggregate callers retain canonical authority and completion tracking.
-	pub(in crate::records) async fn write_record(
+	pub async fn write_record(
 		&self,
 		tx: &mut WriteTx<'_>,
 		identity: &RecordIdentity,
@@ -538,7 +543,7 @@ CREATE TABLE {table} (
 	}
 
 	/// Both point and aggregate callers retain canonical authority and completion tracking.
-	pub(in crate::records) async fn update_record_metadata(
+	pub async fn update_record_metadata(
 		&self,
 		tx: &mut WriteTx<'_>,
 		identity: &RecordIdentity,
@@ -566,7 +571,7 @@ CREATE TABLE {table} (
 	}
 
 	/// Internal aggregate callers retain canonical authority and completion tracking.
-	pub(in crate::records) async fn delete_record(
+	pub async fn delete_record(
 		&self,
 		tx: &mut WriteTx<'_>,
 		identity: &RecordIdentity,
@@ -606,7 +611,7 @@ CREATE TABLE {table} (
 
 	/// Locks the single control record inside a dedicated control relation, permitting companion
 	/// container work on the same transaction before the control record is persisted or kept.
-	pub(crate) async fn lock_pinned_control_row<'a, 'tx>(
+	pub async fn lock_pinned_control_row<'a, 'tx>(
 		&'a self,
 		tx: &'a mut WriteTx<'tx>,
 		identity: &RecordIdentity,
@@ -619,49 +624,49 @@ CREATE TABLE {table} (
 
 /// Canonical point authority on a dedicated control relation, allowing companion-container work
 /// on the same transaction before the control record is persisted or kept.
-pub(crate) struct PgPinnedControlRowLock<'a, 'tx> {
+pub struct PgPinnedControlRowLock<'a, 'tx> {
 	point: PgPointRecordLock<'a, 'tx>,
 }
 
 impl<'a, 'tx> PgPinnedControlRowLock<'a, 'tx> {
-	pub(crate) fn snapshot(&self) -> &PointRecordRead {
+	pub fn snapshot(&self) -> &PointRecordRead {
 		self.point.snapshot()
 	}
 
-	pub(crate) fn shares_container(&self, storage: &PgPointStorage) -> bool {
+	pub fn shares_container(&self, storage: &PgPointStorage) -> bool {
 		self.point.storage.shares_container(storage)
 	}
 
-	pub(crate) fn identity(&self) -> &RecordIdentity {
+	pub fn identity(&self) -> &RecordIdentity {
 		&self.point.identity
 	}
 
-	pub(crate) fn companion_tx(&mut self) -> &mut WriteTx<'tx> {
+	pub fn companion_tx(&mut self) -> &mut WriteTx<'tx> {
 		self.point.tx
 	}
 
-	pub(crate) async fn observe_time(&mut self) -> Result<StateTimestampMicros, StateStorageError> {
+	pub async fn observe_time(&mut self) -> Result<StateTimestampMicros, StateStorageError> {
 		self.point.observe_time().await
 	}
 
-	pub(crate) async fn write(self, encoded: EncodedRecord) -> Result<(), StateStorageError> {
+	pub async fn write(self, encoded: EncodedRecord) -> Result<(), StateStorageError> {
 		self.point.write(encoded).await
 	}
 
-	pub(crate) async fn keep(self) -> Result<(), StateStorageError> {
+	pub async fn keep(self) -> Result<(), StateStorageError> {
 		self.point.keep().await
 	}
 }
 
 impl<'tx> PgPointRecordLock<'_, 'tx> {
 	/// Borrows the locked record's transaction as read-only for companion reads while the lock is held.
-	pub(crate) fn as_read_tx(&mut self) -> &mut Tx<'tx> {
+	pub fn as_read_tx(&mut self) -> &mut Tx<'tx> {
 		self.tx
 	}
 }
 
 /// A point guard's snapshot, which tells whether the guard holds a value.
-pub(in crate::records) trait PointGuardSnapshot {
+pub trait PointGuardSnapshot {
 	fn holds_value(&self) -> bool;
 }
 impl PointGuardSnapshot for PointRecordRead {
@@ -676,7 +681,7 @@ impl PointGuardSnapshot for RecordHeaderObservation {
 }
 
 impl<Observation> PgPointRecordLock<'_, '_, Observation> {
-	pub(in crate::records) async fn update_value_metadata(
+	pub async fn update_value_metadata(
 		mut self,
 		update: EncodedMetadataUpdate,
 	) -> Result<(), StateStorageError>
@@ -695,10 +700,7 @@ impl<Observation> PgPointRecordLock<'_, '_, Observation> {
 		Ok(())
 	}
 
-	pub(in crate::records) async fn write_value(
-		mut self,
-		encoded: EncodedRecord,
-	) -> Result<(), StateStorageError> {
+	pub async fn write_value(mut self, encoded: EncodedRecord) -> Result<(), StateStorageError> {
 		let index_fields = encode_index_fields(encoded.record().index_fields());
 		self.storage
 			.write_record(self.tx, &self.identity, &encoded, &index_fields)
@@ -707,7 +709,7 @@ impl<Observation> PgPointRecordLock<'_, '_, Observation> {
 		Ok(())
 	}
 
-	pub(in crate::records) async fn delete_value(mut self) -> Result<(), StateStorageError> {
+	pub async fn delete_value(mut self) -> Result<(), StateStorageError> {
 		self.storage
 			.delete_record(self.tx, &self.identity, false)
 			.await?;
@@ -715,7 +717,7 @@ impl<Observation> PgPointRecordLock<'_, '_, Observation> {
 		Ok(())
 	}
 
-	pub(in crate::records) async fn keep_value(mut self) -> Result<(), StateStorageError> {
+	pub async fn keep_value(mut self) -> Result<(), StateStorageError> {
 		if matches!(self.reservation, ReservationOwnership::Inserted) {
 			self.storage
 				.delete_record(self.tx, &self.identity, true)
@@ -727,11 +729,11 @@ impl<Observation> PgPointRecordLock<'_, '_, Observation> {
 }
 
 impl PgPointRecordHeaderLock<'_, '_> {
-	pub(crate) fn header(&self) -> RecordHeaderObservation {
+	pub fn header(&self) -> RecordHeaderObservation {
 		self.snapshot
 	}
 
-	pub(crate) async fn delete(self) -> Result<bool, StateStorageError> {
+	pub async fn delete(self) -> Result<bool, StateStorageError> {
 		let present = self.snapshot.metadata().is_some();
 		self.delete_value().await?;
 		Ok(present)
@@ -856,19 +858,31 @@ LEFT JOIN locked record ON TRUE
 			),
 			lock: crate::audited_sql!(
 				r#"
-SELECT body, expires_at, updated_at, index_fields::pg_catalog.text
-FROM ONLY {table}
-WHERE namespace OPERATOR(pg_catalog.=) $1 AND key OPERATOR(pg_catalog.=) $2
-FOR UPDATE
+WITH locked AS MATERIALIZED (
+    SELECT body, expires_at, updated_at, index_fields
+    FROM ONLY {table}
+    WHERE namespace OPERATOR(pg_catalog.=) $1 AND key OPERATOR(pg_catalog.=) $2
+    FOR UPDATE
+)
+SELECT body, expires_at, updated_at, index_fields::pg_catalog.text,
+    pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp())
+        OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8
+FROM locked
 "#,
 				table = table
 			),
 			lock_header: crate::audited_sql!(
 				r#"
-SELECT body IS NOT NULL, expires_at, updated_at, index_fields::pg_catalog.text
-FROM ONLY {table}
-WHERE namespace OPERATOR(pg_catalog.=) $1 AND key OPERATOR(pg_catalog.=) $2
-FOR UPDATE
+WITH locked AS MATERIALIZED (
+    SELECT body IS NOT NULL AS body_present, expires_at, updated_at, index_fields
+    FROM ONLY {table}
+    WHERE namespace OPERATOR(pg_catalog.=) $1 AND key OPERATOR(pg_catalog.=) $2
+    FOR UPDATE
+)
+SELECT body_present, expires_at, updated_at, index_fields::pg_catalog.text,
+    pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp())
+        OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8
+FROM locked
 "#,
 				table = table
 			),
@@ -877,7 +891,9 @@ FOR UPDATE
 INSERT INTO {table} (namespace, key, body, expires_at, updated_at, index_fields)
 VALUES ($1, $2, NULL, NULL, NULL, '{{}}'::pg_catalog.jsonb)
 ON CONFLICT (namespace, key) DO NOTHING
-RETURNING body, expires_at, updated_at, index_fields::pg_catalog.text
+RETURNING body, expires_at, updated_at, index_fields::pg_catalog.text,
+    pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp())
+        OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8
 "#,
 				table = table
 			),
@@ -917,7 +933,7 @@ WHERE namespace OPERATOR(pg_catalog.=) $1 AND key OPERATOR(pg_catalog.=) $2
 	}
 }
 
-pub(crate) fn invalid_record(identity: &RecordIdentity, reason: &'static str) -> StateStorageError {
+pub fn invalid_record(identity: &RecordIdentity, reason: &'static str) -> StateStorageError {
 	StateStorageError::InvalidRecord {
 		identity: identity.clone(),
 		reason,
@@ -925,21 +941,21 @@ pub(crate) fn invalid_record(identity: &RecordIdentity, reason: &'static str) ->
 }
 
 /// Actual native envelope and projection fields, without transferring its opaque body.
-pub(crate) struct NativePhysicalHeaderFields<'a> {
-	pub(crate) identity: &'a RecordIdentity,
-	pub(crate) body_present: bool,
-	pub(crate) expires_at: Option<i64>,
-	pub(crate) updated_at: Option<i64>,
-	pub(crate) index_fields: &'a str,
+pub struct NativePhysicalHeaderFields<'a> {
+	pub identity: &'a RecordIdentity,
+	pub body_present: bool,
+	pub expires_at: Option<i64>,
+	pub updated_at: Option<i64>,
+	pub index_fields: &'a str,
 }
 
 /// Parsed value metadata and projections. None denotes only the exact valid reservation shape.
-pub(crate) struct NativePhysicalHeader {
-	pub(crate) metadata: RecordMetadata,
-	pub(crate) index_fields: IndexFields,
+pub struct NativePhysicalHeader {
+	pub metadata: RecordMetadata,
+	pub index_fields: IndexFields,
 }
 
-pub(crate) fn decode_physical_header(
+pub fn decode_physical_header(
 	fields: NativePhysicalHeaderFields<'_>,
 ) -> Result<Option<NativePhysicalHeader>, StateStorageError> {
 	let index_fields = decode_index_fields(fields.index_fields)
@@ -960,7 +976,7 @@ pub(crate) fn decode_physical_header(
 	}
 }
 
-pub(crate) fn decode_physical_record(
+pub fn decode_physical_record(
 	identity: &RecordIdentity,
 	(body, expires_at, updated_at, index_fields): PhysicalPointRow,
 ) -> Result<Option<StoredRecord>, StateStorageError> {
@@ -977,4 +993,4 @@ pub(crate) fn decode_physical_record(
 }
 
 mod metadata_mutation;
-pub(crate) mod record_expiry;
+pub mod record_expiry;

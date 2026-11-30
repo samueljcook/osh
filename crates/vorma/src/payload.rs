@@ -3,7 +3,8 @@
 //! assets. An initial document expresses those facts as HTML and embeds only
 //! page, build, and deployment facts. Property names are wire spellings.
 
-use primitives_rs::{html::escaping::escape_json_text_for_html_script, path_matcher::Segment};
+use primitives_rs::html::escaping::escape_json_text_for_html_script;
+use primitives_rs::path_matcher::Segment;
 use serde::Serialize;
 use serde::ser::{SerializeMap, Serializer};
 use serde_json::value::RawValue;
@@ -13,7 +14,8 @@ use crate::document::{
 	AttrSettings, PreparedDocument, PreparedEl, PreparedHead, PreparedHeadItem,
 	create_raw_head_html_key, render_el, render_head_item,
 };
-use crate::{outcome::PublicError, search::SearchShape};
+use crate::outcome::PublicError;
+use crate::search::SearchShape;
 
 /// Ordered string pairs serialized as one JSON object.
 pub(crate) struct OrderedObject<'a>(pub(crate) Vec<(&'a str, &'a str)>);
@@ -63,15 +65,24 @@ pub(crate) struct RouteRecordWire<'a> {
 	pub(crate) loader_output: Option<&'a RawValue>,
 }
 
-/// A failure's status and, when the failure is public, its declared error or
-/// rejection. A page payload adds the failing position's index.
+/// The HTTP status and optional public error in every failure response.
 #[derive(Serialize)]
 pub(crate) struct FailureWire<'a> {
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub(crate) index: Option<usize>,
 	pub(crate) status: u16,
 	#[serde(flatten)]
 	pub(crate) public_error: Option<&'a PublicError>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct PageFailureWire<'a> {
+	pub(crate) index: usize,
+	#[serde(flatten)]
+	pub(crate) failure: FailureWire<'a>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct EndpointErrorEnvelope<'a> {
+	pub(crate) failure: FailureWire<'a>,
 }
 
 #[derive(Serialize)]
@@ -156,12 +167,19 @@ pub(crate) fn to_document_attrs_wire(document: &PreparedDocument) -> DocumentAtt
 	}
 }
 
+/// The matched routes and optional failure shared by both page responses.
+#[derive(Serialize)]
+pub(crate) struct PageWire<'a> {
+	pub(crate) routes: Vec<RouteRecordWire<'a>>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub(crate) failure: Option<PageFailureWire<'a>>,
+}
+
 /// A browser navigation payload.
 #[derive(Serialize)]
 pub(crate) struct NavPayload<'a> {
-	pub(crate) routes: Vec<RouteRecordWire<'a>>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub(crate) failure: Option<FailureWire<'a>>,
+	#[serde(flatten)]
+	pub(crate) page: PageWire<'a>,
 	pub(crate) head: HeadSectionsWire<'a>,
 	#[serde(skip_serializing_if = "DocumentAttrsWire::is_empty")]
 	pub(crate) document_attrs: DocumentAttrsWire<'a>,
@@ -176,9 +194,8 @@ pub(crate) struct NavPayload<'a> {
 /// The initial document's payload.
 #[derive(Serialize)]
 pub(crate) struct SsrPayload<'a> {
-	pub(crate) routes: Vec<RouteRecordWire<'a>>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub(crate) failure: Option<FailureWire<'a>>,
+	#[serde(flatten)]
+	pub(crate) page: PageWire<'a>,
 	pub(crate) client_build_id: &'a str,
 	#[serde(skip_serializing_if = "DocumentAttrsWire::is_empty")]
 	pub(crate) document_attrs: DocumentAttrsWire<'a>,

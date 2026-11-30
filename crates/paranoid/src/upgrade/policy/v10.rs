@@ -5,12 +5,12 @@
 
 use std::fmt;
 
-use crate::fleet::counter::state::{CounterComponent, CounterRepresentationError};
-use crate::installation::contract::{
+use crate::contract::{
 	ComponentDeclaration, ComponentPolicy, ComponentPolicyFields, SchemaPolicy, StateContractError,
 };
+use crate::fleet::counter::state::{CounterComponent, CounterRepresentationError};
 use crate::installation::control_state::{InstallationControlComponent, InstallationControlState};
-use crate::runtime::participation::state::{ParticipantSchema, ParticipationSemantics};
+use crate::participant::{ParticipantSchema, ParticipationSemantics};
 
 use super::assessment::{ParticipantPolicyAssessment, ParticipantPolicyAssessmentFields};
 use super::{InstallationUpgradeCandidate, UpgradeCompatibilityError};
@@ -142,7 +142,7 @@ impl CounterSourceWriterBarrier {
 			}
 		}
 		let policy = ComponentPolicy::new(ComponentPolicyFields {
-			settings: crate::installation::contract::ComponentSettings::Parameterless,
+			settings: crate::contract::ComponentSettings::Parameterless,
 			component_identifier: fields.installed.component_identifier().to_owned(),
 			semantic_contract: fields.installed.semantic_contract().to_owned(),
 			schemas: vec![SchemaPolicy::new(

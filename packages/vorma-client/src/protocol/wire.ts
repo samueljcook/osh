@@ -7,8 +7,8 @@ import {
 	createSuccessResult,
 	type Result,
 } from "primitives-ts/results";
-import type { RedirectStatus } from "./constants.ts";
-import { readSearchShape, type SearchShape } from "./search.ts";
+import type { RedirectStatus } from "./constants.js";
+import { readSearchShape, type SearchShape } from "./search.js";
 
 /*
 The payloads that the server writes, read from `JSON.parse` output. Every
@@ -375,15 +375,21 @@ function readFailureFields(
 	if (
 		typeof status !== "number" ||
 		!Number.isInteger(status) ||
-		status < 100 ||
+		status < 400 ||
 		status > 599
 	) {
 		return failRead({
 			path: `${path}.status`,
-			expected: "an HTTP status from 100 to 599",
+			expected: "an HTTP failure status from 400 to 599",
 		});
 	}
 	if (Object.hasOwn(fields, "declared_error")) {
+		if (Object.hasOwn(fields, "rejection")) {
+			return failRead({
+				path,
+				expected: "at most one public error variant",
+			});
+		}
 		return createSuccessResult({
 			kind: "declared-error",
 			status,

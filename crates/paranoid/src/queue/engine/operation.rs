@@ -161,7 +161,7 @@ impl GroupOperation<'_> {
 
 /// Called only after this transaction proves that source data need not be consulted.
 /// A held native absence is exact for that namespace/key; no page or count supplies it.
-fn native_only_source_facts(
+pub(super) fn native_only_source_facts(
 	snapshot: &RecordGroupRead,
 	storage: &PgNativeQueueStorage,
 ) -> QueueSourceFacts {

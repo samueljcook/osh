@@ -86,13 +86,19 @@ where
 		_ = tokio::time::sleep_until(deadline) => Err(ReadinessError::Timeout),
 		result = async {
 			loop {
-				let ready = match tokio::time::timeout(options.probe_timeout, probe_fn()).await {
+				let probe_deadline = tokio::time::Instant::now()
+					.checked_add(options.probe_timeout)
+					.map_or(deadline, |at| at.min(deadline));
+				let ready = match tokio::time::timeout_at(probe_deadline, probe_fn()).await {
 					Ok(result) => result.map_err(ReadinessError::Probe)?,
 					Err(_) => false,
 				};
 				if let Some(status) = process.exit_status() { return Err(ReadinessError::ProcessExited(status)); }
 				if ready { return Ok(()); }
-				tokio::time::sleep(options.poll_interval).await;
+				let next_poll = tokio::time::Instant::now()
+					.checked_add(options.poll_interval)
+					.map_or(deadline, |at| at.min(deadline));
+				tokio::time::sleep_until(next_poll).await;
 			}
 		} => result,
 	}
@@ -104,13 +110,11 @@ where
 /// malformed responses, and other statuses return `false`. The probe does not use
 /// DNS, proxies, TLS, redirects, or response bodies. Wrap it in
 /// [`wait_for_readiness`] to enforce time bounds and process ownership.
-#[cfg(feature = "child-process-http")]
 pub struct LoopbackHttpProbe {
 	address: std::net::SocketAddr,
 	path: http::uri::PathAndQuery,
 }
 /// A loopback HTTP probe configuration is invalid.
-#[cfg(feature = "child-process-http")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LoopbackHttpProbeError {
 	/// The socket address is not a loopback address with a nonzero port.
@@ -119,7 +123,6 @@ pub enum LoopbackHttpProbeError {
 	/// characters without a fragment.
 	InvalidRequestTarget,
 }
-#[cfg(feature = "child-process-http")]
 impl std::fmt::Display for LoopbackHttpProbeError {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.write_str(match self {
@@ -130,9 +133,7 @@ impl std::fmt::Display for LoopbackHttpProbeError {
 		})
 	}
 }
-#[cfg(feature = "child-process-http")]
 impl std::error::Error for LoopbackHttpProbeError {}
-#[cfg(feature = "child-process-http")]
 impl LoopbackHttpProbe {
 	/// Parses a loopback address and an origin-form request target.
 	pub fn new(address: std::net::SocketAddr, path: &str) -> Result<Self, LoopbackHttpProbeError> {

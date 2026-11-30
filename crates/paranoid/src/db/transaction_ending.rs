@@ -12,7 +12,7 @@ use tokio::sync::Notify;
 use super::{DatabaseError, TransactionPhase};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RequestedTransactionEnding {
+pub enum RequestedTransactionEnding {
 	Commit,
 	Rollback,
 }
@@ -59,7 +59,7 @@ impl CommitAttemptMarker {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TransactionEndingDisposition {
+pub enum TransactionEndingDisposition {
 	KnownCommit,
 	KnownRollback,
 	UnconfirmedDisposal,
@@ -68,7 +68,7 @@ pub(crate) enum TransactionEndingDisposition {
 }
 
 /// The terminal outcome of one transaction's ending, with the data of each disposition.
-pub(crate) enum TransactionEndingResult {
+pub enum TransactionEndingResult {
 	/// The `COMMIT` that Paranoid sent succeeded.
 	KnownCommit,
 	/// The `ROLLBACK` succeeded. The error is the failure that the ending reports when the
@@ -88,7 +88,7 @@ pub(crate) enum TransactionEndingResult {
 	},
 }
 impl TransactionEndingResult {
-	pub(crate) fn disposition(&self) -> TransactionEndingDisposition {
+	pub fn disposition(&self) -> TransactionEndingDisposition {
 		match self {
 			Self::KnownCommit => TransactionEndingDisposition::KnownCommit,
 			Self::KnownRollback { .. } => TransactionEndingDisposition::KnownRollback,
@@ -97,7 +97,7 @@ impl TransactionEndingResult {
 			Self::TaskAbandoned { .. } => TransactionEndingDisposition::TaskAbandoned,
 		}
 	}
-	pub(crate) fn commit_attempted(&self) -> bool {
+	pub fn commit_attempted(&self) -> bool {
 		match self {
 			Self::KnownCommit | Self::Unknown { .. } => true,
 			Self::KnownRollback { .. } | Self::UnconfirmedDisposal { .. } => false,
@@ -106,7 +106,7 @@ impl TransactionEndingResult {
 			} => *commit_attempted,
 		}
 	}
-	pub(crate) fn error(&self) -> Option<&DatabaseError> {
+	pub fn error(&self) -> Option<&DatabaseError> {
 		match self {
 			Self::KnownCommit => None,
 			Self::KnownRollback { error } | Self::UnconfirmedDisposal { error } => error.as_ref(),
@@ -125,7 +125,7 @@ impl fmt::Debug for TransactionEndingResult {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum TransactionEndingSnapshot {
+pub enum TransactionEndingSnapshot {
 	Open,
 	Pending {
 		requested: RequestedTransactionEnding,
@@ -263,15 +263,15 @@ struct SharedEnding {
 
 /// A receipt grants no transaction, SQL, mutation, or cleanup authority.
 #[derive(Clone)]
-pub(crate) struct TransactionEndingReceipt {
+pub struct TransactionEndingReceipt {
 	shared: Arc<SharedEnding>,
 }
 impl TransactionEndingReceipt {
-	pub(crate) fn shares_ending(&self, other: &Self) -> bool {
+	pub fn shares_ending(&self, other: &Self) -> bool {
 		Arc::ptr_eq(&self.shared, &other.shared)
 	}
 
-	pub(crate) fn snapshot(&self) -> TransactionEndingSnapshot {
+	pub fn snapshot(&self) -> TransactionEndingSnapshot {
 		match &*self
 			.shared
 			.state
@@ -288,7 +288,7 @@ impl TransactionEndingReceipt {
 		}
 	}
 	/// Registers its waiter before observing the level, so terminal publication cannot be missed.
-	pub(crate) async fn wait_until_terminal(&self) -> Arc<TransactionEndingResult> {
+	pub async fn wait_until_terminal(&self) -> Arc<TransactionEndingResult> {
 		loop {
 			let changed = self.shared.changed.notified();
 			tokio::pin!(changed);
@@ -426,5 +426,12 @@ impl TestTransactionEnding {
 				sqlx::Error::Io(std::io::Error::other("test")),
 			),
 		});
+	}
+}
+
+#[cfg(test)]
+impl Default for TestTransactionEnding {
+	fn default() -> Self {
+		Self::new()
 	}
 }

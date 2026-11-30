@@ -1,5 +1,5 @@
 import { normalizePath } from "vite";
-import type { ApplicationGeneration } from "./generate-application.ts";
+import type { ApplicationGeneration } from "./generate-application.js";
 
 export type ClientViewEntry = {
 	readonly pattern: string;

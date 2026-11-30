@@ -51,7 +51,7 @@ fn mutation_view<C>(error: &RecordMutationError<C, RawKvStorageError>) -> Failur
 		}
 	}
 }
-pub(super) fn database_error<C>(error: &NativeRawKvError<C>) -> Option<&DatabaseError> {
+pub(crate) fn database_error<C>(error: &NativeRawKvError<C>) -> Option<&DatabaseError> {
 	match error {
 		NativeRawKvError::Admission(e) => e.database_error(),
 		NativeRawKvError::Route(e) => e.database_error(),

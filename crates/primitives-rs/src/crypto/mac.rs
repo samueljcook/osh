@@ -6,12 +6,13 @@
 //! one MAC when the other MAC and the shared derivation retain their guarantees.
 
 use crate::crypto::{
-	Key32, VerificationError,
+	KEY32_LEN, Key32, VerificationError,
 	algorithms::{hmac_sha512, kmac256},
 	key_derivation,
 	keysets::Keyset,
 };
 use subtle::{Choice, ConstantTimeEq};
+use zeroize::Zeroizing;
 
 pub(crate) const COMPONENT_TAG_LEN: usize = 64;
 /// The complete combined tag size in bytes.
@@ -91,8 +92,10 @@ impl Verifier {
 	/// Requires both tag components to match under the same rotation key.
 	pub fn verify(self, tag: &Tag) -> Result<(), VerificationError> {
 		let mut matched = Choice::from(0);
+		let mut candidate = Zeroizing::new([0_u8; TAG_LEN]);
 		for state in self.0 {
-			matched |= state.finalize().as_bytes().ct_eq(tag.as_bytes());
+			state.finalize_into(&mut candidate);
+			matched |= candidate.as_slice().ct_eq(tag.as_bytes());
 		}
 		if matched.into() {
 			Ok(())
@@ -122,10 +125,10 @@ pub fn verify_fields(
 	tag: &Tag,
 ) -> Result<(), VerificationError> {
 	let mut matched = Choice::from(0);
+	let mut candidate = Zeroizing::new([0_u8; TAG_LEN]);
 	for key in keyset.latest_first_keys() {
-		matched |= authenticate_fields_with_key(key, fields)
-			.as_bytes()
-			.ct_eq(tag.as_bytes());
+		authenticate_fields_with_key_into(key, fields, &mut candidate);
+		matched |= candidate.as_slice().ct_eq(tag.as_bytes());
 	}
 	if matched.into() {
 		Ok(())
@@ -135,9 +138,19 @@ pub fn verify_fields(
 }
 
 pub(crate) fn authenticate_fields_with_key(key: &Key32, fields: &[&[u8]]) -> Tag {
+	let mut output = [0_u8; TAG_LEN];
+	authenticate_fields_with_key_into(key, fields, &mut output);
+	Tag(output)
+}
+
+pub(crate) fn authenticate_fields_with_key_into(
+	key: &Key32,
+	fields: &[&[u8]],
+	output: &mut [u8; TAG_LEN],
+) {
 	let mut state = CombinedMacState::new(key, b"primitives-rs/mac/v1/fields");
 	crate::crypto::framing::update_fields(&mut |bytes| state.update(bytes), b"fields", fields);
-	state.finalize()
+	state.finalize_into(output);
 }
 
 struct CombinedMacState {
@@ -147,20 +160,24 @@ struct CombinedMacState {
 impl CombinedMacState {
 	fn new(key: &Key32, domain: &[u8]) -> Self {
 		let derive = |purpose| {
-			key_derivation::derive_key(
+			let mut derived = Zeroizing::new([0_u8; KEY32_LEN]);
+			key_derivation::derive_into(
 				key,
 				key_derivation::Context {
 					salt: b"",
 					purpose,
 					fields: &[],
 				},
+				derived.as_mut(),
 			)
+			.expect("32 bytes fit the derivation limit");
+			derived
 		};
 		let hmac_key = derive(b"primitives-rs/mac/v1/hmac-sha512");
 		let kmac_key = derive(b"primitives-rs/mac/v1/kmac256");
 		let mut state = Self {
-			hmac: hmac_sha512::Authenticator::new(hmac_key.expose_secret()),
-			kmac: kmac256::Authenticator::new(&kmac_key, b"primitives-rs/mac/v1"),
+			hmac: hmac_sha512::Authenticator::new(hmac_key.as_ref()),
+			kmac: kmac256::Authenticator::new_from_bytes(&kmac_key, b"primitives-rs/mac/v1"),
 		};
 		crate::crypto::framing::update_fields(&mut |bytes| state.update(bytes), domain, &[]);
 		state
@@ -171,10 +188,14 @@ impl CombinedMacState {
 	}
 	fn finalize(self) -> Tag {
 		let mut output = [0_u8; TAG_LEN];
-		output[..COMPONENT_TAG_LEN].copy_from_slice(&self.hmac.finalize());
+		self.finalize_into(&mut output);
+		Tag(output)
+	}
+	fn finalize_into(self, output: &mut [u8; TAG_LEN]) {
+		let hmac_tag = Zeroizing::new(self.hmac.finalize());
+		output[..COMPONENT_TAG_LEN].copy_from_slice(hmac_tag.as_ref());
 		self.kmac
 			.finalize_into(&mut output[COMPONENT_TAG_LEN..])
 			.expect("64 bytes fit the KMAC output limit");
-		Tag(output)
 	}
 }

@@ -9,17 +9,17 @@ import {
 	onCleanup,
 	Show,
 } from "solid-js";
-import { reportLinkFailure } from "../adapter-api.ts";
-import { pickDefinedFields } from "../adapter-shared/defined-fields.ts";
+import { reportLinkFailure } from "../engine/adapter-api.js";
+import { pickDefinedFields } from "../engine/adapter-shared/defined-fields.js";
 import {
 	computeLinkStateAttrs,
 	createLinkInteraction,
 	selectLinkSelection,
 	type LinkBehaviorProps,
-} from "../adapter-shared/link.ts";
-import { toHref, type NavTarget } from "../index.ts";
-import { useClientState } from "./client-state.ts";
-import { useAdapterCtx } from "./context.ts";
+} from "../engine/adapter-shared/link.js";
+import { toHref, type NavTarget } from "../engine/index.js";
+import { useClientState } from "./client-state.js";
+import { useAdapterCtx } from "./context.js";
 
 type AnchorProps = Omit<JSX.AnchorHTMLAttributes<HTMLAnchorElement>, "href">;
 export type DefaultLinkProps = Partial<

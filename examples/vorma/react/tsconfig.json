@@ -1,4 +1,4 @@
 {
 	"extends": "../tsconfig.json",
-	"include": ["vorma.config.ts"]
+	"include": ["vorma.config.ts", "vite.config.ts"]
 }

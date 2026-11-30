@@ -40,14 +40,15 @@ export function createDebouncedFunction<
 	readonly delayMillis: number;
 	readonly operationFn: (...args: Args) => Value;
 }): Result<DebouncedFunction<Args, Awaited<Value>>, DebounceConfigError> {
+	const { delayMillis, operationFn } = input;
 	if (
-		!Number.isFinite(input.delayMillis) ||
-		input.delayMillis < 0 ||
-		input.delayMillis > 2_147_483_647
+		!Number.isFinite(delayMillis) ||
+		delayMillis < 0 ||
+		delayMillis > 2_147_483_647
 	) {
 		return createErrorResult({
 			kind: "invalid-delay",
-			delayMillis: input.delayMillis,
+			delayMillis,
 		});
 	}
 	type CallResult = Result<Awaited<Value>, DebouncedCallError>;
@@ -66,7 +67,7 @@ export function createDebouncedFunction<
 	function startPending(scheduled: PendingBatch): void {
 		const { batch } = scheduled;
 		state = { kind: "idle" };
-		void callWithResultAsync(() => input.operationFn(...batch.args)).then(
+		void callWithResultAsync(() => operationFn(...batch.args)).then(
 			(result) => {
 				batch.resolve(
 					result.kind === "ok"
@@ -96,7 +97,7 @@ export function createDebouncedFunction<
 		const scheduled: PendingBatch = {
 			kind: "pending",
 			batch,
-			timer: setTimeout(() => startPending(scheduled), input.delayMillis),
+			timer: setTimeout(() => startPending(scheduled), delayMillis),
 		};
 		state = scheduled;
 		return batch.promise;

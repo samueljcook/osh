@@ -3,8 +3,8 @@
 use std::{error::Error, fmt};
 
 use super::RecordSelectionDeleteRequest;
+use crate::db::ProtocolError;
 use crate::db::{DatabaseError, TransactionFailure};
-use crate::installation::ProtocolError;
 use crate::kv::raw::model::delete::RecordDeleteBatchRequest;
 use crate::kv::raw::model::page::{RecordKeySelection, RecordPageRequestError};
 use crate::kv::raw::postgres::aggregate::RawAggregateStorageError;

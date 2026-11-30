@@ -12,12 +12,12 @@ use crate::kv::raw::model::namespace::{RecordSelectionDeleteRequest, RecordSelec
 use crate::kv::raw::model::page::{
 	RawPageContext, RawPageOwner, RecordKeySelection, RecordPageRequest,
 };
-use crate::kv::raw::postgres::aggregate::RawCountSelection;
+use crate::kv::raw::postgres::aggregate::{RawCountPointStorage as _, RawCountSelection};
 use crate::kv::raw::postgres::delete::{
 	PgRawDeleteBatch, RawDeleteAcquisitionFields, RawDeleteLayout,
 	namespace::{NativeNamespaceDeletionFields, PgRawNamespaceDeletion},
 };
-use crate::kv::raw::postgres::key_headers::KeyHeaderPageFields;
+use crate::kv::raw::postgres::key_headers::{KeyHeaderPageFields, RawKeyHeadersPointStorage as _};
 use crate::runtime::admission::NativeOperationError;
 
 use super::PgDocument;

@@ -1,8 +1,8 @@
 import { blake3 } from "@noble/hashes/blake3.js";
-import { ENGLISH_WORDS } from "../../internal/english-words.ts";
 import type { Result } from "../../results/index.ts";
 import { createErrorResult, createSuccessResult } from "../../results/index.ts";
 import type { ByteDecodeError } from "../binary-to-text/index.ts";
+import { ENGLISH_WORDS } from "../english-words/index.ts";
 
 /** Failures contain no mnemonic words or decoded bytes. */
 export type MnemonicDecodeError =

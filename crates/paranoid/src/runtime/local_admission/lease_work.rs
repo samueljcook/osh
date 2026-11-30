@@ -87,19 +87,30 @@ impl RuntimeLeaseWorkPermit {
 }
 
 pub(crate) type RuntimeLeaseCallerWorkPermit = CallerWorkPermit<LeaseWork>;
-pub(crate) use crate::db::transaction_permits::LeaseCallerTransactionAssociationError;
 
-impl crate::db::transaction_permits::LeaseCallerPermitHandle for RuntimeLeaseCallerWorkPermit {
-	fn runtime_identity(&self) -> usize {
-		Arc::as_ptr(&self.shared) as usize
-	}
-
-	fn lease_work_id(&self) -> u64 {
-		self.id.0
-	}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub(crate) enum LeaseCallerTransactionAssociationError {
+	#[error("Lease caller and transaction belong to different runtimes")]
+	RuntimeMismatch,
+	#[error("transaction is associated with a different work owner")]
+	WorkMismatch,
 }
 
 impl RuntimeLeaseCallerWorkPermit {
+	pub(crate) fn check_transaction_association(
+		&self,
+		transaction: &RuntimeTransactionPermit,
+	) -> Result<(), LeaseCallerTransactionAssociationError> {
+		if Arc::as_ptr(&self.shared) as usize != transaction.runtime_identity() {
+			return Err(LeaseCallerTransactionAssociationError::RuntimeMismatch);
+		}
+		match transaction.work_owner() {
+			None => Ok(()),
+			Some(RuntimeOwnedWorkId::Lease(id)) if id == self.id => Ok(()),
+			Some(_) => Err(LeaseCallerTransactionAssociationError::WorkMismatch),
+		}
+	}
+
 	fn require_owner(
 		&self,
 		owner: &RuntimeLeaseWorkPermit,
@@ -119,10 +130,7 @@ impl RuntimeLeaseCallerWorkPermit {
 		&self,
 		transaction: &RuntimeTransactionPermit,
 	) -> Result<(), LeaseCallerTransactionAssociationError> {
-		crate::db::transaction_permits::LeaseCallerPermitHandle::check_transaction_association(
-			self,
-			transaction,
-		)
+		self.check_transaction_association(transaction)
 	}
 }
 

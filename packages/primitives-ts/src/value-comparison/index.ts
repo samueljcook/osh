@@ -1,3 +1,5 @@
+import { callWithResult } from "../results/index.ts";
+
 type ValuePair = {
 	readonly left: unknown;
 	readonly right: unknown;
@@ -84,115 +86,20 @@ export function compareValuesForStructuralEquality(input: {
 			if (!Array.isArray(right) || left.length !== right.length) {
 				return false;
 			}
-		} else if (prototype === datePrototype) {
-			if (
-				!Object.is(
-					datePrototype.getTime.call(left),
-					datePrototype.getTime.call(right),
-				)
-			) {
-				return false;
-			}
-		} else if (prototype === URL.prototype) {
-			if (
-				URL.prototype.toString.call(left) !==
-				URL.prototype.toString.call(right)
-			) {
-				return false;
-			}
-		} else if (
-			prototype === URLSearchParams.prototype ||
-			prototype === Headers.prototype ||
-			prototype === FormData.prototype
-		) {
-			const leftEntries = readEntryList(left as EntryList);
-			const rightEntries = readEntryList(right as EntryList);
-			if (leftEntries.length !== rightEntries.length) {
-				return false;
-			}
-			for (const [index, [name, value]] of leftEntries.entries()) {
-				const rightEntry = rightEntries[index];
-				if (rightEntry === undefined || rightEntry[0] !== name) {
+		} else if (prototype !== Object.prototype && prototype !== null) {
+			const compared = callWithResult(() =>
+				compareBuiltInState({ prototype, left, right, pending }),
+			);
+			// Native methods reject objects that inherit a built-in prototype without its internal slots.
+			if (compared.kind === "error" || compared.value === undefined) {
+				if (!sameIdentity) {
 					return false;
 				}
-				pending.push({
-					left: value,
-					right: rightEntry[1],
-					requireIdentity: false,
-				});
+				continue;
 			}
-		} else if (prototype === RegExp.prototype) {
-			const leftRegExp = left as RegExp;
-			const rightRegExp = right as RegExp;
-			if (
-				!regExpStateDescriptors.every(([, descriptor]) => {
-					return Object.is(
-						descriptor.get!.call(leftRegExp),
-						descriptor.get!.call(rightRegExp),
-					);
-				})
-			) {
+			if (!compared.value) {
 				return false;
 			}
-			pending.push({
-				left: leftRegExp.lastIndex,
-				right: rightRegExp.lastIndex,
-				requireIdentity: false,
-			});
-		} else if (prototype === Map.prototype) {
-			const leftEntries = Map.prototype.entries.call(left) as MapIterator<
-				[unknown, unknown]
-			>;
-			const rightEntries = Map.prototype.entries.call(
-				right,
-			) as MapIterator<[unknown, unknown]>;
-			while (true) {
-				const leftEntry = leftEntries.next();
-				const rightEntry = rightEntries.next();
-				if (leftEntry.done || rightEntry.done) {
-					if (leftEntry.done !== rightEntry.done) {
-						return false;
-					}
-					break;
-				}
-				pending.push({
-					left: leftEntry.value[0],
-					right: rightEntry.value[0],
-					requireIdentity: true,
-				});
-				pending.push({
-					left: leftEntry.value[1],
-					right: rightEntry.value[1],
-					requireIdentity: false,
-				});
-			}
-		} else if (prototype === Set.prototype) {
-			const leftValues = Set.prototype.values.call(
-				left,
-			) as SetIterator<unknown>;
-			const rightValues = Set.prototype.values.call(
-				right,
-			) as SetIterator<unknown>;
-			while (true) {
-				const leftMember = leftValues.next();
-				const rightMember = rightValues.next();
-				if (leftMember.done || rightMember.done) {
-					if (leftMember.done !== rightMember.done) {
-						return false;
-					}
-					break;
-				}
-				pending.push({
-					left: leftMember.value,
-					right: rightMember.value,
-					requireIdentity: true,
-				});
-			}
-		} else if (prototype !== Object.prototype && prototype !== null) {
-			if (!sameIdentity) {
-				return false;
-			}
-			continue;
 		}
 		const leftKeys = getEnumerableKeys(left);
 		if (leftKeys.length !== getEnumerableKeys(right).length) {
@@ -217,6 +124,127 @@ export function compareValuesForStructuralEquality(input: {
 				return false;
 			}
 		}
+	}
+	return true;
+}
+
+function compareBuiltInState({
+	prototype,
+	left,
+	right,
+	pending,
+}: {
+	prototype: object;
+	left: object;
+	right: object;
+	pending: Array<ValuePair>;
+}): boolean | undefined {
+	if (prototype === datePrototype) {
+		if (
+			!Object.is(
+				datePrototype.getTime.call(left),
+				datePrototype.getTime.call(right),
+			)
+		) {
+			return false;
+		}
+	} else if (prototype === URL.prototype) {
+		if (
+			URL.prototype.toString.call(left) !==
+			URL.prototype.toString.call(right)
+		) {
+			return false;
+		}
+	} else if (
+		prototype === URLSearchParams.prototype ||
+		prototype === Headers.prototype ||
+		prototype === FormData.prototype
+	) {
+		const leftEntries = readEntryList(left as EntryList);
+		const rightEntries = readEntryList(right as EntryList);
+		if (leftEntries.length !== rightEntries.length) {
+			return false;
+		}
+		for (const [index, [name, value]] of leftEntries.entries()) {
+			const rightEntry = rightEntries[index];
+			if (rightEntry === undefined || rightEntry[0] !== name) {
+				return false;
+			}
+			pending.push({
+				left: value,
+				right: rightEntry[1],
+				requireIdentity: typeof value !== "string",
+			});
+		}
+	} else if (prototype === RegExp.prototype) {
+		const leftRegExp = left as RegExp;
+		const rightRegExp = right as RegExp;
+		if (
+			!regExpStateDescriptors.every(([, descriptor]) => {
+				return Object.is(
+					descriptor.get!.call(leftRegExp),
+					descriptor.get!.call(rightRegExp),
+				);
+			})
+		) {
+			return false;
+		}
+		pending.push({
+			left: leftRegExp.lastIndex,
+			right: rightRegExp.lastIndex,
+			requireIdentity: false,
+		});
+	} else if (prototype === Map.prototype) {
+		const leftEntries = Map.prototype.entries.call(left) as MapIterator<
+			[unknown, unknown]
+		>;
+		const rightEntries = Map.prototype.entries.call(right) as MapIterator<
+			[unknown, unknown]
+		>;
+		while (true) {
+			const leftEntry = leftEntries.next();
+			const rightEntry = rightEntries.next();
+			if (leftEntry.done || rightEntry.done) {
+				if (leftEntry.done !== rightEntry.done) {
+					return false;
+				}
+				break;
+			}
+			pending.push({
+				left: leftEntry.value[0],
+				right: rightEntry.value[0],
+				requireIdentity: true,
+			});
+			pending.push({
+				left: leftEntry.value[1],
+				right: rightEntry.value[1],
+				requireIdentity: false,
+			});
+		}
+	} else if (prototype === Set.prototype) {
+		const leftValues = Set.prototype.values.call(
+			left,
+		) as SetIterator<unknown>;
+		const rightValues = Set.prototype.values.call(
+			right,
+		) as SetIterator<unknown>;
+		while (true) {
+			const leftMember = leftValues.next();
+			const rightMember = rightValues.next();
+			if (leftMember.done || rightMember.done) {
+				if (leftMember.done !== rightMember.done) {
+					return false;
+				}
+				break;
+			}
+			pending.push({
+				left: leftMember.value,
+				right: rightMember.value,
+				requireIdentity: true,
+			});
+		}
+	} else {
+		return undefined;
 	}
 	return true;
 }

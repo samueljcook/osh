@@ -97,14 +97,20 @@ impl SigningKey {
 		let slh = slh_dsa_sha2_256f::SigningKey::from_seed(&slh_seed);
 		let ml =
 			ml_dsa_87::SigningKey::from_seed(&key_derivation::derive_key(root, context(ML_DOMAIN)));
-		let mut public_key = [0; PUBLIC_KEY_LEN];
-		public_key[..5].copy_from_slice(KEY_HEADER);
-		public_key[5..ML_KEY_OFFSET].copy_from_slice(&slh.verifying_key().to_bytes());
-		public_key[ML_KEY_OFFSET..].copy_from_slice(&ml.verifying_key().to_bytes());
+		let slh_verifying = slh.verifying_key();
+		let ml_verifying = ml.verifying_key();
+		let mut encoded = Box::new([0; PUBLIC_KEY_LEN]);
+		encoded[..5].copy_from_slice(KEY_HEADER);
+		encoded[5..ML_KEY_OFFSET].copy_from_slice(&slh_verifying.to_bytes());
+		encoded[ML_KEY_OFFSET..].copy_from_slice(&ml_verifying.to_bytes());
 		Self {
 			slh,
 			ml,
-			public_key: VerifyingKey(public_key),
+			public_key: VerifyingKey {
+				encoded,
+				slh: slh_verifying,
+				ml: ml_verifying,
+			},
 		}
 	}
 	/// Returns the complete public-key pair and its protocol version.
@@ -130,21 +136,33 @@ impl SigningKey {
 	}
 }
 /// An exact-version combined public key; parsing does not establish its owner.
-#[derive(Clone, PartialEq, Eq)]
-pub struct VerifyingKey([u8; PUBLIC_KEY_LEN]);
+#[derive(Clone)]
+pub struct VerifyingKey {
+	encoded: Box<[u8; PUBLIC_KEY_LEN]>,
+	slh: slh_dsa_sha2_256f::VerifyingKey,
+	ml: ml_dsa_87::VerifyingKey,
+}
+impl PartialEq for VerifyingKey {
+	fn eq(&self, other: &Self) -> bool {
+		self.encoded == other.encoded
+	}
+}
+impl Eq for VerifyingKey {}
 impl VerifyingKey {
 	/// Parses the exact protocol version, length, and component key encodings.
 	pub fn parse(bytes: &[u8]) -> Result<Self, SignatureError> {
 		if bytes.len() != PUBLIC_KEY_LEN || &bytes[..5] != KEY_HEADER {
 			return Err(SignatureError::InvalidInput);
 		}
-		slh_dsa_sha2_256f::VerifyingKey::parse(&bytes[5..ML_KEY_OFFSET])?;
-		ml_dsa_87::VerifyingKey::parse(&bytes[ML_KEY_OFFSET..])?;
-		Ok(Self(bytes.try_into().expect("checked public-key length")))
+		let slh = slh_dsa_sha2_256f::VerifyingKey::parse(&bytes[5..ML_KEY_OFFSET])?;
+		let ml = ml_dsa_87::VerifyingKey::parse(&bytes[ML_KEY_OFFSET..])?;
+		let mut encoded = Box::new([0; PUBLIC_KEY_LEN]);
+		encoded.copy_from_slice(bytes);
+		Ok(Self { encoded, slh, ml })
 	}
 	/// Returns the complete versioned public-key encoding.
 	pub fn as_bytes(&self) -> &[u8; PUBLIC_KEY_LEN] {
-		&self.0
+		&self.encoded
 	}
 	/// Requires both component signatures over the same complete transcript.
 	pub fn verify(
@@ -153,25 +171,24 @@ impl VerifyingKey {
 		signature: &Signature,
 	) -> Result<(), SignatureError> {
 		let digest = hash_transcript(self, input);
-		let slh_key = slh_dsa_sha2_256f::VerifyingKey::parse(&self.0[5..ML_KEY_OFFSET])?;
-		let ml_key = ml_dsa_87::VerifyingKey::parse(&self.0[ML_KEY_OFFSET..])?;
-		let slh_signature =
-			slh_dsa_sha2_256f::Signature::parse(&signature.0[5..ML_SIGNATURE_OFFSET])?;
-		let ml_signature = ml_dsa_87::Signature::parse(&signature.0[ML_SIGNATURE_OFFSET..])?;
+		// Verify ML-DSA-87 first because it is much faster than SLH-DSA-SHA2-256f.
 		// Both components must succeed; there is no algorithm negotiation.
-		slh_key.verify(
-			SignatureMsg {
-				context: SLH_DOMAIN,
-				msg: digest.as_bytes(),
-			},
-			&slh_signature,
-		)?;
-		ml_key.verify(
+		let ml_signature = ml_dsa_87::Signature::parse(&signature.0[ML_SIGNATURE_OFFSET..])?;
+		self.ml.verify(
 			SignatureMsg {
 				context: ML_DOMAIN,
 				msg: digest.as_bytes(),
 			},
 			&ml_signature,
+		)?;
+		let slh_signature =
+			slh_dsa_sha2_256f::Signature::parse(&signature.0[5..ML_SIGNATURE_OFFSET])?;
+		self.slh.verify(
+			SignatureMsg {
+				context: SLH_DOMAIN,
+				msg: digest.as_bytes(),
+			},
+			&slh_signature,
 		)
 	}
 }

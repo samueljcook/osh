@@ -6,13 +6,13 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
+use crate::contract::BoundComponentContract;
 use crate::fleet::TopicKey;
 use crate::fleet::payload::identity::NativeFleetPayloadIdentity;
 use crate::fleet::scalar::NativeFleetScalarResource;
 use crate::fleet::scalar_codec::{ScalarSchemaBinding, ScalarStateError};
 use crate::fleet::topic::event_state::{TopicEventIdentity, TopicEventIdentityFields};
 use crate::fleet::topic::state::TopicMetadataComponent;
-use crate::installation::contract::BoundComponentContract;
 use crate::installation::creation::PgNativeFleetScalarStorage;
 use crate::records::{
 	EncodedRecord, RecordIdentity, RecordMutation, RecordNamespace, StateTimestampMicros,

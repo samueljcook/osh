@@ -7,9 +7,8 @@ use super::simple_query::{
 	encode_bool_literal, encode_bytea_literal, encode_f64_literal, encode_i16_literal,
 	encode_i32_literal, encode_i64_literal, encode_text_literal,
 };
-use primitives_rs::serialization::json::{
-	self, JsonError, JsonFormat, JsonLimits, SerializeOptions,
-};
+use primitives_rs::serialization::json;
+use primitives_rs::serialization::json::{JsonError, JsonFormat, JsonLimits, SerializeOptions};
 
 const MAX_PORTABLE_QUERY_JSON_CONTAINER_DEPTH: usize = 100;
 

@@ -1,7 +1,7 @@
-import type { AnyPatternMatch } from "../generated-types.ts";
-import type { ClientState, PageState } from "../results.ts";
-import type { CoreSlices, CoreState, Frame } from "./core-state.ts";
-import type { ClientCtx } from "./ctx.ts";
+import type { AnyPatternMatch } from "../protocol/generated-types.js";
+import type { ClientState, PageState } from "../protocol/results.js";
+import type { CoreSlices, CoreState, Frame } from "./core-state.js";
+import type { ClientCtx } from "./ctx.js";
 
 const pageByFrame = new WeakMap<Frame, PageState>();
 

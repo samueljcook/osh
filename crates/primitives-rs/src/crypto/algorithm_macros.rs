@@ -7,7 +7,6 @@ macro_rules! fixed_bytes_traits {
 				Ok(Self::from_array(bytes.try_into()?))
 			}
 		}
-		#[cfg(feature = "serde")]
 		impl serde::Serialize for $name {
 			fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
 				use serde::ser::SerializeTuple;
@@ -18,7 +17,6 @@ macro_rules! fixed_bytes_traits {
 				tuple.end()
 			}
 		}
-		#[cfg(feature = "serde")]
 		impl<'de> serde::Deserialize<'de> for $name {
 			fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
 				struct Visitor;
@@ -73,6 +71,7 @@ macro_rules! hash_algorithm {
 			}
 		}
 		/// An incremental hash of a byte stream.
+		#[derive(Clone)]
 		pub struct Hasher($backend);
 		impl Hasher {
 			/// Starts an empty byte stream.
@@ -137,7 +136,7 @@ macro_rules! hmac_algorithm {
 			}
 			/// Consumes the stream and returns this algorithm's fixed-length tag.
 			pub fn finalize(self) -> [u8; TAG_LEN] {
-				let output = ::hmac::Mac::finalize(self.0).into_bytes();
+				let output = zeroize::Zeroizing::new(::hmac::Mac::finalize(self.0).into_bytes());
 				let mut tag = [0; TAG_LEN];
 				tag.copy_from_slice(&output[..TAG_LEN]);
 				tag
@@ -193,6 +192,9 @@ macro_rules! hkdf_algorithm {
 					actual: output.len(),
 					max: MAX_OUTPUT_LEN,
 				});
+			}
+			if output.is_empty() {
+				return Ok(());
 			}
 			use ::hmac::digest::{FixedOutput, KeyInit, Update};
 			type Hmac = ::hmac::Hmac<$backend>;

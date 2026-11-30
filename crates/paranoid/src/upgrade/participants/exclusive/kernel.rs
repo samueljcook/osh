@@ -2,13 +2,13 @@
 
 use std::{num::NonZeroU32, sync::Arc};
 
+use crate::contract::ComponentDeclaration;
 use crate::db::WriteTx;
-use crate::installation::contract::ComponentDeclaration;
 use crate::installation::control_state::{InstallationControlComponent, InstallationControlState};
-use crate::records::{NamespacePageRequest, PointRecordLock, StateTimestampMicros};
-use crate::runtime::participation::state::{
+use crate::participant::{
 	ParticipantComponent, ParticipantSchema, ParticipantState, ParticipationSemantics,
 };
+use crate::records::{NamespacePageRequest, PointRecordLock, StateTimestampMicros};
 use crate::upgrade::participants::ParticipantInspectionFields;
 use crate::upgrade::policy::assessment::ParticipantPolicyAssessment;
 use crate::upgrade::policy::installed::{

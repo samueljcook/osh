@@ -1,9 +1,9 @@
 import { request } from "node:http";
 import { createConnection } from "node:net";
-import { HTTP_PROTOCOL } from "@vorma/client/unstable";
+import { HTTP_PROTOCOL } from "@vorma/client/protocol";
 import { Console, type Duration, Effect, Schedule } from "effect";
-import { startBuildProcess } from "../process.ts";
-import { DEV_PROTOCOL, PROCESS_ENV_PROTOCOL } from "./dev-protocol.ts";
+import { startBuildProcess } from "../process.js";
+import { DEV_PROTOCOL, PROCESS_ENV_PROTOCOL } from "./dev-protocol.js";
 
 /** The application's server process exited before `vorma dev` stopped it. */
 export type DevServerExitIssue = {

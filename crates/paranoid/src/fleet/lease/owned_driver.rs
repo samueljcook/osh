@@ -287,7 +287,8 @@ impl DriverShared {
 			.filter(|until| {
 				snapshot.state == NativeLeaseDriverState::Held
 					&& snapshot.loss.is_none()
-					&& continuing && !runtime.lifetime_finished()
+					&& continuing
+					&& !runtime.lifetime_finished()
 					&& self.closing.get().is_none()
 					&& Instant::now() < *until
 			});
@@ -920,7 +921,8 @@ impl LeaseDriver {
 					.get()
 					.saturating_sub(failures);
 				if retryable
-					&& unchanged && attempts_left > 0
+					&& unchanged
+					&& attempts_left > 0
 					&& self.shared.snapshot().usable_until.is_some()
 				{
 					self.ownership.restore_unchanged_renewal();

@@ -1,5 +1,9 @@
 //! Canonical URL-path wire identity shared by server dispatch and browser matching.
 //!
+//! This crate is an internal implementation crate of `vorma`. Application
+//! developers should depend on `vorma` instead of depending on this crate
+//! directly.
+//!
 //! Pattern declarations and the values of params and splats are logical Unicode strings; HTTP and
 //! browser matchers operate on one canonical percent-encoded path spelling. The
 //! conversion operates on individual segments, so an encoded slash remains data

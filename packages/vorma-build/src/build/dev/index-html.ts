@@ -1,148 +1,126 @@
 import { Result } from "effect";
+import { parse, type DefaultTreeAdapterTypes } from "parse5";
+import { resolveDocumentUrls } from "./document-urls.js";
 
-/*
-Vite's `transformIndexHtml` output is written for a page that Vite serves, so
-its URLs are relative to the page's own origin. A Vorma document comes from the
-application's server, and every script, module preload, and stylesheet that
-Vite's plugins add to its head or body loads from the module server. Other
-URLs, such as an icon's, name files that the application serves.
-*/
-
-const ROOT_RELATIVE_URL = String.raw`/(?!/)[^"'\s]*`;
-
-/** A script element, with its attributes and its content. */
-const SCRIPT_ELEMENT_PATTERN = /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi;
-
-/** A link element's start tag. */
-const LINK_TAG_PATTERN = /<link\b[^>]*>/gi;
-
-/** A `src` attribute with a root-relative URL value. */
-const SRC_ATTR_PATTERN = new RegExp(
-	String.raw`(\bsrc\s*=\s*)(["'])(${ROOT_RELATIVE_URL})\2`,
-	"gi",
-);
-
-/** An `href` attribute with a root-relative URL value. */
-const HREF_ATTR_PATTERN = new RegExp(
-	String.raw`(\bhref\s*=\s*)(["'])(${ROOT_RELATIVE_URL})\2`,
-	"gi",
-);
-
-/** A `rel` attribute's value. */
-const REL_ATTR_PATTERN = /\brel\s*=\s*(["'])([^"']*)\1/i;
-
-/** A static, dynamic, or side-effect import of a root-relative specifier in an inline module. */
-const IMPORT_PATTERN = new RegExp(
-	String.raw`(\b(?:from|import)\s*\(?\s*)(["'])(${ROOT_RELATIVE_URL})\2`,
-	"g",
-);
-
-/** The link relations with URLs that name a module or a stylesheet that the module server serves. */
-const MODULE_SERVER_LINK_RELATIONS = new Set(["modulepreload", "stylesheet"]);
-
-/**
- * The markup that Vite produced, with the root-relative URL of every script's
- * `src`, of every module preload's and stylesheet's `href`, and of every import
- * specifier of an inline script resolved against the module server's origin.
- * Absolute and protocol-relative URLs, and the URLs of other elements, stay as
- * they are.
- */
-export function toModuleServerHtml(input: {
-	readonly html: string;
-	/** `http://127.0.0.1:<port>`. */
-	readonly moduleServerOrigin: string;
-}): string {
-	function resolve(
-		_match: string,
-		prefix: string,
-		quote: string,
-		url: string,
-	) {
-		return `${prefix}${quote}${input.moduleServerOrigin}${url}${quote}`;
-	}
-	return input.html
-		.replace(SCRIPT_ELEMENT_PATTERN, (_element, attrs, content) => {
-			const resolvedAttrs = String(attrs).replace(
-				SRC_ATTR_PATTERN,
-				resolve,
-			);
-			const resolvedContent = String(content).replace(
-				IMPORT_PATTERN,
-				resolve,
-			);
-			return `<script${resolvedAttrs}>${resolvedContent}</script>`;
-		})
-		.replace(LINK_TAG_PATTERN, (tag) => {
-			const relations = (REL_ATTR_PATTERN.exec(tag)?.[2] ?? "")
-				.toLowerCase()
-				.split(/\s+/);
-			return relations.some((relation) => {
-				return MODULE_SERVER_LINK_RELATIONS.has(relation);
-			})
-				? tag.replace(HREF_ATTR_PATTERN, resolve)
-				: tag;
-		});
-}
-
-/** What Vite's plugins add to a document, by the place where each part goes. */
+/** Plugin output in the three places where Vorma renders it in the application document. */
 export type IndexHtmlParts = {
-	/** The tags with `injectTo` set to `"head-prepend"`, `"head"`, or nothing, in Vite's order. */
 	readonly headHtml: string;
-	/** The tags with `injectTo` set to `"body-prepend"`. */
 	readonly bodyPrependHtml: string;
-	/** The tags with `injectTo` set to `"body"`. */
 	readonly bodyHtml: string;
 };
 
+// A flow element in the head can implicitly open the body. The comments
+// identify the original injection positions even when the HTML tree builder
+// moves a plugin's nodes.
+const BEFORE_HEAD = "<!--vorma-before-head-->";
+const BETWEEN_ELEMENTS = "<!--vorma-between-head-and-body-->";
 const BODY_SEPARATOR = "<!--vorma-body-separator-->";
+const AFTER_BODY = "<!--vorma-after-body-->";
+const TEMPLATE_MARKERS = new Set([
+	BEFORE_HEAD,
+	BETWEEN_ELEMENTS,
+	BODY_SEPARATOR,
+	AFTER_BODY,
+]);
+export const INDEX_HTML_TEMPLATE = `${BEFORE_HEAD}<head></head>${BETWEEN_ELEMENTS}<body>${BODY_SEPARATOR}</body>${AFTER_BODY}`;
 
-/**
- * The page that `splitIndexHtml` expects Vite to transform. The comment in
- * the body separates the tags that Vite puts at the start of the body from the
- * tags that it puts at the end.
- */
-export const INDEX_HTML_TEMPLATE = `<head></head><body>${BODY_SEPARATOR}</body>`;
-
-/**
- * Splits Vite's transformation of `INDEX_HTML_TEMPLATE` into what goes in each
- * place of the document. It fails with a message when a plugin removed or
- * changed the template's `<head>`, `</head>`, `<body>`, or `</body>` tag or the
- * separator comment, because Vorma then cannot tell where the plugins' tags go.
- */
-export function splitIndexHtml(
-	html: string,
-): Result.Result<IndexHtmlParts, string> {
-	const headStart = html.indexOf("<head>");
-	const headEnd = html.lastIndexOf("</head>");
-	const bodyStart = html.indexOf("<body>");
-	const bodyEnd = html.lastIndexOf("</body>");
-	const markers = [
-		{ name: "<head>", index: headStart },
-		{ name: "</head>", index: headEnd },
-		{ name: "<body>", index: bodyStart },
-		{ name: "</body>", index: bodyEnd },
-	];
-	const missing = markers.find((marker) => marker.index === -1);
-	if (missing !== undefined) {
+export function readIndexHtmlParts(input: {
+	readonly html: string;
+	readonly moduleServerOrigin: string;
+}): Result.Result<IndexHtmlParts, string> {
+	const { html } = input;
+	const document = parse(html, { sourceCodeLocationInfo: true });
+	const elements: Array<DefaultTreeAdapterTypes.Element> = [];
+	const markers = new Map<
+		string,
+		{ startOffset: number; endOffset: number }
+	>();
+	const pending = [...document.childNodes];
+	for (let node = pending.pop(); node; node = pending.pop()) {
+		if ("tagName" in node) {
+			elements.push(node);
+			for (const child of node.childNodes) {
+				pending.push(child);
+			}
+		} else if ("data" in node && node.sourceCodeLocation) {
+			const span = node.sourceCodeLocation;
+			const marker = html.slice(span.startOffset, span.endOffset);
+			if (!TEMPLATE_MARKERS.has(marker)) {
+				continue;
+			}
+			if (markers.has(marker)) {
+				return Result.fail(
+					`A plugin of the Vite configuration duplicated ${marker} in transformIndexHtml. Preserve one copy of each template comment.`,
+				);
+			}
+			markers.set(marker, span);
+		}
+	}
+	const root = elements.find(
+		(node) => node.parentNode === document && node.tagName === "html",
+	);
+	// A plugin can add markup outside an explicit tag. If the tree builder
+	// omitted the tag's location, find the tag beside its template comment.
+	function getContentRange(bounds: {
+		readonly name: "head" | "body";
+		readonly before: string;
+		readonly after: string;
+	}) {
+		const location = elements.find(
+			(node) => node.parentNode === root && node.tagName === bounds.name,
+		)?.sourceCodeLocation;
+		const opening = `<${bounds.name}>`;
+		const closing = `</${bounds.name}>`;
+		let start = location?.startTag?.startOffset;
+		if (start === undefined) {
+			const before = markers.get(bounds.before);
+			if (!before) {
+				return undefined;
+			}
+			start =
+				html.length - html.slice(before.endOffset).trimStart().length;
+		}
+		let end = location?.endTag?.endOffset;
+		if (end === undefined) {
+			const after = markers.get(bounds.after);
+			if (!after) {
+				return undefined;
+			}
+			end = html.slice(0, after.startOffset).trimEnd().length;
+		}
+		if (!html.startsWith(opening, start) || !html.endsWith(closing, end)) {
+			return undefined;
+		}
+		return { start: start + opening.length, end: end - closing.length };
+	}
+	const head = getContentRange({
+		name: "head",
+		before: BEFORE_HEAD,
+		after: BETWEEN_ELEMENTS,
+	});
+	const body = getContentRange({
+		name: "body",
+		before: BETWEEN_ELEMENTS,
+		after: AFTER_BODY,
+	});
+	const separator = markers.get(BODY_SEPARATOR);
+	if (
+		!head ||
+		!body ||
+		!separator ||
+		head.start > head.end ||
+		head.end >= body.start ||
+		body.start > separator.startOffset ||
+		separator.endOffset > body.end
+	) {
 		return Result.fail(
-			`Vite's transformIndexHtml output has no ${missing.name} tag. A plugin of the Vite configuration removed or changed it; Vorma needs the tags that it gives Vite to place the plugins' tags in the document.`,
+			`A plugin of the Vite configuration removed, changed, or misplaced a template boundary in transformIndexHtml. Preserve <head>, </head>, <body>, </body>, and the ${BODY_SEPARATOR} comment inside the body.`,
 		);
 	}
-	if (!(headStart < headEnd && headEnd < bodyStart && bodyStart < bodyEnd)) {
-		return Result.fail(
-			"Vite's transformIndexHtml output does not have the <head> element before the <body> element. A plugin of the Vite configuration moved them; Vorma needs them in the order that it gives Vite.",
-		);
-	}
-	const body = html.slice(bodyStart + "<body>".length, bodyEnd);
-	const separatorStart = body.indexOf(BODY_SEPARATOR);
-	if (separatorStart === -1) {
-		return Result.fail(
-			`Vite's transformIndexHtml output has no ${BODY_SEPARATOR} comment in the <body> element. A plugin of the Vite configuration removed it; Vorma needs it to tell the tags at the start of the body from the tags at its end.`,
-		);
-	}
+	const edited = resolveDocumentUrls({ ...input, elements });
 	return Result.succeed({
-		headHtml: html.slice(headStart + "<head>".length, headEnd),
-		bodyPrependHtml: body.slice(0, separatorStart),
-		bodyHtml: body.slice(separatorStart + BODY_SEPARATOR.length),
+		headHtml: edited.slice(head.start, head.end),
+		bodyPrependHtml: edited.slice(body.start, separator.startOffset),
+		bodyHtml: edited.slice(separator.endOffset, body.end),
 	});
 }

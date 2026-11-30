@@ -1,13 +1,15 @@
 import { constants } from "node:fs";
 import { open, readdir, rename, unlink, writeFile } from "node:fs/promises";
 import nodePath from "node:path";
+import { decodeUtf8 } from "../../../encoding/utf8/index.ts";
+import { readErrorCode } from "../../../fs/node/file-metadata.ts";
 import {
 	callWithResultAsync,
 	createErrorResult,
 	createSuccessResult,
 	type Result,
 } from "../../../results/index.ts";
-import { createRandomId, readErrorCode } from "./ownership.ts";
+import { createRandomId } from "./ownership.ts";
 
 /*
 Reads, writes, and removes the diagnostic owner record in the lock directory.
@@ -32,7 +34,7 @@ const NO_FOLLOW_FLAG = process.platform === "win32" ? 0 : constants.O_NOFOLLOW;
  */
 export async function writeOwnerRecord(input: {
 	readonly dirPath: string;
-	readonly ownerRecord: string;
+	readonly ownerRecordBytes: Uint8Array;
 }): Promise<Result<void, unknown>> {
 	const names = await callWithResultAsync(() => readdir(input.dirPath));
 	if (names.kind === "error") {
@@ -60,7 +62,7 @@ export async function writeOwnerRecord(input: {
 		`record-${id.value}.tmp`,
 	);
 	const written = await callWithResultAsync(() => {
-		return writeFile(temporaryPath, input.ownerRecord, {
+		return writeFile(temporaryPath, input.ownerRecordBytes, {
 			flag:
 				constants.O_WRONLY |
 				constants.O_CREAT |
@@ -147,17 +149,18 @@ export async function readOwnerRecord(
 			}
 		}
 	});
-	await callWithResultAsync(() => handle.close());
+	const closed = await callWithResultAsync(() => handle.close());
+	if (closed.kind === "error" && read.kind === "ok") {
+		return createErrorResult({ kind: "io", cause: closed.error });
+	}
 	if (read.kind === "error") {
 		return createErrorResult({ kind: "io", cause: read.error });
 	}
 	if (read.value > OWNER_RECORD_SIZE_LIMIT) {
 		return createErrorResult({ kind: "oversized" });
 	}
-	const decoded = await callWithResultAsync(() => {
-		return new TextDecoder("utf-8", { fatal: true }).decode(
-			bytes.subarray(0, read.value),
-		);
+	const decoded = decodeUtf8(bytes.subarray(0, read.value), {
+		invalidBytes: "reject",
 	});
 	return decoded.kind === "error"
 		? createErrorResult({ kind: "invalid-utf8" })

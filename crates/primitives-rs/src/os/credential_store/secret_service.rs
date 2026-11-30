@@ -1,0 +1,99 @@
+use super::{EntryIdentity, Error};
+use secret_service::{
+	EncryptionType,
+	blocking::{Item, SecretService},
+};
+use std::{collections::HashMap, sync::Arc};
+
+pub(super) struct Store(Arc<SecretService<'static>>);
+
+impl Store {
+	pub(super) fn secret_service() -> Result<Self, Error> {
+		let session = SecretService::connect(EncryptionType::Dh).map_err(map_error)?;
+		Ok(Self(Arc::new(session)))
+	}
+
+	pub(super) fn entry(&self, identity: EntryIdentity<'_>) -> Result<Entry, Error> {
+		Ok(Entry {
+			session: Arc::clone(&self.0),
+			service: identity.service.to_owned(),
+			account: identity.account.to_owned(),
+		})
+	}
+}
+
+pub(super) struct Entry {
+	session: Arc<SecretService<'static>>,
+	service: String,
+	account: String,
+}
+
+impl Entry {
+	fn attributes(&self) -> HashMap<&str, &str> {
+		HashMap::from([
+			("service", self.service.as_str()),
+			("username", self.account.as_str()),
+		])
+	}
+
+	fn find(&self) -> Result<Option<Item<'_>>, Error> {
+		let found = self
+			.session
+			.search_items(self.attributes())
+			.map_err(map_error)?;
+		let mut matches = found
+			.unlocked
+			.into_iter()
+			.map(|item| (item, false))
+			.chain(found.locked.into_iter().map(|item| (item, true)));
+		let Some((item, locked)) = matches.next() else {
+			return Ok(None);
+		};
+		if matches.next().is_some() {
+			return Err(Error::Ambiguous);
+		}
+		if locked {
+			item.unlock().map_err(map_error)?;
+		}
+		Ok(Some(item))
+	}
+
+	pub(super) fn write(&self, bytes: &[u8]) -> Result<(), Error> {
+		const CONTENT_TYPE: &str = "text/plain";
+		if let Some(item) = self.find()? {
+			return item.set_secret(bytes, CONTENT_TYPE).map_err(map_error);
+		}
+		let collection = self.session.get_default_collection().map_err(map_error)?;
+		if collection.is_locked().map_err(map_error)? {
+			collection.unlock().map_err(map_error)?;
+		}
+		let label = format!("keyring:{}@{}", self.account, self.service);
+		collection
+			.create_item(&label, self.attributes(), bytes, true, CONTENT_TYPE)
+			.map_err(map_error)?;
+		Ok(())
+	}
+
+	pub(super) fn read(&self) -> Result<Vec<u8>, Error> {
+		self.find()?
+			.ok_or(Error::NotFound)?
+			.get_secret()
+			.map_err(map_error)
+	}
+
+	pub(super) fn delete(&self) -> Result<(), Error> {
+		self.find()?
+			.ok_or(Error::NotFound)?
+			.delete()
+			.map_err(map_error)
+	}
+}
+
+fn map_error(error: secret_service::Error) -> Error {
+	match error {
+		secret_service::Error::Locked
+		| secret_service::Error::NoResult
+		| secret_service::Error::Prompt => Error::AccessUnavailable,
+		_ => Error::BackendFailure,
+	}
+}

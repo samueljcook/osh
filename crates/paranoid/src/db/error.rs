@@ -5,8 +5,8 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
 
-/// The protocol state of a published v10 installation does not admit this release to import
-/// it or to work beside it.
+/// The protocol state of a Paranoid 0.0.0-pre.10 installation does not admit this release to
+/// import it or to work beside it.
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
 	/// The active epoch or its immutable definition is unsupported by this release.
@@ -21,10 +21,11 @@ pub enum ProtocolError {
 		/// Exact compatibility mismatch.
 		reason: &'static str,
 	},
-	/// The protocol relation does not exist. Either the v10 location names no published v10
-	/// installation, for example because its schema name is not the one that v10 used, or the
-	/// v10 `protocol` table of an installation that imported v10 was dropped. Every opening of
-	/// such an installation reads that table, including after v10 data retirement.
+	/// The protocol relation does not exist. Either the location names no Paranoid 0.0.0-pre.10
+	/// installation, for example because its schema name is not the one that 0.0.0-pre.10 used, or
+	/// the 0.0.0-pre.10 `protocol` table of an installation that imported 0.0.0-pre.10 was dropped.
+	/// Every opening of such an installation reads that table, including after 0.0.0-pre.10 data
+	/// retirement.
 	#[error("Paranoid protocol relation {relation} does not exist")]
 	RelationAbsent {
 		/// The quoted, schema-qualified name of the protocol relation.
@@ -236,7 +237,7 @@ impl ReportedIdentifiers {
 
 impl DatabaseError {
 	/// Shares immutable causes; metadata rewrites use copy-on-write.
-	pub(crate) fn shared(&self) -> Self {
+	pub fn shared(&self) -> Self {
 		Self(Arc::clone(&self.0))
 	}
 
@@ -540,7 +541,7 @@ impl StdError for DatabaseError {}
 /// Admission of a transaction under the installation's protocol failed. Every operation that
 /// admits converts this into its own error type.
 #[derive(Debug)]
-pub(crate) enum AdmissionError {
+pub enum AdmissionError {
 	/// The installation's protocol state cannot admit this release.
 	Protocol(ProtocolError),
 	/// Reading the protocol relation failed.
@@ -560,7 +561,7 @@ impl From<DatabaseError> for AdmissionError {
 }
 
 /// The failures of an operation that owns its transaction, as the operation's error type
-/// builds them. Implemented through [`impl_transaction_failure!`].
+/// builds them. Implemented through `impl_transaction_failure!`.
 pub trait TransactionFailure: Sized {
 	/// The installation's protocol state cannot admit this release.
 	fn from_protocol_error(error: ProtocolError) -> Self;
@@ -639,7 +640,6 @@ macro_rules! impl_transaction_failure {
 		}
 	};
 }
-pub(crate) use impl_transaction_failure;
 
 /// A portable-query SQL template cannot be used.
 ///
@@ -730,7 +730,8 @@ pub enum SchemaError {
 }
 
 impl SchemaError {
-	pub(crate) fn database_error(&self) -> Option<&DatabaseError> {
+	/// Returns the underlying database error when this failure involved one.
+	pub fn database_error(&self) -> Option<&DatabaseError> {
 		match self {
 			Self::Database(source) => Some(source),
 			Self::RollbackFailed {
@@ -740,6 +741,7 @@ impl SchemaError {
 			_ => None,
 		}
 	}
+
 	pub(crate) fn mismatch(reason: impl Into<String>) -> Self {
 		Self::SchemaMismatch {
 			reason: reason.into(),
@@ -784,11 +786,12 @@ macro_rules! database_work_error {
 		$crate::db::impl_transaction_failure!($name $(; cleanup $cleanup_failed)?);
 	};
 }
-pub(crate) use database_work_error;
+
+pub(crate) use {database_work_error, impl_transaction_failure};
 
 /// Whether a database failure in `error`'s source chain is one that repeating the attempt can
 /// overcome.
-pub(crate) fn is_transient_database_failure(error: &(dyn StdError + 'static)) -> bool {
+pub fn is_transient_database_failure(error: &(dyn StdError + 'static)) -> bool {
 	let mut current = Some(error);
 	while let Some(error) = current {
 		if let Some(database) = error.downcast_ref::<DatabaseError>() {

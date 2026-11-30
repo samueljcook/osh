@@ -80,6 +80,7 @@ impl std::error::Error for ShutdownSignalError {
 /// Owns subscriptions to an explicit, nonempty set of distinct shutdown signals.
 pub struct ShutdownSignalListener {
 	listeners: Vec<Listener>,
+	next_index: usize,
 }
 struct Listener {
 	signal: ShutdownSignal,
@@ -109,6 +110,11 @@ impl ShutdownSignalListener {
 		{
 			return Err(ShutdownSignalError::DuplicateSignal(duplicate));
 		}
+		if tokio::runtime::Handle::try_current().is_err() {
+			return Err(ShutdownSignalError::Registration(io::Error::other(
+				"an active Tokio runtime is required",
+			)));
+		}
 		let listeners = signals
 			.iter()
 			.map(|&signal| {
@@ -119,33 +125,54 @@ impl ShutdownSignalListener {
 			})
 			.collect::<io::Result<_>>()
 			.map_err(ShutdownSignalError::Registration)?;
-		Ok(Self { listeners })
+		Ok(Self {
+			listeners,
+			next_index: 0,
+		})
 	}
 	/// Waits for an explicit signal or cancellation. This wait is cancellation-safe.
 	pub async fn recv(&mut self, cancellation: &CancellationToken) -> io::Result<ShutdownEvent> {
-		let futures = self
-			.listeners
-			.iter_mut()
-			.map(|listener| Box::pin(listener.recv()));
 		tokio::select! {
 			biased;
 			_ = cancellation.cancelled() => Ok(ShutdownEvent::Cancelled),
-			(result, _, _) = futures_util::future::select_all(futures) => result.map(ShutdownEvent::Signal),
+			result = self.recv_signal() => result.map(ShutdownEvent::Signal),
 		}
+	}
+
+	async fn recv_signal(&mut self) -> io::Result<ShutdownSignal> {
+		std::future::poll_fn(|cx| {
+			let count = self.listeners.len();
+			let start = self.next_index % count;
+			for offset in 0..count {
+				let index = (start + offset) % count;
+				if let std::task::Poll::Ready(received) = self.listeners[index].poll_recv(cx) {
+					self.next_index = (index + 1) % count;
+					let signal = self.listeners[index].signal;
+					return std::task::Poll::Ready(
+						received
+							.map(|()| signal)
+							.ok_or_else(|| io::Error::other("shutdown signal listener closed")),
+					);
+				}
+			}
+			std::task::Poll::Pending
+		})
+		.await
 	}
 }
 impl Listener {
-	async fn recv(&mut self) -> io::Result<ShutdownSignal> {
+	fn poll_recv(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<()>> {
 		#[cfg(unix)]
-		let received = self.native.recv().await;
+		{
+			self.native.poll_recv(cx)
+		}
 		#[cfg(windows)]
-		let received = match &mut self.native {
-			NativeListener::Interrupt(signal) => signal.recv().await,
-			NativeListener::Break(signal) => signal.recv().await,
-		};
-		received
-			.map(|()| self.signal)
-			.ok_or_else(|| io::Error::other("shutdown signal listener closed"))
+		{
+			match &mut self.native {
+				NativeListener::Interrupt(signal) => signal.poll_recv(cx),
+				NativeListener::Break(signal) => signal.poll_recv(cx),
+			}
+		}
 	}
 }
 #[cfg(unix)]

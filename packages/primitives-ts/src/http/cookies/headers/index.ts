@@ -4,7 +4,7 @@ import {
 	createErrorResult,
 	createSuccessResult,
 } from "../../../results/index.ts";
-import { COOKIE_NAME_PATTERN, COOKIE_VALUE_PATTERN } from "../syntax.ts";
+import { COOKIE_NAME_PATTERN, COOKIE_VALUE_PATTERN } from "../syntax/index.ts";
 const MAX_HEADER_SIZE = 16 * 1024;
 /** A cookie operation failure. Errors contain no cookie values. */
 export type CookieError = {

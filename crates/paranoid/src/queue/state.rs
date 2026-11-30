@@ -8,7 +8,7 @@ use super::{
 	DedupeKey, Job, JobId, JobStatus, StoredJobLifecycleFields, StoredJobTimeout, TaskName,
 	WORKER_CLAIM_TOKEN_LEN, WorkerClaimToken, WorkerOwnerId,
 };
-use crate::installation::contract::{
+use crate::contract::{
 	BoundComponentContract, BoundStateSchema, ComponentDeclaration, ComponentDeclarationFields,
 	ComponentPolicy, ComponentPolicyFields, ComponentSettingsBindingError,
 	ComponentSettingsDeclaration, ComponentSettingsRequirement, ComponentSettingsSchema,
@@ -501,10 +501,7 @@ impl QueueJobSchemaBinding<'_> {
 			updated_at: StateTimestampMicros::new(payload.created_at_unix_micros),
 		};
 		let body = self.schema.encode(&NativeJobRecord::Payload(payload))?;
-		EncodedRecord::derive(body, metadata, |encoded, metadata| {
-			self.decode_payload(encoded, metadata)?;
-			Ok(IndexFields::default())
-		})
+		Ok(EncodedRecord::new(body, metadata, IndexFields::default()))
 	}
 
 	pub(super) fn decode_payload_record(
@@ -592,7 +589,7 @@ impl QueueJobSchemaBinding<'_> {
 		Ok(state)
 	}
 
-	/// Encodes every semantic field and derives projections from those exact encoded bytes.
+	/// Encodes every semantic field and derives projections from the validated in-memory job.
 	pub(super) fn encode_record(
 		&self,
 		state: &NativeJob,
@@ -606,10 +603,7 @@ impl QueueJobSchemaBinding<'_> {
 			expires_at: None,
 			updated_at: StateTimestampMicros::new(state.job.updated_at_unix_micros),
 		};
-		EncodedRecord::derive(body, metadata, |encoded, metadata| {
-			let state = self.decode_stored(encoded, metadata)?;
-			Ok(project_job(&state.job))
-		})
+		Ok(EncodedRecord::new(body, metadata, project_job(&state.job)))
 	}
 
 	fn decode_stored(

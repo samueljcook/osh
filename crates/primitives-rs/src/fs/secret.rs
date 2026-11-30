@@ -3,10 +3,8 @@ use std::io;
 use std::io::Read;
 
 use super::{Dir, RelativePath};
-use crate::{
-	io::bounded_reads::{ReadError, ReadOptions},
-	secret_bytes::SecretBytes,
-};
+use crate::io::bounded_reads::{ReadError, ReadOptions};
+use crate::secret_bytes::SecretBytes;
 
 /// Synchronization after changing access permissions through an open handle.
 #[derive(Clone, Copy, Debug)]
@@ -27,7 +25,8 @@ impl Dir {
 		#[cfg(unix)]
 		{
 			let file = super::dir::open_dir_for_io(&self.inner)?;
-			restrict_permissions(&file, 0o700, options)
+			let metadata = file.metadata()?;
+			restrict_permissions(&file, &metadata, 0o700, options)
 		}
 		#[cfg(not(unix))]
 		{
@@ -50,10 +49,11 @@ impl Dir {
 		{
 			use std::os::unix::fs::MetadataExt;
 			let file = self.open_file(path)?;
-			if file.metadata()?.nlink() > 1 {
+			let metadata = file.metadata()?;
+			if metadata.nlink() > 1 {
 				return Err(super::invalid_entry());
 			}
-			restrict_permissions(&file, 0o600, options)
+			restrict_permissions(&file, &metadata, 0o600, options)
 		}
 		#[cfg(not(unix))]
 		{
@@ -131,11 +131,11 @@ impl Dir {
 #[cfg(unix)]
 fn restrict_permissions(
 	file: &std::fs::File,
+	metadata: &std::fs::Metadata,
 	mode: u32,
 	options: PermissionChangeOptions,
 ) -> io::Result<()> {
 	use std::os::unix::fs::{MetadataExt, PermissionsExt};
-	let metadata = file.metadata()?;
 	if metadata.uid() != rustix::process::geteuid().as_raw() {
 		return Err(io::Error::new(
 			io::ErrorKind::PermissionDenied,

@@ -6,14 +6,14 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use crate::fleet::primitive_scope::NativePrimitiveCodeAccess;
-use crate::installation::contract::role_binding::BoundSchemaReader;
-use crate::installation::contract::{
+use crate::contract::role_binding::BoundSchemaReader;
+use crate::contract::{
 	BoundComponentContract, BoundStateSchema, ComponentDeclaration, ComponentDeclarationFields,
 	ComponentPolicy, ComponentPolicyFields, ComponentSettings, ComponentSettingsDeclaration,
 	ComponentSettingsRequirement, ContractStateReadError, RepresentationPolicy, SchemaPolicy,
 	SemanticContractDef, StateContractError, StateStorageEnvelope,
 };
+use crate::fleet::primitive_scope::NativePrimitiveCodeAccess;
 use crate::records::state_schema::{
 	StateRepresentationFormat, StateSchema, StateSchemaError, StateVersion,
 };
@@ -390,12 +390,7 @@ impl ThrottlerSchemaBinding<'_> {
 		require_permanent(metadata)?;
 		self.require_state(state)?;
 		let body = self.schema.encode(state)?;
-		EncodedRecord::derive(body, metadata, |body, actual_metadata| {
-			require_permanent(actual_metadata)?;
-			let (_, exact) = self.schema.decode_document(body)?;
-			self.require_state(&exact)?;
-			Ok(IndexFields::new())
-		})
+		Ok(EncodedRecord::new(body, metadata, IndexFields::new()))
 	}
 	fn acquire(
 		&self,
@@ -456,13 +451,18 @@ impl ThrottlerSchemaBinding<'_> {
 						required_tokens: input.rate_limit_cost,
 					},
 				);
-				refresh_activity(&mut activity, *self.settings, now)?;
-				state.activity = Some(activity);
+				let mutation = if activity.slots.len() != before {
+					refresh_activity(&mut activity, *self.settings, now)?;
+					state.activity = Some(activity);
+					ThrottlerMutationDecision::Write
+				} else {
+					ThrottlerMutationDecision::Keep
+				};
 				return Ok(ThrottlerAcquisitionDecision {
 					result: ThrottlerAcquisitionResult::Throttled {
 						retry_after: Some(retry_after),
 					},
-					mutation: ThrottlerMutationDecision::Write,
+					mutation,
 				});
 			}
 			activity.tokens -= f64::from(input.rate_limit_cost.get());
@@ -971,4 +971,121 @@ pub(crate) enum ThrottlerStateError {
 	Read(#[from] ContractStateReadError<ThrottlerCodecError>),
 	#[error("Throttler state cannot encode its selected representation")]
 	Encode(#[from] StateSchemaError<ThrottlerCodecError>),
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::fleet::RateLimit;
+	use std::num::NonZeroU32;
+
+	#[test]
+	fn rate_limit_rejection_keeps_without_pruning_and_writes_when_expired_slot_pruned() {
+		let component = ThrottlerComponent::new(ThrottlerComponentFields {
+			code_access: NativePrimitiveCodeAccess::ReaderWriter,
+		});
+		let policy = component.initial_policy().expect("initial policy");
+		let declaration = component.declaration();
+		let bound = declaration.bind(&policy).expect("bind throttler policy");
+
+		let key = ThrottlerKey::new("api-burst").expect("key");
+		let settings = ThrottlerSettings::new(ThrottlerSettingsFields {
+			rate: Some(RateLimit {
+				capacity: 1,
+				tokens_per_interval: 1,
+				interval: Duration::from_secs(10),
+			}),
+			concurrency: Some(ThrottlerConcurrencySettingsFields {
+				capacity: 2,
+				max_hold_duration: Duration::from_secs(5),
+			}),
+			circuit: None,
+		})
+		.expect("settings");
+		let binding = component
+			.bind_schema(ThrottlerBindingFields {
+				contract: &bound,
+				key: &key,
+				settings: &settings,
+			})
+			.expect("bind resource");
+		let holder = HolderId::new("worker-1").expect("holder");
+		let t0 = StateTimestampMicros::new(10_000_000);
+		let t1 = StateTimestampMicros::new(11_000_000);
+		let t2 = StateTimestampMicros::new(16_000_000);
+
+		let mut state = NativeThrottlerState::new(NativeThrottlerStateFields {
+			key: key.clone(),
+			settings,
+		});
+		let first = binding
+			.acquire(
+				&mut state,
+				ThrottlerAcquireInput {
+					observed_at: t0,
+					rate_limit_cost: NonZeroU32::new(1).expect("1"),
+					holder: Some(holder.clone()),
+					outcome_id: None,
+				},
+			)
+			.expect("first acquire");
+		assert_eq!(first.mutation, ThrottlerMutationDecision::Write);
+		assert!(matches!(
+			first.result,
+			ThrottlerAcquisitionResult::Acquired(_)
+		));
+
+		// At t1 (1s later), the slot is still live (expires at t0 + 5s) and only 0.1 tokens refilled.
+		// Rejection must return Keep and leave stored activity untouched.
+		let before_reject_updated = state.activity.as_ref().expect("activity").updated_at;
+		let rejected_no_prune = binding
+			.acquire(
+				&mut state,
+				ThrottlerAcquireInput {
+					observed_at: t1,
+					rate_limit_cost: NonZeroU32::new(1).expect("1"),
+					holder: Some(holder.clone()),
+					outcome_id: None,
+				},
+			)
+			.expect("rejected acquire without prune");
+		assert_eq!(rejected_no_prune.mutation, ThrottlerMutationDecision::Keep);
+		assert!(matches!(
+			rejected_no_prune.result,
+			ThrottlerAcquisitionResult::Throttled {
+				retry_after: Some(_)
+			}
+		));
+		assert_eq!(
+			state.activity.as_ref().expect("activity").updated_at,
+			before_reject_updated
+		);
+		assert_eq!(state.activity.as_ref().expect("activity").slots.len(), 1);
+
+		// At t2 (6s later), the slot expired (5s hold) and 0.6 tokens refilled (still < 1).
+		// Rejection must prune the expired slot and return Write.
+		let rejected_with_prune = binding
+			.acquire(
+				&mut state,
+				ThrottlerAcquireInput {
+					observed_at: t2,
+					rate_limit_cost: NonZeroU32::new(1).expect("1"),
+					holder: Some(holder),
+					outcome_id: None,
+				},
+			)
+			.expect("rejected acquire with prune");
+		assert_eq!(
+			rejected_with_prune.mutation,
+			ThrottlerMutationDecision::Write
+		);
+		assert!(matches!(
+			rejected_with_prune.result,
+			ThrottlerAcquisitionResult::Throttled {
+				retry_after: Some(_)
+			}
+		));
+		assert!(state.activity.as_ref().expect("activity").slots.is_empty());
+		assert_eq!(state.activity.as_ref().expect("activity").updated_at, t2);
+	}
 }

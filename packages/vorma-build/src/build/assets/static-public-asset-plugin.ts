@@ -6,16 +6,20 @@ import { fileURLToPath } from "node:url";
 import { Result } from "effect";
 import { RolldownMagicString } from "rolldown";
 import { DevEnvironment, normalizePath, type Plugin } from "vite";
-import type { StaticPublicAssetLookup } from "../inspection/inspect-projects.ts";
-import { createStaticPublicAssetsReadGraph } from "./static-public-assets-reads.ts";
-import type { StaticPublicAsset } from "./static-public-assets.ts";
+import type { StaticPublicAssetLookup } from "../inspection/inspect-projects.js";
+import {
+	createStaticPublicAssetsReadGraph,
+	scanModuleImportSpecifiers,
+} from "./static-public-assets-reads.js";
+import type { StaticPublicAsset } from "./static-public-assets.js";
 
 /*
 TypeScript resolves the asset binding and records literal lookups before source
 transforms. The load hook replaces those lookups in the exact inspected text.
-For other bundled modules, Babel resolves lexical bindings and this plugin
-follows ESM exports and constant aliases. Only reads of the actual Vorma asset
-binding fail; unrelated property names and shadowed bindings are ordinary code.
+For other bundled modules that can transitively reach `@vorma/client`, OXC
+parses the module and this plugin resolves lexical bindings, ESM exports, and
+constant aliases. Only reads of the actual Vorma asset binding fail; unrelated
+property names and shadowed bindings are ordinary code.
 */
 
 /** The language in which the bundler parses each module type of JavaScript or TypeScript. */
@@ -53,6 +57,13 @@ export type StaticPublicAssetPluginUse =
 			readonly inspectedFiles: ReadonlySet<string>;
 	  };
 
+type PendingBuildModule = {
+	readonly id: string;
+	readonly code: string;
+	readonly language: "js" | "jsx" | "ts" | "tsx";
+	readonly describeRead: ((offset: number) => string) | undefined;
+};
+
 /** What a production build records while it bundles. */
 type BuildRecords = {
 	/** The reference that the build emitted for each asset URL. */
@@ -66,6 +77,8 @@ type BuildRecords = {
 	/** The IDs of the modules in which the plugin replaced lookups. */
 	readonly replacedIds: Set<string>;
 	readonly readGraph: ReturnType<typeof createStaticPublicAssetsReadGraph>;
+	/** Deferred module records analyzed in `buildEnd` only if reachable from `@vorma/client`. */
+	readonly pendingModules: Map<string, PendingBuildModule>;
 	readonly describeReadById: Map<string, (offset: number) => string>;
 };
 
@@ -74,6 +87,8 @@ type StaticPublicAssetPluginState =
 			readonly readGraph: ReturnType<
 				typeof createStaticPublicAssetsReadGraph
 			>;
+			/** Cached reachability of `@vorma/client` by module id, evicted on file changes. */
+			readonly reachesClientById: Map<string, boolean>;
 	  })
 	| (Extract<StaticPublicAssetPluginUse, { readonly kind: "build" }> &
 			BuildRecords);
@@ -93,6 +108,7 @@ export function createStaticPublicAssetPlugin(
 			? {
 					...use,
 					readGraph: createStaticPublicAssetsReadGraph(),
+					reachesClientById: new Map(),
 				}
 			: {
 					...use,
@@ -100,6 +116,7 @@ export function createStaticPublicAssetPlugin(
 					emittedFileNames: new Set(),
 					replacedIds: new Set(),
 					readGraph: createStaticPublicAssetsReadGraph(),
+					pendingModules: new Map(),
 					describeReadById: new Map(),
 				};
 	let projection = prepareStaticPublicAssetReplacements(input);
@@ -108,6 +125,31 @@ export function createStaticPublicAssetPlugin(
 			projection.sourceTexts.has(filePath) ||
 			projection.sourceTexts.has(normalizePath(filePath))
 		);
+	}
+	function evictDevelopmentModule(idOrFilePath: string): ReadonlySet<string> {
+		if (state.kind !== "development") {
+			return new Set();
+		}
+		const evicted = state.readGraph.deleteModule(idOrFilePath);
+		const targetPath = normalizePath(stripModuleQuery(idOrFilePath));
+		for (const cachedId of state.reachesClientById.keys()) {
+			if (
+				cachedId === idOrFilePath ||
+				evicted.has(cachedId) ||
+				normalizePath(stripModuleQuery(cachedId)) === targetPath
+			) {
+				state.reachesClientById.delete(cachedId);
+			}
+		}
+		// Any module that previously did not reach `@vorma/client` might now
+		// reach it after an edit to one of its transitive dependencies, so
+		// clear negative reachability entries on invalidation.
+		for (const [cachedId, reaches] of state.reachesClientById) {
+			if (!reaches) {
+				state.reachesClientById.delete(cachedId);
+			}
+		}
+		return evicted;
 	}
 	function invalidateUninspectedGraphModules(invalidation: {
 		readonly changedFilePath: string;
@@ -158,7 +200,7 @@ export function createStaticPublicAssetPlugin(
 				visited.add(importer);
 				queue.push(importer);
 				if (importer.id !== null) {
-					state.readGraph.deleteModule(importer.id);
+					evictDevelopmentModule(importer.id);
 				}
 			}
 		}
@@ -177,7 +219,7 @@ export function createStaticPublicAssetPlugin(
 							previousTexts.get(filePath) !==
 							next.sourceTexts.get(filePath)
 						) {
-							state.readGraph.deleteModule(filePath);
+							evictDevelopmentModule(filePath);
 						}
 					}
 				}
@@ -193,7 +235,7 @@ export function createStaticPublicAssetPlugin(
 				if (state.kind !== "development") {
 					return;
 				}
-				const evictedIds = state.readGraph.deleteModule(filePath);
+				const evictedIds = evictDevelopmentModule(filePath);
 				for (const environment of Object.values(server.environments)) {
 					invalidateUninspectedGraphModules({
 						changedFilePath: filePath,
@@ -209,14 +251,10 @@ export function createStaticPublicAssetPlugin(
 			if (state.kind !== "development") {
 				return;
 			}
-			const evictedIds = new Set(
-				state.readGraph.deleteModule(options.file),
-			);
+			const evictedIds = new Set(evictDevelopmentModule(options.file));
 			for (const moduleNode of options.modules) {
 				if (moduleNode.id !== null) {
-					for (const id of state.readGraph.deleteModule(
-						moduleNode.id,
-					)) {
+					for (const id of evictDevelopmentModule(moduleNode.id)) {
 						evictedIds.add(id);
 					}
 				}
@@ -263,9 +301,79 @@ export function createStaticPublicAssetPlugin(
 				if (owner?.name === "@vorma/client") {
 					return null;
 				}
+				const isInspectedOrVormaVirtual =
+					id.startsWith(VORMA_VIRTUAL_MODULE_PREFIX) ||
+					(state.kind === "build"
+						? state.inspectedFiles.has(filePath)
+						: projection.sourceTexts.has(filePath) ||
+							projection.sourceTexts.has(
+								normalizePath(filePath),
+							));
+
+				const rootPackageDir = findOwningPackage(
+					this.environment.config.root,
+				)?.dir;
+				const getCombinedSourcemap =
+					this.getCombinedSourcemap.bind(this);
+				function buildDescribeRead():
+					| ((offset: number) => string)
+					| undefined {
+					if (isInspectedOrVormaVirtual) {
+						return undefined;
+					}
+					const map = Result.try(() => getCombinedSourcemap());
+					const origin: UninspectedModuleOrigin = virtual
+						? { kind: "virtual" }
+						: id.includes("/node_modules/") ||
+							  (owner !== undefined &&
+									owner.dir !== rootPackageDir)
+							? { kind: "package", name: owner?.name }
+							: { kind: "application" };
+					return (offset: number): string => {
+						return describeUninspectedRead({
+							location: describeUseLocation({
+								code,
+								offset,
+								filePath,
+								map: Result.isSuccess(map)
+									? {
+											file: map.success.file,
+											version: map.success.version,
+											sources: map.success.sources.map(
+												(source: string | null) =>
+													source ?? "",
+											),
+											sourcesContent:
+												map.success.sourcesContent,
+											names: map.success.names,
+											mappings: map.success.mappings,
+											sourceRoot: "",
+										}
+									: undefined,
+							}),
+							origin,
+						});
+					};
+				}
+
+				if (state.kind === "build") {
+					// Defer parsing to `buildEnd`, where reverse-BFS from
+					// `@vorma/client` filters out every module that cannot
+					// transitively reach `@vorma/client`.
+					state.pendingModules.set(id, {
+						id,
+						code,
+						language,
+						describeRead: buildDescribeRead(),
+					});
+					return null;
+				}
+
 				const resolveFn = this.resolve.bind(this);
-				const visitedImports = new Set<string>([id]);
-				async function resolveImportForGraph(input: {
+				const devState = state;
+				const inProgress = new Set<string>();
+
+				async function resolveDevImportTarget(input: {
 					readonly importerId: string;
 					readonly source: string;
 				}) {
@@ -292,17 +400,16 @@ export function createStaticPublicAssetPlugin(
 					if (resolvedId === undefined) {
 						return undefined;
 					}
-					const resolvedQueryIndex = resolvedId.indexOf("?");
-					const resolvedFilePath =
-						resolvedQueryIndex === -1
-							? resolvedId
-							: resolvedId.slice(0, resolvedQueryIndex);
+					const resolvedFilePath = stripModuleQuery(resolvedId);
 					const optimizedDep = findOptimizedDep(resolvedFilePath);
 					const packageEntryPath =
 						optimizedDep?.src ?? resolvedFilePath;
-					const resolvedOwnerName = findOwningPackage(
-						dirname(packageEntryPath),
-					)?.name;
+					const resolvedOwnerName =
+						resolvedId.startsWith("\0") ||
+						!isAbsolute(packageEntryPath)
+							? undefined
+							: findOwningPackage(dirname(packageEntryPath))
+									?.name;
 					let isClientEntry = false;
 					if (resolvedOwnerName === "@vorma/client") {
 						if (optimizedDep !== undefined) {
@@ -321,111 +428,248 @@ export function createStaticPublicAssetPlugin(
 							isClientEntry = expectedPath === resolvedFilePath;
 						}
 					}
-					if (
-						state.kind === "development" &&
-						!isClientEntry &&
-						!state.readGraph.testRecordedModule(resolvedId) &&
-						!visitedImports.has(resolvedId)
-					) {
-						visitedImports.add(resolvedId);
-						const resolvedVirtual =
-							resolvedId.startsWith("\0") ||
-							!isAbsolute(resolvedFilePath);
-						const resolvedLanguage = resolvedVirtual
-							? undefined
-							: inferScriptModuleLanguage({
-									filePath: resolvedFilePath,
-									virtual: false,
-								});
-						if (
-							resolvedLanguage !== undefined &&
-							resolvedOwnerName !== "@vorma/client"
-						) {
-							const importedText = await readFile(
-								resolvedFilePath,
-								"utf8",
-							).then(Result.succeed, Result.fail);
-							if (Result.isSuccess(importedText)) {
-								await state.readGraph.recordModule({
-									id: resolvedId,
-									code: removeByteOrderMark(
-										importedText.success,
-									),
-									language: resolvedLanguage,
-									resolveImportFn: (nestedSource) => {
-										return resolveImportForGraph({
-											importerId: resolvedId,
-											source: nestedSource,
-										});
-									},
-								});
-							}
-						}
-					}
 					return {
 						id: resolvedId,
+						filePath: resolvedFilePath,
+						ownerName: resolvedOwnerName,
 						isClientEntry,
 					};
 				}
-				await state.readGraph.recordModule({
-					id,
-					code,
-					language,
-					resolveImportFn: (source) =>
-						resolveImportForGraph({ importerId: id, source }),
+
+				async function recordIfReachesClient(entry: {
+					readonly moduleId: string;
+					readonly moduleCode: string;
+					readonly moduleLanguage: "js" | "jsx" | "ts" | "tsx";
+				}): Promise<boolean> {
+					const cached = devState.reachesClientById.get(
+						entry.moduleId,
+					);
+					if (cached !== undefined) {
+						return cached;
+					}
+					if (inProgress.has(entry.moduleId)) {
+						return false;
+					}
+					inProgress.add(entry.moduleId);
+					const scanned = scanModuleImportSpecifiers({
+						id: entry.moduleId,
+						code: entry.moduleCode,
+						language: entry.moduleLanguage,
+					});
+					if (
+						scanned.program === undefined ||
+						scanned.specifiers.length === 0
+					) {
+						devState.reachesClientById.set(entry.moduleId, false);
+						return false;
+					}
+					const resolvedBySpecifier = new Map<
+						string,
+						{ readonly id: string; readonly isClientEntry: boolean }
+					>();
+					let reachesClient = false;
+					await Promise.all(
+						scanned.specifiers.map(async (specifier) => {
+							const target = await resolveDevImportTarget({
+								importerId: entry.moduleId,
+								source: specifier,
+							});
+							if (target === undefined) {
+								return;
+							}
+							resolvedBySpecifier.set(specifier, {
+								id: target.id,
+								isClientEntry: target.isClientEntry,
+							});
+							if (target.isClientEntry) {
+								reachesClient = true;
+								return;
+							}
+							if (target.ownerName === "@vorma/client") {
+								return;
+							}
+							if (
+								devState.readGraph.testRecordedModule(target.id)
+							) {
+								reachesClient = true;
+								return;
+							}
+							const targetVirtual =
+								target.id.startsWith("\0") ||
+								!isAbsolute(target.filePath);
+							const targetLanguage = targetVirtual
+								? undefined
+								: inferScriptModuleLanguage({
+										filePath: target.filePath,
+										virtual: false,
+									});
+							if (targetLanguage === undefined) {
+								return;
+							}
+							const importedText = await readFile(
+								target.filePath,
+								"utf8",
+							).then(Result.succeed, Result.fail);
+							if (Result.isFailure(importedText)) {
+								return;
+							}
+							const nestedReaches = await recordIfReachesClient({
+								moduleId: target.id,
+								moduleCode: removeByteOrderMark(
+									importedText.success,
+								),
+								moduleLanguage: targetLanguage,
+							});
+							if (nestedReaches) {
+								reachesClient = true;
+							}
+						}),
+					);
+					devState.reachesClientById.set(
+						entry.moduleId,
+						reachesClient,
+					);
+					if (reachesClient) {
+						await devState.readGraph.recordParsedProgram({
+							id: entry.moduleId,
+							program: scanned.program,
+							resolveImportFn: async (specifier) => {
+								return resolvedBySpecifier.get(specifier);
+							},
+						});
+					}
+					return reachesClient;
+				}
+
+				const reachesClient = await recordIfReachesClient({
+					moduleId: id,
+					moduleCode: code,
+					moduleLanguage: language,
 				});
-				if (
-					id.startsWith(VORMA_VIRTUAL_MODULE_PREFIX) ||
-					(state.kind === "build"
-						? state.inspectedFiles.has(filePath)
-						: projection.sourceTexts.has(filePath) ||
-							projection.sourceTexts.has(normalizePath(filePath)))
-				) {
+				if (!reachesClient || isInspectedOrVormaVirtual) {
 					return null;
 				}
-				const map = Result.try(() => this.getCombinedSourcemap());
-				const origin: UninspectedModuleOrigin = virtual
-					? { kind: "virtual" }
-					: id.includes("/node_modules/") ||
-						  (owner !== undefined &&
-								owner.dir !==
-									findOwningPackage(
-										this.environment.config.root,
-									)?.dir)
-						? { kind: "package", name: owner?.name }
-						: { kind: "application" };
-				function describeRead(offset: number): string {
-					return describeUninspectedRead({
-						location: describeUseLocation({
-							code,
-							offset,
-							filePath,
-							map: Result.isSuccess(map)
-								? {
-										file: map.success.file,
-										version: map.success.version,
-										sources: map.success.sources,
-										sourcesContent:
-											map.success.sourcesContent,
-										names: map.success.names,
-										mappings: map.success.mappings,
-										sourceRoot: "",
-									}
-								: undefined,
-						}),
-						origin,
-					});
-				}
-				if (state.kind === "development") {
-					const read = state.readGraph.findRead(id);
-					if (read !== undefined) {
+				const read = devState.readGraph.findRead(id);
+				if (read !== undefined) {
+					const describeRead = buildDescribeRead();
+					if (describeRead !== undefined) {
 						return this.error(describeRead(read.offset));
 					}
-					return null;
 				}
-				state.describeReadById.set(id, describeRead);
 				return null;
 			},
+		},
+		async buildEnd() {
+			if (state.kind !== "build") {
+				return;
+			}
+			const clientSeedIds: Array<string> = [];
+			for (const moduleId of this.getModuleIds()) {
+				const moduleFilePath = stripModuleQuery(moduleId);
+				const isClientPackage =
+					moduleId === "@vorma/client" ||
+					(!moduleId.startsWith("\0") &&
+						isAbsolute(moduleFilePath) &&
+						findOwningPackage(dirname(moduleFilePath))?.name ===
+							"@vorma/client");
+				if (isClientPackage) {
+					clientSeedIds.push(moduleId);
+				}
+			}
+			const reachableIds = new Set<string>();
+			const queue = [...clientSeedIds];
+			const visited = new Set<string>(clientSeedIds);
+			for (
+				let currentId = queue.pop();
+				currentId !== undefined;
+				currentId = queue.pop()
+			) {
+				const info = this.getModuleInfo(currentId);
+				if (info === null) {
+					continue;
+				}
+				for (const importerId of [
+					...info.importers,
+					...info.dynamicImporters,
+				]) {
+					if (visited.has(importerId)) {
+						continue;
+					}
+					visited.add(importerId);
+					reachableIds.add(importerId);
+					queue.push(importerId);
+				}
+			}
+			if (reachableIds.size === 0) {
+				state.pendingModules.clear();
+				return;
+			}
+			const resolveFn = this.resolve.bind(this);
+			const clientEntryCache = new Map<string, string | undefined>();
+			async function resolveBuildImport(
+				importerId: string,
+				source: string,
+			) {
+				const resolved = await resolveFn(source, importerId);
+				if (resolved === null) {
+					return undefined;
+				}
+				const resolvedId = resolved.id;
+				const resolvedFilePath = stripModuleQuery(resolvedId);
+				const resolvedOwnerName =
+					resolvedId.startsWith("\0") || !isAbsolute(resolvedFilePath)
+						? undefined
+						: findOwningPackage(dirname(resolvedFilePath))?.name;
+				let isClientEntry = false;
+				if (
+					resolvedId === "@vorma/client" ||
+					(resolvedOwnerName === "@vorma/client" &&
+						source === "@vorma/client")
+				) {
+					isClientEntry = true;
+				} else if (resolvedOwnerName === "@vorma/client") {
+					if (!clientEntryCache.has(importerId)) {
+						const expected = await resolveFn(
+							"@vorma/client",
+							importerId,
+						);
+						clientEntryCache.set(
+							importerId,
+							expected === null
+								? undefined
+								: stripModuleQuery(expected.id),
+						);
+					}
+					isClientEntry =
+						clientEntryCache.get(importerId) === resolvedFilePath;
+				}
+				return {
+					id: resolvedId,
+					isClientEntry,
+				};
+			}
+			await Promise.all(
+				[...reachableIds].map(async (reachableId) => {
+					const pending = state.pendingModules.get(reachableId);
+					if (pending === undefined) {
+						return;
+					}
+					await state.readGraph.recordModule({
+						id: pending.id,
+						code: pending.code,
+						language: pending.language,
+						resolveImportFn: (source) =>
+							resolveBuildImport(pending.id, source),
+					});
+					if (pending.describeRead !== undefined) {
+						state.describeReadById.set(
+							pending.id,
+							pending.describeRead,
+						);
+					}
+				}),
+			);
+			state.pendingModules.clear();
 		},
 		async load(id) {
 			const queryIndex = id.indexOf("?");
@@ -580,15 +824,24 @@ type OwningPackage = {
 	readonly name: string;
 };
 
+const owningPackageCache = new Map<string, OwningPackage | undefined>();
+
 /**
  * The package that contains a directory: the nearest directory at or above it
  * with a `package.json` that has a name. A `package.json` without a name, as
  * a build output directory can include to set its module type, does not end the
- * search.
+ * search. Results are memoized by directory.
  */
 function findOwningPackage(dir: string): OwningPackage | undefined {
+	const traversed: Array<string> = [];
 	let current = dir;
+	let result: OwningPackage | undefined;
 	while (true) {
+		if (owningPackageCache.has(current)) {
+			result = owningPackageCache.get(current);
+			break;
+		}
+		traversed.push(current);
 		const manifest = Result.try((): unknown => {
 			return JSON.parse(
 				readFileSync(join(current, "package.json"), "utf8"),
@@ -601,20 +854,26 @@ function findOwningPackage(dir: string): OwningPackage | undefined {
 			"name" in manifest.success &&
 			typeof manifest.success.name === "string"
 		) {
-			return { dir: current, name: manifest.success.name };
+			result = { dir: current, name: manifest.success.name };
+			break;
 		}
 		const parent = dirname(current);
 		if (parent === current) {
-			return undefined;
+			result = undefined;
+			break;
 		}
 		current = parent;
 	}
+	for (const visitedDir of traversed) {
+		owningPackageCache.set(visitedDir, result);
+	}
+	return result;
 }
 
 /**
  * Where a use is: its line and column in the module's file, when the combined
  * source map maps the use there, and otherwise its line and column in the
- * code that the bundler bundles for the module. Lines and columns count from 1,
+ * code that the bundler bundles for it. Lines and columns count from 1,
  * and columns count UTF-16 code units, as the source map does.
  */
 function describeUseLocation(input: {
@@ -651,6 +910,9 @@ function testSameFile(input: {
 	readonly source: string;
 	readonly filePath: string;
 }): boolean {
+	if (input.source.length === 0) {
+		return false;
+	}
 	const sourcePath = Result.try(() => {
 		return input.source.startsWith("file:")
 			? fileURLToPath(input.source)
@@ -668,7 +930,7 @@ function stripModuleQuery(id: string): string {
 }
 
 function removeByteOrderMark(text: string): string {
-	return text.startsWith("﻿") ? text.slice(1) : text;
+	return text.startsWith("\ufeff") ? text.slice(1) : text;
 }
 
 function prepareStaticPublicAssetReplacements(

@@ -40,8 +40,15 @@ impl RawAggregateStorageError {
 		}
 	}
 }
-impl PgPointStorage {
-	pub(crate) async fn count_raw_live(
+pub(crate) trait RawCountPointStorage {
+	fn count_raw_live(
+		&self,
+		tx: &mut Tx<'_>,
+		fields: RawCountSelection<'_>,
+	) -> impl std::future::Future<Output = Result<RecordLiveCount, RawAggregateStorageError>> + Send;
+}
+impl RawCountPointStorage for PgPointStorage {
+	async fn count_raw_live(
 		&self,
 		tx: &mut Tx<'_>,
 		fields: RawCountSelection<'_>,
@@ -49,8 +56,8 @@ impl PgPointStorage {
 		count::count(tx, fields, RawReadLayout::Native(self)).await
 	}
 }
-impl PgSourcePointStorage {
-	pub(crate) async fn count_raw_live(
+impl RawCountPointStorage for PgSourcePointStorage {
+	async fn count_raw_live(
 		&self,
 		tx: &mut Tx<'_>,
 		fields: RawCountSelection<'_>,
@@ -58,8 +65,8 @@ impl PgSourcePointStorage {
 		count::count(tx, fields, RawReadLayout::Source(self)).await
 	}
 }
-impl PgRelocatingPointStorage {
-	pub(crate) async fn count_raw_live(
+impl RawCountPointStorage for PgRelocatingPointStorage {
+	async fn count_raw_live(
 		&self,
 		tx: &mut Tx<'_>,
 		fields: RawCountSelection<'_>,

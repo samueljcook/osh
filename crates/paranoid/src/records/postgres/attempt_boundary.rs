@@ -17,14 +17,14 @@ const RELEASE_ATTEMPT_SQL: &str = "RELEASE SAVEPOINT \"paranoid_record_group_att
 
 /// Explicit materialization and acquisition budgets; database waits remain interruptible.
 #[derive(Clone, Copy)]
-pub(crate) struct PgRecordGroupAttemptBudget {
-	pub(crate) conflict_attempts: NonZeroU32,
-	pub(crate) identity_count: NonZeroUsize,
-	pub(crate) whole_set_attempts: NonZeroU32,
+pub struct PgRecordGroupAttemptBudget {
+	pub conflict_attempts: NonZeroU32,
+	pub identity_count: NonZeroUsize,
+	pub whole_set_attempts: NonZeroU32,
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum GroupAttemptRejectionError {
+pub enum GroupAttemptRejectionError {
 	#[error("native group identity count exceeds the configured budget")]
 	IdentityBudgetExhausted,
 	#[error("native group whole-set acquisition exceeds the configured budget")]
@@ -34,7 +34,7 @@ pub(crate) enum GroupAttemptRejectionError {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum GroupAttemptBoundaryPhase {
+pub enum GroupAttemptBoundaryPhase {
 	Create,
 	RestoreAndRelease,
 	Release,
@@ -57,7 +57,7 @@ impl GroupAttemptBoundaryPhase {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum GroupAttemptError {
+pub enum GroupAttemptError {
 	#[error("native group storage work failed")]
 	Storage(#[from] StateStorageError),
 	#[error("native group attempt boundary failed during {phase:?}")]
@@ -81,7 +81,7 @@ pub(crate) enum GroupAttemptError {
 }
 
 impl GroupAttemptError {
-	pub(crate) fn database_error(&self) -> Option<&DatabaseError> {
+	pub fn database_error(&self) -> Option<&DatabaseError> {
 		match self {
 			Self::Storage(error) => error.database_error(),
 			Self::Boundary { error, .. } => Some(error),
@@ -95,16 +95,16 @@ impl GroupAttemptError {
 			} => cleanup.database_error(),
 		}
 	}
-	pub(crate) fn involves_database_failure(&self) -> bool {
+	pub fn involves_database_failure(&self) -> bool {
 		self.database_error().is_some()
 	}
-	pub(crate) fn commit_outcome_is_unknown(&self) -> bool {
+	pub fn commit_outcome_is_unknown(&self) -> bool {
 		self.database_error()
 			.is_some_and(DatabaseError::commit_outcome_is_unknown)
 	}
 }
 
-pub(crate) async fn execute_boundary(
+pub async fn execute_boundary(
 	tx: &mut WriteTx<'_>,
 	phase: GroupAttemptBoundaryPhase,
 ) -> Result<(), GroupAttemptError> {
@@ -122,13 +122,13 @@ pub(crate) async fn execute_boundary(
 }
 
 /// This state counts complete acquisitions, including the initial discovery set.
-pub(crate) struct RecordAttemptProgress<I> {
+pub struct RecordAttemptProgress<I> {
 	budget: PgRecordGroupAttemptBudget,
 	attempts: u32,
 	identities: BTreeSet<I>,
 }
 impl<I: Ord> RecordAttemptProgress<I> {
-	pub(crate) fn new(
+	pub fn new(
 		identities: BTreeSet<I>,
 		budget: PgRecordGroupAttemptBudget,
 	) -> Result<Self, GroupAttemptRejectionError> {
@@ -141,15 +141,15 @@ impl<I: Ord> RecordAttemptProgress<I> {
 			identities,
 		})
 	}
-	pub(crate) fn identities(&self) -> &BTreeSet<I> {
+	pub fn identities(&self) -> &BTreeSet<I> {
 		&self.identities
 	}
-	pub(crate) fn conflict_attempts(&self) -> NonZeroU32 {
+	pub fn conflict_attempts(&self) -> NonZeroU32 {
 		self.budget.conflict_attempts
 	}
 
 	/// The pure rejection is fixed before restoration and retained if cleanup fails.
-	pub(crate) async fn restore_and_advance(
+	pub async fn restore_and_advance(
 		&mut self,
 		tx: &mut WriteTx<'_>,
 		required: BTreeSet<I>,

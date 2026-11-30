@@ -3,7 +3,7 @@ use super::{ComponentSchemaMigrationVersion, Duration, QueueColumn, id};
 /// Size, in bytes, of queue job identifiers.
 pub const JOB_ID_LEN: usize = id::SORTABLE_ID_LEN;
 
-pub(in crate::queue) const QUEUE_SCHEMA_COMPONENT: &str = "queue";
+pub(crate) const QUEUE_SCHEMA_COMPONENT: &str = "queue";
 pub(in crate::queue) const QUEUE_SCHEMA_V1_TARGET: ComponentSchemaMigrationVersion<'static> =
 	ComponentSchemaMigrationVersion::new(1, "paranoid.queue.v1");
 /// The version that instances of an earlier compatibility epoch run on. Preparation under such

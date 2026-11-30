@@ -203,17 +203,16 @@ impl RecordStore<'_, '_> {
 							usize::try_from(key_size).map_err(|_| RecordError::InvalidRecord)?;
 						let value_size =
 							usize::try_from(value_size).map_err(|_| RecordError::InvalidRecord)?;
-						check_size(RecordField::Key, key_size, limits.max_key_size)?;
-						check_size(RecordField::Value, value_size, limits.max_value_size)?;
 						let size = key_size
 							.checked_add(value_size)
 							.ok_or(RecordError::InvalidRecord)?;
+						if !records.is_empty() && size > request.max_payload_size - payload_size {
+							return Ok(Some(PageStop::MoreRecords));
+						}
+						check_size(RecordField::Key, key_size, limits.max_key_size)?;
+						check_size(RecordField::Value, value_size, limits.max_value_size)?;
 						if size > request.max_payload_size - payload_size {
-							return Ok(Some(if records.is_empty() {
-								PageStop::DoesNotFit(size)
-							} else {
-								PageStop::MoreRecords
-							}));
+							return Ok(Some(PageStop::DoesNotFit(size)));
 						}
 						let key = match row
 							.get_ref(2)

@@ -6,22 +6,22 @@ import {
 	untrack,
 	type Accessor,
 } from "solid-js";
-import { pickDefinedFields } from "../adapter-shared/defined-fields.ts";
-import { createQueryHolder } from "../adapter-shared/hooks.ts";
+import { pickDefinedFields } from "../engine/adapter-shared/defined-fields.js";
+import { createQueryHolder } from "../engine/adapter-shared/hooks.js";
 import type {
 	MutationCallOf,
 	MutateParams,
 	RuntimeUrlSyncOptions,
 	UseMutationOptions,
 	UseUrlSyncOptions,
-} from "../adapter-shared/hooks.ts";
+} from "../engine/adapter-shared/hooks.js";
 import {
 	createMutationState,
 	readMutationResult,
 	startMutation,
 	settleMutation,
 	type MutationState,
-} from "../adapter-shared/mutation-state.ts";
+} from "../engine/adapter-shared/mutation-state.js";
 import {
 	callApiEndpoint,
 	createUrlSync,
@@ -34,11 +34,11 @@ import {
 	type QueryApiEndpointCall,
 	type ViewPattern,
 	type WatchedQueryState,
-} from "../index.ts";
+} from "../engine/index.js";
 export type {
 	UseMutationOptions,
 	UseUrlSyncOptions,
-} from "../adapter-shared/hooks.ts";
+} from "../engine/adapter-shared/hooks.js";
 
 /**
  * Watches a reactive query call: it fetches when the owner settles, again

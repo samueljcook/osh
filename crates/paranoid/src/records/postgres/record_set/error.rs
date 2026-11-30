@@ -7,7 +7,7 @@ use super::{PgPlacedRecordIdentity, StateStorageError};
 
 /// Actual mutation parsing or unavailable body projection at one held physical identity.
 #[derive(Debug)]
-pub(crate) struct RecordSetRejectionError {
+pub struct RecordSetRejectionError {
 	source: RecordSetRejectionCause,
 }
 #[derive(Debug)]
@@ -26,7 +26,7 @@ impl RecordSetRejectionError {
 			source: RecordSetRejectionCause::FullBodyRequired,
 		}
 	}
-	pub(crate) fn mutation_source(&self) -> Option<&InvalidGroupMutationError> {
+	pub fn mutation_source(&self) -> Option<&InvalidGroupMutationError> {
 		match &self.source {
 			RecordSetRejectionCause::Mutation(source) => Some(source),
 			RecordSetRejectionCause::FullBodyRequired => None,
@@ -50,7 +50,7 @@ impl std::error::Error for RecordSetRejectionError {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum RecordSetError {
+pub enum RecordSetError {
 	#[error("native placed record Header cannot be upgraded to Full after acquisition")]
 	HeaderToFullUpgrade {
 		identity: Box<PgPlacedRecordIdentity>,
@@ -80,7 +80,7 @@ pub(crate) enum RecordSetError {
 }
 
 impl RecordSetError {
-	pub(crate) fn database_error(&self) -> Option<&DatabaseError> {
+	pub fn database_error(&self) -> Option<&DatabaseError> {
 		match self {
 			Self::Storage { source, .. } => source.database_error(),
 			Self::Boundary(error) => error.database_error(),
@@ -91,10 +91,10 @@ impl RecordSetError {
 			| Self::HeaderToFullUpgrade { .. } => None,
 		}
 	}
-	pub(crate) fn involves_database_failure(&self) -> bool {
+	pub fn involves_database_failure(&self) -> bool {
 		self.database_error().is_some()
 	}
-	pub(crate) fn commit_outcome_is_unknown(&self) -> bool {
+	pub fn commit_outcome_is_unknown(&self) -> bool {
 		self.database_error()
 			.is_some_and(DatabaseError::commit_outcome_is_unknown)
 	}

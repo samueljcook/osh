@@ -1,14 +1,14 @@
 import { Effect, Fiber } from "effect";
-import { collectStaticPublicAssets } from "../assets/static-public-assets.ts";
+import { collectStaticPublicAssets } from "../assets/static-public-assets.js";
 import {
 	assembleApplicationGeneration,
 	writeApplicationGeneration,
 	type ApplicationGeneration,
-} from "../generation/generate-application.ts";
-import { toDevClientInputs, type DevClientInputs } from "./client-inputs.ts";
-import type { DevLayout } from "./generated-paths.ts";
-import { inspectDevSources, type DevSourceInputs } from "./sources.ts";
-import type { DevWork } from "./work.ts";
+} from "../generation/generate-application.js";
+import { toDevClientInputs, type DevClientInputs } from "./client-inputs.js";
+import type { DevLayout } from "./generated-paths.js";
+import { inspectDevSources, type DevSourceInputs } from "./sources.js";
+import type { DevWork } from "./work.js";
 
 export type DevGeneration = {
 	readonly application: ApplicationGeneration;

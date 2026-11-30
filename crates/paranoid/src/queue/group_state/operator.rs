@@ -40,6 +40,45 @@ impl BoundQueueGroup<'_, '_, '_> {
 		})())
 	}
 
+	/// Prepares native deletions for completed or failed jobs in `ids` that finished more than
+	/// `retention_micros` before `snapshot.observed_at`.
+	pub(in crate::queue) fn prepare_delete_finished_jobs_batch(
+		&self,
+		snapshot: &QueueGroupSnapshot<'_>,
+		ids: &[JobId],
+		retention_micros: i64,
+	) -> Result<
+		(
+			Vec<(
+				crate::records::RecordIdentity,
+				crate::records::RecordMutation,
+			)>,
+			u32,
+		),
+		QueueGroupError,
+	> {
+		let mut plan = PlanBuilder::new();
+		let mut deleted = 0_u32;
+		for &id in ids {
+			let Some((before, origin)) = self.read_job(snapshot, id)? else {
+				continue;
+			};
+			let finished_at = match before.job().lifecycle {
+				JobLifecycle::Completed { finished_at } | JobLifecycle::Failed { finished_at } => {
+					finished_at
+				}
+				JobLifecycle::Pending | JobLifecycle::Running(_) => continue,
+			};
+			if !older_than(finished_at, snapshot.observed_at, retention_micros) {
+				continue;
+			}
+			self.reconcile_dedupe(snapshot, Some((&before, origin)), None, &mut plan)?;
+			self.plan_job_delete(snapshot, &before, &mut plan)?;
+			deleted += 1;
+		}
+		Ok((plan.into_actions(), deleted))
+	}
+
 	pub(in crate::queue) fn prepare_job_operator_action(
 		&self,
 		snapshot: &QueueGroupSnapshot<'_>,

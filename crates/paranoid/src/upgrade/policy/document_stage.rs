@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use crate::installation::contract::{RepresentationPolicy, SchemaPolicy, StateContractError};
+use crate::contract::{RepresentationPolicy, SchemaPolicy, StateContractError};
 use crate::kv::document::schema::IndexContractIdentity;
 use crate::kv::document::schema::managed::{
 	ManagedDocumentError, ManagedDocumentRecord, ManagedDocumentRegistration,
@@ -16,7 +16,7 @@ use crate::scope::{DocumentScopePolicy, ScopeError, ScopeIdentity, ScopeOwner, S
 
 use super::super::work::CompleteUpgradeTarget;
 use super::request::matches_document_scope;
-use super::scope::CandidateDocumentScopePolicy;
+use crate::scope::selection::CandidateDocumentScopePolicy;
 
 /// A final candidate retains the exact code instance that established its guarantees.
 pub(in crate::upgrade) struct RetainedDocumentScopeCandidate {

@@ -13,12 +13,12 @@ use super::state::outcome::{
 	ThrottlerUndeliveredGroupFields, ThrottlerUndeliveredScopeGroupFields,
 };
 use super::state::{ThrottlerAcquisitionResult, ThrottlerSettings};
+use crate::db::ProtocolError;
 use crate::db::{DatabaseError, TransactionFailure, WritePool};
 use crate::fleet::primitive_scope::{
 	PrimitiveScopeBindingError, RetainedThrottlerScopeCode, ThrottlerResourceWriteFields,
 };
 use crate::fleet::{HolderId, ThrottlerKey};
-use crate::installation::ProtocolError;
 use crate::records::postgres::group_attempt::{
 	GroupAttemptError, GroupAttemptRejectionError, PgRecordGroupAttempt, PgRecordGroupAttemptBudget,
 };

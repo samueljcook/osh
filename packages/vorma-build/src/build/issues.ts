@@ -1,4 +1,5 @@
 import { Console, Effect } from "effect";
+import { getErrorMsg } from "primitives-ts/error-msgs";
 
 /*
 Every failure that the build expects is a build issue: a message that is
@@ -71,10 +72,5 @@ export function readBuildIssues(
 
 /** An underlying failure's own message, for an issue that explains what it prevented. */
 export function describeCause(cause: unknown): string {
-	return typeof cause === "object" &&
-		cause !== null &&
-		"message" in cause &&
-		typeof cause.message === "string"
-		? cause.message
-		: String(cause);
+	return getErrorMsg(cause) ?? String(cause);
 }

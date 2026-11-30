@@ -4,10 +4,10 @@
 //! one [`runtime::PgRuntime`] in each process with [`runtime::PgRuntime::start`]. Every handle
 //! comes from the runtime: Raw bytes and typed documents, Counters, leases, Mutexes, Crons, Once,
 //! coalescing caches, Semaphores, Throttlers, the Queue, and Topics. An application can upgrade
-//! an installation from published Paranoid v10 to this version in place: a deployment on this
-//! version opens the installation alongside the running v10 deployment
+//! an installation from Paranoid 0.0.0-pre.10 to this version in place: a deployment on this
+//! version opens the installation alongside the running 0.0.0-pre.10 deployment
 //! ([`installation::PgOpenInstallationFields::v10`]), and [`runtime::PgRuntime::retire_v10`]
-//! retires v10 access after the last v10 instance has stopped.
+//! retires 0.0.0-pre.10 access after the last 0.0.0-pre.10 instance has stopped.
 //!
 //! The `uuid` feature adds a pooler-safe literal encoding for `uuid::Uuid` values.
 //!
@@ -19,14 +19,14 @@
 //!
 //! Paranoid is verified against PostgreSQL 14, 15, 16, 17, and 18, connected directly and through
 //! PgBouncer in transaction pooling, and its statement-pooling behavior is verified through
-//! PgBouncer in statement pooling. The verified releases are PostgreSQL 14.24, 15.19, 16.15,
+//! PgBouncer in statement pooling. The verified releases are PostgreSQL 14.24, 15.19, 16.16,
 //! 17.11, and 18.6. No other PostgreSQL version was tested.
 //!
 //! Paranoid sends its own statements in the simple query protocol and turns the `sqlx` statement
 //! cache off in its pools, so Paranoid does not depend on the `max_prepared_statements` setting of
-//! a PgBouncer in front of the pools. The verified PgBouncer releases are 1.21.0, 1.23.1, and
-//! 1.26.0 with PostgreSQL 16, with `max_prepared_statements` at 0 and at 200. Earlier verification
-//! with the value at 200 also covered PgBouncer 1.22.0, 1.22.1, 1.23.0, 1.24.0, 1.24.1, and
+//! a PgBouncer in front of the pools. The verified PgBouncer releases are 1.21.0, 1.23.1,
+//! 1.26.0, and 1.26.1 with PostgreSQL 16, with `max_prepared_statements` at 0 and at 200.
+//! Earlier verification with the value at 200 also covered PgBouncer 1.22.0, 1.22.1, 1.23.0, 1.24.0, 1.24.1, and
 //! 1.25.2. No other PgBouncer version was tested. The documentation of the [`db`] module describes
 //! how an application's own `sqlx` queries behave through a pooler.
 //!
@@ -71,18 +71,16 @@
 //!
 //! ## The installation and its upgrades
 //!
-//! - Open the same schema in every process, and name the published v10 installation in the
-//!   release that moves from it:
+//! - Open the same schema in every process, and name the Paranoid 0.0.0-pre.10 installation in
+//!   the release that moves from it:
 //!   [`PgOpenInstallationFields`](installation::PgOpenInstallationFields).
-//! - Give the Queue's stale threshold the value that v10 workers use, and keep every worker's
-//!   heartbeat interval below it in both releases:
+//! - Give the Queue's stale threshold the value that 0.0.0-pre.10 workers use, and keep every
+//!   worker's heartbeat interval below it in both releases:
 //!   [`PgInitialInstallationOptions`](installation::PgInitialInstallationOptions).
-//! - Start the retirement of v10 only after the last v10 instance has stopped because v10
-//!   instances cannot register their presence:
+//! - Start the retirement of 0.0.0-pre.10 only after the last 0.0.0-pre.10 instance has stopped
+//!   because 0.0.0-pre.10 instances cannot register their presence, and run `control_pool` as a role
+//!   that owns the 0.0.0-pre.10 tables so that retirement can drop them:
 //!   [`PgRuntime::retire_v10`](runtime::PgRuntime::retire_v10).
-//! - Keep the v10 `protocol` and `schema_ledger` tables after v10 data retirement because
-//!   every opening of the installation reads them:
-//!   [`PgV10ImportPhase::DataRetired`](installation::PgV10ImportPhase::DataRetired).
 //! - Keep the Tokio runtime that started a runtime alive until its shutdown finishes:
 //!   [`PgRuntime`](runtime::PgRuntime).
 //! - Declare every scope that the code uses, with the roles that it uses in each:
@@ -180,8 +178,8 @@ pub use sqlx;
 /// A placeholder must stand in SQL code, outside every string constant, quoted identifier,
 /// dollar-quoted string, and comment of the template, and the template must end in SQL code.
 /// On each side a placeholder must touch the start or the end of the template, an ASCII white
-/// space character of SQL (space, tab, line feed, carriage return, or form feed), or one of
-/// these characters:
+/// space character of SQL (space, tab, line feed, carriage return, vertical tab, or form feed),
+/// or one of these characters:
 ///
 /// - before a placeholder: `(` `,` `[` `=` `<` `>` `+` `-` `*` `/` `%` `|`
 /// - after a placeholder: `(` `)` `,` `;` `[` `]` `:` `=` `<` `>` `+` `-` `*` `/` `%` `|`
@@ -229,98 +227,19 @@ pub mod __private {
 	pub use crate::db::audited_sql::AuditedSqlBuilder;
 	pub use paranoid_macros::audited_sql;
 
-	/// Returns `argument`. The expansion of [`audited_sql!`] passes each argument through this
-	/// function with the span of the argument's expression so that the compiler reports an
-	/// argument of another type at that expression.
 	pub fn audited_sql_argument<A: crate::db::AuditedSqlArgument + ?Sized>(argument: &A) -> &A {
 		argument
 	}
 }
 
-/// Internal items that only Paranoid's own integration tests use. No stability promise attaches
-/// to this module.
-#[cfg(feature = "__internal")]
-#[doc(hidden)]
-#[allow(missing_docs)]
-pub mod __internal {
-	pub mod db {
-		pub mod catalog {
-			pub use crate::db::catalog::*;
-		}
-		pub mod identifier {
-			pub use crate::db::identifier::*;
-		}
-		pub mod pool {
-			pub use crate::db::pool::*;
-		}
-		pub mod sql_state {
-			pub use crate::db::sql_state::*;
-		}
-	}
-	pub mod fleet {
-		pub mod acquire_retry_jitter {
-			pub use crate::fleet::acquire_retry_jitter::*;
-		}
-		pub mod throttler {
-			pub mod arithmetic {
-				pub use crate::fleet::throttler::arithmetic::*;
-			}
-		}
-	}
-	pub mod installation {
-		pub mod schema_ledger {
-			pub use crate::installation::schema_ledger::*;
-		}
-	}
-	pub mod queue {
-		pub mod claim_token {
-			pub use crate::queue::claim_token::*;
-		}
-		pub mod constants {
-			pub use crate::queue::constants::*;
-		}
-		pub mod job_model {
-			pub use crate::queue::job_model::*;
-		}
-		pub mod operations {
-			pub mod worker_transitions {
-				pub use crate::queue::operations::worker_transitions::*;
-			}
-		}
-		pub mod pause {
-			pub use crate::queue::pause::*;
-		}
-		pub mod runtime_helpers {
-			pub use crate::queue::runtime_helpers::*;
-		}
-		pub mod v10 {
-			pub mod schema_model {
-				pub use crate::queue::v10::schema_model::*;
-			}
-		}
-		pub mod validation {
-			pub use crate::queue::validation::*;
-		}
-		pub mod worker {
-			pub mod job {
-				pub use crate::queue::worker::job::*;
-			}
-			pub mod model {
-				pub use crate::queue::worker::model::*;
-			}
-			pub mod run_loop {
-				pub use crate::queue::worker::run_loop::*;
-			}
-		}
-	}
-}
-
+pub(crate) mod contract;
 pub mod db;
 pub mod fleet;
 pub mod installation;
 pub mod kv;
+pub(crate) mod participant;
 pub mod queue;
-mod records;
+pub(crate) mod records;
 pub mod runtime;
 pub mod scope;
 pub mod upgrade;

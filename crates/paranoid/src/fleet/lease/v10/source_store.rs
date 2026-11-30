@@ -1,4 +1,4 @@
-//! Coherent published v10 lease import after source-writer retirement.
+//! Coherent Paranoid 0.0.0-pre.10 lease import after source-writer retirement.
 //!
 //! Reads require library-owned source-aware admission; mutations require writer retirement. Physical
 //! validation and Source observations supply no retirement proof or private Claim grant.
@@ -14,6 +14,7 @@ use super::source_bridge::{
 	LeaseSourceBridge, LeaseSourceClaim, LeaseSourceCounter, LeaseSourceImport,
 	LeaseSourceImportError, LeaseSourceRows, LeaseSourceTimestamp,
 };
+use crate::contract::BoundComponentContract;
 use crate::db::bytea::Bytea;
 use crate::db::{
 	AuditedSql, AuditedSqlBuilder, DatabaseError, DatabaseOperationKind, PgQualifiedTableName,
@@ -22,7 +23,6 @@ use crate::db::{
 };
 use crate::fleet::lease::state::{LeaseRepresentationError, LeaseSchemaBinding};
 use crate::fleet::lease::{HolderId, LeaseKey, StoreConfig, Token};
-use crate::installation::contract::BoundComponentContract;
 use crate::records::postgres::v10::source_point::{
 	PgExternalSourcePointLock, validate_source_heap,
 };

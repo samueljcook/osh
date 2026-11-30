@@ -4,10 +4,10 @@ import type {
 	NavTarget,
 	PatternMatch,
 	ViewPattern,
-} from "../generated-types.ts";
-import { canonicalizeRequestPath } from "../protocol/path.ts";
-import type { ClientState } from "../results.ts";
-import { resolveTargetHref } from "./targets.ts";
+} from "../protocol/generated-types.js";
+import { canonicalizeRequestPath } from "../protocol/path.js";
+import type { ClientState } from "../protocol/results.js";
+import { resolveTargetHref } from "./targets.js";
 
 export type LinkStateRules = {
 	/** Reports neither active nor pending. */

@@ -1,4 +1,3 @@
-//! Browser-facing facilities and their server-side protocol support.
+//! Browser protocol and rendering helpers.
 
-#[cfg(feature = "browser-theme")]
 pub mod theme;

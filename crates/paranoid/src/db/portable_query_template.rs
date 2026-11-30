@@ -38,7 +38,7 @@ use super::pg_lexer::{
 /// PostgreSQL infers for the extended protocol. Lower positions may remain unreferenced
 /// (`$2` with two bound values is valid).
 #[derive(Debug)]
-pub(crate) struct PortableQueryTemplate {
+pub struct PortableQueryTemplate {
 	segments: Vec<Segment>,
 	param_count: usize,
 }
@@ -52,7 +52,7 @@ enum Segment {
 
 impl PortableQueryTemplate {
 	/// Splits `template` at its `$1`, `$2`, ... bind placeholders.
-	pub(crate) fn parse(template: &str) -> Result<Self, PortableQueryTemplateError> {
+	pub fn parse(template: &str) -> Result<Self, PortableQueryTemplateError> {
 		let mut segments = Vec::new();
 		let mut param_count = 0_usize;
 
@@ -78,12 +78,12 @@ impl PortableQueryTemplate {
 	}
 
 	/// The number of values that the template needs.
-	pub(crate) fn param_count(&self) -> usize {
+	pub fn param_count(&self) -> usize {
 		self.param_count
 	}
 
 	/// The template as a statement: its text with each placeholder as `$n`, and no values.
-	pub(crate) fn to_statement(&self) -> String {
+	pub fn to_statement(&self) -> String {
 		let mut out = String::new();
 		for segment in &self.segments {
 			match segment {
@@ -100,10 +100,7 @@ impl PortableQueryTemplate {
 	/// Substitutes `fragments` (in the order of the `.bind()` calls) for the placeholders,
 	/// returning the finished, parameter-free SQL text. The fragment count must equal the
 	/// parameter count.
-	pub(crate) fn render(
-		&self,
-		fragments: &[String],
-	) -> Result<String, PortableQueryTemplateError> {
+	pub fn render(&self, fragments: &[String]) -> Result<String, PortableQueryTemplateError> {
 		if fragments.len() != self.param_count {
 			return Err(PortableQueryTemplateError::new(format!(
 				"portable_query SQL template requires {} bind value(s), but {} `.bind()` call(s) were supplied",
@@ -650,28 +647,74 @@ mod tests {
 			parts in prop::collection::vec(part(), 0..12),
 			fragments in prop::collection::vec("frag[a-z0-9]{0,4}", 9),
 		) {
+			#[derive(Clone, Copy)]
+			enum PriorString {
+				None,
+				Ordinary,
+				Escape { after_newline: bool },
+			}
+
+			fn escape_continuation_fails(body: &str) -> bool {
+				let mut chars = body.chars();
+				while let Some(ch) = chars.next() {
+					if ch == '\\' {
+						match chars.next() {
+							Some('\'') | None => return true,
+							Some(_) => {}
+						}
+					}
+				}
+				false
+			}
+
 			let mut template = String::new();
 			let mut expected = String::new();
 			let mut highest = 0;
-			let ordinary_backslash = parts.iter().any(|part| {
-				matches!(part, Part::String(text) if text.contains('\\'))
-			});
+			let mut invalid_literal = false;
+			let mut prior_string = PriorString::None;
 			for part in &parts {
 				let segment = match part {
-					Part::Plain(text) => text.clone(),
+					Part::Plain(text) => {
+						if !text.chars().all(|ch| ch == ' ') {
+							prior_string = PriorString::None;
+						}
+						text.clone()
+					}
 					Part::String(text) => {
-						format!("'{}'", text.replace('\'', "''"))
+						let body = text.replace('\'', "''");
+						if matches!(prior_string, PriorString::Escape { after_newline: true }) {
+							invalid_literal |= escape_continuation_fails(&body);
+							prior_string = PriorString::Escape { after_newline: false };
+						} else {
+							invalid_literal |= text.contains('\\');
+							prior_string = PriorString::Ordinary;
+						}
+						format!("'{body}'")
 					}
 					Part::EscapeString(text) => {
+						prior_string = PriorString::Escape { after_newline: false };
 						format!("E'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
 					}
-					Part::QuotedIdentifier(text) => format!("\"{}\"", text.replace('"', "\"\"")),
-					Part::LineComment(text) => format!("-- {text}\n"),
-					Part::BlockComment(text) => format!("/*{text}*/"),
+					Part::QuotedIdentifier(text) => {
+						prior_string = PriorString::None;
+						format!("\"{}\"", text.replace('"', "\"\""))
+					}
+					Part::LineComment(text) => {
+						if let PriorString::Escape { .. } = prior_string {
+							prior_string = PriorString::Escape { after_newline: true };
+						}
+						format!("-- {text}\n")
+					}
+					Part::BlockComment(text) => {
+						prior_string = PriorString::None;
+						format!("/*{text}*/")
+					}
 					Part::NestedBlockComment(outer, inner) => {
+						prior_string = PriorString::None;
 						format!("/*{outer} /*{inner}*/ {outer}*/")
 					}
 					Part::Placeholder(index) => {
+						prior_string = PriorString::None;
 						template.push_str(&format!(" ${}", index + 1));
 						expected.push_str(&format!(" {}", fragments[*index]));
 						highest = highest.max(index + 1);
@@ -683,7 +726,7 @@ mod tests {
 			}
 			let supplied = fragments[..highest].iter().map(String::as_str).collect::<Vec<_>>();
 			let rendered = render(&template, &supplied);
-			if ordinary_backslash {
+			if invalid_literal {
 				prop_assert!(rendered.is_err());
 			} else {
 				prop_assert_eq!(rendered.unwrap(), expected);

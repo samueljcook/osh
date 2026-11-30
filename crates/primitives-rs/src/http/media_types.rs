@@ -2,9 +2,6 @@
 //! `Content-Type` field: parsing, the essence, parameters, and the media type
 //! of a file name's extension.
 //!
-//! Enable the `media-types` Cargo feature for parsing. Enable
-//! `media-types-by-extension` for `find_media_type_by_extension`.
-//!
 //! [`MediaType::parse`] checks the complete grammar, parameters included.
 //! [`MediaTypeEssence::parse`] reads only the type and the subtype, for a
 //! check that does not read the parameters, such as whether a request body is
@@ -151,6 +148,36 @@ impl MediaType {
 	/// The parameters in the order of the text, with repeated names.
 	pub fn params(&self) -> &[MediaTypeParam] {
 		&self.params
+	}
+}
+
+impl fmt::Display for MediaTypeEssence {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str(&self.text)
+	}
+}
+
+impl fmt::Display for MediaType {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str(self.essence.as_str())?;
+		for param in &self.params {
+			f.write_str("; ")?;
+			f.write_str(param.name())?;
+			f.write_str("=")?;
+			if is_token(param.value()) {
+				f.write_str(param.value())?;
+			} else {
+				f.write_str("\"")?;
+				for character in param.value().chars() {
+					if matches!(character, '"' | '\\') {
+						f.write_str("\\")?;
+					}
+					write!(f, "{character}")?;
+				}
+				f.write_str("\"")?;
+			}
+		}
+		Ok(())
 	}
 }
 
@@ -332,11 +359,11 @@ const MEDIA_TYPES_BY_EXTENSION: [(&str, &str); 17] = [
 /// `application/octet-stream`.
 #[cfg(feature = "media-types-by-extension")]
 pub fn find_media_type_by_extension(path: &std::path::Path) -> Option<MediaTypeEssence> {
-	let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+	let extension = path.extension()?.to_str()?;
 	let text = MEDIA_TYPES_BY_EXTENSION
 		.iter()
-		.find(|(listed, _)| *listed == extension)
+		.find(|(listed, _)| listed.eq_ignore_ascii_case(extension))
 		.map(|(_, media_type)| *media_type)
-		.or_else(|| mime_guess::from_ext(&extension).first_raw())?;
+		.or_else(|| mime_guess::from_ext(extension).first_raw())?;
 	MediaTypeEssence::parse(text).ok()
 }

@@ -96,20 +96,35 @@ impl std::error::Error for CookieError {}
 /// writes the Secure attribute for it: when Secure is set, when Partitioned is
 /// set, or when SameSite is None and Secure is unset.
 pub fn validate_set_cookie(cookie: &Cookie<'_>) -> Result<(), CookieError> {
+	validate_and_render_set_cookie(cookie).map(|_| ())
+}
+
+/// Renders a raw cookie as a sensitive Set-Cookie value after syntax validation.
+/// This operation does not apply a manager's policy or size bound.
+pub fn to_set_cookie_header(cookie: &Cookie<'_>) -> Result<HeaderValue, CookieError> {
+	let mut value = validate_and_render_set_cookie(cookie)?;
+	value.set_sensitive(true);
+	Ok(value)
+}
+
+fn validate_and_render_set_cookie(cookie: &Cookie<'_>) -> Result<HeaderValue, CookieError> {
 	validate_name(cookie.name())?;
 	if !cookie.value().bytes().all(is_value_byte) {
 		return Err(CookieError::InvalidValue);
 	}
-	for (attribute, error) in [
-		(cookie.path(), CookieError::InvalidPath),
-		(cookie.domain(), CookieError::InvalidDomain),
-	] {
-		if attribute.is_some_and(|text| {
-			text.len() > MAX_ATTRIBUTE_VALUE_SIZE
-				|| text.chars().any(|c| c == ';' || c.is_control())
-		}) {
-			return Err(error);
-		}
+	if cookie.path().is_some_and(|text| {
+		text.len() > MAX_ATTRIBUTE_VALUE_SIZE || !text.bytes().all(is_attribute_byte)
+	}) {
+		return Err(CookieError::InvalidPath);
+	}
+	if cookie.domain().is_some_and(|text| {
+		text.is_empty()
+			|| text.len() > MAX_ATTRIBUTE_VALUE_SIZE
+			|| !text
+				.bytes()
+				.all(|byte| is_attribute_byte(byte) && byte != b' ')
+	}) {
+		return Err(CookieError::InvalidDomain);
 	}
 	let secure = cookie.secure() == Some(true)
 		|| cookie.partitioned() == Some(true)
@@ -124,18 +139,7 @@ pub fn validate_set_cookie(cookie: &Cookie<'_>) -> Result<(), CookieError> {
 	if cookie.same_site() == Some(SameSite::None) && !secure {
 		return Err(CookieError::SameSiteRequiresSecure);
 	}
-	HeaderValue::from_str(&cookie.to_string()).map_err(|_| CookieError::InvalidHeaderValue)?;
-	Ok(())
-}
-
-/// Renders a raw cookie as a sensitive Set-Cookie value after syntax validation.
-/// This operation does not apply a manager's policy or size bound.
-pub fn to_set_cookie_header(cookie: &Cookie<'_>) -> Result<HeaderValue, CookieError> {
-	validate_set_cookie(cookie)?;
-	let mut value =
-		HeaderValue::from_str(&cookie.to_string()).map_err(|_| CookieError::InvalidHeaderValue)?;
-	value.set_sensitive(true);
-	Ok(value)
+	HeaderValue::from_str(&cookie.to_string()).map_err(|_| CookieError::InvalidHeaderValue)
 }
 
 /// Compares name, explicit path, normalized domain, and partitioned storage mode.
@@ -170,7 +174,6 @@ pub(crate) fn has_prefix_ignoring_ascii_case(name: &str, prefix: &str) -> bool {
 pub(crate) fn is_value_byte(byte: u8) -> bool {
 	matches!(byte, 0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e)
 }
-#[cfg(feature = "cookies")]
 pub(crate) fn is_attribute_byte(byte: u8) -> bool {
 	matches!(byte, 0x20..=0x7e) && byte != b';'
 }

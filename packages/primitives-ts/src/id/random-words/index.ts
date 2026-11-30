@@ -10,7 +10,7 @@ export type RandomWordIdError =
 
 /** Explicit word count for a hyphen-separated English identifier. */
 export type RandomWordIdOptions = {
-	/** A positive safe integer; the maximum possible text size must also be a safe integer. */
+	/** A positive integer at most 4,294,967,295, the JavaScript array length limit. */
 	readonly wordCount: number;
 };
 

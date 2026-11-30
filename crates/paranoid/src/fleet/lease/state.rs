@@ -7,7 +7,7 @@
 
 use super::cleanup_target::LeaseCleanupTarget;
 use super::{Claim, ClaimDuration, FencingToken, HolderId, HolderSnapshot, LeaseKey, Token};
-use crate::installation::contract::{
+use crate::contract::{
 	BoundComponentContract, BoundStateSchema, ComponentDeclaration, ComponentDeclarationFields,
 	ComponentPolicy, ComponentPolicyFields, ComponentSettings, ComponentSettingsDeclaration,
 	ComponentSettingsRequirement, ContractStateReadError, RepresentationPolicy, SchemaPolicy,
@@ -97,6 +97,16 @@ pub(crate) struct LeaseAcquisition {
 /// Shared lease semantic implementation and its native representation registry.
 pub(crate) struct LeaseComponent {
 	schema: StateSchema<LeaseState, LeaseStateError>,
+}
+
+struct LeaseRenewInput<'a> {
+	key: &'a LeaseKey,
+	accepted_pre_transition_key: Option<&'a LeaseKey>,
+	current: &'a LeaseState,
+	authority: &'a Claim,
+	next_token: Token,
+	duration: ClaimDuration,
+	observed_at: StateTimestampMicros,
 }
 
 impl LeaseComponent {
@@ -189,6 +199,7 @@ impl LeaseComponent {
 			component: component.transitions(),
 			schema,
 			key,
+			accepted_pre_transition_key: None,
 		})
 	}
 
@@ -234,14 +245,24 @@ impl LeaseComponent {
 	/// Renews only live matching authority, rotating its token while preserving its fence.
 	fn try_renew(
 		&self,
-		key: &LeaseKey,
-		current: &LeaseState,
-		authority: &Claim,
-		next_token: Token,
-		duration: ClaimDuration,
-		observed_at: StateTimestampMicros,
+		input: LeaseRenewInput<'_>,
 	) -> Result<Option<PreparedLeaseGrant>, LeaseStateError> {
-		let Some(stored) = self.matching_claim(key, current, authority, observed_at) else {
+		let LeaseRenewInput {
+			key,
+			accepted_pre_transition_key,
+			current,
+			authority,
+			next_token,
+			duration,
+			observed_at,
+		} = input;
+		let Some(stored) = self.matching_claim(
+			key,
+			accepted_pre_transition_key,
+			current,
+			authority,
+			observed_at,
+		) else {
 			return Ok(None);
 		};
 		if stored.lease_token == next_token {
@@ -267,18 +288,26 @@ impl LeaseComponent {
 	fn try_release(
 		&self,
 		key: &LeaseKey,
+		accepted_pre_transition_key: Option<&LeaseKey>,
 		current: &LeaseState,
 		authority: LeaseReleaseAuthority<'_>,
 		observed_at: StateTimestampMicros,
 	) -> Option<LeaseState> {
 		match authority {
 			LeaseReleaseAuthority::Claim(claim) => {
-				self.matching_claim(key, current, claim, observed_at)?;
+				self.matching_claim(
+					key,
+					accepted_pre_transition_key,
+					current,
+					claim,
+					observed_at,
+				)?;
 			}
 			LeaseReleaseAuthority::Cleanup(target) => {
 				let stored = current.live_claim(observed_at)?;
 				if !target.matches(
 					key,
+					accepted_pre_transition_key,
 					&stored.holder_id,
 					stored.fencing_token,
 					&stored.lease_token,
@@ -312,12 +341,15 @@ impl LeaseComponent {
 	fn matching_claim<'a>(
 		&self,
 		key: &LeaseKey,
+		accepted_pre_transition_key: Option<&LeaseKey>,
 		current: &'a LeaseState,
 		authority: &Claim,
 		observed_at: StateTimestampMicros,
 	) -> Option<&'a StoredClaim> {
 		let stored = current.live_claim(observed_at)?;
-		(key == &authority.key
+		let key_matches = key == &authority.key
+			|| accepted_pre_transition_key.is_some_and(|prior| prior == &authority.key);
+		(key_matches
 			&& stored.holder_id == authority.holder_id
 			&& stored.fencing_token == authority.fencing_token
 			&& stored.lease_token == authority.lease_token)
@@ -344,6 +376,10 @@ pub(crate) enum LeaseBindingError {
 	NativeWriterRequired,
 	#[error("lease transition instance differs from its schema owner")]
 	TransitionInstanceMismatch,
+	#[error(
+		"imported lease key exceeds the maximum lease key length after native-fresh finalization"
+	)]
+	FinalizedKeyTooLong,
 }
 
 /// Exact retained-reader, writer, or durable physical-envelope failures.
@@ -435,6 +471,7 @@ pub(crate) struct LeaseSchemaBinding<'a> {
 	component: &'a LeaseComponent,
 	schema: BoundStateSchema<'a, LeaseState, LeaseStateError>,
 	key: LeaseKey,
+	accepted_pre_transition_key: Option<LeaseKey>,
 }
 
 pub(super) struct NativeLeaseClaimReleaseFields<'a> {
@@ -459,6 +496,11 @@ impl LeaseSchemaBinding<'_> {
 		&self.key
 	}
 
+	pub(crate) fn with_pre_transition_key(mut self, key: Option<LeaseKey>) -> Self {
+		self.accepted_pre_transition_key = key;
+		self
+	}
+
 	/// Checks actual private state without creating a Claim or proving physical association.
 	pub(super) fn matches_native_claim(
 		&self,
@@ -472,6 +514,7 @@ impl LeaseSchemaBinding<'_> {
 			.component
 			.matching_claim(
 				&self.key,
+				self.accepted_pre_transition_key.as_ref(),
 				&state,
 				fields.authority,
 				fields.snapshot.observed_at(),
@@ -522,10 +565,10 @@ impl LeaseSchemaBinding<'_> {
 		}))
 	}
 
-	/// Acquires only after a fresh locked clock, incrementing preserved durable fencing history.
+	/// Acquires using the post-lock clock observation, incrementing preserved durable fencing history.
 	pub(super) async fn acquire<L: PointRecordLock>(
 		&self,
-		mut lock: L,
+		lock: L,
 		acquisition: LeaseAcquisition,
 	) -> Result<Option<TentativeLeaseAuthority>, LeaseOperationError<L::Error>> {
 		let current = match self.decode_record(lock.snapshot()) {
@@ -536,10 +579,7 @@ impl LeaseSchemaBinding<'_> {
 				);
 			}
 		};
-		let now = lock
-			.observe_time()
-			.await
-			.map_err(LeaseOperationError::Storage)?;
+		let now = lock.snapshot().observed_at();
 		let grant = match self
 			.component
 			.try_acquire(&self.key, current.as_ref(), acquisition, now)
@@ -565,7 +605,7 @@ impl LeaseSchemaBinding<'_> {
 	/// Renews live matching private authority, rotating its token while retaining its fence.
 	pub(super) async fn renew<L: PointRecordLock>(
 		&self,
-		mut lock: L,
+		lock: L,
 		authority: &Claim,
 		next_token: Token,
 		duration: ClaimDuration,
@@ -579,14 +619,16 @@ impl LeaseSchemaBinding<'_> {
 				);
 			}
 		};
-		let now = lock
-			.observe_time()
-			.await
-			.map_err(LeaseOperationError::Storage)?;
-		let grant = match self
-			.component
-			.try_renew(&self.key, &current, authority, next_token, duration, now)
-		{
+		let now = lock.snapshot().observed_at();
+		let grant = match self.component.try_renew(LeaseRenewInput {
+			key: &self.key,
+			accepted_pre_transition_key: self.accepted_pre_transition_key.as_ref(),
+			current: &current,
+			authority,
+			next_token,
+			duration,
+			observed_at: now,
+		}) {
 			Ok(Some(grant)) => grant,
 			Ok(None) => return keep_without_mutation(lock, None).await,
 			Err(error) => {
@@ -617,6 +659,7 @@ impl LeaseSchemaBinding<'_> {
 		let now = fields.snapshot.observed_at();
 		let Some(state) = self.component.try_release(
 			&self.key,
+			self.accepted_pre_transition_key.as_ref(),
 			&current,
 			LeaseReleaseAuthority::Claim(fields.authority),
 			now,
@@ -654,7 +697,7 @@ impl LeaseSchemaBinding<'_> {
 
 	async fn release_authorized<L: PointRecordLock>(
 		&self,
-		mut lock: L,
+		lock: L,
 		authority: LeaseReleaseAuthority<'_>,
 	) -> Result<bool, LeaseOperationError<L::Error>> {
 		let current = match self.decode_record(lock.snapshot()) {
@@ -666,14 +709,14 @@ impl LeaseSchemaBinding<'_> {
 				);
 			}
 		};
-		let now = lock
-			.observe_time()
-			.await
-			.map_err(LeaseOperationError::Storage)?;
-		let Some(state) = self
-			.component
-			.try_release(&self.key, &current, authority, now)
-		else {
+		let now = lock.snapshot().observed_at();
+		let Some(state) = self.component.try_release(
+			&self.key,
+			self.accepted_pre_transition_key.as_ref(),
+			&current,
+			authority,
+			now,
+		) else {
 			return keep_without_mutation(lock, false).await;
 		};
 		self.persist_state(
@@ -714,11 +757,11 @@ impl LeaseSchemaBinding<'_> {
 	) -> Result<EncodedRecord, LeaseRepresentationError> {
 		require_durable_envelope(metadata).map_err(LeaseRepresentationError::Envelope)?;
 		let body = self.schema.encode(state)?;
-		EncodedRecord::derive(body, metadata, |encoded, metadata| {
-			require_durable_envelope(metadata).map_err(LeaseRepresentationError::Envelope)?;
-			let (_, state) = self.schema.decode_document(encoded)?;
-			Ok(lease_index_fields(&state))
-		})
+		Ok(EncodedRecord::new(
+			body,
+			metadata,
+			lease_index_fields(state),
+		))
 	}
 }
 
@@ -892,5 +935,120 @@ fn invalid(reason: &'static str) -> LeaseStateError {
 fn json_error(error: serde_json::Error) -> LeaseStateError {
 	LeaseStateError::Json {
 		summary: JsonDecodeFailureSummary::from(&error),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::time::Duration;
+
+	#[test]
+	fn pre_transition_claim_and_cleanup_match_on_native_fresh_key_and_preserve_fencing() {
+		let component = LeaseComponent::new();
+		let imported_key =
+			LeaseKey::from_parts(["__paranoid_fleet", "mutex", "jobs"]).expect("imported key");
+		let fresh_key =
+			LeaseKey::from_parts(["paranoid.native-mutex.v1", "jobs"]).expect("fresh key");
+		let unrelated_key =
+			LeaseKey::from_parts(["__paranoid_fleet", "mutex", "other"]).expect("unrelated key");
+		let duration = ClaimDuration::new(Duration::from_secs(30)).expect("duration");
+		let holder = HolderId::new("worker-1").expect("holder");
+		let token1 = Token::from_bytes([1_u8; super::super::LEASE_TOKEN_LEN]);
+		let token2 = Token::from_bytes([2_u8; super::super::LEASE_TOKEN_LEN]);
+		let t0 = StateTimestampMicros::new(1_000_000);
+		let t1 = StateTimestampMicros::new(2_000_000);
+
+		let grant = component
+			.try_acquire(
+				&imported_key,
+				None,
+				LeaseAcquisition {
+					holder_id: holder.clone(),
+					lease_token: token1.clone(),
+					duration,
+				},
+				t0,
+			)
+			.expect("acquire")
+			.expect("granted");
+		assert_eq!(grant.claim.key(), &imported_key);
+		assert_eq!(grant.claim.fencing_token().as_i64(), 1);
+
+		// Without pre-transition key, renewing the imported claim against the fresh key is refused.
+		assert!(
+			component
+				.try_renew(LeaseRenewInput {
+					key: &fresh_key,
+					accepted_pre_transition_key: None,
+					current: &grant.state,
+					authority: &grant.claim,
+					next_token: token2.clone(),
+					duration,
+					observed_at: t1,
+				})
+				.expect("renew without pre-transition key")
+				.is_none()
+		);
+
+		// With the exact pre-transition key, renewal succeeds, preserves fencing_token, and issues
+		// a claim keyed under the native-fresh key.
+		let renewed = component
+			.try_renew(LeaseRenewInput {
+				key: &fresh_key,
+				accepted_pre_transition_key: Some(&imported_key),
+				current: &grant.state,
+				authority: &grant.claim,
+				next_token: token2.clone(),
+				duration,
+				observed_at: t1,
+			})
+			.expect("renew with pre-transition key")
+			.expect("renewed");
+		assert_eq!(renewed.claim.key(), &fresh_key);
+		assert_eq!(renewed.claim.fencing_token().as_i64(), 1);
+
+		// Cleanup target recorded under the imported key matches the pre-renewal state on fresh_key,
+		// while an unrelated imported key does not match.
+		let imported_cleanup = LeaseCleanupTarget::confirmed(&grant.claim);
+		assert!(
+			component
+				.try_release(
+					&fresh_key,
+					Some(&unrelated_key),
+					&grant.state,
+					LeaseReleaseAuthority::Cleanup(&imported_cleanup),
+					t1,
+				)
+				.is_none()
+		);
+		let released = component
+			.try_release(
+				&fresh_key,
+				Some(&imported_key),
+				&grant.state,
+				LeaseReleaseAuthority::Cleanup(&imported_cleanup),
+				t1,
+			)
+			.expect("cleanup release succeeds");
+		assert_eq!(released.last_fencing_token.as_i64(), 1);
+		assert!(released.claim.is_none());
+
+		// Subsequent acquisition on fresh_key advances fencing_token to 2 (never resets to 1).
+		let next_grant = component
+			.try_acquire(
+				&fresh_key,
+				Some(&released),
+				LeaseAcquisition {
+					holder_id: holder,
+					lease_token: token2,
+					duration,
+				},
+				t1,
+			)
+			.expect("next acquire")
+			.expect("next granted");
+		assert_eq!(next_grant.claim.key(), &fresh_key);
+		assert_eq!(next_grant.claim.fencing_token().as_i64(), 2);
 	}
 }

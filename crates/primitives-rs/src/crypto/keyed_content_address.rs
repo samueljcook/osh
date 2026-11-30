@@ -43,6 +43,7 @@
 
 use crate::crypto::{Key32, VerificationError, key_derivation};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 /// Size of the version byte and complete 64-byte address body.
 pub const ENCODED_LEN: usize = 65;
@@ -106,7 +107,8 @@ impl Address {
 		addressing_key: &Key32,
 		input: Input<'_>,
 	) -> Result<(), VerificationError> {
-		if self.0.ct_eq(&Self::new(addressing_key, input).0).into() {
+		let expected = Zeroizing::new(Self::new(addressing_key, input).0);
+		if self.0.ct_eq(expected.as_slice()).into() {
 			Ok(())
 		} else {
 			Err(VerificationError)

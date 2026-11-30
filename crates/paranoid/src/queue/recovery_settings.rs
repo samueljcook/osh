@@ -3,7 +3,7 @@
 use super::record_transitions::{
 	QueueDeadLetterPolicy, QueueRecoveryPolicy, QueueRecoveryPolicyError,
 };
-use crate::installation::contract::{
+use crate::contract::{
 	ComponentSettings, ComponentSettingsBindingError, ComponentSettingsSchema,
 	RepresentationPolicy, SchemaPolicy, StateStorageEnvelope,
 };

@@ -7,7 +7,7 @@ use primitives_rs::encoding::decimal::parse_canonical_decimal;
 use primitives_rs::serialization::json::JsonDecodeFailureSummary;
 use serde::{Deserialize, Serialize};
 
-use crate::installation::contract::{
+use crate::contract::{
 	BoundComponentContract, BoundStateSchema, ContractStateReadError, RepresentationPolicy,
 	SchemaPolicy, StateContractError, StateStorageEnvelope,
 };
@@ -181,11 +181,7 @@ impl<T> ScalarSchemaBinding<'_, T> {
 	) -> Result<EncodedRecord, ScalarStateError> {
 		require_permanent(metadata)?;
 		let body = self.schema.encode(value)?;
-		EncodedRecord::derive(body, metadata, |body, actual_metadata| {
-			require_permanent(actual_metadata)?;
-			self.schema.decode_document(body)?;
-			Ok(IndexFields::new())
-		})
+		Ok(EncodedRecord::new(body, metadata, IndexFields::new()))
 	}
 }
 

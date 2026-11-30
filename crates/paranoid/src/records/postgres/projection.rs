@@ -25,17 +25,25 @@ enum ProjectionWire {
 }
 
 /// Checks true coverage using the strict projection scalar wire owner.
-pub(crate) fn is_true_coverage_json(encoded: &str) -> bool {
+pub fn is_true_coverage_json(encoded: &str) -> bool {
 	matches!(
 		serde_json::from_str::<ProjectionWire>(encoded),
 		Ok(ProjectionWire::Boolean(true))
 	)
 }
 
-pub(crate) fn encode_index_fields(fields: &IndexFields) -> String {
-	let encoded = fields
-		.iter()
-		.map(|(name, scalar)| {
+pub fn encode_index_fields(fields: &IndexFields) -> String {
+	serde_json::to_string(&ProjectionMap(fields))
+		.expect("owned projection scalars and hexadecimal strings serialize as JSON")
+}
+
+struct ProjectionMap<'a>(&'a IndexFields);
+
+impl Serialize for ProjectionMap<'_> {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		// Lowercase hexadecimal preserves UTF-8 byte order, so the field map already
+		// has the canonical order of the encoded keys.
+		serializer.collect_map(self.0.iter().map(|(name, scalar)| {
 			let scalar = match scalar {
 				IndexScalar::Boolean(value) => ProjectionWire::Boolean(*value),
 				IndexScalar::SignedInteger(value) => ProjectionWire::SignedInteger(*value),
@@ -48,10 +56,8 @@ pub(crate) fn encode_index_fields(fields: &IndexFields) -> String {
 				}
 			};
 			(ByteEncoding::HexLower.encode(name.as_bytes()), scalar)
-		})
-		.collect::<BTreeMap<_, _>>();
-	serde_json::to_string(&encoded)
-		.expect("owned projection scalars and hexadecimal strings serialize as JSON")
+		}))
+	}
 }
 
 pub(super) fn decode_index_fields(encoded: &str) -> Result<IndexFields, &'static str> {
@@ -96,4 +102,33 @@ fn decode_hex(encoded: &str) -> Result<Vec<u8>, &'static str> {
 				"index bytes exceed maximum decoded size"
 			}
 		})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn projection_fields_preserve_canonical_bytes_and_round_trip_every_scalar() {
+		let fields = IndexFields::from([
+			("".to_owned(), IndexScalar::Boolean(true)),
+			("a".to_owned(), IndexScalar::SignedInteger(i64::MIN)),
+			(
+				"a\0".to_owned(),
+				IndexScalar::Timestamp(StateTimestampMicros::new(i64::MAX)),
+			),
+			("z".to_owned(), IndexScalar::BytewiseText("é\0".to_owned())),
+			("é".to_owned(), IndexScalar::Bytes(vec![0, 0xff])),
+		]);
+		let canonical = concat!(
+			r#"{"":{"kind":"boolean","value":true},"61":{"kind":"signed_integer","value":-9223372036854775808},"#,
+			r#""6100":{"kind":"timestamp","value":9223372036854775807},"7a":{"kind":"bytewise_text","value":"c3a900"},"#,
+			r#""c3a9":{"kind":"bytes","value":"00ff"}}"#
+		);
+		assert_eq!(encode_index_fields(&fields), canonical);
+		assert!(
+			decode_index_fields(canonical).unwrap() == fields,
+			"all scalar values must round-trip through their stored representations"
+		);
+	}
 }

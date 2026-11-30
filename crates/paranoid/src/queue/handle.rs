@@ -42,12 +42,13 @@ pub struct PgQueueFields {
 
 /// The Queue of the runtime's installation.
 ///
-/// On an installation that imported a v10 Queue, every operation that v10 also has runs on the
-/// v10 Queue tables until v10 writers retire, with the effect that published v10 gives the same
-/// operation. V10 deployments and this runtime then enqueue, claim, run, and recover each other's
-/// jobs, so a job's payload JSON must decode with the task definitions of both. The operations
-/// on single jobs, pauses, and dead letters fail with [`PgQueueErrorKind::Admission`] until then,
-/// except the reads, as their block below describes.
+/// On an installation that imported a Paranoid 0.0.0-pre.10 Queue, every operation that
+/// 0.0.0-pre.10 also has runs on the 0.0.0-pre.10 Queue tables until 0.0.0-pre.10 writers retire,
+/// with the effect that Paranoid 0.0.0-pre.10 gives the same operation. 0.0.0-pre.10 deployments
+/// and this runtime then enqueue, claim, run, and recover each other's jobs, so a job's payload
+/// JSON must decode with the task definitions of both. The operations on single jobs, pauses, and
+/// dead letters fail with [`PgQueueErrorKind::Admission`] until then, except the reads, as their
+/// block below describes.
 #[derive(Clone)]
 pub struct PgQueue {
 	store: PgNativeQueueGroup,
@@ -139,17 +140,24 @@ impl PgQueue {
 		pool: &WritePool,
 		fields: PgClaimDueFields<'_>,
 	) -> Result<Option<PgClaimedJob>, PgQueueError> {
+		let task_names: Vec<&str> = fields.task_names.iter().map(TaskName::as_str).collect();
+		let candidates =
+			crate::db::run_transaction_write_rolled_back(pool, "db.queue.select_due", async |tx| {
+				self.store
+					.select_due(&mut *tx, &task_names, fields.candidate_limit.get())
+					.await
+					.map_err(Cause::Group)
+			})
+			.await
+			.map_err(PgQueueError::new)?;
+		if candidates.is_empty() {
+			return Ok(None);
+		}
 		let owner = WorkerOwnerId::generate(fields.worker_name)
 			.map_err(|error| PgQueueError::new(Cause::ClaimMaterial(error.to_string())))?;
 		let token = WorkerClaimToken::generate()
 			.map_err(|error| PgQueueError::new(Cause::ClaimMaterial(error.to_string())))?;
-		let task_names: Vec<&str> = fields.task_names.iter().map(TaskName::as_str).collect();
 		let claimed = crate::db::run_transaction_write(pool, "db.queue.claim_due", async |tx| {
-			let candidates = self
-				.store
-				.select_due(&mut *tx, &task_names, fields.candidate_limit.get())
-				.await
-				.map_err(Cause::Group)?;
 			for job_id in candidates {
 				let request = NativeClaimRequest {
 					job_id,
@@ -576,8 +584,8 @@ pub struct PgWorkerConfig {
 	/// How often the worker writes the heartbeat of each job that it runs. It must be positive
 	/// and shorter than the installation's stale threshold.
 	pub execution_heartbeat_interval: Duration,
-	/// The grace period before the worker requests cancellation of remaining job tasks.
-	/// Joining cancelled tasks and cleaning up their claims follow this period.
+	/// The time that the worker gives running jobs to finish after it stops claiming.
+	/// It then cancels and joins remaining tasks and attempts to release their claims.
 	/// [`WorkerRunLoopSummary::shutdown`](crate::queue::WorkerRunLoopSummary::shutdown)
 	/// reports whether the grace period expired.
 	pub shutdown_grace_period: Duration,
@@ -585,9 +593,8 @@ pub struct PgWorkerConfig {
 	/// [`MAX_WORKER_DATABASE_OPERATION_TIMEOUT`](crate::queue::MAX_WORKER_DATABASE_OPERATION_TIMEOUT),
 	/// because the worker sets PostgreSQL's `statement_timeout` from it.
 	pub database_operation_timeout: Duration,
-	/// The wait after the first failed claim. It must be positive. Each further consecutive
-	/// failure doubles the wait up to `claim_error_max_backoff`, and a successful claim resets
-	/// it.
+	/// The positive wait after the first retryable claim failure. Each consecutive retryable
+	/// failure doubles the wait up to `claim_error_max_backoff`. A successful claim resets it.
 	pub claim_error_min_backoff: Duration,
 	/// The longest wait after consecutive failed claims. It must be at least
 	/// `claim_error_min_backoff`.
@@ -645,8 +652,8 @@ impl PgQueue {
 	/// recovery settings first. Beside the worker loop, the worker reclaims jobs when their newest
 	/// heartbeat is older than the installation's stale threshold, and it cleans up as
 	/// `fields.cleanup` directs. A reclaim or cleanup pass that times out or meets a transient
-	/// database failure runs again at its next interval; any other reclaim or cleanup failure
-	/// stops the worker and is its result.
+	/// database failure runs again at its next interval. Other maintenance failures stop the
+	/// worker. If its job loop also fails, the result retains both failures.
 	pub async fn start_worker(
 		&self,
 		fields: PgWorkerFields<'_>,
@@ -909,7 +916,7 @@ enum Cause {
 	CleanupSchedule(crate::fleet::PgCronError),
 	ClaimLost,
 	RetryCountOverflow,
-	Protocol(crate::installation::ProtocolError),
+	Protocol(crate::db::ProtocolError),
 	Database(DatabaseError),
 	RollbackFailed {
 		operation_error: Box<Cause>,
@@ -1097,7 +1104,7 @@ impl fmt::Display for Cause {
 }
 
 impl TransactionFailure for Cause {
-	fn from_protocol_error(error: crate::installation::ProtocolError) -> Self {
+	fn from_protocol_error(error: crate::db::ProtocolError) -> Self {
 		Self::Protocol(error)
 	}
 	fn from_database_error(error: DatabaseError) -> Self {
@@ -1257,7 +1264,7 @@ impl PgQueue {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::installation::ProtocolError;
+	use crate::db::ProtocolError;
 	use crate::queue::{DeleteFinishedJobsError, QueueRuntimeError, RecoverStaleClaimsError};
 
 	fn protocol_error() -> ProtocolError {

@@ -1,6 +1,6 @@
 import { createContext, useContext, type Component } from "solid-js";
-import type { PageError } from "../index.ts";
-import type { DefaultLinkProps } from "./link.tsx";
+import type { PageError } from "../engine/index.js";
+import type { DefaultLinkProps } from "./link.js";
 
 export type ErrorComponent = Component<{ readonly error: PageError }>;
 export type AdapterCtx = {

@@ -6,10 +6,8 @@ use std::{fmt, num::NonZeroU32};
 pub(crate) mod managed;
 pub(crate) mod owned;
 
-use crate::installation::contract::role_binding::BoundSchemaReader;
-use crate::installation::contract::{
-	BoundStateSchema, ContractStateReadError, StateStorageEnvelope,
-};
+use crate::contract::role_binding::BoundSchemaReader;
+use crate::contract::{BoundStateSchema, ContractStateReadError, StateStorageEnvelope};
 use crate::records::state_schema::{
 	StateRepresentationCapability, StateRepresentationFormat, StateSchema, StateSchemaError,
 };

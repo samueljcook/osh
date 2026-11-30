@@ -119,8 +119,16 @@ ORDER BY record.key USING OPERATOR(pg_catalog.<)
 	)
 }
 
-impl PgPointStorage {
-	pub(crate) async fn read_key_headers(
+pub(crate) trait RawKeyHeadersPointStorage {
+	fn read_key_headers(
+		&self,
+		tx: &mut Tx<'_>,
+		fields: KeyHeaderPageFields<'_>,
+	) -> impl std::future::Future<Output = Result<KeyHeaderPage, KeyHeaderPageError>> + Send;
+}
+
+impl RawKeyHeadersPointStorage for PgPointStorage {
+	async fn read_key_headers(
 		&self,
 		tx: &mut Tx<'_>,
 		fields: KeyHeaderPageFields<'_>,

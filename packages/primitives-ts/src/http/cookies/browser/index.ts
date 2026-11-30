@@ -9,7 +9,10 @@ import {
 } from "../../../results/index.ts";
 import type { CookieError } from "../headers/index.ts";
 import { parseCookieValue } from "../headers/index.ts";
-import { COOKIE_NAME_PATTERN, COOKIE_VALUE_PATTERN } from "../syntax.ts";
+import {
+	testUnprefixedCookieName,
+	COOKIE_VALUE_PATTERN,
+} from "../syntax/index.ts";
 
 /** Browser scope, with either a managed host prefix or explicit path/domain. */
 export type CookieScope =
@@ -71,10 +74,7 @@ const COOKIE_ATTRIBUTE_PATTERN = /^[\x20-\x3a\x3c-\x7e]*$/;
 export function defineBrowserCookie(
 	options: BrowserCookieOptions,
 ): Result<BrowserCookieDefinition, CookieError> {
-	if (
-		!COOKIE_NAME_PATTERN.test(options.name) ||
-		/^(?:__Host-|__Dev-|__Secure-)/i.test(options.name)
-	) {
+	if (!testUnprefixedCookieName(options.name)) {
 		return createErrorResult({ kind: "invalid-name" });
 	}
 	const secure = options.security === "https";

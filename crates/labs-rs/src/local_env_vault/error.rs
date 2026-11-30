@@ -1,10 +1,8 @@
-use primitives_rs::{
-	crypto::{self, password_derivation},
-	fs::WriteError,
-	io::bounded_reads::ReadError,
-	processes::local_locks::LockError,
-	serialization::json::JsonError,
-};
+use primitives_rs::crypto::{self as crypto, password_derivation};
+use primitives_rs::fs::WriteError;
+use primitives_rs::io::bounded_reads::ReadError;
+use primitives_rs::processes::local_locks::LockError;
+use primitives_rs::serialization::json::JsonError;
 use std::{fmt, io};
 
 /// A vault failure. Formatting excludes passwords, values, ciphertext, and JSON text.

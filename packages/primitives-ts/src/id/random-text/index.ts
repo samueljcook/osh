@@ -91,5 +91,8 @@ export function generateRandomTextId(
 	if (alphabet.kind === "error") {
 		return alphabet;
 	}
-	return generateRandomTextIdWithSource(options, fillRandomBytes);
+	return generateRandomTextIdWithSource(
+		{ alphabet: alphabet.value, length: options.length },
+		fillRandomBytes,
+	);
 }

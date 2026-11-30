@@ -1,16 +1,18 @@
 import { Effect } from "effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import { encodeUtf8 } from "primitives-ts/encoding/utf8";
 import { writeFileAtomically } from "primitives-ts/fs/atomic-writes/node";
-import type { ApplicationSourceLayout } from "../config/source-layout.ts";
-import type { ApplicationGeneration } from "../generation/generate-application.ts";
-import { encodeContentHash, hashFile } from "../output/content-hash.ts";
-import { describeAtomicWriteError } from "../output/output-files.ts";
+import { stringifyJsonStable } from "primitives-ts/serialization/json";
+import type { ApplicationSourceLayout } from "../config/source-layout.js";
+import type { ApplicationGeneration } from "../generation/generate-application.js";
+import { encodeContentHash, hashFile } from "../output/content-hash.js";
+import { describeAtomicWriteError } from "../output/output-files.js";
 import {
 	checkOutputPath,
 	type WrittenBuildMetadata,
-} from "../output/output-ownership.ts";
-import type { ApplicationArtifacts } from "./assemble-artifacts.ts";
+} from "../output/output-ownership.js";
+import type { ApplicationArtifacts } from "./assemble-artifacts.js";
 
 export type ArtifactPublicationIssue = {
 	readonly _tag: "ArtifactPublicationIssue";
@@ -89,12 +91,33 @@ export function writeBuildMetadata(input: {
 		);
 		const metadataPath =
 			input.generation.sourceLayout.buildMetadataFilePath;
+		const serialized = stringifyJsonStable(input.artifacts.metadata, {
+			format: { kind: "pretty", indent: "\t" },
+		});
+		if (serialized.kind === "error") {
+			return yield* Effect.fail({
+				_tag: "ArtifactPublicationIssue",
+				msg: `Cannot write the build metadata ${metadataPath}: could not serialize metadata (${serialized.error.kind})`,
+				cause:
+					serialized.error.kind === "serialization-failed"
+						? serialized.error.cause
+						: serialized.error,
+			} satisfies ArtifactPublicationIssue);
+		}
+		const encoded = encodeUtf8(`${serialized.value}\n`, {
+			invalidText: "reject",
+		});
+		if (encoded.kind === "error") {
+			return yield* Effect.fail({
+				_tag: "ArtifactPublicationIssue",
+				msg: `Cannot write the build metadata ${metadataPath}: serialized metadata contains an unpaired UTF-16 surrogate`,
+				cause: encoded.error,
+			} satisfies ArtifactPublicationIssue);
+		}
 		const written = yield* Effect.promise(() => {
 			return writeFileAtomically({
 				filePath: metadataPath,
-				bytes: new TextEncoder().encode(
-					`${JSON.stringify(input.artifacts.metadata, null, "\t")}\n`,
-				),
+				bytes: encoded.value,
 				permissions: { kind: "platform-default" },
 				replacement: "always",
 				durability: "none",

@@ -1,8 +1,8 @@
 //! Exact current importer omissions derived from retained code and the complete Work target.
 
+use crate::contract::ComponentPolicy;
 use crate::fleet::lease::LeaseSourceBridge;
 use crate::fleet::v10::scalar_source_bridge::ScalarFleetSourceBridge;
-use crate::installation::contract::ComponentPolicy;
 use crate::installation::control_state::InstallationControlState;
 use crate::queue::{QueueAuxiliarySourceBridge, QueueSourceBridge};
 use crate::runtime::admission::bindings::PgInstallationAdmissionBinding;

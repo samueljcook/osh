@@ -10,8 +10,8 @@
 //! after EOF. Call [`IoOperation::finish_cancellable_work`] when cancellable work ends,
 //! before any subsequent non-cancellable commit. This resolves cancellation but
 //! does not perform or attest to that commit. Atomic file publication consumes the operation
-//! through `fs::WriteFromReaderOptions` when the
-//! `fs` feature is enabled and resolves cancellation at its publication boundary.
+//! through `primitives_rs::fs::WriteFromReaderOptions` and resolves cancellation at its publication
+//! boundary.
 //!
 //! ```
 //! use primitives_rs::io::cooperative::{CooperativeReader, IoOperation,
@@ -192,10 +192,6 @@ impl<'a> IoOperation<'a> {
 	/// Success permits that commit; it does not perform the commit or establish its
 	/// result. The caller must still await and handle the actual commit result.
 	pub fn finish_cancellable_work(self) -> Result<(), IoControlError> {
-		self.begin_commit()
-	}
-
-	pub(crate) fn begin_commit(&self) -> Result<(), IoControlError> {
 		match self.state.compare_exchange(
 			IoOperationState::Active as u8,
 			IoOperationState::Closed as u8,
@@ -220,7 +216,17 @@ impl<'a> IoOperation<'a> {
 	) -> io::Result<usize> {
 		self.check_cancellation().map_err(io::Error::other)?;
 		let count = reader.read(buffer)?;
-		let Some(total) = self.bytes_read.checked_add(count as u64) else {
+		if count > buffer.len() {
+			self.close();
+			return Err(io::Error::new(
+				io::ErrorKind::InvalidData,
+				"reader returned more bytes than the provided buffer length",
+			));
+		}
+		let Some(total) = u64::try_from(count)
+			.ok()
+			.and_then(|delta| self.bytes_read.checked_add(delta))
+		else {
 			self.close();
 			return Err(io::Error::other(IoControlError::ProgressOverflow));
 		};

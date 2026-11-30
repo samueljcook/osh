@@ -14,8 +14,8 @@ use primitives_rs::serialization::json::{
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use crate::installation::contract::policy_wire::ComponentPolicyWire;
-use crate::installation::contract::{
+use crate::contract::policy_wire::ComponentPolicyWire;
+use crate::contract::{
 	BoundStateSchema, ComponentPolicy, ContractStateReadError, RepresentationPolicy, SchemaPolicy,
 	StateContractError, StateStorageEnvelope,
 };
@@ -380,20 +380,7 @@ impl InstallationControlComponent {
 		check_metadata(metadata)?;
 		self.require_bound_writer(bound_schema)?;
 		let body = bound_schema.encode(state).map_err(schema_error)?;
-		EncodedRecord::derive(body, metadata, |encoded, metadata| {
-			self.decode_stored(encoded, metadata)?;
-			Ok(IndexFields::new())
-		})
-	}
-
-	fn decode_stored(
-		&self,
-		encoded: &[u8],
-		metadata: RecordMetadata,
-	) -> Result<DecodedInstallationControl, InstallationControlError> {
-		let decoded = self.reader.decode_stored(encoded, metadata)?;
-		self.check_installation(decoded.state())?;
-		Ok(decoded)
+		Ok(EncodedRecord::new(body, metadata, IndexFields::new()))
 	}
 
 	fn check_installation(
@@ -527,6 +514,11 @@ fn schema_error(error: StateSchemaError<InstallationControlError>) -> Installati
 			InstallationControlError::NotJsonRepresentation { version }
 		}
 		StateSchemaError::WrongSchema { .. } => InstallationControlError::WrongSchema,
+		StateSchemaError::TooDeep { .. } => InstallationControlError::Json {
+			category: JsonFailureCategory::Syntax,
+			line: 0,
+			column: 0,
+		},
 		StateSchemaError::InvalidDocument {
 			category,
 			line,

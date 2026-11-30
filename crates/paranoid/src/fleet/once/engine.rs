@@ -66,22 +66,35 @@ impl PgNativeOnce {
 			placement.once_completion().clone(),
 			NativeFleetScalarResource::Once(&fields.key).record_key(),
 		);
-		let mutex_key = match installation.as_ref() {
-			PgInstallationAdmissionBinding::Imported { source, .. } => {
-				crate::fleet::namespace_keys::build_once_mutex_lease_key(
-					source.fleet_root(),
-					&fields.key,
-				)
+		let fresh_key = fresh_mutex_key(placement.storage(), &identity)
+			.map_err(|error| reject(NativeOnceConstructionCause::MutexKey(error)))?;
+		let lease = match installation.as_ref() {
+			PgInstallationAdmissionBinding::Imported {
+				source,
+				source_gate,
+				..
+			} => {
+				if source_gate.state()
+					== crate::runtime::admission::bindings::SourceGateState::NativeFresh
+				{
+					PgNativeLease::new(fields.leases, fresh_key)
+				} else {
+					let imported_key = crate::fleet::namespace_keys::build_once_mutex_lease_key(
+						source.fleet_root(),
+						&fields.key,
+					)
+					.map_err(|error| reject(NativeOnceConstructionCause::MutexKey(error)))?;
+					PgNativeLease::new_transitioning(fields.leases, imported_key, Some(fresh_key))
+				}
 			}
 			PgInstallationAdmissionBinding::Fresh { .. } => {
-				fresh_mutex_key(placement.storage(), &identity)
+				PgNativeLease::new(fields.leases, fresh_key)
 			}
-		}
-		.map_err(|error| reject(NativeOnceConstructionCause::MutexKey(error)))?;
+		};
 		Ok(Self {
 			storage: placement.storage().clone(),
 			identity,
-			lease: PgNativeLease::new(fields.leases, mutex_key),
+			lease,
 			key: fields.key,
 			code: fields.code,
 			admission: fields.admission,
@@ -157,6 +170,18 @@ impl PgNativeOnce {
 		.await
 		.map_err(|error| error.with_context_if_absent(&self.key, &self.identity))
 	}
+}
+
+pub(crate) fn native_fresh_once_lease_key(
+	native: &crate::installation::creation::PgNativeStorageBindings,
+	once_key: &OnceKey,
+) -> Result<LeaseKey, CoordinationKeyError> {
+	let placement = native.fleet_scalar();
+	let identity = RecordIdentity::new(
+		placement.once_completion().clone(),
+		NativeFleetScalarResource::Once(once_key).record_key(),
+	);
+	fresh_mutex_key(placement.storage(), &identity)
 }
 
 fn fresh_mutex_key(

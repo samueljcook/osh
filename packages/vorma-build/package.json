@@ -1,17 +1,21 @@
 {
 	"name": "vorma",
-	"version": "0.86.0-pre.8",
+	"version": "0.86.0-pre.9",
 	"private": true,
 	"release": {
 		"family": "vorma",
 		"status": "implemented",
 		"readme": true
 	},
+	"scripts": {
+		"build": "tsc --build tsconfig.json"
+	},
+	"description": "Build, development server, and Vite integration CLI for Vorma applications.",
 	"type": "module",
 	"engines": {
 		"node": "^22.14.0 || >=23.2.0"
 	},
-	"license": "(MIT OR Apache-2.0)",
+	"license": "MIT OR Apache-2.0",
 	"author": "Samuel J. Cook",
 	"repository": {
 		"type": "git",
@@ -38,19 +42,17 @@
 		"vorma": "./dist/build/cli.js"
 	},
 	"dependencies": {
-		"@babel/parser": "^7.29.11",
-		"@babel/traverse": "^7.29.10",
 		"@effect/platform-node-shared": "^4.0.0",
 		"@noble/hashes": "^2.4.0",
 		"chokidar": "^5.0.0",
 		"effect": "^4.0.0",
-		"lightningcss": "^1.33.0",
+		"parse5": "7.3.0",
 		"primitives-ts": "workspace:*",
 		"rolldown": "^1.2.6",
-		"typescript": "7.0.2"
+		"typescript": "~7.0.2"
 	},
 	"peerDependencies": {
-		"@vorma/client": "*",
+		"@vorma/client": "workspace:*",
 		"vite": ">=8.3.0"
 	},
 	"peerDependenciesMeta": {
@@ -63,10 +65,8 @@
 	},
 	"devDependencies": {
 		"@sjcx/repo-tooling": "workspace:*",
-		"@types/babel__traverse": "^7.28.0",
 		"@types/node": "^26.4.0",
 		"@vorma/client": "workspace:*",
-		"tsdown": "^0.22.14",
 		"vite": "^8.3.5"
 	},
 	"sideEffects": false

@@ -1,10 +1,9 @@
 //! Operations on byte sequences and 64-bit big-endian length-prefixed framing.
 
-#[cfg(feature = "byte-prefix-range")]
-pub mod prefix_range;
-
 #[cfg(feature = "fastcdc")]
 pub mod fastcdc;
+#[cfg(feature = "byte-prefix-range")]
+pub mod prefix_range;
 
 /// Appends the 8-byte big-endian length of `field` followed by `field` onto `out`.
 pub fn append_length_prefixed(out: &mut Vec<u8>, field: &[u8]) {
@@ -15,6 +14,7 @@ pub fn append_length_prefixed(out: &mut Vec<u8>, field: &[u8]) {
 }
 
 /// Encodes an ordered sequence of byte slices as concatenated 8-byte big-endian length-prefixed fields.
+#[must_use]
 pub fn encode_length_prefixed(fields: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Vec<u8> {
 	let mut out = Vec::new();
 	for field in fields {

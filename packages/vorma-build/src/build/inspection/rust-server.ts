@@ -1,15 +1,15 @@
 import { Effect, FileSystem, Order, Result, Schema, Stream } from "effect";
 import * as Path from "effect/Path";
-import { describeCause } from "../issues.ts";
-import type { CheckedBuildDir } from "../output/output-ownership.ts";
-import { SERVER_MODE_ENV_VARS, startBuildProcess } from "../process.ts";
-import { testHttpMethod } from "./http-method.ts";
+import { describeCause } from "../issues.js";
+import type { CheckedBuildDir } from "../output/output-ownership.js";
+import { SERVER_MODE_ENV_VARS, startBuildProcess } from "../process.js";
+import { testHttpMethod } from "./http-method.js";
 import type {
 	InspectedServerDeclaration,
 	InspectionIssues,
 	ServerInspection,
-} from "./inspect-projects.ts";
-import type { TypeDeclarations } from "./type-declarations.ts";
+} from "./inspect-projects.js";
+import type { TypeDeclarations } from "./type-declarations.js";
 
 /*
 A Rust server describes its own declarations. Vorma runs the server's binary

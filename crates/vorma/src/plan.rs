@@ -22,7 +22,7 @@ use vorma_path_wire::{
 
 use crate::build_output::{BuildOutputError, BuildSnapshot, ClientModule};
 use crate::declarations::{
-	ApiEndpoint, ApiEndpointInputKind, FormInputLimits, TaskMiddleware, ViewLoader,
+	ApiEndpoint, ApiEndpointInputKind, ApiEndpointKind, FormInputLimits, TaskMiddleware, ViewLoader,
 };
 use crate::pattern::DecodedMatch;
 use crate::search::{DEPLOYMENT_QUERY_KEY, SearchShape};
@@ -245,6 +245,28 @@ enum PlanState<State> {
 	},
 }
 
+/// The latest development build that the application service inspected could not be read or planned.
+#[derive(Clone, Debug)]
+pub struct UnavailableBuildError {
+	cause: Arc<dyn std::error::Error + Send + Sync>,
+}
+
+impl fmt::Display for UnavailableBuildError {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(
+			formatter,
+			"Vorma rejects the latest development build: {}",
+			self.cause
+		)
+	}
+}
+
+impl std::error::Error for UnavailableBuildError {
+	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		Some(self.cause.as_ref())
+	}
+}
+
 /// Why the latest development build cannot be served.
 enum BuildRejection {
 	/// Its metadata cannot be read.
@@ -274,21 +296,21 @@ impl<State: Send + Sync + 'static> CurrentPlan<State> {
 
 	/// The plan of the latest build that a request read, or the reason that
 	/// Vorma rejects that build.
-	pub(crate) fn read_serving_plan(&self) -> Result<Arc<Plan<State>>, String> {
+	pub(crate) fn read_serving_plan(&self) -> Result<Arc<Plan<State>>, UnavailableBuildError> {
 		match &*self.state.lock().unwrap_or_else(PoisonError::into_inner) {
 			PlanState::Ready { plan } => Ok(Arc::clone(plan)),
 			PlanState::Rejected {
 				rejection: BuildRejection::Build(error),
 				..
-			} => Err(format!(
-				"Vorma rejects the latest development build: {error}"
-			)),
+			} => Err(UnavailableBuildError {
+				cause: error.clone(),
+			}),
 			PlanState::Rejected {
 				rejection: BuildRejection::Plan { error, .. },
 				..
-			} => Err(format!(
-				"Vorma rejects the latest development build: {error}"
-			)),
+			} => Err(UnavailableBuildError {
+				cause: error.clone(),
+			}),
 		}
 	}
 
@@ -430,6 +452,19 @@ impl<State> Plan<State> {
 					declaration.method
 				));
 				continue;
+			}
+			if declaration.kind == ApiEndpointKind::Mutation && declaration.method == Method::GET {
+				problems.push(format!(
+					"{}: a mutation endpoint cannot use GET because GET must be safe",
+					describe_declaration()
+				));
+				continue;
+			}
+			if declaration.kind == ApiEndpointKind::Query && declaration.allow_cross_origin {
+				problems.push(format!(
+					"{}: allow_cross_origin applies only to a mutation endpoint",
+					describe_declaration()
+				));
 			}
 			let input_kind = match (declaration.determine_input_kind_fn)(&declaration.method) {
 				Ok(input_kind) => input_kind,
@@ -664,23 +699,27 @@ impl<State> Plan<State> {
 				(method, matcher)
 			})
 			.collect();
-		for (registered, node) in &endpoints {
-			if node.declaration.method != Method::GET {
-				continue;
-			}
+		let mut get_endpoints = endpoints
+			.iter()
+			.filter(|(_, node)| node.declaration.method == Method::GET)
+			.peekable();
+		if get_endpoints.peek().is_some() {
+			let mut views_by_match = HashMap::new();
 			for view in &view_nodes {
-				let comparison = || PatternComparison {
-					left: registered.as_pattern(),
-					right: view.compiled_pattern.as_pattern(),
-				};
-				if patterns_can_match_one_path(comparison())
-					&& compare_matching_patterns(comparison()) == Ordering::Equal
+				views_by_match
+					.entry(view.compiled_pattern.as_pattern().match_tie_key())
+					.or_insert_with(Vec::new)
+					.push(view.pattern.as_str());
+			}
+			for (registered, node) in get_endpoints {
+				if let Some(patterns) = views_by_match.get(&registered.as_pattern().match_tie_key())
 				{
-					problems.push(format!(
-						"{}: this endpoint and the view pattern {:?} can match the same path, and neither pattern is more specific than the other",
-						node.declaration.describe(),
-						view.pattern
-					));
+					for pattern in patterns {
+						problems.push(format!(
+							"{}: this endpoint and the view pattern {pattern:?} can match the same path, and neither pattern is more specific than the other",
+							node.declaration.describe()
+						));
+					}
 				}
 			}
 		}
@@ -999,62 +1038,32 @@ fn check_map_search_owners<State>(nodes: &[ViewNode<State>], problems: &mut Vec<
 	}
 }
 
-/// A position's branch identity: its consuming segments, which exclude index
-/// and splat segments.
-fn branch_key(segments: &[Segment]) -> Vec<Segment> {
-	segments
-		.iter()
-		.filter(|segment| !matches!(segment, Segment::Index | Segment::Splat))
-		.cloned()
-		.collect()
-}
-
-/// Each position's outer-to-inner chain of registered positions, and from it
-/// the loaders that own search fields.
+/// Collects each view's search loaders in ancestor order. An index or splat
+/// can contribute to its own page after the loaders of its parent branches.
 fn link_search_owners<State>(nodes: &mut [ViewNode<State>]) {
-	let mut branches: HashMap<Vec<Segment>, usize> = HashMap::new();
-	for (index, node) in nodes.iter().enumerate() {
-		if !matches!(
-			node.compiled_pattern.as_pattern().segments().last(),
-			Some(Segment::Index | Segment::Splat)
-		) {
-			branches.insert(
-				node.compiled_pattern.as_pattern().segments().to_vec(),
-				index,
-			);
+	let mut branches = HashMap::new();
+	for node in nodes.iter() {
+		let segments = node.compiled_pattern.as_pattern().segments();
+		if let Some(loader) = node.kind.loader()
+			&& loader.search.is_some()
+			&& !matches!(segments.last(), Some(Segment::Index | Segment::Splat))
+		{
+			branches.insert(segments.to_vec(), Arc::clone(loader));
 		}
 	}
-	let owners: Vec<Vec<Arc<ViewLoaderNode<State>>>> = nodes
-		.iter()
-		.enumerate()
-		.map(|(index, target)| {
-			let consuming = branch_key(target.compiled_pattern.as_pattern().segments());
-			let mut chain = Vec::new();
-			for depth in 0..=consuming.len() {
-				if let Some(&branch) = branches.get(&consuming[..depth]) {
-					chain.push(branch);
-				}
-			}
-			if matches!(
-				target.compiled_pattern.as_pattern().segments().last(),
-				Some(Segment::Index | Segment::Splat)
-			) {
-				chain.push(index);
-			}
-			chain
-				.into_iter()
-				.filter_map(|position| {
-					nodes[position]
-						.kind
-						.loader()
-						.filter(|loader| loader.search.is_some())
-						.map(Arc::clone)
-				})
-				.collect()
-		})
-		.collect();
-	for (node, owners) in nodes.iter_mut().zip(owners) {
-		node.search_owners = owners;
+	for node in nodes {
+		let segments = node.compiled_pattern.as_pattern().segments();
+		let terminal = matches!(segments.last(), Some(Segment::Index | Segment::Splat));
+		let depth = segments.len() - usize::from(terminal);
+		node.search_owners = (0..=depth)
+			.filter_map(|end| branches.get(&segments[..end]).cloned())
+			.collect();
+		if terminal
+			&& let Some(loader) = node.kind.loader()
+			&& loader.search.is_some()
+		{
+			node.search_owners.push(Arc::clone(loader));
+		}
 	}
 }
 

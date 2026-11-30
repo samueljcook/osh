@@ -5,11 +5,12 @@
 //! and validation checks in the same transaction, so a failed statement or check rolls the
 //! entry back with the statements, and the entry's row lock serializes concurrent instances.
 //!
-//! On an imported installation, while a published v10 release still writes, the operations
-//! use the v10 ledger row that the published release uses. After v10 writers retire, a v10
-//! release can no longer change that row, so a component without a native entry reads its
-//! frozen v10 row until a native migration writes the native entry. Removing the v10 ledger
-//! table would therefore first require copying those rows into native entries.
+//! On an imported installation, while Paranoid 0.0.0-pre.10 still writes, the operations
+//! use the 0.0.0-pre.10 ledger row that Paranoid 0.0.0-pre.10 uses. After 0.0.0-pre.10 writers
+//! retire, a 0.0.0-pre.10 release can no longer change that row, so a component without a native
+//! entry reads its frozen 0.0.0-pre.10 row until a native migration writes the native entry.
+//! During v10 retirement finalization, Paranoid copies every remaining non-internal 0.0.0-pre.10
+//! ledger row into native entries before dropping the 0.0.0-pre.10 ledger table.
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -22,7 +23,8 @@ use super::component_schema::{
 	execute_component_schema_plan,
 };
 use super::schema_ledger::{
-	ComponentSchemaRegistration, fetch_component_registration_in_current_transaction,
+	ComponentSchemaRegistration, fetch_all_component_schema_rows_in_current_transaction,
+	fetch_component_registration_in_current_transaction,
 	fetch_component_schema_version_row_in_current_transaction, read_component_schema_for_migration,
 	record_component_schema_migration_completion_in_current_transaction,
 };
@@ -30,15 +32,15 @@ use super::{
 	ComponentSchemaMigrationPlan, ComponentSchemaVersion, ProtocolError,
 	RecordedComponentSchemaVersion,
 };
-use crate::db::{
-	Database, DatabaseError, PgQualifiedTableName, SchemaError, TransactionFailure, WriteDatabase,
-	run_transaction_read, run_transaction_write,
-};
-use crate::installation::contract::{
+use crate::contract::{
 	BoundComponentContract, BoundStateSchema, ComponentDeclaration, ComponentDeclarationFields,
 	ComponentPolicy, ComponentPolicyFields, ComponentSettings, ComponentSettingsDeclaration,
 	ComponentSettingsRequirement, ContractStateReadError, RepresentationPolicy, SchemaPolicy,
 	SemanticContractDef, StateContractError, StateStorageEnvelope,
+};
+use crate::db::{
+	Database, DatabaseError, PgQualifiedTableName, SchemaError, TransactionFailure, WriteDatabase,
+	run_transaction_read, run_transaction_write,
 };
 use crate::records::postgres::{PgPointStorage, StateStorageError};
 use crate::records::state_schema::{
@@ -196,17 +198,105 @@ pub(crate) struct NativeComponentLedgerBindings {
 	pub(crate) conflict_attempts: NonZeroU32,
 }
 
+fn native_ledger_identity(
+	namespace: &RecordNamespace,
+	component: &str,
+	instance_key: &str,
+) -> RecordIdentity {
+	let mut key = Vec::new();
+	for part in [
+		LEDGER_KEY_DOMAIN,
+		component.as_bytes(),
+		instance_key.as_bytes(),
+	] {
+		append_framed(&mut key, part);
+	}
+	RecordIdentity::new(namespace.clone(), RecordKey::new(key))
+}
+
+/// Copies every non-internal component schema row from the v10 `schema_ledger` table into the
+/// native `paranoid.component-schema-ledger` container inside an exclusive upgrade transaction,
+/// preserving any entry that already exists in native storage.
+pub(crate) async fn copy_v10_schema_ledger_rows_in_transaction(
+	tx: &mut crate::db::WriteTx<'_>,
+	current: &crate::installation::control_state::InstallationControlState,
+	native: &crate::installation::creation::PgNativeStorageBindings,
+	source: &crate::installation::v10::PgV10SourceDescriptor,
+	conflict_attempts: NonZeroU32,
+) -> Result<(), NativeComponentLedgerError> {
+	source
+		.validate_retained_protocol(tx)
+		.await
+		.map_err(NativeComponentLedgerError::Schema)?;
+	let mut rows = Vec::new();
+	let mut seen = std::collections::BTreeSet::new();
+	for ledger_table in source.ledger_tables() {
+		let table_rows = fetch_all_component_schema_rows_in_current_transaction(tx, ledger_table)
+			.await
+			.map_err(NativeComponentLedgerError::Schema)?;
+		for row in table_rows {
+			if seen.insert((row.component.clone(), row.instance_key.clone())) {
+				rows.push(row);
+			}
+		}
+	}
+	let internal = source.internal_ledger_entries();
+	let component = ComponentLedgerComponent::new();
+	let declaration = component.declaration();
+	let policy = current.component(declaration.identifier()).ok_or(
+		NativeComponentLedgerError::Admission(NativeAdmissionError::ComponentNotInstalled),
+	)?;
+	let contract = declaration
+		.bind(policy)
+		.map_err(NativeComponentLedgerError::Contract)?;
+	let bound = component
+		.bind_schema(&contract)
+		.map_err(NativeComponentLedgerError::Contract)?;
+	let ledger_binding = native.component_schemas();
+	for row in rows {
+		if internal.iter().any(|(internal_component, internal_key)| {
+			*internal_component == row.component && *internal_key == row.instance_key
+		}) {
+			continue;
+		}
+		let identity = native_ledger_identity(
+			ledger_binding.namespace(),
+			&row.component,
+			&row.instance_key,
+		);
+		let lock = ledger_binding
+			.storage()
+			.lock(tx, &identity, conflict_attempts)
+			.await
+			.map_err(NativeComponentLedgerError::Storage)?;
+		if lock.snapshot().record().is_some() {
+			lock.keep()
+				.await
+				.map_err(NativeComponentLedgerError::Storage)?;
+			continue;
+		}
+		let entry = RecordedComponentSchemaVersion {
+			version: row.version,
+			fingerprint: row.fingerprint,
+		};
+		let metadata = RecordMetadata {
+			expires_at: None,
+			updated_at: lock.snapshot().observed_at(),
+		};
+		let encoded = match encode_record(&bound, &entry, metadata) {
+			Ok(encoded) => encoded,
+			Err(error) => return Err(keep_after(lock, error).await),
+		};
+		lock.write(encoded)
+			.await
+			.map_err(NativeComponentLedgerError::Storage)?;
+	}
+	Ok(())
+}
+
 impl NativeComponentLedgerBindings {
 	fn identity(&self, version: ComponentSchemaVersion<'_>) -> RecordIdentity {
-		let mut key = Vec::new();
-		for part in [
-			LEDGER_KEY_DOMAIN,
-			version.component.as_bytes(),
-			version.instance_key.as_bytes(),
-		] {
-			append_framed(&mut key, part);
-		}
-		RecordIdentity::new(self.namespace.clone(), RecordKey::new(key))
+		native_ledger_identity(&self.namespace, version.component, version.instance_key)
 	}
 
 	fn v10_ledger(&self) -> Result<PgQualifiedTableName, NativeComponentLedgerError> {
@@ -559,9 +649,7 @@ fn encode_record(
 	let body = bound
 		.encode(entry)
 		.map_err(NativeComponentLedgerError::Encode)?;
-	EncodedRecord::derive(body, metadata, |_, _| {
-		Ok::<_, NativeComponentLedgerError>(IndexFields::new())
-	})
+	Ok(EncodedRecord::new(body, metadata, IndexFields::new()))
 }
 
 /// A component schema ledger operation failed.

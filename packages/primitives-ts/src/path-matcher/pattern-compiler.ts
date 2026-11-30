@@ -351,14 +351,9 @@ function parsePatternSegments(input: {
 }
 
 function testForJsWhitespace(value: string): boolean {
-	for (const character of value) {
-		if (character.trim() === "") {
-			return true;
-		}
-	}
-	return false;
+	return /\s/u.test(value);
 }
 
 function testSingleNonWhitespaceCodePoint(value: string): boolean {
-	return Array.from(value).length === 1 && !testForJsWhitespace(value);
+	return /^\S$/u.test(value);
 }

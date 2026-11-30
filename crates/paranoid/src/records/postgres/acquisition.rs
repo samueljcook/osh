@@ -2,16 +2,17 @@
 
 use std::num::NonZeroU32;
 
-use crate::records::{RecordIdentity, StoredRecord};
+use crate::records::{RecordIdentity, StateTimestampMicros, StoredRecord};
 
 use super::{
-	DatabaseOperationKind, LOCK_POINT_LABEL, NativePhysicalHeaderFields, PgPointStorage,
-	PhysicalPointRow, RESERVE_POINT_LABEL, StateStorageError, WriteTx, decode_physical_header,
+	Bytea, DatabaseOperationKind, LOCK_POINT_LABEL, NativePhysicalHeaderFields, PgPointStorage,
+	RESERVE_POINT_LABEL, StateStorageError, WriteTx, decode_physical_header,
 	decode_physical_record, owned_portable_query_as,
 };
 
 const LOCK_POINT_HEADER_LABEL: &str = "db.state_storage.lock_point_header";
-type HeaderPointRow = (bool, Option<i64>, Option<i64>, String);
+type LockedPointRow = (Option<Bytea>, Option<i64>, Option<i64>, String, i64);
+type HeaderPointRow = (bool, Option<i64>, Option<i64>, String, i64);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum NativeRecordProjection {
@@ -24,25 +25,25 @@ pub(super) enum AcquiredNativeRecord {
 	Header(HeldNativeRow<super::NativePhysicalHeader>),
 }
 /// The row that holds one acquired native identity.
-pub(crate) enum HeldNativeRow<V> {
+pub enum HeldNativeRow<V> {
 	/// A stored value, which the acquisition found and locked.
 	Value(V),
 	/// A reservation row, which the acquisition found and locked or inserted.
 	Reservation(ReservationOwnership),
 }
 impl<V> HeldNativeRow<V> {
-	pub(crate) fn value(&self) -> Option<&V> {
+	pub fn value(&self) -> Option<&V> {
 		match self {
 			Self::Value(value) => Some(value),
 			Self::Reservation(_) => None,
 		}
 	}
-	pub(crate) fn is_inserted_reservation(&self) -> bool {
+	pub fn is_inserted_reservation(&self) -> bool {
 		matches!(self, Self::Reservation(ReservationOwnership::Inserted))
 	}
 	/// The value and the row's ownership, as a point guard keeps them. The acquisition found
 	/// and locked every value row.
-	pub(crate) fn into_point(self) -> (Option<V>, ReservationOwnership) {
+	pub fn into_point(self) -> (Option<V>, ReservationOwnership) {
 		match self {
 			Self::Value(value) => (Some(value), ReservationOwnership::Preexisting),
 			Self::Reservation(ownership) => (None, ownership),
@@ -64,7 +65,7 @@ impl<V> HeldNativeRow<V> {
 }
 /// Whether this acquisition inserted the reservation row that holds an identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ReservationOwnership {
+pub enum ReservationOwnership {
 	Preexisting,
 	Inserted,
 }
@@ -84,19 +85,19 @@ pub(super) struct NativeRecordAcquisitionFields<'a, 'tx> {
 	pub(super) projection: NativeRecordProjection,
 }
 enum ProjectedPointRow {
-	Full(PhysicalPointRow),
+	Full(LockedPointRow),
 	Header(HeaderPointRow),
 }
 
 impl PgPointStorage {
 	/// The caller owns tracking and its eventual post-acquisition clock observation.
-	pub(in crate::records) async fn acquire_identity(
+	pub async fn acquire_identity(
 		&self,
 		tx: &mut WriteTx<'_>,
 		identity: &RecordIdentity,
 		conflict_attempts: NonZeroU32,
 	) -> Result<HeldNativeRow<StoredRecord>, StateStorageError> {
-		let acquired = self
+		let (acquired, _) = self
 			.acquire_projected_identity(NativeRecordAcquisitionFields {
 				tx,
 				identity,
@@ -116,7 +117,7 @@ impl PgPointStorage {
 	pub(super) async fn acquire_projected_identity(
 		&self,
 		fields: NativeRecordAcquisitionFields<'_, '_>,
-	) -> Result<AcquiredNativeRecord, StateStorageError> {
+	) -> Result<(AcquiredNativeRecord, StateTimestampMicros), StateStorageError> {
 		let NativeRecordAcquisitionFields {
 			tx,
 			identity,
@@ -131,7 +132,7 @@ impl PgPointStorage {
 						LOCK_POINT_LABEL,
 						Some(self.queries.lock.as_str()),
 					);
-					owned_portable_query_as::<PhysicalPointRow>(self.queries.lock.clone())
+					owned_portable_query_as::<LockedPointRow>(self.queries.lock.clone())
 						.bind_validated(identity.namespace().as_bytes())
 						.bind_validated(identity.key().as_bytes())
 						.fetch_optional(tx.inner.as_mut())
@@ -163,7 +164,7 @@ impl PgPointStorage {
 						Some(self.queries.reserve.as_str()),
 					);
 					let inserted =
-						owned_portable_query_as::<PhysicalPointRow>(self.queries.reserve.clone())
+						owned_portable_query_as::<LockedPointRow>(self.queries.reserve.clone())
 							.bind_validated(identity.namespace().as_bytes())
 							.bind_validated(identity.key().as_bytes())
 							.fetch_optional(tx.inner.as_mut())
@@ -175,16 +176,35 @@ impl PgPointStorage {
 					(ProjectedPointRow::Full(row), ReservationOwnership::Inserted)
 				}
 			};
-			let record = match (projection, row) {
-				(NativeRecordProjection::Full, ProjectedPointRow::Full(row)) => {
+			let (record, observed_at) = match (projection, row) {
+				(
+					NativeRecordProjection::Full,
+					ProjectedPointRow::Full((
+						body,
+						expires_at,
+						updated_at,
+						index_fields,
+						observed_at,
+					)),
+				) => (
 					AcquiredNativeRecord::Full(HeldNativeRow::from_decoded(
-						decode_physical_record(identity, row)?,
+						decode_physical_record(
+							identity,
+							(body, expires_at, updated_at, index_fields),
+						)?,
 						reservation,
-					))
-				}
+					)),
+					StateTimestampMicros::new(observed_at),
+				),
 				(
 					NativeRecordProjection::Header,
-					ProjectedPointRow::Full((body, expires_at, updated_at, index_fields)),
+					ProjectedPointRow::Full((
+						body,
+						expires_at,
+						updated_at,
+						index_fields,
+						observed_at,
+					)),
 				) => {
 					let header = decode_physical_header(NativePhysicalHeaderFields {
 						identity,
@@ -193,11 +213,23 @@ impl PgPointStorage {
 						updated_at,
 						index_fields: &index_fields,
 					})?;
-					AcquiredNativeRecord::Header(HeldNativeRow::from_decoded(header, reservation))
+					(
+						AcquiredNativeRecord::Header(HeldNativeRow::from_decoded(
+							header,
+							reservation,
+						)),
+						StateTimestampMicros::new(observed_at),
+					)
 				}
 				(
 					NativeRecordProjection::Header,
-					ProjectedPointRow::Header((body_present, expires_at, updated_at, index_fields)),
+					ProjectedPointRow::Header((
+						body_present,
+						expires_at,
+						updated_at,
+						index_fields,
+						observed_at,
+					)),
 				) => {
 					let header = decode_physical_header(NativePhysicalHeaderFields {
 						identity,
@@ -206,13 +238,19 @@ impl PgPointStorage {
 						updated_at,
 						index_fields: &index_fields,
 					})?;
-					AcquiredNativeRecord::Header(HeldNativeRow::from_decoded(header, reservation))
+					(
+						AcquiredNativeRecord::Header(HeldNativeRow::from_decoded(
+							header,
+							reservation,
+						)),
+						StateTimestampMicros::new(observed_at),
+					)
 				}
 				(NativeRecordProjection::Full, ProjectedPointRow::Header(_)) => {
 					unreachable!("Full acquisition selects full physical rows")
 				}
 			};
-			return Ok(record);
+			return Ok((record, observed_at));
 		}
 		Err(StateStorageError::ConflictBudgetExhausted)
 	}

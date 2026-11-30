@@ -8,13 +8,13 @@ import type {
 	InspectedEndpoint,
 	InspectedProjects,
 	InspectedViewLoader,
-} from "../inspection/inspect-projects.ts";
-import { createNestedRouteChains } from "../patterns/nested-route-chains.ts";
+} from "../inspection/inspect-projects.js";
+import { createNestedRouteChains } from "../patterns/nested-route-chains.js";
 import {
 	compileViewPattern,
 	formatRoutePatternError,
-} from "../patterns/route-patterns.ts";
-import { testGeneratedClientIdentifier } from "./render-client-contracts.ts";
+} from "../patterns/route-patterns.js";
+import { testGeneratedClientIdentifier } from "./render-client-contracts.js";
 
 /*
 The static application model: the server's declarations, from the Rust

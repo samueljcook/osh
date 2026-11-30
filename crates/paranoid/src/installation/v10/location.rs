@@ -7,7 +7,19 @@ use super::{
 	check_role_separation, fmt, kv, source_fingerprint, validate_retained_source_metadata,
 	validate_source_heap,
 };
+use crate::db::{DatabaseOperationKind, WriteTx, owned_portable_query};
+use crate::installation::creation::v10::association::{
+	IMPORT_BINDING_COMPONENT, import_association_instance_key,
+};
+use crate::installation::protocol_schema::{
+	PROTOCOL_SCHEMA_COMPONENT, protocol_schema_instance_key,
+};
+use crate::installation::schema_ledger::{
+	SCHEMA_LEDGER_SCHEMA_COMPONENT, schema_ledger_schema_instance_key,
+};
 use primitives_rs::crypto::algorithms::blake3;
+
+const DROP_V10_TABLE_LABEL: &str = "db.v10_source.drop_table";
 
 /// One explicit app-selected source role and its parsed qualified relation.
 #[derive(Clone)]
@@ -236,6 +248,107 @@ impl PgV10SourceLocation {
 		.await
 	}
 
+	/// Returns every v10-internal `(component, instance_key)` row written by Paranoid 0.0.0-pre.10
+	/// or the v10 import association into the source schema ledger.
+	pub(crate) fn internal_ledger_entries(&self) -> Vec<(&'static str, String)> {
+		use PgV10SourceRole as Role;
+		let mut entries = Vec::new();
+		for role in self.roles() {
+			if role.role.kind() == SourceRoleKind::Ledger {
+				let key = schema_ledger_schema_instance_key(role.table);
+				let pair = (SCHEMA_LEDGER_SCHEMA_COMPONENT, key);
+				if !entries.contains(&pair) {
+					entries.push(pair);
+				}
+			}
+		}
+		entries.push((
+			PROTOCOL_SCHEMA_COMPONENT,
+			protocol_schema_instance_key(self.protocol()),
+		));
+		entries.push((
+			IMPORT_BINDING_COMPONENT,
+			import_association_instance_key(self.protocol().table_name()),
+		));
+		entries.push((
+			crate::kv::raw::v10::KV_SCHEMA_COMPONENT,
+			crate::kv::raw::v10::kv_schema_instance_key_for_table(self.table(Role::RawKv)),
+		));
+		entries.push((
+			crate::kv::raw::v10::KV_SCHEMA_COMPONENT,
+			crate::kv::raw::v10::kv_schema_instance_key_for_table(self.table(Role::FleetState)),
+		));
+		entries.push((
+			crate::fleet::FLEET_SCHEMA_COMPONENT,
+			crate::fleet::v10::fleet_source_schema_instance_key(
+				crate::fleet::v10::FleetSourceSchemaTables {
+					ledger: self.table(Role::FleetLedger),
+					root: self.fleet_root(),
+					state: self.table(Role::FleetState),
+					claim_table: self.table(Role::FleetClaims),
+					fencing_counter_table: self.table(Role::FleetFencing),
+				},
+			),
+		));
+		entries.push((
+			crate::queue::constants::QUEUE_SCHEMA_COMPONENT,
+			crate::queue::queue_source_schema_instance_key(crate::queue::QueueSourceSchemaTables {
+				ledger: self.table(Role::QueueLedger),
+				jobs: self.table(Role::QueueJobs),
+				dead_letters: self.table(Role::QueueDeadLetters),
+				pauses: self.table(Role::QueuePauses),
+			}),
+		));
+		entries
+	}
+
+	/// Returns all unique `SourceRoleKind::Ledger` tables in role declaration order.
+	pub(crate) fn ledger_tables(&self) -> Vec<&PgQualifiedTableName> {
+		let mut tables = Vec::new();
+		for role in self.roles() {
+			if role.role.kind() == SourceRoleKind::Ledger && !tables.contains(&role.table) {
+				tables.push(role.table);
+			}
+		}
+		tables
+	}
+
+	/// Returns all unique v10 tables in drop order: data tables first, ledger tables next, and
+	/// the protocol table last.
+	pub(crate) fn drop_order_tables(&self) -> Vec<&PgQualifiedTableName> {
+		let mut tables = Vec::new();
+		for kind in [
+			SourceRoleKind::State,
+			SourceRoleKind::Ledger,
+			SourceRoleKind::Protocol,
+		] {
+			for role in self.roles() {
+				if role.role.kind() == kind && !tables.contains(&role.table) {
+					tables.push(role.table);
+				}
+			}
+		}
+		tables
+	}
+
+	/// Drops all unique v10 tables using `DROP TABLE IF EXISTS ... RESTRICT` in the current write
+	/// transaction. The caller must already hold exclusive source-protocol and control locks.
+	pub(crate) async fn drop_all_tables(&self, tx: &mut WriteTx<'_>) -> Result<(), SchemaError> {
+		for table in self.drop_order_tables() {
+			let statement = audited_sql!("DROP TABLE IF EXISTS {table} RESTRICT", table = table);
+			tx.record_database_operation(
+				DatabaseOperationKind::Execute,
+				DROP_V10_TABLE_LABEL,
+				Some(statement.as_str()),
+			);
+			owned_portable_query(statement)
+				.execute(tx.inner.as_mut())
+				.await
+				.map_err(|error| error.with_operation_label(DROP_V10_TABLE_LABEL))?;
+		}
+		Ok(())
+	}
+
 	pub(super) fn role_bindings(&self) -> &[PgV10SourceRoleBinding] {
 		&self.roles
 	}
@@ -252,5 +365,108 @@ impl fmt::Debug for PgV10SourceLocation {
 		formatter
 			.debug_struct("PgV10Location")
 			.finish_non_exhaustive()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::db::{PgIdentifier, PgSchemaName};
+
+	fn sample_location() -> PgV10SourceLocation {
+		let schema = PgSchemaName::from_identifier_text("app").expect("schema");
+		let table = |name: &str| {
+			PgQualifiedTableName::new(schema.clone(), PgIdentifier::new(name).expect("table"))
+		};
+		let ledger = table("schema_ledger");
+		PgV10SourceLocation::new(PgV10SourceLocationConfig {
+			roles: vec![
+				PgV10SourceRoleBinding {
+					role: PgV10SourceRole::Protocol,
+					table: table("protocol"),
+				},
+				PgV10SourceRoleBinding {
+					role: PgV10SourceRole::ProtocolLedger,
+					table: ledger.clone(),
+				},
+				PgV10SourceRoleBinding {
+					role: PgV10SourceRole::RawKvLedger,
+					table: ledger.clone(),
+				},
+				PgV10SourceRoleBinding {
+					role: PgV10SourceRole::RawKv,
+					table: table("kv_store"),
+				},
+				PgV10SourceRoleBinding {
+					role: PgV10SourceRole::FleetLedger,
+					table: ledger.clone(),
+				},
+				PgV10SourceRoleBinding {
+					role: PgV10SourceRole::FleetState,
+					table: table("fleet_state"),
+				},
+				PgV10SourceRoleBinding {
+					role: PgV10SourceRole::FleetClaims,
+					table: table("fleet_coordination"),
+				},
+				PgV10SourceRoleBinding {
+					role: PgV10SourceRole::FleetFencing,
+					table: table("fleet_fencing_counters"),
+				},
+				PgV10SourceRoleBinding {
+					role: PgV10SourceRole::QueueLedger,
+					table: ledger,
+				},
+				PgV10SourceRoleBinding {
+					role: PgV10SourceRole::QueueJobs,
+					table: table("queue_jobs"),
+				},
+				PgV10SourceRoleBinding {
+					role: PgV10SourceRole::QueueDeadLetters,
+					table: table("queue_dead_letters"),
+				},
+				PgV10SourceRoleBinding {
+					role: PgV10SourceRole::QueuePauses,
+					table: table("queue_pauses"),
+				},
+			],
+			fleet_root: RootKey::new("__paranoid_fleet").expect("root"),
+			requires_raw_kv_updated_at_index: false,
+			requires_fleet_state_updated_at_index: false,
+		})
+		.expect("valid v10 source location")
+	}
+
+	#[test]
+	fn drop_order_tables_deduplicates_ledgers_and_drops_protocol_last() {
+		let location = sample_location();
+		let names = location
+			.drop_order_tables()
+			.into_iter()
+			.map(|table| table.table().as_str())
+			.collect::<Vec<_>>();
+		assert_eq!(names.len(), 9);
+		assert_eq!(names[7], "schema_ledger");
+		assert_eq!(names[8], "protocol");
+	}
+
+	#[test]
+	fn internal_ledger_entries_match_all_seven_v10_internal_rows() {
+		let location = sample_location();
+		let entries = location.internal_ledger_entries();
+		assert_eq!(entries.len(), 7);
+		let components = entries.iter().map(|(c, _)| *c).collect::<Vec<_>>();
+		assert_eq!(
+			components,
+			vec![
+				"schema_ledger",
+				"paranoid_protocol",
+				"paranoid.native_v10_import_binding",
+				"kv",
+				"kv",
+				"fleet",
+				"queue",
+			]
+		);
 	}
 }

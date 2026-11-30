@@ -1,13 +1,13 @@
 import type { ComponentType } from "react";
-import { brandRendererNeutralView } from "../adapter-api.ts";
+import { brandRendererNeutralView } from "../engine/adapter-api.js";
 import type {
 	BeforePageCommitFn,
 	ClientLoaderCtx,
 	ViewChildDeclaredErrorOf,
 	PageError,
 	ViewPattern,
-} from "../index.ts";
-import type { RendererNeutralViewProps } from "../views.ts";
+} from "../engine/index.js";
+import type { RendererNeutralViewProps } from "../protocol/views.js";
 
 /** What the view's component receives. `ClientOutput` is the output of the view's own client loader. */
 export type ViewProps<Pattern extends ViewPattern, ClientOutput> = Omit<
@@ -45,6 +45,8 @@ export type ViewOptions<Pattern extends ViewPattern> = {
  * A view as the build and the client read it. The build reads the pattern and
  * the client loader's output from this type, so they appear in it as the
  * definition gave them.
+ *
+ * @vormaViewDef The build identifies view definitions through this declaration.
  */
 export type ViewDef<Pattern extends ViewPattern, ClientOutput> = {
 	readonly pattern: Pattern;

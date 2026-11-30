@@ -1,8 +1,8 @@
 import { Effect } from "effect";
-import type { startDevClient } from "./client.ts";
-import type { DevGeneration } from "./generation.ts";
-import { readDevStylesheet } from "./stylesheet.ts";
-import type { DevWork } from "./work.ts";
+import type { startDevClient } from "./client.js";
+import type { DevGeneration } from "./generation.js";
+import { readDevStylesheet } from "./stylesheet.js";
+import type { DevWork } from "./work.js";
 
 export type DevClient = Effect.Success<ReturnType<typeof startDevClient>>;
 

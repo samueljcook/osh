@@ -8,8 +8,8 @@
 
 use std::fmt;
 
-use crate::installation::contract::role_binding::{BoundSchemaReader, bind_producer};
-use crate::installation::contract::{
+use crate::contract::role_binding::{BoundSchemaReader, bind_producer};
+use crate::contract::{
 	BoundComponentContract, BoundComponentReader, ComponentDeclaration, ComponentPolicy,
 	ContractStateReadError, SchemaPolicy, StateContractError, StateStorageEnvelope,
 };
@@ -896,7 +896,7 @@ pub(crate) enum ScopeError {
 	#[error("primitive reader/writer contract is unsupported")]
 	PrimitiveContractUnsupported {
 		#[source]
-		source: Box<crate::runtime::participation::state::ParticipantStateError>,
+		source: Box<crate::participant::ParticipantStateError>,
 	},
 	#[error("primitive Writer role requires a registered encoder")]
 	PrimitiveWriterUnavailable,

@@ -2,7 +2,7 @@ import { normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Result } from "effect";
 import type { Plugin } from "vite";
-import type { VormaPluginApi } from "./types.ts";
+import type { VormaPluginApi } from "./types.js";
 
 /** The name by which Vorma's commands find the application's plugin in a resolved Vite configuration. */
 export const VORMA_PLUGIN_NAME = "vorma";

@@ -142,7 +142,7 @@ where
 
 /// Constructs a portable query from a template that Paranoid owns. A template that does not
 /// parse is a defect in Paranoid, so this panics instead of returning the error.
-pub(crate) fn owned_portable_query(sql: impl SqlSafeStr) -> PortableQuery {
+pub fn owned_portable_query(sql: impl SqlSafeStr) -> PortableQuery {
 	let query = portable_query(sql);
 	assert!(
 		query.build.is_ok(),
@@ -152,7 +152,7 @@ pub(crate) fn owned_portable_query(sql: impl SqlSafeStr) -> PortableQuery {
 }
 
 /// The typed form of [`owned_portable_query`].
-pub(crate) fn owned_portable_query_as<O>(sql: impl SqlSafeStr) -> PortableQueryAs<O>
+pub fn owned_portable_query_as<O>(sql: impl SqlSafeStr) -> PortableQueryAs<O>
 where
 	O: for<'r> FromRow<'r, PgRow>,
 {
@@ -163,7 +163,7 @@ where
 }
 
 /// The scalar form of [`owned_portable_query`].
-pub(crate) fn owned_portable_query_scalar<O>(sql: impl SqlSafeStr) -> PortableQueryScalar<O>
+pub fn owned_portable_query_scalar<O>(sql: impl SqlSafeStr) -> PortableQueryScalar<O>
 where
 	O: for<'r> Decode<'r, Postgres> + Type<Postgres>,
 {
@@ -257,8 +257,6 @@ impl PortableQuery {
 	/// Every finishing method (`execute`, `fetch_one`, `fetch_all`, `fetch_optional`) sends
 	/// this statement, so the query carries no bind parameters and is never eligible for a
 	/// persistent server-side prepared statement.
-	#[cfg(any(test, feature = "__internal"))]
-	#[doc(hidden)]
 	pub fn into_raw_sql(self) -> Result<RawSql, sqlx::Error> {
 		self.render()
 	}
@@ -393,10 +391,8 @@ where
 		self
 	}
 
-	/// Finishes the query into the unparameterized [`RawSql`] it always executes as. See
+	/// Finishes the query into the unparameterized [`RawSql`] that it executes as. See
 	/// [`PortableQuery::into_raw_sql`].
-	#[cfg(feature = "__internal")]
-	#[doc(hidden)]
 	pub fn into_raw_sql(self) -> Result<RawSql, sqlx::Error> {
 		self.inner.into_raw_sql()
 	}
@@ -469,10 +465,8 @@ where
 		self
 	}
 
-	/// Finishes the query into the unparameterized [`RawSql`] it always executes as. See
+	/// Finishes the query into the unparameterized [`RawSql`] that it executes as. See
 	/// [`PortableQuery::into_raw_sql`].
-	#[cfg(feature = "__internal")]
-	#[doc(hidden)]
 	pub fn into_raw_sql(self) -> Result<RawSql, sqlx::Error> {
 		self.inner.into_raw_sql()
 	}

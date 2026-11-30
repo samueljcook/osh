@@ -67,7 +67,8 @@ impl AuditedSql {
 		&self.0
 	}
 
-	pub(crate) fn into_string(self) -> String {
+	/// Returns the SQL text as an owned `String`.
+	pub fn into_string(self) -> String {
 		self.0.into_owned()
 	}
 }

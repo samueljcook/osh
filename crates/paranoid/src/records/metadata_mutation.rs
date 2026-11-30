@@ -4,12 +4,12 @@ use crate::records::{
 	EncodedMetadataUpdate, EncodedRecord, PointRecordLock, RecordMetadata, StateTimestampMicros,
 };
 
-pub(crate) struct RecordMutationCurrentMetadata {
-	pub(crate) live_metadata: Option<RecordMetadata>,
-	pub(crate) observed_at: StateTimestampMicros,
+pub struct RecordMutationCurrentMetadata {
+	pub live_metadata: Option<RecordMetadata>,
+	pub observed_at: StateTimestampMicros,
 }
 
-pub(crate) trait RecordMetadataMutationLock: Sized + Send {
+pub trait RecordMetadataMutationLock: Sized + Send {
 	type Error: std::error::Error + Send + Sync + 'static;
 	fn current(&self) -> RecordMutationCurrentMetadata;
 	fn write(self, record: EncodedRecord) -> impl Future<Output = Result<(), Self::Error>> + Send;
@@ -17,10 +17,10 @@ pub(crate) trait RecordMetadataMutationLock: Sized + Send {
 	fn keep(self) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
-pub(crate) struct PointRecordMetadataMutationLock<L>(L);
+pub struct PointRecordMetadataMutationLock<L>(L);
 
 impl<L: PointRecordLock> PointRecordMetadataMutationLock<L> {
-	pub(crate) fn new(lock: L) -> Self {
+	pub fn new(lock: L) -> Self {
 		Self(lock)
 	}
 }
@@ -46,7 +46,7 @@ impl<L: PointRecordLock> RecordMetadataMutationLock for PointRecordMetadataMutat
 }
 
 /// Updating an existing body in place requires a physical route that preserves that body.
-pub(crate) trait RecordMetadataUpdateLock: RecordMetadataMutationLock {
+pub trait RecordMetadataUpdateLock: RecordMetadataMutationLock {
 	fn update_metadata(
 		self,
 		update: EncodedMetadataUpdate,

@@ -1,8 +1,8 @@
 //! Counter and Fleet scalar code select the Fleet invariant.
 
+use crate::contract::{BoundComponentContract, ComponentDeclaration};
 use crate::fleet::counter::state::{CounterComponent, CounterSchemaBinding};
 use crate::fleet::scalar::FleetScalarCode;
-use crate::installation::contract::{BoundComponentContract, ComponentDeclaration};
 use crate::runtime::admission::NativeAdmissionError;
 use crate::runtime::admission::upgrade::contracts::NativeUpgradeContracts;
 use crate::runtime::targets::NativeRuntimeTargetCode;
@@ -84,7 +84,7 @@ impl BoundSourceFleetSelection<'_, '_> {
 fn scalar_policies(
 	contracts: &NativeUpgradeContracts<'_>,
 	code: &FleetScalarCode,
-) -> Result<Vec<crate::installation::contract::ComponentPolicy>, SourceFleetConversionError> {
+) -> Result<Vec<crate::contract::ComponentPolicy>, SourceFleetConversionError> {
 	let once = code.once.declaration();
 	let epoch = code.cache_epoch.declaration();
 	let topic = code.topic.declaration();

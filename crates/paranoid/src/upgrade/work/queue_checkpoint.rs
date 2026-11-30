@@ -4,7 +4,7 @@ use super::{
 	PgUpgradeStatus, UpgradeSourceOrigin, UpgradeWork, UpgradeWorkCheckpointContext,
 	UpgradeWorkError, UpgradeWorkGenerationChange,
 };
-use crate::installation::contract::ComponentPolicy;
+use crate::contract::ComponentPolicy;
 use crate::installation::control_state::InstallationControlState;
 use crate::queue::{
 	QueueJobComponent,

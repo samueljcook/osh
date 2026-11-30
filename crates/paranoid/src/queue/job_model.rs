@@ -110,18 +110,6 @@ pub struct EnqueueResult {
 	pub deduplicated: bool,
 }
 
-#[cfg(feature = "__internal")]
-impl EnqueueResult {
-	/// Builds a value so that tests can state an expected result.
-	#[doc(hidden)]
-	pub fn for_tests(job_id: JobId, deduplicated: bool) -> Self {
-		Self {
-			job_id,
-			deduplicated,
-		}
-	}
-}
-
 /// The state of a queue job, with the data that the state has.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum JobLifecycle {
@@ -311,19 +299,7 @@ impl ClaimedJob {
 	}
 
 	/// Returns the token proving this worker's claim on the job.
-	#[cfg(not(feature = "__internal"))]
 	pub(in crate::queue) fn claim_token(&self) -> &WorkerClaimToken {
-		self.claim_token_inner()
-	}
-
-	/// Returns the token proving this worker's claim on the job.
-	#[cfg(feature = "__internal")]
-	#[doc(hidden)]
-	pub fn claim_token(&self) -> &WorkerClaimToken {
-		self.claim_token_inner()
-	}
-
-	fn claim_token_inner(&self) -> &WorkerClaimToken {
 		&self.claim_token
 	}
 }
@@ -399,19 +375,8 @@ impl JobStatus {
 		}
 	}
 
-	#[cfg(not(feature = "__internal"))]
-	pub(in crate::queue) fn parse(input: &str) -> Result<Self, PersistedRowError> {
-		Self::parse_inner(input)
-	}
-
 	/// Parses this value from its stored text form.
-	#[cfg(feature = "__internal")]
-	#[doc(hidden)]
-	pub fn parse(input: &str) -> Result<Self, PersistedRowError> {
-		Self::parse_inner(input)
-	}
-
-	fn parse_inner(input: &str) -> Result<Self, PersistedRowError> {
+	pub(in crate::queue) fn parse(input: &str) -> Result<Self, PersistedRowError> {
 		match input {
 			"pending" => Ok(Self::Pending),
 			"running" => Ok(Self::Running),
@@ -435,19 +400,8 @@ impl DeadLetterReason {
 		}
 	}
 
-	#[cfg(not(feature = "__internal"))]
-	pub(in crate::queue) fn parse(input: &str) -> Result<Self, PersistedRowError> {
-		Self::parse_inner(input)
-	}
-
 	/// Parses this value from its stored text form.
-	#[cfg(feature = "__internal")]
-	#[doc(hidden)]
-	pub fn parse(input: &str) -> Result<Self, PersistedRowError> {
-		Self::parse_inner(input)
-	}
-
-	fn parse_inner(input: &str) -> Result<Self, PersistedRowError> {
+	pub(in crate::queue) fn parse(input: &str) -> Result<Self, PersistedRowError> {
 		match input {
 			"max_retries_exceeded" => Ok(Self::MaxRetriesExceeded),
 			"permanent_error" => Ok(Self::PermanentError),

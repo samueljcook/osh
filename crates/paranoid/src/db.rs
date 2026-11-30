@@ -100,11 +100,10 @@
 //! `max_prepared_statements` value is. Run raw SQLx queries inside an explicit
 //! [`Tx`]/[`WriteTx`].
 //!
-//! Explicit SQLx metadata operations retain SQLx's connection requirements.
-//! In particular, `Executor::describe` uses SQL-level `EXPLAIN EXECUTE`, which cannot
-//! address prepared statements that PgBouncer renames. Use a direct PostgreSQL
-//! connection for that metadata operation; an explicit transaction does not solve
-//! the name mismatch.
+//! SQLx uses a named prepared statement for `EXPLAIN EXECUTE` when it describes a query
+//! with result columns. Paranoid disables the statement cache, so SQLx can return a protocol
+//! error for an unnamed statement even on a direct PostgreSQL connection. Applications that
+//! need this metadata can use a separate direct SQLx connection with statement caching enabled.
 //!
 //! Paranoid's own operations do not have this independence. Each of them runs in a transaction,
 //! which must stay on one server connection from its `BEGIN` to its `COMMIT` or `ROLLBACK`. A pooler in transaction
@@ -186,43 +185,51 @@
 //! ```
 
 pub(crate) mod audited_sql;
-
 pub(crate) mod bytea;
 pub(crate) mod catalog;
 mod database;
 mod error;
 pub(crate) mod identifier;
-pub(crate) mod pool;
-pub(crate) mod sql_state;
-pub(crate) mod transaction;
-
 mod operation_observer;
-pub(crate) mod pg_lexer;
+pub(crate) use paranoid_sql_lexer as pg_lexer;
 mod pg_timestamptz;
+pub(crate) mod pool;
 mod portable_query;
 mod portable_query_literal;
 mod portable_query_template;
-pub(crate) mod transaction_ending;
-pub(crate) mod transaction_permits;
-mod transaction_sql;
-
 mod simple_query;
+pub(crate) mod sql_state;
+pub(crate) mod transaction;
+pub(crate) mod transaction_ending;
+mod transaction_sql;
 
 pub(crate) use audited_sql::AuditedSqlBuilder;
 pub use audited_sql::{AuditedSql, AuditedSqlArgument};
-
+pub(crate) use catalog::{
+	MigrationObjectIdentifierInput, PG_COLUMN_METADATA_SQL, PG_SINGLE_COLUMN_INDEX_EXISTS_SQL,
+	PG_USABLE_SINGLE_COLUMN_UNIQUE_INDEX_EXISTS_SQL, TIMESTAMPTZ_OPERATOR_CLASS,
+	builtin_btree_index_conditions, migration_object_identifier,
+};
 pub use database::{Database, WriteDatabase};
-pub(crate) use error::is_transient_database_failure;
 pub(crate) use error::{
 	AdmissionError, TransactionFailure, database_work_error, impl_transaction_failure,
+	is_transient_database_failure,
 };
 pub use error::{
 	DatabaseError, LiteralEncodingError, PortableQueryBindError, PortableQueryTemplateError,
 	ProtocolError, RetryClassification, SchemaError, TransactionPhase,
 };
+pub(crate) use identifier::pg_table_name_set_contains_duplicate;
+#[cfg(test)]
+pub(crate) use identifier::table_name_for_tests;
 pub use identifier::{
 	InvalidPgIdentifierError, MAX_PG_IDENTIFIER_LEN, PgIdentifier, PgQualifiedTableName,
 	PgSchemaName, QuotedPgIdentifier, QuotedPgQualifiedTableName,
+};
+pub(crate) use operation_observer::record_database_operation;
+pub use operation_observer::{
+	DatabaseOperationFault, DatabaseOperationKind, DatabaseOperationObserver,
+	DatabaseOperationRecord,
 };
 pub use pg_timestamptz::PgTimestamptz;
 pub use pool::{
@@ -241,22 +248,9 @@ pub(crate) use portable_query::{
 pub use portable_query_literal::PortableQueryArgument;
 pub use simple_query::{PgLiteral, SimpleQuery};
 pub use sql_state::PgSqlState;
-
-pub(crate) use catalog::{
-	PG_COLUMN_METADATA_SQL, PG_SINGLE_COLUMN_INDEX_EXISTS_SQL,
-	PG_USABLE_SINGLE_COLUMN_UNIQUE_INDEX_EXISTS_SQL, TIMESTAMPTZ_OPERATOR_CLASS,
-	builtin_btree_index_conditions, migration_object_identifier,
-};
-pub(crate) use identifier::pg_table_name_set_contains_duplicate;
-#[cfg(any(test, feature = "__internal"))]
-pub(crate) use identifier::table_name_for_tests;
-pub(crate) use operation_observer::record_database_operation;
-pub use operation_observer::{
-	DatabaseOperationFault, DatabaseOperationKind, DatabaseOperationObserver,
-	DatabaseOperationRecord,
-};
-use transaction::finish_pool_owned_rollback_only_transaction_and_preserve_rollback_error;
 pub(crate) use transaction::{
-	finish_pool_owned_write_transaction_and_preserve_rollback_error, run_transaction_read,
-	run_transaction_write,
+	finish_pool_owned_rollback_only_transaction_and_preserve_rollback_error,
+	finish_pool_owned_write_transaction_and_preserve_rollback_error,
+	finish_pool_owned_write_transaction_rolled_back_and_preserve_rollback_error,
+	run_transaction_read, run_transaction_write, run_transaction_write_rolled_back,
 };

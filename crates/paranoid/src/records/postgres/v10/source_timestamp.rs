@@ -2,7 +2,7 @@
 
 use crate::db::AuditedSqlBuilder;
 
-pub(crate) enum PgSourceTimestamp {
+pub enum PgSourceTimestamp {
 	NegativeInfinity,
 	FiniteUnixMicros(i128),
 	PositiveInfinity,
@@ -10,10 +10,10 @@ pub(crate) enum PgSourceTimestamp {
 
 #[derive(Debug, thiserror::Error)]
 #[error("physical source timestamp is not an integer microsecond observation")]
-pub(crate) struct InvalidSourceTimestampError;
+pub struct InvalidSourceTimestampError;
 
 /// Only fixed backend column expressions reach this builder; no application SQL is accepted.
-pub(crate) fn append_timestamp_projection(sql: &mut AuditedSqlBuilder, column: &'static str) {
+pub fn append_timestamp_projection(sql: &mut AuditedSqlBuilder, column: &'static str) {
 	sql.push_text("CASE WHEN ");
 	sql.push_text(column);
 	sql.push_text(" IS NULL THEN NULL WHEN pg_catalog.isfinite(");
@@ -26,7 +26,7 @@ pub(crate) fn append_timestamp_projection(sql: &mut AuditedSqlBuilder, column: &
 }
 
 /// Numeric output can have zero fractional digits; a nonzero remainder is never rounded.
-pub(crate) fn parse_source_timestamp(
+pub fn parse_source_timestamp(
 	value: &str,
 ) -> Result<PgSourceTimestamp, InvalidSourceTimestampError> {
 	match value {

@@ -72,7 +72,7 @@ impl<State> TaskRuntime<State> {
 					next_run_id: AtomicU64::new(1),
 					waits: Mutex::new(WaitGraph::default()),
 					shared_caches: Arc::new(SharedCaches {
-						caches: Mutex::default(),
+						caches: Mutex::new(SharedCachesState::Open(HashMap::new())),
 						events: events.clone(),
 					}),
 					events,
@@ -222,7 +222,7 @@ impl RuntimeState {
 		// Every closer completes cancellation and cache clearing before returning,
 		// including a closer that races with the first close operation.
 		self.cancel.cancel();
-		self.shared_caches.clear();
+		self.shared_caches.close();
 		if first_close && let Some(sender) = &self.events {
 			let _ = sender.send(TaskEvent {
 				at: tokio::time::Instant::now(),
@@ -289,8 +289,18 @@ struct WaitGraph {
 
 impl WaitGraph {
 	fn reaches(&self, path: WaitPath) -> bool {
+		if path.from == path.to {
+			return true;
+		}
+		let Some(first_targets) = self.edges.get(&path.from) else {
+			return false;
+		};
+		if first_targets.contains_key(&path.to) {
+			return true;
+		}
 		let mut visited = HashSet::new();
-		let mut pending = vec![path.from];
+		visited.insert(path.from);
+		let mut pending: Vec<RunId> = first_targets.keys().copied().collect();
 		while let Some(run) = pending.pop() {
 			if run == path.to {
 				return true;
@@ -298,7 +308,7 @@ impl WaitGraph {
 			if visited.insert(run)
 				&& let Some(targets) = self.edges.get(&run)
 			{
-				pending.extend(targets.keys());
+				pending.extend(targets.keys().copied());
 			}
 		}
 		false
@@ -403,7 +413,7 @@ impl TaskIdentity {
 		let mut used = lock(&self.runtimes);
 		if used.caches.len() >= used.prune_at {
 			used.caches.retain(|caches| caches.strong_count() > 0);
-			used.prune_at = (used.caches.len() * 2).max(MIN_PRUNE_LENGTH);
+			used.prune_at = used.caches.len().saturating_mul(2).max(MIN_PRUNE_LENGTH);
 		}
 		used.caches.push(caches);
 	}
@@ -418,8 +428,13 @@ impl Drop for TaskIdentity {
 	}
 }
 
+enum SharedCachesState {
+	Open(HashMap<u64, SharedCacheEntry>),
+	Closed,
+}
+
 pub(crate) struct SharedCaches {
-	caches: Mutex<HashMap<u64, SharedCacheEntry>>,
+	caches: Mutex<SharedCachesState>,
 	events: EventSender,
 }
 
@@ -427,32 +442,44 @@ impl SharedCaches {
 	pub(crate) fn get_or_create<Cache: ClearCache + Default + Send + Sync + 'static>(
 		self: &Arc<Self>,
 		task: &TaskIdentity,
-	) -> Arc<Cache> {
-		let cache = Arc::clone(
-			&lock(&self.caches)
-				.entry(task.id)
-				.or_insert_with(|| {
-					task.register(Arc::downgrade(self));
-					SharedCacheEntry {
-						cache: Arc::new(Cache::default()),
-						clear_fn: |cache| {
-							cache
-								.downcast_ref::<Cache>()
-								.expect("registered cache type")
-								.clear()
-						},
-					}
-				})
-				.cache,
-		);
-		cache
-			.downcast()
-			.unwrap_or_else(|_| unreachable!("one task identity has one shared cache type"))
+	) -> Option<Arc<Cache>> {
+		let cache = {
+			let mut guard = lock(&self.caches);
+			let SharedCachesState::Open(caches) = &mut *guard else {
+				return None;
+			};
+			Arc::clone(
+				&caches
+					.entry(task.id)
+					.or_insert_with(|| {
+						task.register(Arc::downgrade(self));
+						SharedCacheEntry {
+							cache: Arc::new(Cache::default()),
+							clear_fn: |cache| {
+								cache
+									.downcast_ref::<Cache>()
+									.expect("registered cache type")
+									.clear()
+							},
+						}
+					})
+					.cache,
+			)
+		};
+		Some(
+			cache
+				.downcast()
+				.unwrap_or_else(|_| unreachable!("one task identity has one shared cache type")),
+		)
 	}
 
 	pub(crate) fn find<Cache: Send + Sync + 'static>(&self, id: u64) -> Option<Arc<Cache>> {
+		let guard = lock(&self.caches);
+		let SharedCachesState::Open(caches) = &*guard else {
+			return None;
+		};
 		Some(
-			Arc::clone(&lock(&self.caches).get(&id)?.cache)
+			Arc::clone(&caches.get(&id)?.cache)
 				.downcast()
 				.unwrap_or_else(|_| unreachable!("one task identity has one shared cache type")),
 		)
@@ -461,7 +488,10 @@ impl SharedCaches {
 	/// Removes a task's cache without clearing it so that a run in progress
 	/// keeps the cache that it holds.
 	fn remove(&self, id: u64) {
-		let removed = lock(&self.caches).remove(&id);
+		let removed = match &mut *lock(&self.caches) {
+			SharedCachesState::Open(caches) => caches.remove(&id),
+			SharedCachesState::Closed => None,
+		};
 		if removed.is_some()
 			&& let Some(sender) = &self.events
 		{
@@ -474,8 +504,11 @@ impl SharedCaches {
 		drop(removed);
 	}
 
-	fn clear(&self) {
-		let entries = std::mem::take(&mut *lock(&self.caches));
+	fn close(&self) {
+		let entries = match std::mem::replace(&mut *lock(&self.caches), SharedCachesState::Closed) {
+			SharedCachesState::Open(entries) => entries,
+			SharedCachesState::Closed => return,
+		};
 		for entry in entries.into_values() {
 			(entry.clear_fn)(entry.cache.as_ref());
 		}

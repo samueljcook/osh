@@ -29,8 +29,9 @@ pub enum PgInstallationErrorKind {
 	/// code or this v10 location.
 	RecordedInstallationMismatch,
 	/// The database's encoding is neither `UTF8` nor `SQL_ASCII`, and opening would import a
-	/// published v10 installation or open an installation that still reads v10 data. The error's
-	/// source names the encoding. See [`PgV10Fields`](crate::installation::PgV10Fields).
+	/// Paranoid 0.0.0-pre.10 installation or open an installation that still reads 0.0.0-pre.10
+	/// data. The error's source names the encoding. See
+	/// [`PgV10Fields`](crate::installation::PgV10Fields).
 	UnsupportedDatabaseEncoding,
 	/// A local failure or a defect in Paranoid.
 	Internal,

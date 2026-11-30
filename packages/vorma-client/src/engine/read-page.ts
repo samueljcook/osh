@@ -2,22 +2,23 @@ import { awaitWithAbort } from "primitives-ts/async-work/cancellation";
 import { fetchWithResult } from "primitives-ts/http/fetch";
 import { type ResourceScope } from "primitives-ts/resource-scopes";
 import { callWithResult } from "primitives-ts/results";
-import { HTTP_PROTOCOL, type RedirectStatus } from "../protocol/constants.ts";
+import { HTTP_PROTOCOL, type RedirectStatus } from "../protocol/constants.js";
+import type { BuildSkew, RequestKind } from "../protocol/results.js";
 import {
 	readNavPayload,
 	readRedirectStatus,
 	type NavPayload,
-} from "../protocol/wire.ts";
-import type { BuildSkew, RequestKind } from "../results.ts";
-import { getBootMetadata } from "./boot-metadata.ts";
-import type { BootMetadata, ClientCtx } from "./ctx.ts";
+} from "../protocol/wire.js";
+import { getBootMetadata } from "./boot-metadata.js";
+import type { BootMetadata, ClientCtx } from "./ctx.js";
 
 export type PageRead =
 	| { readonly kind: "payload"; readonly payload: NavPayload }
 	/** Vorma's redirect of the read. */
 	| {
 			readonly kind: "redirect";
-			readonly href: string;
+			readonly location: string;
+			readonly baseUrl: URL;
 			readonly status: RedirectStatus;
 	  }
 	| { readonly kind: "build-skew"; readonly skew: BuildSkew }
@@ -223,22 +224,23 @@ export async function readPage(
 		if (status.kind === "error") {
 			return { kind: "failure", cause: status.error };
 		}
-		// A reference resolves against the destination that the client asked
-		// for, which carries none of the transport's query keys.
-		const resolved = callWithResult(() => {
-			const base = stripTransportKeys({
+		// Resolve references against the destination without transport query keys.
+		const baseUrl = callWithResult(() => {
+			const stripped = stripTransportKeys({
 				url: new URL(response.url || requestUrl.href),
 				metadata,
 			});
-			return new URL(redirectTarget, base);
+			stripped.hash = "";
+			return stripped;
 		});
-		return resolved.kind === "ok"
+		return baseUrl.kind === "ok"
 			? {
 					kind: "redirect",
-					href: resolved.value.href,
+					location: redirectTarget,
+					baseUrl: baseUrl.value,
 					status: status.value,
 				}
-			: { kind: "failure", cause: resolved.error };
+			: { kind: "failure", cause: baseUrl.error };
 	}
 	if (serverBuildId === null) {
 		return { kind: "document" };
@@ -257,7 +259,9 @@ export async function readPage(
 		};
 	}
 	const contentType = response.headers.get("content-type") ?? "";
-	const isJson = contentType.toLowerCase().startsWith("application/json");
+	const isJson =
+		contentType.split(";", 1)[0]?.trim().toLowerCase() ===
+		"application/json";
 	if (!response.ok && !isJson) {
 		// The document request for the same URL shows the server's answer.
 		return { kind: "document" };
@@ -289,6 +293,19 @@ export async function readPage(
 	const payload = readNavPayload(parsed.value);
 	if (payload.kind === "error") {
 		return { kind: "failure", cause: payload.error };
+	}
+	const failure = payload.value.failure;
+	if (
+		failure === undefined
+			? !response.ok
+			: failure.status !== response.status
+	) {
+		return {
+			kind: "failure",
+			cause: new Error(
+				"The page payload does not match the HTTP response status.",
+			),
+		};
 	}
 	return { kind: "payload", payload: payload.value };
 }

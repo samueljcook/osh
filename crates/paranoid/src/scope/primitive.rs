@@ -7,7 +7,7 @@ use crate::fleet::primitive_scope::PrimitiveScopeDeclaration;
 use crate::fleet::semaphore::state::SemaphoreComponent;
 use crate::fleet::throttler::state::ThrottlerComponent;
 use crate::fleet::topic::event_state::TopicEventComponent;
-use crate::runtime::participation::state::{
+use crate::participant::{
 	ComponentSupportWire, ParticipantComponentSupport, ParticipantStateError,
 };
 use serde::{Deserialize, Serialize};

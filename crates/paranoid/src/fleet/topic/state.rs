@@ -2,12 +2,12 @@
 //!
 //! Event persistence, handler execution, and private polling authority belong to executors.
 
-use crate::fleet::scalar_codec::ValueError;
-use crate::installation::contract::{
+use crate::contract::{
 	BoundComponentContract, ComponentDeclaration, ComponentDeclarationFields, ComponentPolicy,
 	ComponentPolicyFields, ComponentSettings, ComponentSettingsDeclaration,
 	ComponentSettingsRequirement, SemanticContractDef,
 };
+use crate::fleet::scalar_codec::ValueError;
 use crate::records::state_schema::StateSchema;
 
 use crate::fleet::scalar_codec::{

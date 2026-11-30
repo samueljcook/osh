@@ -6,7 +6,7 @@ use crate::records::{RecordIdentity, RecordKey, RecordNamespace};
 use crate::scope::ScopeIdentity;
 
 mod encrypted;
-mod error;
+pub(crate) mod error;
 pub use encrypted::{
 	PgEncryptedRaw, PgEncryptedRawError, PgEncryptedRawErrorKind, PgEncryptedRawFields,
 	PgEncryptedRawMutationError, PgEncryptedRawMutationErrorKind,

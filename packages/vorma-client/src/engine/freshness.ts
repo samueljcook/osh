@@ -1,11 +1,11 @@
-import type { RevalidationResult } from "../results.ts";
+import type { ClientState, RevalidationResult } from "../protocol/results.js";
 import type {
 	AttemptExecutor,
 	FreshnessAttempt,
 	FreshnessDemand,
 	FreshnessFacts,
 	Waiter,
-} from "./ctx.ts";
+} from "./ctx.js";
 
 /*
 A freshness demand requires a newer committed page and acknowledgements from
@@ -63,7 +63,11 @@ export function registerDemand(
 	const attempt = getFreshnessAttempt(facts);
 	const previous = getFreshnessDemand(facts);
 	const demand: FreshnessDemand = {
-		afterSequence: input.sequence,
+		// A redirect can register the sequence that it captured before its read.
+		afterSequence: Math.max(
+			input.sequence,
+			previous?.afterSequence ?? input.sequence,
+		),
 		skipWorkIndicator:
 			(previous?.skipWorkIndicator ?? input.skipWorkIndicator) &&
 			input.skipWorkIndicator,
@@ -98,7 +102,7 @@ export function startAttempt(
 	executor: AttemptExecutor,
 ): FreshnessFacts {
 	const state = facts.state;
-	if (state.kind === "idle" || state.attempt.phase === "running") {
+	if (state.kind === "idle" || !checkStartableAttempt(facts)) {
 		return facts;
 	}
 	return {
@@ -379,4 +383,31 @@ export function retireDemand(
 		),
 		shouldStartAttempt: false,
 	};
+}
+
+/** Projects the outstanding demand and its attempt into public client state. */
+export function deriveRevalidationSlice(input: {
+	readonly facts: FreshnessFacts;
+	readonly current: ClientState["revalidation"];
+}): ClientState["revalidation"] {
+	const { facts, current } = input;
+	if (facts.state.kind === "idle") {
+		return current.phase === "idle"
+			? current
+			: { phase: "idle", lastResult: current.lastResult };
+	}
+	const phase =
+		facts.state.attempt.phase === "running"
+			? "running"
+			: checkStartableAttempt(facts)
+				? "scheduled"
+				: "suspended";
+	const { skipWorkIndicator } = facts.state.demand;
+	if (
+		current.phase === phase &&
+		current.skipWorkIndicator === skipWorkIndicator
+	) {
+		return current;
+	}
+	return { phase, skipWorkIndicator, lastResult: current.lastResult };
 }

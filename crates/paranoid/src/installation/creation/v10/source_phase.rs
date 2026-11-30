@@ -49,6 +49,44 @@ pub(crate) fn source_data_retired_registration(
 	)
 }
 
+/// Finalizes a SourceDataRetired imported registration into a native-fresh registration while
+/// preserving layout version, Fleet scalar placement, and all recorded document indexes.
+/// Ledger migration, participant compatibility, and v10 table removal remain owning executor
+/// prerequisites.
+pub(crate) fn native_fresh_finalized_registration(
+	current: &InstallationControlState,
+	native: &PgNativeStorageBindings,
+	source: &PgV10SourceDescriptor,
+	backend: &BoundStateSchema<'_, PgBackendRegistration, PgBackendRegistrationCodecError>,
+	mut registration: PgBackendRegistration,
+) -> Result<PreparedPgBackendRegistration, NativeInstallationError> {
+	if registration.fingerprint != native.fingerprint(NativeMappingOrigin::ImportedV10) {
+		return Err(NativeInstallationError::BindingFingerprintMismatch);
+	}
+	native.require_fleet_scalar_registration(&registration)?;
+	native.check_scope_policies(current.scope_policies())?;
+	native.check_document_index_associations(&registration, current.scope_policies())?;
+	let BackendOrigin::ImportedV10 { descriptor, phase } = &registration.origin else {
+		return Err(NativeInstallationError::WrongOrigin);
+	};
+	descriptor.check_native_separation(native)?;
+	if *phase != ImportedPhase::SourceDataRetired {
+		return Err(NativeInstallationError::NativeFreshFinalizationPhase { recorded: *phase });
+	}
+	if !source.matches_descriptor(descriptor) {
+		return Err(NativeInstallationError::SourceBindingFingerprintMismatch);
+	}
+	registration.origin = BackendOrigin::NativeFresh;
+	registration.fingerprint = native.fingerprint(NativeMappingOrigin::NativeFresh);
+	let encoded = native
+		.backend_schema
+		.encode_bound_document(&registration, backend)?;
+	Ok(PreparedPgBackendRegistration {
+		encoded,
+		registration,
+	})
+}
+
 enum PhaseTransition {
 	WritersRetired,
 	DataRetired,

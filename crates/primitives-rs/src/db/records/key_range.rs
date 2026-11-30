@@ -16,7 +16,7 @@ pub struct RecordKeyRangeBounds {
 pub struct RecordKeyRange(RecordKeyRangeBounds);
 
 /// Invalid byte-key selection input.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum RecordKeyRangeError {
 	/// A prefix selection requires at least one byte.
 	#[error("a record key prefix must not be empty; use an unbounded range for all keys")]

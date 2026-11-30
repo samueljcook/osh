@@ -1,12 +1,19 @@
-import type { ResourceScope } from "primitives-ts/resource-scopes";
-import type { PrefetchResult } from "../results.ts";
-import { reportBuildSkew } from "./build-skew.ts";
-import { getActiveCandidate } from "./candidate-slot.ts";
-import type { ClientCtx } from "./ctx.ts";
-import { startPreparation, type Preparation } from "./prepare.ts";
-import { retireOutputs } from "./retained-outputs.ts";
-import { patchState } from "./state.ts";
-import { readDestination } from "./targets.ts";
+import type { PrefetchResult } from "../protocol/results.js";
+import { reportBuildSkew } from "./build-skew.js";
+import { getActiveCandidate } from "./candidate-slot.js";
+import type { ClientCtx } from "./ctx.js";
+import {
+	decidePrefetchRelease,
+	endPrefetch,
+	transitionPrefetch,
+	type Observer,
+	type PrefetchState,
+	type PrefetchEnd,
+} from "./prefetch-state.js";
+import { startPreparation, type Preparation } from "./prepare.js";
+import { retireOutputs } from "./retained-outputs.js";
+import { patchState } from "./state.js";
+import { readDestination } from "./targets.js";
 
 /*
 Prefetch preparations are shared by destination. Active handles own speculative
@@ -15,28 +22,6 @@ unheld preparation replaces it, or freshness, invalidation, or refusal retires
 it. A caller's abort releases its retained ownership. Prefetch work does not
 contribute to the navigation work indicator.
 */
-
-type Observer = { readonly resolve: (result: PrefetchResult) => void };
-type EntryOwners = {
-	readonly scope: ResourceScope;
-	readonly handles: Set<object>;
-	readonly observers: Set<Observer>;
-};
-type ReadyRetention =
-	| { readonly kind: "unkept" }
-	| { readonly kind: "kept"; readonly keepers: Set<object> };
-type PrefetchState =
-	| (EntryOwners & { readonly kind: "starting" })
-	| (EntryOwners & {
-			readonly kind: "preparing";
-			readonly preparation: Preparation;
-	  })
-	| (EntryOwners & {
-			readonly kind: "ready";
-			readonly preparation: Preparation;
-			retention: ReadyRetention;
-	  })
-	| { readonly kind: "ended"; readonly result: PrefetchResult };
 
 export type PrefetchEntry = {
 	readonly destination: string;
@@ -80,23 +65,24 @@ function settleObservers(
 function endEntry(
 	ctx: ClientCtx,
 	entry: PrefetchEntry,
-	result: PrefetchResult,
+	result: PrefetchEnd,
 ): Preparation | undefined {
 	const state = entry.state;
 	if (state.kind === "ended") {
 		return undefined;
 	}
-	entry.state = { kind: "ended", result };
+	const ended = endPrefetch(state, result);
+	entry.state = ended;
 	if (ctx.prefetchEntries.get(entry.destination) === entry) {
 		ctx.prefetchEntries.delete(entry.destination);
 	}
 	const preparation =
 		state.kind === "starting" ? undefined : state.preparation;
-	if (result.kind !== "taken-by-nav") {
+	if (ended.result.kind !== "taken-by-nav") {
 		preparation?.scope.dispose();
 	}
 	state.scope.dispose();
-	settleObservers(state.observers, result);
+	settleObservers(state.observers, ended.result);
 	updatePrefetchState(ctx);
 	return preparation;
 }
@@ -109,7 +95,7 @@ export function retirePreparationsAndOutputs(ctx: ClientCtx): void {
 	}
 }
 
-function retireUnheldEntries(ctx: ClientCtx, keep?: PrefetchEntry): void {
+function retireUnheldEntries(ctx: ClientCtx, keep: PrefetchEntry): void {
 	const entries = [...ctx.prefetchEntries.values()];
 	for (const entry of entries) {
 		if (
@@ -123,7 +109,6 @@ function retireUnheldEntries(ctx: ClientCtx, keep?: PrefetchEntry): void {
 }
 
 function openEntry(ctx: ClientCtx, url: URL, handle: object): PrefetchEntry {
-	retireUnheldEntries(ctx);
 	const starting: Extract<PrefetchState, { kind: "starting" }> = {
 		kind: "starting",
 		scope: ctx.scope.createChild(),
@@ -136,6 +121,10 @@ function openEntry(ctx: ClientCtx, url: URL, handle: object): PrefetchEntry {
 		state: starting,
 	};
 	ctx.prefetchEntries.set(entry.destination, entry);
+	retireUnheldEntries(ctx, entry);
+	if (entry.state.kind === "ended") {
+		return entry;
+	}
 	const preparation = startPreparation(ctx, {
 		url,
 		requestKind: "prefetch",
@@ -149,21 +138,14 @@ function openEntry(ctx: ClientCtx, url: URL, handle: object): PrefetchEntry {
 		}
 		return entry;
 	}
-	entry.state = { ...starting, kind: "preparing", preparation };
+	entry.state = transitionPrefetch(starting, { kind: "start", preparation });
 	updatePrefetchState(ctx);
 	void preparation.ready.then((ready) => {
 		const state = entry.state;
 		if (!ready || state.kind !== "preparing") {
 			return;
 		}
-		entry.state = {
-			...state,
-			kind: "ready",
-			retention:
-				state.observers.size === 0
-					? { kind: "unkept" }
-					: { kind: "kept", keepers: new Set() },
-		};
+		entry.state = transitionPrefetch(state, { kind: "ready" });
 		updatePrefetchState(ctx);
 		settleObservers(state.observers, { kind: "ready" });
 	});
@@ -196,14 +178,15 @@ function releaseHandle(
 		return;
 	}
 	state.handles.delete(handle);
-	if (state.handles.size > 0) {
-		return;
+	switch (decidePrefetchRelease(state)) {
+		case "unchanged":
+			return;
+		case "retire":
+			endEntry(ctx, entry, { kind: "superseded" });
+			return;
+		case "keep":
+			retireUnheldEntries(ctx, entry);
 	}
-	if (state.kind !== "ready" || state.retention.kind === "unkept") {
-		endEntry(ctx, entry, { kind: "superseded" });
-		return;
-	}
-	retireUnheldEntries(ctx, entry);
 }
 
 function acquireEntry(ctx: ClientCtx, url: URL, handle: object): PrefetchEntry {
@@ -284,10 +267,7 @@ export function prefetchDestination(
 					);
 					return;
 				}
-				if (current.retention.kind === "unkept") {
-					current.retention = { kind: "kept", keepers: new Set() };
-				}
-				const keepers = current.retention.keepers;
+				const { keepers } = current;
 				keepers.add(handle);
 				state = { kind: "keeping", keepers };
 				releaseHandle(ctx, entry, handle);
@@ -301,9 +281,7 @@ export function prefetchDestination(
 				releaseHandle(ctx, entry, handle);
 			} else if (
 				previous.kind === "keeping" &&
-				entry.state.kind === "ready" &&
-				previous.keepers.size === 0 &&
-				entry.state.handles.size === 0
+				decidePrefetchRelease(entry.state) === "retire"
 			) {
 				endEntry(ctx, entry, { kind: "superseded" });
 			}

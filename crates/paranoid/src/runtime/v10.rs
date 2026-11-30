@@ -7,10 +7,10 @@ mod queue;
 use queue::NativeQueueSourcePreparation;
 pub(crate) use queue::prepare_recorded_queue_source;
 
+use crate::contract::StateContractError;
 use crate::fleet::counter::engine::NativeCounterSourceStorage;
 use crate::fleet::lease::v10::source_store::{LeaseSourceStorageError, PgLeaseSourceStorage};
 use crate::fleet::lease::{LeaseSourceBridge, NativeLeaseSourceBindings};
-use crate::installation::contract::StateContractError;
 use crate::installation::control_state::InstallationControlError;
 use crate::kv::raw::engine::store::{NativeRawKvSourceStorage, NativeRawKvSourceStorageFields};
 use crate::queue::engine::NativeQueueSourceBindings;
@@ -19,8 +19,8 @@ use std::sync::Arc;
 use super::admission::bindings::{
 	InstallationAdmissionBindingError, InstallationStorageRoute, PgInstallationAdmissionBinding,
 };
+use crate::db::ProtocolError;
 use crate::db::{DatabaseError, Pool, SchemaError, TransactionFailure, run_transaction_read};
-use crate::installation::ProtocolError;
 use crate::installation::administration::{NativeAdministrationError, PgNativeAdministration};
 use crate::installation::control_storage::ControlPinError;
 use crate::installation::v10::PgV10SourceRole;
@@ -69,7 +69,7 @@ impl RuntimeSourceAdapters {
 		let native = administration.native_bindings();
 		let control_component = administration.control_component();
 		run_transaction_read(pool, "db.native_runtime.prepare_storage", async |tx| {
-			let source_phase = installation.pin_source(tx).await?;
+			let source_phase = installation.pin_source_if_present(tx).await?;
 			native.control().validate_existing(tx).await?;
 			let snapshot = native.control().read_pinned_shared(tx).await?;
 			let decoded = control_component

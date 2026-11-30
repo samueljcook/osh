@@ -26,22 +26,19 @@ pub struct Sha256Work {
 impl Sha256Work {
 	/// Checks one candidate with one hash and no allocation.
 	pub fn verify(&self, nonce: u64) -> bool {
-		let digest = sha256::hash_parts(&[DOMAIN, self.challenge.as_bytes(), &nonce.to_be_bytes()]);
-		let complete_bytes = usize::from(self.required_zero_bits / 8);
-		let remaining_bits = self.required_zero_bits % 8;
-		let prefix_is_zero = digest.as_bytes()[..complete_bytes]
-			.iter()
-			.all(|byte| *byte == 0);
-		prefix_is_zero
-			&& (remaining_bits == 0
-				|| digest.as_bytes()[complete_bytes] >> (8 - remaining_bits) == 0)
+		let mut hasher = self.prefixed_hasher();
+		hasher.update(&nonce.to_be_bytes());
+		self.matches_digest(&hasher.finalize())
 	}
 
 	/// Searches at most `max_candidates` nonces, allowing cancellation between calls.
 	pub fn search(&self, input: SearchInput) -> SearchResult {
+		let prefix = self.prefixed_hasher();
 		let mut nonce = input.start_nonce;
 		for _ in 0..input.max_candidates {
-			if self.verify(nonce) {
+			let mut hasher = prefix.clone();
+			hasher.update(&nonce.to_be_bytes());
+			if self.matches_digest(&hasher.finalize()) {
 				return SearchResult::Solved { nonce };
 			}
 			match nonce.checked_add(1) {
@@ -50,6 +47,24 @@ impl Sha256Work {
 			}
 		}
 		SearchResult::Continue { next_nonce: nonce }
+	}
+
+	fn prefixed_hasher(&self) -> sha256::Hasher {
+		let mut hasher = sha256::Hasher::new();
+		hasher.update(DOMAIN);
+		hasher.update(self.challenge.as_bytes());
+		hasher
+	}
+
+	fn matches_digest(&self, digest: &sha256::Digest) -> bool {
+		let complete_bytes = usize::from(self.required_zero_bits / 8);
+		let remaining_bits = self.required_zero_bits % 8;
+		let prefix_is_zero = digest.as_bytes()[..complete_bytes]
+			.iter()
+			.all(|byte| *byte == 0);
+		prefix_is_zero
+			&& (remaining_bits == 0
+				|| digest.as_bytes()[complete_bytes] >> (8 - remaining_bits) == 0)
 	}
 }
 

@@ -103,7 +103,7 @@ pub(crate) async fn validate_recorded_kv_schema_in_current_transaction(
 	.await
 }
 
-fn kv_schema_instance_key_for_table(table: &PgQualifiedTableName) -> String {
+pub(crate) fn kv_schema_instance_key_for_table(table: &PgQualifiedTableName) -> String {
 	schema_instance_key_for_parts([("table", table)])
 }
 

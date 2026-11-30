@@ -1,6 +1,6 @@
-import type { StaticPublicAssetProjection } from "../assets/static-public-assets.ts";
-import type { ClientInspection } from "../inspection/inspect-projects.ts";
-import type { DevLayout } from "./generated-paths.ts";
+import type { StaticPublicAssetProjection } from "../assets/static-public-assets.js";
+import type { ClientInspection } from "../inspection/inspect-projects.js";
+import type { DevLayout } from "./generated-paths.js";
 
 /** Inspected build information stays in the orchestrator, never in a browser manifest. */
 export type DevClientInputs = ReturnType<typeof toDevClientInputs>;

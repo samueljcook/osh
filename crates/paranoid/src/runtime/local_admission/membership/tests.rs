@@ -1,7 +1,7 @@
 use super::*;
+use crate::records::{RecordIdentity, RecordKey, RecordNamespace};
 use crate::{
 	fleet::{SemaphoreKey, ThrottlerKey},
-	records::{RecordIdentity, RecordKey, RecordNamespace},
 	runtime::local_admission::{
 		RuntimeAdmissionStop,
 		lease_work::{LeaseWork, RuntimeLeaseContinuation},

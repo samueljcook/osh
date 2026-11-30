@@ -19,9 +19,13 @@ use crate::installation::{
 use primitives_rs::crypto::algorithms::blake3;
 use primitives_rs::id::time_sortable::SortableId;
 
-const IMPORT_BINDING_COMPONENT: &str = "paranoid.native_v10_import_binding";
+pub(crate) const IMPORT_BINDING_COMPONENT: &str = "paranoid.native_v10_import_binding";
 const IMPORT_BINDING_VERSION: i32 = 1;
 const IMPORT_BINDING_DOMAIN: &[u8] = b"paranoid.pg-v10-import-association";
+
+pub(crate) fn import_association_instance_key(protocol: &PgQualifiedTableName) -> String {
+	schema_instance_key_for_parts([("protocol_table", protocol)])
+}
 
 struct ImportAssociation {
 	instance_key: String,
@@ -47,7 +51,7 @@ impl ImportAssociation {
 		);
 		frame_fingerprint_input(&mut hasher, installation_id.as_bytes());
 		Self {
-			instance_key: schema_instance_key_for_parts([("protocol_table", protocol)]),
+			instance_key: import_association_instance_key(protocol),
 			fingerprint: hasher.finalize().to_hex().to_string(),
 		}
 	}

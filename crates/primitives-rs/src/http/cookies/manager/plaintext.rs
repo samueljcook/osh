@@ -25,20 +25,39 @@ impl<T: fmt::Display + FromStr> PlaintextCookieDefinition<T> {
 	/// The returned cookie's `Debug` output includes its value. Do not log it.
 	pub fn create_cookie(&self, value: &T) -> Result<Cookie<'static>, CookieError> {
 		use fmt::Write;
-		struct BoundedText(String);
+		enum BoundedTextState {
+			Writing(String),
+			Overflow,
+		}
+		struct BoundedText {
+			state: BoundedTextState,
+		}
 		impl fmt::Write for BoundedText {
 			fn write_str(&mut self, text: &str) -> fmt::Result {
-				if self.0.len().saturating_add(text.len()) > MAX_SET_COOKIE_SIZE {
-					return Err(fmt::Error);
+				match &mut self.state {
+					BoundedTextState::Writing(buffer) => {
+						if buffer.len().saturating_add(text.len()) > MAX_SET_COOKIE_SIZE {
+							self.state = BoundedTextState::Overflow;
+							return Err(fmt::Error);
+						}
+						buffer.push_str(text);
+						Ok(())
+					}
+					BoundedTextState::Overflow => Err(fmt::Error),
 				}
-				self.0.push_str(text);
-				Ok(())
 			}
 		}
-		let mut text = BoundedText(String::new());
-		write!(&mut text, "{value}").map_err(|_| CookieError::InvalidValue)?;
-		text.0.parse::<T>().map_err(|_| CookieError::InvalidValue)?;
-		self.definition.create_cookie(text.0)
+		let mut text = BoundedText {
+			state: BoundedTextState::Writing(String::new()),
+		};
+		let result = write!(&mut text, "{value}");
+		let text = match (result, text.state) {
+			(_, BoundedTextState::Overflow) => return Err(CookieError::OutputTooLarge),
+			(Err(_), _) => return Err(CookieError::InvalidValue),
+			(Ok(()), BoundedTextState::Writing(buffer)) => buffer,
+		};
+		text.parse::<T>().map_err(|_| CookieError::InvalidValue)?;
+		self.definition.create_cookie(text)
 	}
 	/// Parses raw cookie text without percent decoding or exposing parser errors.
 	pub fn decode_value(&self, value: &str) -> Result<T, CookieError> {

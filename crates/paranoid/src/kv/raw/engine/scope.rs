@@ -152,7 +152,8 @@ impl<'a> PgNativeRawScope<'a> {
 		&self,
 		database: impl WriteDatabase,
 		request: crate::kv::raw::model::many::RawManySetRequest,
-	) -> Result<crate::kv::raw::model::many::RawManyWriteResult, super::many::NativeRawManyError> {
+	) -> Result<crate::kv::raw::model::many::RawManyWriteResult, super::many::NativeRawManyError>
+	{
 		super::many::write_scope(
 			super::many::NativeRawScopeManyFields {
 				declaration: self.declaration,
@@ -170,7 +171,8 @@ impl<'a> PgNativeRawScope<'a> {
 		&self,
 		database: impl Database,
 		request: &crate::kv::raw::model::many::RawManyReadRequest,
-	) -> Result<crate::kv::raw::model::many::RawManyReadResult, super::many::NativeRawManyError> {
+	) -> Result<crate::kv::raw::model::many::RawManyReadResult, super::many::NativeRawManyError>
+	{
 		super::many::read_scope(
 			super::many::NativeRawScopeManyFields {
 				declaration: self.declaration,
@@ -601,7 +603,8 @@ impl<'a> PgNativeRawScope<'a> {
 		operation_fn: impl for<'component, 'lock, 'tx> AsyncFnOnce(
 			&'component RawKvComponent,
 			PgPointRecordHeaderLock<'lock, 'tx>,
-		) -> Result<T, NativeRawKvError<C>>,
+		)
+			-> Result<T, NativeRawKvError<C>>,
 	) -> Result<T, NativeRawKvError<C>> {
 		let identity = self.identity(key);
 		run_transaction_write(database, operation, async |tx| {
@@ -634,7 +637,8 @@ impl<'a> PgNativeRawScope<'a> {
 		operation_fn: impl for<'component, 'lock, 'tx> AsyncFnOnce(
 			&'component RawKvComponent,
 			PgPointRecordLock<'lock, 'tx>,
-		) -> Result<T, NativeRawKvError<C>>,
+		)
+			-> Result<T, NativeRawKvError<C>>,
 	) -> Result<T, NativeRawKvError<C>> {
 		let identity = self.identity(key);
 		run_transaction_write(database, operation, async |tx| {

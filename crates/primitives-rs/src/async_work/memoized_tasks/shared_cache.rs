@@ -87,14 +87,18 @@ impl<Input: Clone + Eq + Hash, Output, Failure> SharedCache<Input, Output, Failu
 		else {
 			return (None, expired);
 		};
-		self.by_use.remove(&entry.used_at);
-		entry.used_at = self.next_use;
-		self.by_use.insert(self.next_use, input.clone());
-		self.next_use = self
-			.next_use
+		let used_at = self.next_use;
+		let next_use = used_at
 			.checked_add(1)
 			.expect("retention use identifiers exhausted");
-		(Some(Arc::clone(&entry.value)), expired)
+		let cloned_input = input.clone();
+		let value = Arc::clone(&entry.value);
+		let old_used_at = entry.used_at;
+		entry.used_at = used_at;
+		self.next_use = next_use;
+		self.by_use.remove(&old_used_at);
+		self.by_use.insert(used_at, cloned_input);
+		(Some(value), expired)
 	}
 
 	pub(super) fn retain_result(
@@ -116,16 +120,19 @@ impl<Input: Clone + Eq + Hash, Output, Failure> SharedCache<Input, Output, Failu
 			limit,
 		} = insertion;
 		let expired = self.remove_expired(now);
-		self.remove_retained(&input);
 		let used_at = self.next_use;
-		self.next_use = used_at
+		let next_use = used_at
 			.checked_add(1)
 			.expect("retention use identifiers exhausted");
 		let expiry_key = expires_at.map(|expiry| (expiry, used_at));
-		if let Some(key) = expiry_key {
-			self.by_expiry.insert(key, input.clone());
+		let use_key_input = input.clone();
+		let expiry_key_input = expiry_key.map(|_| input.clone());
+		self.remove_retained(&input);
+		self.next_use = next_use;
+		if let (Some(key), Some(key_input)) = (expiry_key, expiry_key_input) {
+			self.by_expiry.insert(key, key_input);
 		}
-		self.by_use.insert(used_at, input.clone());
+		self.by_use.insert(used_at, use_key_input);
 		let retained = RetainedResult {
 			value,
 			expiry_key,
@@ -156,8 +163,14 @@ impl<Input: Clone + Eq + Hash, Output, Failure> SharedCache<Input, Output, Failu
 	}
 
 	pub(crate) fn remove(&mut self, input: &Input) {
-		self.remove_retained(input);
-		self.values.remove(input);
+		if let Some(entry) = self.values.remove(input)
+			&& let Some(retained) = entry.retained()
+		{
+			self.by_use.remove(&retained.used_at);
+			if let Some(key) = retained.expiry_key {
+				self.by_expiry.remove(&key);
+			}
+		}
 	}
 
 	fn remove_retained(&mut self, input: &Input) {
@@ -169,45 +182,46 @@ impl<Input: Clone + Eq + Hash, Output, Failure> SharedCache<Input, Output, Failu
 		{
 			return;
 		}
-		let retained = match self.values.remove(input) {
-			None | Some(SharedEntry::Running(_)) => {
+		let (key, entry) = self
+			.values
+			.remove_entry(input)
+			.expect("the selected entry owns a retained result");
+		let retained = match entry {
+			SharedEntry::Running(_) => {
 				unreachable!("the selected entry owns a retained result")
 			}
-			Some(SharedEntry::Retained(retained)) => retained,
-			Some(SharedEntry::RunningWithRetained { running, retained }) => {
-				self.values
-					.insert(input.clone(), SharedEntry::Running(running));
+			SharedEntry::Retained(retained) => retained,
+			SharedEntry::RunningWithRetained { running, retained } => {
+				self.values.insert(key, SharedEntry::Running(running));
 				retained
 			}
 		};
 		self.by_use.remove(&retained.used_at);
-		if let Some(key) = retained.expiry_key {
-			self.by_expiry.remove(&key);
+		if let Some(expiry_key) = retained.expiry_key {
+			self.by_expiry.remove(&expiry_key);
 		}
 	}
 
 	pub(crate) fn remove_where(&mut self, mut predicate_fn: impl FnMut(&Input) -> bool) {
-		let running: Vec<_> = self
-			.values
-			.iter()
-			.filter_map(|(input, entry)| {
-				let running = entry.running()?;
-				predicate_fn(input).then(|| (input.clone(), running.run_id))
-			})
-			.collect();
-		for (input, run_id) in running {
-			self.remove_running(&input, run_id);
+		let mut removed_uses = Vec::new();
+		let mut removed_expiries = Vec::new();
+		self.values.retain(|input, entry| {
+			if !predicate_fn(input) {
+				return true;
+			}
+			if let Some(retained) = entry.retained() {
+				removed_uses.push(retained.used_at);
+				if let Some(key) = retained.expiry_key {
+					removed_expiries.push(key);
+				}
+			}
+			false
+		});
+		for used_at in removed_uses {
+			self.by_use.remove(&used_at);
 		}
-		let retained: Vec<_> = self
-			.values
-			.iter()
-			.filter_map(|(input, entry)| {
-				entry.retained()?;
-				predicate_fn(input).then(|| input.clone())
-			})
-			.collect();
-		for input in retained {
-			self.remove_retained(&input);
+		for key in removed_expiries {
+			self.by_expiry.remove(&key);
 		}
 	}
 
@@ -234,15 +248,14 @@ impl<Input: Clone + Eq + Hash, Output, Failure> SharedCache<Input, Output, Failu
 		{
 			return;
 		}
-		match self
+		let (key, entry) = self
 			.values
-			.remove(input)
-			.expect("the selected running entry exists")
-		{
+			.remove_entry(input)
+			.expect("the selected running entry exists");
+		match entry {
 			SharedEntry::Running(_) => {}
 			SharedEntry::RunningWithRetained { retained, .. } => {
-				self.values
-					.insert(input.clone(), SharedEntry::Retained(retained));
+				self.values.insert(key, SharedEntry::Retained(retained));
 			}
 			SharedEntry::Retained(_) => unreachable!("the selected entry owns a run"),
 		}

@@ -7,121 +7,10 @@ use std::fmt;
 
 use primitives_rs::id::time_sortable::SortableId;
 
-use crate::fleet::primitive_scope::{PrimitiveScopeBindingError, PrimitiveScopeDeclaration};
-use crate::scope::{
-	ComponentScopeDeclaration, ComponentScopeKind, DocumentScopeDeclaration, ScopeError,
-	ScopeIdentity, ScopeOwner, ScopePolicy, ScopePolicySet,
-};
-use crate::{records::StateTimestampMicros, runtime::participation::state::ParticipantState};
-
-/// A target checked against the actual producer and complete retained projection functions.
-pub(crate) struct CandidateDocumentScopePolicy {
-	policy: ScopePolicy,
-}
-
-impl CandidateDocumentScopePolicy {
-	pub(crate) fn new<T, C, P>(
-		declaration: &DocumentScopeDeclaration<'_, '_, T, C, P>,
-		policy: ScopePolicy,
-	) -> Result<Self, ScopedUpgradeCompatibilityError> {
-		declaration.bind_producer(&policy)?;
-		declaration.bind_maintenance(&policy)?;
-		Ok(Self { policy })
-	}
-	pub(crate) fn policy(&self) -> &ScopePolicy {
-		&self.policy
-	}
-}
-
-impl fmt::Debug for CandidateDocumentScopePolicy {
-	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		formatter
-			.debug_struct("CandidateDocumentScopePolicy")
-			.finish_non_exhaustive()
-	}
-}
-
-/// Actual full component binding establishes candidate meaning, not scoped role or execution
-/// support.
-pub(crate) struct CandidateRawScopePolicy {
-	policy: ScopePolicy,
-}
-pub(crate) struct CandidatePrimitiveScopePolicy {
-	policy: ScopePolicy,
-}
-pub(crate) struct CandidateClosedScopePolicy {
-	policy: ScopePolicy,
-}
-
-pub(crate) enum CandidateScopePolicy {
-	Document(CandidateDocumentScopePolicy),
-	Raw(CandidateRawScopePolicy),
-	Primitive(CandidatePrimitiveScopePolicy),
-	Closed(CandidateClosedScopePolicy),
-}
-impl CandidateScopePolicy {
-	pub(crate) fn policy(&self) -> &ScopePolicy {
-		match self {
-			Self::Document(candidate) => &candidate.policy,
-			Self::Raw(candidate) => &candidate.policy,
-			Self::Primitive(candidate) => &candidate.policy,
-			Self::Closed(candidate) => &candidate.policy,
-		}
-	}
-	pub(crate) fn from_document(candidate: CandidateDocumentScopePolicy) -> Self {
-		Self::Document(candidate)
-	}
-	pub(crate) fn from_component<T>(
-		declaration: &ComponentScopeDeclaration<'_, '_, T>,
-		policy: ScopePolicy,
-	) -> Result<Self, ScopedUpgradeCompatibilityError> {
-		if declaration.kind() != ComponentScopeKind::Raw {
-			return Err(ScopeError::WrongOwner.into());
-		}
-		declaration.bind(declaration.identity(), &policy)?;
-		Ok(Self::Raw(CandidateRawScopePolicy { policy }))
-	}
-	/// Binds complete actual intrinsic code; structured payloads require their separate code owner.
-	pub(crate) fn from_primitive(
-		declaration: &PrimitiveScopeDeclaration<'_, '_>,
-		policy: ScopePolicy,
-	) -> Result<Self, ScopedUpgradeCompatibilityError> {
-		if matches!(policy.owner(), ScopeOwner::Primitive(primitive) if matches!(primitive.payload(), crate::scope::PrimitivePayloadPolicy::Schema(_)))
-		{
-			return Err(ScopedUpgradeCompatibilityError::ActualPayloadCodeRequired {
-				scope: policy.identity().clone(),
-			});
-		}
-		declaration.require_writer(&policy)?;
-		Ok(Self::Primitive(CandidatePrimitiveScopePolicy { policy }))
-	}
-	pub(crate) fn from_payload_primitive<T, C>(
-		declaration: &PrimitiveScopeDeclaration<'_, '_>,
-		payload: &crate::scope::payload::PayloadSchemaDeclaration<'_, '_, T, C>,
-		policy: ScopePolicy,
-	) -> Result<Self, ScopedUpgradeCompatibilityError> {
-		declaration.require_writer(&policy)?;
-		payload.bind_reader(declaration.identity(), &policy)?;
-		payload.bind_producer(declaration.identity(), &policy)?;
-		Ok(Self::Primitive(CandidatePrimitiveScopePolicy { policy }))
-	}
-
-	/// Intrinsic no-access meaning grants no permission to discard or adopt existing data.
-	pub(crate) fn closed(policy: ScopePolicy) -> Result<Self, ScopedUpgradeCompatibilityError> {
-		if !matches!(policy.owner(), ScopeOwner::Closed) {
-			return Err(ScopeError::WrongOwner.into());
-		}
-		Ok(Self::Closed(CandidateClosedScopePolicy { policy }))
-	}
-	pub(crate) fn into_policy(self) -> ScopePolicy {
-		match self {
-			Self::Document(candidate) => candidate.policy,
-			Self::Raw(candidate) => candidate.policy,
-			Self::Primitive(candidate) => candidate.policy,
-			Self::Closed(candidate) => candidate.policy,
-		}
-	}
-}
+use crate::participant::ParticipantState;
+use crate::records::StateTimestampMicros;
+use crate::scope::selection::ScopeSelection;
+use crate::scope::{ScopeError, ScopeIdentity, ScopeOwner, ScopePolicy, ScopePolicySet};
 
 /// Explicit comparison context for one participant and the candidate's actual scope overlay.
 pub(in crate::upgrade) struct ScopedParticipantAssessmentFields<'a> {
@@ -137,19 +26,18 @@ pub(crate) struct ScopeUpgradeCandidatePolicies {
 }
 impl ScopeUpgradeCandidatePolicies {
 	pub(crate) fn new(
-		candidates: Vec<CandidateScopePolicy>,
+		candidates: impl IntoIterator<Item = ScopeSelection>,
 	) -> Result<Self, ScopedUpgradeCompatibilityError> {
-		if candidates.is_empty() {
+		let targets = ScopePolicySet::new(
+			candidates
+				.into_iter()
+				.map(ScopeSelection::into_policy)
+				.collect(),
+		)?;
+		if targets.policies().is_empty() {
 			return Err(ScopedUpgradeCompatibilityError::EmptyTarget);
 		}
-		Ok(Self {
-			targets: ScopePolicySet::new(
-				candidates
-					.into_iter()
-					.map(CandidateScopePolicy::into_policy)
-					.collect(),
-			)?,
-		})
+		Ok(Self { targets })
 	}
 	pub(crate) fn targets(&self) -> &ScopePolicySet {
 		&self.targets
@@ -277,8 +165,6 @@ pub(in crate::upgrade) enum ScopedUpgradeParticipantDisposition {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ScopedUpgradeCompatibilityError {
-	#[error("structured Primitive target requires its payload reader and producer")]
-	ActualPayloadCodeRequired { scope: crate::scope::ScopeIdentity },
 	#[error("Primitive payload mode or schema family requires an adoption procedure")]
 	PayloadAdoptionRequired { scope: crate::scope::ScopeIdentity },
 	#[error("scope upgrade target requires a component-family reassignment procedure")]
@@ -291,8 +177,6 @@ pub(crate) enum ScopedUpgradeCompatibilityError {
 	EmptyTarget,
 	#[error("scope upgrade target or role does not match scope declarations")]
 	Scope(#[from] ScopeError),
-	#[error("scope upgrade target does not bind its primitive family writer")]
-	Primitive(#[from] PrimitiveScopeBindingError),
 	#[error("scope upgrade participant belongs to another installation")]
 	ParticipantInstallationMismatch,
 }

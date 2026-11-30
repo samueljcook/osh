@@ -1,4 +1,4 @@
-//! Read-only validation of the physical Fleet versions admitted by published v10.
+//! Read-only validation of the physical Fleet versions admitted by Paranoid 0.0.0-pre.10.
 
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +19,7 @@ pub(crate) struct FleetSourceSchemaTables<'a> {
 	pub(crate) fencing_counter_table: &'a PgQualifiedTableName,
 }
 
-pub(super) fn fleet_source_schema_instance_key(tables: FleetSourceSchemaTables<'_>) -> String {
+pub(crate) fn fleet_source_schema_instance_key(tables: FleetSourceSchemaTables<'_>) -> String {
 	format!(
 		"root={};{}",
 		tables.root.as_str(),

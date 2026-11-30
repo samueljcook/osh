@@ -3,12 +3,14 @@ use primitives_rs::encoding::binary_to_text::ByteEncoding;
 use primitives_rs::random::secure_bytes::{RandomError, generate_random_byte_array};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::hash::BuildHasher;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 mod creation;
+mod recovery;
 use creation::write_recorded_container;
 pub(crate) use creation::{CreationTarget, RecordedContainer, RecordedContainers};
+pub(crate) use recovery::UnheldReservation;
 
 /// The file in which Linux gives the range of ports that it assigns automatically.
 #[cfg(target_os = "linux")]
@@ -31,10 +33,6 @@ fn reservation_port(name: &str) -> Option<u16> {
 		.strip_suffix(RESERVATION_FILE_SUFFIX)?
 		.parse()
 		.ok()
-}
-
-fn is_reservation_file_name(name: &str) -> bool {
-	reservation_port(name).is_some()
 }
 
 /// How many random bytes end a harness identifier. They make the identifier, and with it the
@@ -92,7 +90,12 @@ pub(crate) fn create_harness_identifier(ports: IdentifierPorts) -> Result<String
 /// holder of its lock.
 pub(crate) struct PortReservation {
 	port: u16,
-	held: Option<HeldReservationFile>,
+	file: ReservationFile,
+}
+
+enum ReservationFile {
+	Held(HeldReservationFile),
+	Released,
 }
 
 /// A reservation file and the open handle that holds its lock. The handle appends every write
@@ -103,10 +106,10 @@ struct HeldReservationFile {
 }
 
 impl HeldReservationFile {
-	/// Removes the file, unless another file has taken its path, which happens only when
-	/// something outside the harness removed this file.
-	fn remove(self) -> std::io::Result<()> {
-		if !is_file_at_path(&self.file, &self.path) {
+	/// Checks that the path still names the locked file before removing it. Other harnesses
+	/// must acquire the same lock before they remove the file.
+	fn remove(&self) -> std::io::Result<()> {
+		if !recovery::file_at_path(&self.file, &self.path)? {
 			return Ok(());
 		}
 		match std::fs::remove_file(&self.path) {
@@ -121,10 +124,6 @@ impl HeldReservationFile {
 pub(crate) enum RecordedRuntime {
 	/// The address at which the harness reached the runtime.
 	Address(String),
-	/// The value of `DOCKER_HOST` in the process of a record with a three-part identifier, or
-	/// an empty text when that process had no `DOCKER_HOST`; that process found the runtime as
-	/// a harness finds it from the same value.
-	DockerHost(String),
 }
 
 /// What a harness writes into the reservation file of its PostgreSQL port so that a later
@@ -141,29 +140,20 @@ pub(crate) struct HarnessRecord {
 impl HarnessRecord {
 	/// The text of a new record. A harness writes only records with a four-part identifier.
 	fn to_text(&self) -> String {
-		let runtime = match &self.runtime {
-			RecordedRuntime::Address(address) | RecordedRuntime::DockerHost(address) => address,
-		};
+		let RecordedRuntime::Address(runtime) = &self.runtime;
 		format!("{}\n{}", self.identifier, runtime)
 	}
 
 	/// Reads the record of the reservation file of `port`. Any process of the machine can
 	/// write a file in the temporary directory, so a record counts only when its identifier
-	/// has one of the two forms below and names `port` as its PostgreSQL port.
+	/// has the four-part form `<process ID>-<PostgreSQL port>-<first PgBouncer port>-<16
+	/// lowercase hexadecimal digits>` and names `port` as its PostgreSQL port.
 	///
-	/// A record is the identifier, a line feed, the runtime, and then one line for each event
-	/// of the containers. The parser reads two forms:
-	///
-	/// - The four-part identifier `<process ID>-<PostgreSQL port>-<first PgBouncer port>-<16
-	///   lowercase hexadecimal digits>`, with the runtime's address. Each event line is
-	///   `+<target>` (a container can exist under the target's name) or `-<target>` (none
-	///   exists), where the target is 1 for PostgreSQL, 2 for the PgBouncer in transaction
-	///   pooling, and 4 for the PgBouncer in statement pooling. A line of any other form makes
-	///   every container possibly present.
-	/// - The three-part identifier `<process ID>-<PostgreSQL port>-<first PgBouncer port>`, with
-	///   the value of `DOCKER_HOST` or an empty text. In such a record, `-<target>` states only
-	///   that a create request got an answer, which can have created the container, so the
-	///   parser reads every container as possibly present and ignores the event lines.
+	/// A record is the identifier, a line feed, the runtime address, and then one line for each
+	/// event of the containers: `+<target>` (a container can exist under the target's name) or
+	/// `-<target>` (none exists), where the target is 1 for PostgreSQL, 2 for the PgBouncer in
+	/// transaction pooling, and 4 for the PgBouncer in statement pooling. A line of any other
+	/// form makes every container possibly present.
 	fn from_text(text: &str, port: u16) -> Option<Self> {
 		let (identifier, tail) = text.split_once('\n')?;
 		let mut lines = tail.split('\n');
@@ -177,26 +167,20 @@ impl HarnessRecord {
 					.bytes()
 					.all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 		};
-		if parts.len() < 3 || !parts[..3].iter().all(is_number) || parts[1] != port.to_string() {
+		if parts.len() != 4
+			|| !parts[..3].iter().all(is_number)
+			|| parts[1] != port.to_string()
+			|| !is_random(parts[3])
+		{
 			return None;
 		}
-		let (runtime, containers) = match parts[3..] {
-			[random] if is_random(random) => {
-				let mut containers = RecordedContainers::absent();
-				for event in lines {
-					containers.read_event(event);
-				}
-				(RecordedRuntime::Address(runtime), containers)
-			}
-			[] => (
-				RecordedRuntime::DockerHost(runtime),
-				RecordedContainers::possibly_present(),
-			),
-			_ => return None,
-		};
+		let mut containers = RecordedContainers::absent();
+		for event in lines {
+			containers.read_event(event);
+		}
 		Some(Self {
 			identifier: identifier.to_owned(),
-			runtime,
+			runtime: RecordedRuntime::Address(runtime),
 			containers,
 		})
 	}
@@ -207,7 +191,8 @@ const MAX_RESERVATION_TEXT_LEN: u64 = 4096;
 
 impl PortReservation {
 	pub(crate) fn reserve(attempts: u32) -> Result<Self, PgTestHarnessError> {
-		Self::reserve_in(&std::env::temp_dir(), attempts, allocate_loopback_port)
+		let lock_dir = std::env::temp_dir();
+		Self::reserve_in(&lock_dir, attempts, || allocate_loopback_port_in(&lock_dir))
 	}
 
 	/// Reserves a port that `allocate_port` draws, recording it in `lock_dir`.
@@ -223,7 +208,7 @@ impl PortReservation {
 				Ok(Some(file)) => {
 					return Ok(Self {
 						port,
-						held: Some(HeldReservationFile { path, file }),
+						file: ReservationFile::Held(HeldReservationFile { path, file }),
 					});
 				}
 				// Another reservation has the port.
@@ -250,7 +235,9 @@ impl PortReservation {
 		&mut self,
 		record: &HarnessRecord,
 	) -> Result<(), PgTestHarnessError> {
-		let held = self.held.as_mut().expect("the reservation is held");
+		let ReservationFile::Held(held) = &mut self.file else {
+			unreachable!("the reservation is held while the harness associates its ports");
+		};
 		write!(held.file, "reserved-with:{}", record.to_text())
 			.and_then(|()| held.file.flush())
 			.map_err(|error| port_reserve_error("could not associate the reserved ports", error))
@@ -263,10 +250,9 @@ impl PortReservation {
 		target: CreationTarget,
 		recorded: RecordedContainer,
 	) -> std::io::Result<()> {
-		let held = self
-			.held
-			.as_ref()
-			.expect("a harness records its containers while it holds its reservation");
+		let ReservationFile::Held(held) = &self.file else {
+			unreachable!("the reservation is held while the harness records its containers");
+		};
 		write_recorded_container(&held.file, target, recorded)
 	}
 
@@ -275,10 +261,9 @@ impl PortReservation {
 		&mut self,
 		record: &HarnessRecord,
 	) -> Result<(), PgTestHarnessError> {
-		let held = self
-			.held
-			.as_mut()
-			.expect("a harness writes its record before it releases the reservation");
+		let ReservationFile::Held(held) = &mut self.file else {
+			unreachable!("the reservation is held while the harness writes its record");
+		};
 		held.file
 			.write_all(record.to_text().as_bytes())
 			.and_then(|()| held.file.flush())
@@ -297,11 +282,13 @@ impl PortReservation {
 	/// On a system other than Unix, automatic recovery cannot identify a replaced reservation
 	/// file. The reservation remains rather than permitting reuse of an unresolved port.
 	pub(crate) fn leave_to_the_next_harness(&mut self) {
-		self.held.take();
+		self.file = ReservationFile::Released;
 	}
 
 	pub(crate) fn release(&mut self) -> Result<(), PgTestHarnessError> {
-		let Some(held) = self.held.take() else {
+		let ReservationFile::Held(held) =
+			std::mem::replace(&mut self.file, ReservationFile::Released)
+		else {
 			return Ok(());
 		};
 		held.remove().map_err(|error| {
@@ -316,9 +303,7 @@ impl PortReservation {
 
 impl Drop for PortReservation {
 	fn drop(&mut self) {
-		if let Some(held) = self.held.take() {
-			let _ = held.remove();
-		}
+		let _ = self.release();
 	}
 }
 
@@ -349,206 +334,38 @@ fn create_locked_reservation_file(lock_dir: &Path, path: &Path) -> std::io::Resu
 		.and_then(|()| std::fs::hard_link(&own_path, path));
 	let removed = std::fs::remove_file(&own_path);
 	match linked {
-		Ok(()) => removed.map(|()| Some(file)),
+		Ok(()) => match removed {
+			Ok(()) => Ok(Some(file)),
+			Err(error) => {
+				// Avoid leaving an unlocked empty reservation file at `path`.
+				let _ = std::fs::remove_file(path);
+				Err(error)
+			}
+		},
 		Err(error) if error.kind() == ErrorKind::AlreadyExists => removed.map(|()| None),
 		Err(error) => Err(error),
 	}
-}
-
-/// A reservation file that no process holds locked: its harness left it, or its process ended.
-///
-/// The value holds the file's lock, so no other harness handles the same reservation at the
-/// same time.
-pub(crate) struct UnheldReservation {
-	held: HeldReservationFile,
-	record: ReservationRecord,
-}
-
-enum ReservationRecord {
-	Empty,
-	Harness(HarnessRecord),
-	Associated(HarnessRecord),
-	Unknown,
-}
-
-impl UnheldReservation {
-	/// The record of the harness that held the reservation, when the reservation is the one
-	/// of a PostgreSQL port.
-	pub(crate) fn harness_record(&self) -> Option<&HarnessRecord> {
-		match &self.record {
-			ReservationRecord::Harness(record) => Some(record),
-			_ => None,
-		}
-	}
-
-	pub(crate) fn can_remove_without_harness(&self) -> bool {
-		let associated = match &self.record {
-			ReservationRecord::Unknown => return false,
-			ReservationRecord::Empty | ReservationRecord::Harness(_) => return true,
-			ReservationRecord::Associated(record) => record,
-		};
-		let port = associated
-			.identifier
-			.split('-')
-			.nth(1)
-			.and_then(|value| value.parse().ok())
-			.expect("the association has a parsed PostgreSQL port");
-		let path = self.held.path.with_file_name(reservation_file_name(port));
-		let file = match File::open(path) {
-			Ok(file) if is_regular_file_of_the_same_owner(&file, &self.held.file) => file,
-			Err(error) if error.kind() == ErrorKind::NotFound => return true,
-			_ => return false,
-		};
-		let mut text = String::new();
-		if file
-			.take(MAX_RESERVATION_TEXT_LEN)
-			.read_to_string(&mut text)
-			.is_err()
-		{
-			return false;
-		}
-		HarnessRecord::from_text(&text, port).is_some_and(|record| {
-			record.identifier != associated.identifier || record.runtime != associated.runtime
-		})
-	}
-
-	pub(crate) fn is_associated(&self) -> bool {
-		matches!(self.record, ReservationRecord::Associated(_))
-	}
-
-	/// Records that no container of `target` exists, after a removal by name that found it or
-	/// found no container with its name.
-	pub(crate) fn record_absent(&mut self, target: CreationTarget) -> std::io::Result<()> {
-		write_recorded_container(&self.held.file, target, RecordedContainer::Absent)?;
-		if let ReservationRecord::Harness(record) = &mut self.record {
-			record.containers.set(target, RecordedContainer::Absent);
-		}
-		Ok(())
-	}
-
-	/// Removes the reservation file so that the port can be reserved again.
-	pub(crate) fn remove(self) {
-		let _ = self.held.remove();
-	}
-}
-
-fn reservation_file_paths_in(lock_dir: &Path) -> Vec<PathBuf> {
-	let Ok(entries) = std::fs::read_dir(lock_dir) else {
-		return Vec::new();
-	};
-	entries
-		.filter_map(|entry| {
-			let entry = entry.ok()?;
-			is_reservation_file_name(entry.file_name().to_str()?).then(|| entry.path())
-		})
-		.collect()
-}
-
-impl PortReservation {
-	/// Takes every reservation file in the system temporary directory that no process holds
-	/// locked; see [`take_unheld_reservation`](Self::take_unheld_reservation). The scan reads
-	/// the directory and opens, locks, and reads files, so the harness runs it outside the
-	/// async runtime's threads.
-	pub(crate) fn take_unheld_reservations(&self) -> Vec<UnheldReservation> {
-		reservation_file_paths_in(&std::env::temp_dir())
-			.iter()
-			.filter_map(|path| self.take_unheld_reservation(path))
-			.collect()
-	}
-
-	/// Takes the reservation file at `path` when no process holds it locked and the user who
-	/// owns this reservation owns it.
-	///
-	/// Any user of the machine can put a file with a reservation's name into the temporary
-	/// directory. A file of another user is left alone, and so is anything that is not a
-	/// regular file.
-	fn take_unheld_reservation(&self, path: &Path) -> Option<UnheldReservation> {
-		let own = self.held.as_ref()?;
-		let port = reservation_port(path.file_name()?.to_str()?)?;
-		let file = OpenOptions::new().read(true).append(true).open(path).ok()?;
-		if !is_regular_file_of_the_same_owner(&file, &own.file) {
-			return None;
-		}
-		// A live harness holds the lock of its reservation.
-		file.try_lock().ok()?;
-		// Another harness can have removed the file, and a live harness can have reserved the
-		// same port with a new file, between the open and the lock.
-		if !is_file_at_path(&file, path) {
-			return None;
-		}
-		let mut text = String::new();
-		(&file)
-			.take(MAX_RESERVATION_TEXT_LEN)
-			.read_to_string(&mut text)
-			.ok()?;
-		let harness = HarnessRecord::from_text(&text, port);
-		let associated_harness = text.strip_prefix("reserved-with:").and_then(|record| {
-			let pg_port = record.split('-').nth(1)?.parse().ok()?;
-			HarnessRecord::from_text(record, pg_port)
-		});
-		let record = match (harness, associated_harness) {
-			(Some(record), _) => ReservationRecord::Harness(record),
-			(None, Some(record)) => ReservationRecord::Associated(record),
-			(None, None) if text.is_empty() => ReservationRecord::Empty,
-			(None, None) => ReservationRecord::Unknown,
-		};
-		Some(UnheldReservation {
-			held: HeldReservationFile {
-				path: path.to_owned(),
-				file,
-			},
-			record,
-		})
-	}
-}
-
-/// Whether `path` names the file that `file` has open.
-#[cfg(unix)]
-fn is_file_at_path(file: &File, path: &Path) -> bool {
-	use std::os::unix::fs::MetadataExt;
-	match (file.metadata(), std::fs::symlink_metadata(path)) {
-		(Ok(open), Ok(named)) => open.dev() == named.dev() && open.ino() == named.ino(),
-		_ => false,
-	}
-}
-
-/// Whether `path` names the file that `file` has open. A system other than Unix gives the
-/// harness no identity of a file to compare, so the answer there is that it does.
-#[cfg(not(unix))]
-fn is_file_at_path(_file: &File, _path: &Path) -> bool {
-	true
-}
-
-/// Whether `file` is a regular file that the owner of `own` owns.
-#[cfg(unix)]
-fn is_regular_file_of_the_same_owner(file: &File, own: &File) -> bool {
-	use std::os::unix::fs::MetadataExt;
-	match (file.metadata(), own.metadata()) {
-		(Ok(file), Ok(own)) => file.is_file() && file.uid() == own.uid(),
-		_ => false,
-	}
-}
-
-/// A system other than Unix gives the harness no owner to compare, and no harness takes a
-/// reservation that another left there.
-#[cfg(not(unix))]
-fn is_regular_file_of_the_same_owner(_file: &File, _own: &File) -> bool {
-	false
 }
 
 fn port_reserve_error(reason: &'static str, error: std::io::Error) -> PgTestHarnessError {
 	PgTestHarnessError::with_source(PgTestHarnessPhase::PortReserve, reason, error)
 }
 
-/// Draws a loopback TCP port that no socket listens on at the moment of the draw.
-fn allocate_loopback_port() -> Result<u16, PgTestHarnessError> {
+/// Draws a loopback TCP port that no socket listens on and that has no existing reservation file
+/// in `lock_dir` at the moment of the draw.
+fn allocate_loopback_port_in(lock_dir: &Path) -> Result<u16, PgTestHarnessError> {
 	match read_automatic_port_range()?.and_then(AutomaticPortRange::other_ports) {
 		Some(other_ports) => {
 			// Each newly initialized `RandomState` has keys that differ between threads and
 			// between calls, so harnesses of one process start their searches at different ports.
 			let start = std::hash::RandomState::new().hash_one(std::process::id());
 			other_ports
-				.find_from(start, is_loopback_port_free)
+				.find_from(start, |port| {
+					if lock_dir.join(reservation_file_name(port)).exists() {
+						return Ok(false);
+					}
+					is_loopback_port_free(port)
+				})
 				.map_err(|error| {
 					port_reserve_error("could not test whether a loopback TCP port is free", error)
 				})?
@@ -561,6 +378,11 @@ fn allocate_loopback_port() -> Result<u16, PgTestHarnessError> {
 		}
 		None => allocate_loopback_port_from_the_kernel(),
 	}
+}
+
+#[cfg(test)]
+fn allocate_loopback_port() -> Result<u16, PgTestHarnessError> {
+	allocate_loopback_port_in(&std::env::temp_dir())
 }
 
 /// Asks the kernel for a free loopback TCP port. The kernel can assign the same port to another
@@ -897,6 +719,43 @@ mod tests {
 		removed.release().unwrap();
 	}
 
+	#[cfg(unix)]
+	#[test]
+	fn failed_leftover_removal_keeps_the_file_for_retry() {
+		use std::os::unix::fs::PermissionsExt;
+		let dir = ScratchDir::new();
+		let own = PortReservation::reserve_in(dir.path(), 1, draw_from(&[1001])).unwrap();
+		let path = leave_reservation(dir.path(), 1002, "");
+		let [leftover] = scan_without_errors(&own)
+			.try_into()
+			.ok()
+			.expect("one leftover");
+		let original = dir.path().metadata().unwrap().permissions();
+		std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+		let result = leftover.remove_if_unreferenced();
+		std::fs::set_permissions(dir.path(), original).unwrap();
+		let failure = result.expect_err(
+			"the test requires a user without write access to the restricted directory",
+		);
+		assert_eq!(failure.phase(), PgTestHarnessPhase::PortRelease);
+		assert!(failure.reason().contains(path.to_str().unwrap()));
+		assert_eq!(
+			std::error::Error::source(&failure)
+				.unwrap()
+				.downcast_ref::<std::io::Error>()
+				.unwrap()
+				.kind(),
+			ErrorKind::PermissionDenied
+		);
+		assert!(path.try_exists().unwrap());
+		let [retry] = scan_without_errors(&own)
+			.try_into()
+			.ok()
+			.expect("the unresolved reservation");
+		retry.remove_if_unreferenced().unwrap();
+		assert!(!path.try_exists().unwrap());
+	}
+
 	#[test]
 	fn a_release_removes_no_file_of_another_reservation() {
 		let dir = ScratchDir::new();
@@ -1008,6 +867,13 @@ mod tests {
 	}
 
 	#[cfg(unix)]
+	fn scan_without_errors(own: &PortReservation) -> Vec<UnheldReservation> {
+		let scan = own.take_unheld_reservations();
+		assert!(scan.failures.is_empty(), "{:?}", scan.failures);
+		scan.reservations
+	}
+
+	#[cfg(unix)]
 	#[test]
 	fn a_harness_takes_only_a_reservation_file_that_no_process_holds_locked() {
 		let dir = ScratchDir::new();
@@ -1023,49 +889,49 @@ mod tests {
 			&format!("{}\nunix:///run/test.sock", identifier("88-2001-2002")),
 		);
 		let left_without_record = leave_reservation(dir.path(), 2002, "");
+		let link = lock_path(dir.path(), 3003);
+		std::os::unix::fs::symlink(&left_with_record, &link).unwrap();
 		std::fs::create_dir(lock_path(dir.path(), 3001)).unwrap();
 		let fifo = lock_path(dir.path(), 3002);
-		assert!(
-			std::process::Command::new("mkfifo")
-				.arg(&fifo)
-				.status()
-				.expect("run mkfifo")
-				.success()
-		);
+		// Create the non-regular entry in-process so a sibling `fork()` cannot briefly
+		// inherit an open `flock` descriptor from concurrent unit tests in this binary.
+		#[cfg(not(target_vendor = "apple"))]
+		rustix::fs::mkfifoat(
+			rustix::fs::CWD,
+			&fifo,
+			rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+		)
+		.expect("create FIFO");
+		#[cfg(target_vendor = "apple")]
+		let _non_regular_socket =
+			std::os::unix::net::UnixListener::bind(&fifo).expect("create Unix socket");
 		std::fs::write(dir.path().join("paranoid-ts-test-port-x.lock"), "99-1-2\nr").unwrap();
 		assert_eq!(
 			std::fs::read_to_string(lock_path(dir.path(), 1001)).unwrap(),
 			format!("{}\nunix:///run/test.sock", identifier("77-1001-1002"))
 		);
 
-		let mut paths = reservation_file_paths_in(dir.path());
-		paths.sort();
-		assert_eq!(
-			paths,
-			[1001, 1002, 2001, 2002, 3001, 3002].map(|port| lock_path(dir.path(), port))
+		let taken = scan_without_errors(&live);
+		assert_eq!(taken.len(), 2);
+		assert!(
+			scan_without_errors(&other_live).is_empty(),
+			"both leftover reservations have been claimed"
 		);
-		let mut taken = Vec::new();
-		for path in &paths {
-			if let Some(reservation) = live.take_unheld_reservation(path) {
-				// While one harness has taken a reservation, no other harness takes it.
-				assert!(other_live.take_unheld_reservation(path).is_none());
-				taken.push((path.clone(), reservation.harness_record().cloned()));
-				reservation.remove();
-			}
+		let records: Vec<_> = taken
+			.iter()
+			.filter_map(|reservation| reservation.harness_record().cloned())
+			.collect();
+		assert_eq!(records, [record("88-2001-2002")]);
+		for reservation in taken {
+			reservation.remove().unwrap();
 		}
-		assert_eq!(
-			taken,
-			[
-				(left_with_record.clone(), Some(record("88-2001-2002"))),
-				(left_without_record.clone(), None),
-			]
-		);
 		assert!(!left_with_record.exists());
 		assert!(!left_without_record.exists());
 		assert!(lock_path(dir.path(), 1001).is_file());
 		assert!(lock_path(dir.path(), 1002).is_file());
 		assert!(lock_path(dir.path(), 3001).is_dir());
 		assert!(fifo.exists());
+		assert!(link.symlink_metadata().unwrap().is_symlink());
 
 		// A reservation that its harness leaves is taken afterward, and one that its harness
 		// releases is gone.
@@ -1073,14 +939,12 @@ mod tests {
 		left.record_harness(&record("88-2003-2004")).unwrap();
 		left.record_container(CreationTarget::Postgres, RecordedContainer::PossiblyPresent)
 			.unwrap();
-		assert!(
-			live.take_unheld_reservation(&lock_path(dir.path(), 2003))
-				.is_none()
-		);
+		assert!(scan_without_errors(&live).is_empty());
 		left.leave_to_the_next_harness();
-		let mut reservation = live
-			.take_unheld_reservation(&lock_path(dir.path(), 2003))
-			.expect("the reservation that its harness left");
+		let [mut reservation] = scan_without_errors(&live)
+			.try_into()
+			.ok()
+			.expect("one leftover reservation");
 		let mut expected = record("88-2003-2004");
 		expected
 			.containers
@@ -1094,13 +958,10 @@ mod tests {
 			HarnessRecord::from_text(&text, 2003).unwrap().containers,
 			RecordedContainers::absent()
 		);
-		reservation.remove();
+		reservation.remove().unwrap();
 		let mut released = other_live;
 		released.release().unwrap();
-		assert!(
-			live.take_unheld_reservation(&lock_path(dir.path(), 1002))
-				.is_none()
-		);
+		assert!(scan_without_errors(&live).is_empty());
 		PortReservation::reserve_in(dir.path(), 1, draw_from(&[2001])).unwrap();
 	}
 
@@ -1139,25 +1000,14 @@ mod tests {
 	}
 
 	#[test]
-	fn a_record_with_a_three_part_identifier_names_every_container_as_possibly_present() {
-		for (text, runtime) in [
-			(
-				"77-1001-1002\nunix:///run/test.sock",
-				"unix:///run/test.sock",
-			),
-			("77-1001-1002\n\n+1\n-1\n+2\n-2\n+4\n-4", ""),
+	fn legacy_three_part_records_are_rejected() {
+		for text in [
+			"77-1001-1002\nunix:///run/test.sock",
+			"77-1001-1002\n\n+1\n-1\n+2\n-2\n+4\n-4",
+			"77-1002-1001\nr",
 		] {
-			assert_eq!(
-				HarnessRecord::from_text(text, 1001),
-				Some(HarnessRecord {
-					identifier: "77-1001-1002".to_owned(),
-					runtime: RecordedRuntime::DockerHost(runtime.to_owned()),
-					containers: RecordedContainers::possibly_present(),
-				}),
-				"{text:?}"
-			);
+			assert_eq!(HarnessRecord::from_text(text, 1001), None, "{text:?}");
 		}
-		assert_eq!(HarnessRecord::from_text("77-1002-1001\nr", 1001), None);
 	}
 
 	#[cfg(unix)]
@@ -1166,11 +1016,12 @@ mod tests {
 		let dir = ScratchDir::new();
 		let own = PortReservation::reserve_in(dir.path(), 1, draw_from(&[1001])).unwrap();
 		let path = leave_reservation(dir.path(), 2001, &"7".repeat(1 << 20));
-		let reservation = own
-			.take_unheld_reservation(&path)
-			.expect("the file that no process holds");
+		let [reservation] = scan_without_errors(&own)
+			.try_into()
+			.ok()
+			.expect("one unlocked file");
 		assert_eq!(reservation.harness_record(), None);
-		reservation.remove();
+		reservation.remove().unwrap();
 		assert!(!path.exists());
 	}
 }

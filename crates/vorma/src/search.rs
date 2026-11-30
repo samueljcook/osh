@@ -41,7 +41,7 @@ use std::error::Error;
 use std::fmt;
 
 use primitives_rs::tsgen::{
-	self, FieldDef, FieldPresence, TsGen, TypeDef, TypePhase, TypeRef, TypeRegistry,
+	self as tsgen, FieldDef, FieldPresence, TsGen, TypeDef, TypePhase, TypeRef, TypeRegistry,
 };
 use serde::Serialize;
 use serde::ser::{SerializeMap, Serializer};
@@ -67,7 +67,7 @@ pub const DEPLOYMENT_QUERY_KEY: &str = "dpl";
 /// Whether [`DEPLOYMENT_QUERY_KEY`] belongs to Vercel's skew protection in
 /// the process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DeploymentQueryKey {
+pub enum DeploymentQueryKey {
 	/// Skew protection is on: Vercel reads the key to choose the deployment
 	/// that serves a request, and the server removes the key from a page's
 	/// query. A target's search input cannot use it.
@@ -164,7 +164,7 @@ pub struct SearchField {
 
 impl SearchShape {
 	/// Whether this shape is an object with a field of this name.
-	pub(crate) fn has_top_level_field(&self, name: &str) -> bool {
+	pub fn has_top_level_field(&self, name: &str) -> bool {
 		matches!(self, Self::Object { fields, .. } if fields.iter().any(|field| field.name == name))
 	}
 
@@ -448,19 +448,19 @@ impl<'a> ShapeDerivation<'a> {
 					"array items must have one scalar URL spelling",
 				)),
 			},
-			TypeRef::Record(key, value) => {
+			TypeRef::Record(record) => {
 				let SearchShape::Scalar(SearchScalar {
 					kind: SearchScalarKind::String,
 					permitted_strings: permitted_keys,
 					nullable: false,
-				}) = self.derive(key, path)?
+				}) = self.derive(&record.key, path)?
 				else {
 					return Err(unsupported_error(
 						path,
 						"map keys must be strings or string enums",
 					));
 				};
-				let value = self.derive(value, &format!("{path}{KEY_SEPARATOR}*"))?;
+				let value = self.derive(&record.value, &format!("{path}{KEY_SEPARATOR}*"))?;
 				Ok(SearchShape::Record {
 					permitted_keys,
 					value: Box::new(value),
@@ -706,22 +706,6 @@ impl fmt::Display for SearchParamsError {
 
 impl Error for SearchParamsError {}
 
-/// Parses a query into the JSON value that serde deserializes into the
-/// search input type.
-///
-/// `entries` are the query's pairs in order, already decoded as
-/// `application/x-www-form-urlencoded`. A key may repeat. The result equals
-/// what the client's `parseSearch` produces for the same shape and entries. An
-/// integral number is an integer JSON number so that it
-/// deserializes into Rust integer types.
-#[cfg(feature = "__internal")]
-pub fn parse_search_params(
-	shape: &SearchShape,
-	entries: &[(String, String)],
-) -> Result<Value, SearchParamsError> {
-	QueryIndex::new(entries).parse_search(shape)
-}
-
 /// The ID of a key prefix in a [`QueryIndex`]: the root prefix, which is the
 /// empty key, or a prefix that one or more segments of a query key spell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -737,7 +721,7 @@ const ROOT_PREFIX: PrefixId = PrefixId(0);
 /// segments once and never a whole prefix. Building the index takes time and
 /// memory in proportion to the length of the query. One index serves every
 /// search shape that parses the query.
-pub(crate) struct QueryIndex<'a> {
+pub struct QueryIndex<'a> {
 	values: HashMap<&'a str, Vec<&'a str>>,
 	/// The ID of each prefix other than the root, by its parent's ID and its
 	/// last segment.
@@ -756,7 +740,8 @@ struct KeyPosition<'p> {
 }
 
 impl<'a> QueryIndex<'a> {
-	pub(crate) fn new(entries: &'a [(String, String)]) -> Self {
+	/// Indexes decoded query entries by exact key and key-prefix segments.
+	pub fn new(entries: &'a [(String, String)]) -> Self {
 		let mut values = HashMap::<&str, Vec<&str>>::new();
 		let mut prefix_ids = HashMap::new();
 		let mut children = vec![Vec::new()];
@@ -790,7 +775,7 @@ impl<'a> QueryIndex<'a> {
 
 	/// Parses the query into the JSON value of a search shape, as
 	/// [`parse_search_params`] does.
-	pub(crate) fn parse_search(&self, shape: &SearchShape) -> Result<Value, SearchParamsError> {
+	pub fn parse_search(&self, shape: &SearchShape) -> Result<Value, SearchParamsError> {
 		self.parse(
 			shape,
 			KeyPosition {

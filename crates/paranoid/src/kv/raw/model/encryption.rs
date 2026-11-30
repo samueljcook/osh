@@ -1,12 +1,10 @@
 //! Published Item key and scope authentication composes with opaque Raw bytes without a Document schema.
 
-use primitives_rs::{
-	crypto::{
-		encryption::{DecryptError, DecryptInput, EncryptError, EncryptInput, decrypt, encrypt},
-		keysets::Keyset,
-	},
-	secret_bytes::SecretBytes,
+use primitives_rs::crypto::{
+	encryption::{DecryptError, DecryptInput, EncryptError, EncryptInput, decrypt, encrypt},
+	keysets::Keyset,
 };
+use primitives_rs::secret_bytes::SecretBytes;
 
 use crate::kv::{Key, KeyError};
 use crate::records::{RecordKey, RecordMetadata, StateTimestampMicros};

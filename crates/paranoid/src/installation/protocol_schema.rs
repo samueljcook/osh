@@ -9,7 +9,7 @@ use crate::db::{
 };
 
 /// The protocol relation's own physical identity in the schema ledger.
-const PROTOCOL_SCHEMA_COMPONENT: &str = "paranoid_protocol";
+pub(crate) const PROTOCOL_SCHEMA_COMPONENT: &str = "paranoid_protocol";
 const PROTOCOL_SCHEMA_VERSION: i32 = 1;
 const PROTOCOL_SCHEMA_FINGERPRINT: &str = "paranoid.protocol-table.v1";
 
@@ -22,7 +22,7 @@ fn protocol_schema_version(instance_key: &str) -> ComponentSchemaVersion<'_> {
 	}
 }
 
-fn protocol_schema_instance_key(protocol: &Protocol) -> String {
+pub(crate) fn protocol_schema_instance_key(protocol: &Protocol) -> String {
 	schema_instance_key_for_parts([("protocol_table", protocol.table_name())])
 }
 

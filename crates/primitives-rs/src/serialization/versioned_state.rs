@@ -177,6 +177,12 @@ pub enum StateSchemaError<E> {
 		/// The identifier of this schema.
 		expected: &'static str,
 	},
+	/// The stored document exceeded the default envelope nesting depth.
+	#[error("state document JSON exceeds maximum nesting depth of {max}")]
+	TooDeep {
+		/// Maximum allowed nesting depth.
+		max: usize,
+	},
 	/// The stored document, or the JSON that an encoder produced, is not valid JSON of the
 	/// expected form.
 	#[error("state document JSON is invalid: {category:?} error at line {line}, column {column}")]
@@ -224,6 +230,11 @@ impl<T, E> RegisteredSchemaCapabilities for StateSchema<T, E> {
 		}
 	}
 }
+
+/// Maximum nesting depth allowed in unparameterized document envelopes.
+/// `serde_json`'s default recursion limit accepts payloads nested up to 127
+/// levels deep; adding the outer `{schema, version, state}` object yields 128.
+pub(super) const DEFAULT_ENVELOPE_MAX_DEPTH: usize = 128;
 
 /// The JSON envelope. The selected schema reader interprets its state.
 #[derive(Deserialize, Serialize)]
@@ -304,11 +315,25 @@ impl<T, E> StateSchema<T, E> {
 		&self,
 		bytes: &'a [u8],
 	) -> Result<ParsedStateDocument<'a>, StateSchemaError<E>> {
-		let document: StateDocument<'_> = serde_json::from_slice(bytes).map_err(document_error)?;
+		if crate::serialization::limits::exceeds_max_nesting_depth(
+			bytes,
+			DEFAULT_ENVELOPE_MAX_DEPTH,
+		) {
+			return Err(StateSchemaError::TooDeep {
+				max: DEFAULT_ENVELOPE_MAX_DEPTH,
+			});
+		}
+		let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+		deserializer.disable_recursion_limit();
+		let document = StateDocument::deserialize(&mut deserializer).map_err(document_error)?;
+		deserializer.end().map_err(document_error)?;
 		if document.schema.as_ref() != self.identifier {
 			return Err(StateSchemaError::WrongSchema {
 				expected: self.identifier,
 			});
+		}
+		if document.version == 0 {
+			return Err(StateSchemaError::VersionIsZero);
 		}
 		Ok(ParsedStateDocument {
 			version: document.version,

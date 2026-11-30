@@ -42,7 +42,11 @@ impl PgNativeUpgradeParticipants {
 		let interruption = tx.statement_interruption_marker();
 		let (source_phase, control_snapshot) =
 			tokio::time::timeout_at(tokio_instant(deadline), async {
-				let source_phase = self.config.installation_binding.pin_source(tx).await?;
+				let source_phase = self
+					.config
+					.installation_binding
+					.pin_source_if_present(tx)
+					.await?;
 				let snapshot = self
 					.config
 					.control_storage

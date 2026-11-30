@@ -2,11 +2,11 @@
 
 use std::fmt;
 
+use crate::db::ProtocolError;
 use crate::db::{DatabaseError, TransactionFailure};
 use crate::fleet::OnceKey;
 use crate::fleet::lease::CoordinationKeyError;
 use crate::fleet::scalar_codec::ScalarStateError;
-use crate::installation::ProtocolError;
 use crate::records::RecordIdentity;
 use crate::records::postgres::StateStorageError;
 use crate::runtime::admission::{NativeAdmissionError, NativeOperationError};

@@ -1,7 +1,7 @@
 //! Queue payload conversion writes both records and its checkpoint in one admitted transaction.
 
 use super::{ControlProgressError, PgControlProgressLock};
-use crate::installation::contract::StateContractError;
+use crate::contract::StateContractError;
 use crate::queue::upgrade::{
 	QueueJobConversionRecords, QueueJobUpgradeError, record_job_id, record_keys,
 };

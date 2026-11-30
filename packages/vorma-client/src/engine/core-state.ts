@@ -1,17 +1,17 @@
-import type { HistoryPosition } from "../browser/history.ts";
-import type { ScrollTarget } from "../browser/scroll.ts";
-import type { PageStylesheets } from "../browser/stylesheets.ts";
-import type { AnyPatternMatch } from "../generated-types.ts";
-import type { DocumentAttrs, HeadSections } from "../protocol/wire.ts";
+import type { HistoryPosition } from "../dom/history.js";
+import type { ScrollTarget } from "../dom/scroll.js";
+import type { PageStylesheets } from "../dom/stylesheets.js";
+import type { AnyPatternMatch } from "../protocol/generated-types.js";
 import type {
 	BuildSkew,
 	ClientState,
 	CommitReason,
 	NavResult,
 	PageError,
-} from "../results.ts";
-import type { RendererNeutralViewDef } from "../views.ts";
-import type { ClientOutputResources } from "./client-output-resources.ts";
+} from "../protocol/results.js";
+import type { RendererNeutralViewDef } from "../protocol/views.js";
+import type { DocumentAttrs, HeadSections } from "../protocol/wire.js";
+import type { ClientOutputResources } from "./client-output-resources.js";
 
 export type Lifecycle =
 	| "pre-boot"
@@ -108,9 +108,7 @@ export const INITIAL_CORE_STATE: CoreState = {
 	nav: undefined,
 	lastNavResult: undefined,
 	revalidation: {
-		required: false,
-		phase: undefined,
-		skipWorkIndicator: false,
+		phase: "idle",
 		lastResult: undefined,
 	},
 	prefetches: [],

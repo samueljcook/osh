@@ -1,8 +1,8 @@
 import { type DebouncedFunction } from "primitives-ts/async-work/debounce";
 import type { ObservableValue } from "primitives-ts/observable-values";
 import { type ResourceScope } from "primitives-ts/resource-scopes";
-import type { HistoryPosition } from "../browser/history.ts";
-import type { ScrollPosition } from "../browser/scroll.ts";
+import type { HistoryPosition } from "../dom/history.js";
+import type { ScrollPosition } from "../dom/scroll.js";
 import type {
 	ClientEvent,
 	ClientState,
@@ -10,11 +10,11 @@ import type {
 	NavResult,
 	NavSource,
 	RevalidationResult,
-} from "../results.ts";
-import type { ClientLoaderRegistry } from "./client-loaders.ts";
-import type { CoreState } from "./core-state.ts";
-import type { PrefetchEntry } from "./prefetch.ts";
-import type { Preparation, PreparedPage } from "./prepare.ts";
+} from "../protocol/results.js";
+import type { ClientLoaderRegistry } from "./client-loaders.js";
+import type { CoreState } from "./core-state.js";
+import type { PrefetchEntry } from "./prefetch.js";
+import type { Preparation, PreparedPage } from "./prepare.js";
 
 /** What the core needs from a renderer. */
 export type RendererBinding = {

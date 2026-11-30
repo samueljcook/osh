@@ -4,9 +4,9 @@
 //! Projection derivation receives the encoded representation, not the latest working value.
 
 mod batch;
-pub(crate) use batch::check_many_record_keys;
+pub use batch::check_many_record_keys;
 pub use batch::{MAX_MANY_RECORD_ENTRIES, ManyRecordRequestError};
-pub(crate) mod v10_key;
+pub mod v10_key;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -103,18 +103,18 @@ pub enum IndexScalar {
 }
 
 /// Fields with code-owned names and scalar semantics. Missing fields have no projection.
-pub(crate) type IndexFields = BTreeMap<String, IndexScalar>;
+pub type IndexFields = BTreeMap<String, IndexScalar>;
 
 /// A parsed physical value. Its bytes can still require a schema-specific parser.
 #[derive(Clone, Eq, PartialEq)]
-pub(crate) struct StoredRecord {
+pub struct StoredRecord {
 	body: Vec<u8>,
 	metadata: RecordMetadata,
 	index_fields: IndexFields,
 }
 
 impl StoredRecord {
-	pub(crate) fn from_storage(
+	pub fn from_storage(
 		body: Vec<u8>,
 		metadata: RecordMetadata,
 		index_fields: IndexFields,
@@ -126,19 +126,19 @@ impl StoredRecord {
 		}
 	}
 
-	pub(crate) fn body(&self) -> &[u8] {
+	pub fn body(&self) -> &[u8] {
 		&self.body
 	}
 
-	pub(crate) fn metadata(&self) -> RecordMetadata {
+	pub fn metadata(&self) -> RecordMetadata {
 		self.metadata
 	}
 
-	pub(crate) fn index_fields(&self) -> &IndexFields {
+	pub fn index_fields(&self) -> &IndexFields {
 		&self.index_fields
 	}
 
-	pub(crate) fn into_parts(self) -> (Vec<u8>, RecordMetadata, IndexFields) {
+	pub fn into_parts(self) -> (Vec<u8>, RecordMetadata, IndexFields) {
 		(self.body, self.metadata, self.index_fields)
 	}
 }
@@ -156,7 +156,7 @@ impl fmt::Debug for StoredRecord {
 
 /// A record and one authoritative time observation. Internal reservations appear absent.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct PointRecordRead {
+pub struct PointRecordRead {
 	record: PointRecordState,
 	observed_at: StateTimestampMicros,
 }
@@ -174,7 +174,7 @@ enum PointRecordState {
 }
 
 impl PointRecordRead {
-	pub(crate) fn new(record: Option<StoredRecord>, observed_at: StateTimestampMicros) -> Self {
+	pub fn new(record: Option<StoredRecord>, observed_at: StateTimestampMicros) -> Self {
 		Self {
 			record: match record {
 				Some(record) => PointRecordState::Value(record),
@@ -185,7 +185,7 @@ impl PointRecordRead {
 	}
 
 	/// A read of a held identity, which records whether its acquisition inserted the row.
-	pub(crate) fn held(
+	pub fn held(
 		row: postgres::HeldNativeRow<StoredRecord>,
 		observed_at: StateTimestampMicros,
 	) -> Self {
@@ -204,7 +204,7 @@ impl PointRecordRead {
 	}
 
 	/// Returns the physical value, including an expired value that a mutation can replace.
-	pub(crate) fn record(&self) -> Option<&StoredRecord> {
+	pub fn record(&self) -> Option<&StoredRecord> {
 		match &self.record {
 			PointRecordState::Value(record) => Some(record),
 			PointRecordState::NoValue | PointRecordState::InsertedReservation => None,
@@ -212,17 +212,17 @@ impl PointRecordRead {
 	}
 
 	/// Returns a value only when its envelope is live at this observation.
-	pub(crate) fn live_record(&self) -> Option<&StoredRecord> {
+	pub fn live_record(&self) -> Option<&StoredRecord> {
 		self.record()
 			.filter(|record| record.metadata.is_live_at(self.observed_at))
 	}
 
 	/// Whether the acquisition that made this read inserted the identity's reservation row.
-	pub(crate) fn holds_inserted_reservation(&self) -> bool {
+	pub fn holds_inserted_reservation(&self) -> bool {
 		matches!(self.record, PointRecordState::InsertedReservation)
 	}
 
-	pub(crate) fn observed_at(&self) -> StateTimestampMicros {
+	pub fn observed_at(&self) -> StateTimestampMicros {
 		self.observed_at
 	}
 }
@@ -231,14 +231,14 @@ impl PointRecordRead {
 /// `None` starts at the namespace's first key, including an empty key. A bound excludes
 /// that exact key. Neither form grants mutation, retirement, or participant authority.
 #[derive(Clone, Debug)]
-pub(crate) struct NamespacePageRequest {
+pub struct NamespacePageRequest {
 	namespace: RecordNamespace,
 	after_key: Option<RecordKey>,
 	limit: NonZeroU32,
 }
 
 impl NamespacePageRequest {
-	pub(crate) fn new(
+	pub fn new(
 		namespace: RecordNamespace,
 		after_key: Option<RecordKey>,
 		limit: NonZeroU32,
@@ -250,43 +250,43 @@ impl NamespacePageRequest {
 		}
 	}
 
-	pub(crate) fn namespace(&self) -> &RecordNamespace {
+	pub fn namespace(&self) -> &RecordNamespace {
 		&self.namespace
 	}
 
-	pub(crate) fn after_key(&self) -> Option<&RecordKey> {
+	pub fn after_key(&self) -> Option<&RecordKey> {
 		self.after_key.as_ref()
 	}
 
-	pub(crate) fn limit(&self) -> NonZeroU32 {
+	pub fn limit(&self) -> NonZeroU32 {
 		self.limit
 	}
 }
 
 /// A physical value paired with the exact identity at which the backend read it.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct RecordPageEntry {
+pub struct RecordPageEntry {
 	identity: RecordIdentity,
 	record: StoredRecord,
 }
 
 impl RecordPageEntry {
-	pub(crate) fn new(identity: RecordIdentity, record: StoredRecord) -> Self {
+	pub fn new(identity: RecordIdentity, record: StoredRecord) -> Self {
 		Self { identity, record }
 	}
 
-	pub(crate) fn identity(&self) -> &RecordIdentity {
+	pub fn identity(&self) -> &RecordIdentity {
 		&self.identity
 	}
 
-	pub(crate) fn record(&self) -> &StoredRecord {
+	pub fn record(&self) -> &StoredRecord {
 		&self.record
 	}
 }
 
 /// A backend page violates the exact requested namespace, bound, order, or row limit.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum InvalidRecordPageError {
+pub enum InvalidRecordPageError {
 	#[error("native record page exceeds its row limit")]
 	LimitExceeded,
 	#[error("native record page contains a different namespace")]
@@ -303,13 +303,13 @@ pub(crate) enum InvalidRecordPageError {
 /// be missed, and records may change between pages. Empty pages prove no durable completion.
 /// Callers own durable progress and must separately pin/prove any controller prerequisites.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct RecordPageRead {
+pub struct RecordPageRead {
 	entries: Vec<RecordPageEntry>,
 	observed_at: StateTimestampMicros,
 }
 
 impl RecordPageRead {
-	pub(crate) fn parse(
+	pub fn parse(
 		request: &NamespacePageRequest,
 		entries: Vec<RecordPageEntry>,
 		observed_at: StateTimestampMicros,
@@ -337,23 +337,23 @@ impl RecordPageRead {
 		})
 	}
 
-	pub(crate) fn entries(&self) -> &[RecordPageEntry] {
+	pub fn entries(&self) -> &[RecordPageEntry] {
 		&self.entries
 	}
 
-	pub(crate) fn observed_at(&self) -> StateTimestampMicros {
+	pub fn observed_at(&self) -> StateTimestampMicros {
 		self.observed_at
 	}
 }
 
 /// Body, envelope, and projections derived together for one selected representation.
-pub(crate) struct EncodedRecord {
+pub struct EncodedRecord {
 	record: StoredRecord,
 }
 
 impl EncodedRecord {
 	/// Derives indexes from the exact bytes that the backend will persist.
-	pub(crate) fn derive<E>(
+	pub fn derive<E>(
 		body: Vec<u8>,
 		metadata: RecordMetadata,
 		projection_fn: impl FnOnce(&[u8], RecordMetadata) -> Result<IndexFields, E>,
@@ -364,10 +364,23 @@ impl EncodedRecord {
 		})
 	}
 
-	pub(crate) fn record(&self) -> &StoredRecord {
+	/// Constructs an encoded record directly for Paranoid-owned internal schemas by using
+	/// index projections derived from the validated in-memory state.
+	pub(crate) fn new(body: Vec<u8>, metadata: RecordMetadata, index_fields: IndexFields) -> Self {
+		Self {
+			record: StoredRecord::from_storage(body, metadata, index_fields),
+		}
+	}
+
+	/// Wraps an already validated stored record verbatim without re-decoding its body.
+	pub(crate) fn from_stored(record: StoredRecord) -> Self {
+		Self { record }
+	}
+
+	pub fn record(&self) -> &StoredRecord {
 		&self.record
 	}
-	pub(crate) fn into_record(self) -> StoredRecord {
+	pub fn into_record(self) -> StoredRecord {
 		self.record
 	}
 }
@@ -385,21 +398,21 @@ impl fmt::Debug for EncodedRecord {
 /// Semantic primitive code derives projections from the exact locked body or explicitly
 /// selects an unindexed update for an opaque record. This is an internal
 /// operation boundary, not an application API for independently editing projections.
-pub(crate) struct EncodedMetadataUpdate {
+pub struct EncodedMetadataUpdate {
 	metadata: RecordMetadata,
 	index_fields: IndexFields,
 }
 
 impl EncodedMetadataUpdate {
 	/// Raw records have no body-dependent index projections.
-	pub(crate) fn unindexed(metadata: RecordMetadata) -> Self {
+	pub fn unindexed(metadata: RecordMetadata) -> Self {
 		Self {
 			metadata,
 			index_fields: IndexFields::default(),
 		}
 	}
 
-	pub(crate) fn derive<E>(
+	pub fn derive<E>(
 		body: &[u8],
 		metadata: RecordMetadata,
 		projection_fn: impl FnOnce(&[u8], RecordMetadata) -> Result<IndexFields, E>,
@@ -410,11 +423,11 @@ impl EncodedMetadataUpdate {
 		})
 	}
 
-	pub(crate) fn metadata(&self) -> RecordMetadata {
+	pub fn metadata(&self) -> RecordMetadata {
 		self.metadata
 	}
 
-	pub(crate) fn index_fields(&self) -> &IndexFields {
+	pub fn index_fields(&self) -> &IndexFields {
 		&self.index_fields
 	}
 }
@@ -441,7 +454,7 @@ impl fmt::Debug for EncodedMetadataUpdate {
 ///
 /// A multi-record operation needs a group contract, not independent mutable borrows of one
 /// transaction. Admission, selected writer, and primitive transitions belong to the caller.
-pub(crate) trait PointRecordLock: Sized + Send {
+pub trait PointRecordLock: Sized + Send {
 	type Error: std::error::Error + Send + Sync + 'static;
 
 	fn snapshot(&self) -> &PointRecordRead;
@@ -473,13 +486,13 @@ pub(crate) trait PointRecordLock: Sized + Send {
 
 /// All acquired identities at one authoritative time observed after every required wait.
 #[derive(Debug)]
-pub(crate) struct RecordGroupRead {
+pub struct RecordGroupRead {
 	snapshots: BTreeMap<RecordIdentity, PointRecordRead>,
 	observed_at: StateTimestampMicros,
 }
 
 impl RecordGroupRead {
-	pub(crate) fn new(
+	pub fn new(
 		records: BTreeMap<RecordIdentity, postgres::HeldNativeRow<StoredRecord>>,
 		observed_at: StateTimestampMicros,
 	) -> Self {
@@ -492,12 +505,12 @@ impl RecordGroupRead {
 		}
 	}
 
-	pub(crate) fn snapshots(&self) -> &BTreeMap<RecordIdentity, PointRecordRead> {
+	pub fn snapshots(&self) -> &BTreeMap<RecordIdentity, PointRecordRead> {
 		&self.snapshots
 	}
 
 	/// The identities for which the group's acquisition inserted a reservation row.
-	pub(crate) fn inserted_reservations(&self) -> BTreeSet<RecordIdentity> {
+	pub fn inserted_reservations(&self) -> BTreeSet<RecordIdentity> {
 		self.snapshots
 			.iter()
 			.filter(|(_, snapshot)| snapshot.holds_inserted_reservation())
@@ -505,12 +518,12 @@ impl RecordGroupRead {
 			.collect()
 	}
 
-	pub(crate) fn observed_at(&self) -> StateTimestampMicros {
+	pub fn observed_at(&self) -> StateTimestampMicros {
 		self.observed_at
 	}
 	/// An owning backend refreshes the clock after all group/source waits while retaining
 	/// authority. Stored bodies and lifetime metadata are preserved without copying their bytes.
-	pub(in crate::records) fn refresh_observed_at(&mut self, observed_at: StateTimestampMicros) {
+	pub fn refresh_observed_at(&mut self, observed_at: StateTimestampMicros) {
 		self.observed_at = observed_at;
 		for snapshot in self.snapshots.values_mut() {
 			snapshot.observed_at = observed_at;
@@ -520,7 +533,7 @@ impl RecordGroupRead {
 
 /// A final action on one held identity. A write never changes that identity.
 #[derive(Debug)]
-pub(crate) enum RecordMutation {
+pub enum RecordMutation {
 	Write(EncodedRecord),
 	Delete,
 	Keep,
@@ -528,7 +541,7 @@ pub(crate) enum RecordMutation {
 
 /// A complete plan cannot address an unheld identity or act twice on one identity.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum InvalidGroupMutationError {
+pub enum InvalidGroupMutationError {
 	#[error("native mutation addresses an unheld record {identity:?}")]
 	UnknownIdentity { identity: RecordIdentity },
 	#[error("native mutation acts twice on record {identity:?}")]
@@ -536,12 +549,12 @@ pub(crate) enum InvalidGroupMutationError {
 }
 
 /// Actions parsed against an acquired group. Omitted identities mean `Keep`.
-pub(crate) struct RecordMutationPlan {
+pub struct RecordMutationPlan {
 	actions: BTreeMap<RecordIdentity, RecordMutation>,
 }
 
 impl RecordMutationPlan {
-	pub(crate) fn prepare(
+	pub fn prepare(
 		snapshot: &RecordGroupRead,
 		actions: Vec<(RecordIdentity, RecordMutation)>,
 	) -> Result<Self, InvalidGroupMutationError> {
@@ -549,7 +562,7 @@ impl RecordMutationPlan {
 	}
 
 	/// Parses complete held identity membership without requiring business body observations.
-	pub(crate) fn prepare_records<R>(
+	pub fn prepare_records<R>(
 		records: &BTreeMap<RecordIdentity, R>,
 		actions: Vec<(RecordIdentity, RecordMutation)>,
 	) -> Result<Self, InvalidGroupMutationError> {
@@ -566,14 +579,14 @@ impl RecordMutationPlan {
 		Ok(Self { actions: parsed })
 	}
 
-	pub(crate) fn into_actions(self) -> BTreeMap<RecordIdentity, RecordMutation> {
+	pub fn into_actions(self) -> BTreeMap<RecordIdentity, RecordMutation> {
 		self.actions
 	}
 }
 
 /// Rejection preserves its reason even when reservation cleanup also fails.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum GroupMutationError<E: std::error::Error + 'static> {
+pub enum GroupMutationError<E: std::error::Error + 'static> {
 	#[error("native group mutation database work failed")]
 	Backend(#[source] E),
 	#[error("native group mutation plan was rejected")]
@@ -603,7 +616,7 @@ pub(crate) enum GroupMutationError<E: std::error::Error + 'static> {
 /// forgotten guards must prevent commit and require rollback even after some actions
 /// succeeded. Pure rejection may finish the tracker only after all new reservations are
 /// cleaned. Backends must enforce this without asynchronous destructor work.
-pub(crate) trait RecordMutationGroup: Sized + Send {
+pub trait RecordMutationGroup: Sized + Send {
 	type Error: std::error::Error + Send + Sync + 'static;
 
 	fn snapshot(&self) -> &RecordGroupRead;
@@ -617,19 +630,19 @@ pub(crate) trait RecordMutationGroup: Sized + Send {
 }
 
 /// Opaque bytes and physical metadata from a retired source representation.
-pub(crate) struct SourcePointRecord {
+pub struct SourcePointRecord {
 	body: Vec<u8>,
 	metadata: RecordMetadata,
 }
 
 impl SourcePointRecord {
-	pub(crate) fn new(body: Vec<u8>, metadata: RecordMetadata) -> Self {
+	pub fn new(body: Vec<u8>, metadata: RecordMetadata) -> Self {
 		Self { body, metadata }
 	}
-	pub(crate) fn body(&self) -> &[u8] {
+	pub fn body(&self) -> &[u8] {
 		&self.body
 	}
-	pub(crate) fn metadata(&self) -> RecordMetadata {
+	pub fn metadata(&self) -> RecordMetadata {
 		self.metadata
 	}
 }
@@ -646,28 +659,28 @@ impl fmt::Debug for SourcePointRecord {
 
 /// Physical origin selects a codec explicitly; malformed native records never select source.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PointRecordOrigin {
+pub enum PointRecordOrigin {
 	Source,
 	Native,
 	Absent,
 }
 
 #[derive(Debug)]
-pub(crate) enum RelocationRecord {
+pub enum RelocationRecord {
 	Source(SourcePointRecord),
 	Native(StoredRecord),
 	Absent,
 }
 
 impl RelocationRecord {
-	pub(crate) fn origin(&self) -> PointRecordOrigin {
+	pub fn origin(&self) -> PointRecordOrigin {
 		match self {
 			Self::Source(_) => PointRecordOrigin::Source,
 			Self::Native(_) => PointRecordOrigin::Native,
 			Self::Absent => PointRecordOrigin::Absent,
 		}
 	}
-	pub(crate) fn metadata(&self) -> Option<RecordMetadata> {
+	pub fn metadata(&self) -> Option<RecordMetadata> {
 		match self {
 			Self::Source(record) => Some(record.metadata()),
 			Self::Native(record) => Some(record.metadata()),
@@ -678,28 +691,28 @@ impl RelocationRecord {
 
 /// A coherent physical-origin lookup with one authoritative post-wait clock observation.
 #[derive(Debug)]
-pub(crate) struct RelocationRead {
+pub struct RelocationRead {
 	record: RelocationRecord,
 	observed_at: StateTimestampMicros,
 }
 
 impl RelocationRead {
-	pub(crate) fn new(record: RelocationRecord, observed_at: StateTimestampMicros) -> Self {
+	pub fn new(record: RelocationRecord, observed_at: StateTimestampMicros) -> Self {
 		Self {
 			record,
 			observed_at,
 		}
 	}
-	pub(crate) fn record(&self) -> &RelocationRecord {
+	pub fn record(&self) -> &RelocationRecord {
 		&self.record
 	}
-	pub(crate) fn live_record(&self) -> Option<&RelocationRecord> {
+	pub fn live_record(&self) -> Option<&RelocationRecord> {
 		self.record
 			.metadata()
 			.filter(|metadata| metadata.is_live_at(self.observed_at))
 			.map(|_| &self.record)
 	}
-	pub(crate) fn observed_at(&self) -> StateTimestampMicros {
+	pub fn observed_at(&self) -> StateTimestampMicros {
 		self.observed_at
 	}
 }
@@ -715,7 +728,7 @@ impl RelocationRead {
 /// `keep` preserves the source and preexisting native reservations, cleaning only a new native
 /// reservation. Failed, cancelled, dropped, or forgotten work requires rollback, including
 /// after a native write has succeeded. No asynchronous destructor performs backend work.
-pub(crate) trait RelocatingPointRecordLock: Sized + Send {
+pub trait RelocatingPointRecordLock: Sized + Send {
 	type Error: std::error::Error + Send + Sync + 'static;
 	fn snapshot(&self) -> &RelocationRead;
 	fn write(self, record: EncodedRecord) -> impl Future<Output = Result<(), Self::Error>> + Send;
@@ -725,8 +738,8 @@ pub(crate) trait RelocatingPointRecordLock: Sized + Send {
 
 #[derive(Debug, thiserror::Error)]
 #[error("KV expiration exceeds the timestamp domain")]
-pub(crate) struct RecordExpirationOverflowError;
+pub struct RecordExpirationOverflowError;
 
-pub(crate) mod metadata_mutation;
-pub(crate) mod postgres;
-pub(crate) mod state_schema;
+pub mod metadata_mutation;
+pub mod postgres;
+pub mod state_schema;

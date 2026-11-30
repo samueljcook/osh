@@ -1,4 +1,5 @@
 import { defineRule, type ESTree } from "@oxlint/plugins";
+import { testInsideExternalDeclaration } from "./shared.ts";
 
 export const RULE_NAME = "no-common-boolean-function-prefixes";
 
@@ -37,7 +38,10 @@ export const rule = defineRule({
 	},
 	create(ctx) {
 		function checkName(node: NamedIdentifier) {
-			if (BOOLEAN_VALUE_PREFIX.test(node.name)) {
+			if (
+				BOOLEAN_VALUE_PREFIX.test(node.name) &&
+				!testInsideExternalDeclaration(node)
+			) {
 				ctx.report({
 					node,
 					messageId: MSG_ID,
@@ -62,12 +66,17 @@ export const rule = defineRule({
 		}
 
 		function checkMethod(node: ESTree.MethodDefinition) {
-			if (node.kind === "method") {
+			if (node.kind === "method" && !node.override) {
 				checkPropertyName(node.key, node.computed);
 			}
 		}
 
-		function checkProperty(node: ESTree.PropertyDefinition) {
+		function checkProperty(
+			node: ESTree.PropertyDefinition | ESTree.AccessorProperty,
+		) {
+			if (node.override) {
+				return;
+			}
 			if (
 				testForFunctionValue(node.value) ||
 				testForFunctionType(node.typeAnnotation?.typeAnnotation)
@@ -83,6 +92,7 @@ export const rule = defineRule({
 
 			switch (type.type) {
 				case "TSFunctionType":
+				case "TSConstructorType":
 					return true;
 				case "TSParenthesizedType":
 					return testForFunctionType(type.typeAnnotation);
@@ -138,6 +148,8 @@ export const rule = defineRule({
 			TSAbstractMethodDefinition: checkMethod,
 			PropertyDefinition: checkProperty,
 			TSAbstractPropertyDefinition: checkProperty,
+			AccessorProperty: checkProperty,
+			TSAbstractAccessorProperty: checkProperty,
 			TSMethodSignature(node) {
 				if (node.kind === "method") {
 					checkPropertyName(node.key, node.computed);

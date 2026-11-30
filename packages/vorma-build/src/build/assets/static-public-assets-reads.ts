@@ -1,28 +1,734 @@
-import { createRequire } from "node:module";
-import { parse } from "@babel/parser";
-import type traverseModule from "@babel/traverse";
-import type { Binding, NodePath } from "@babel/traverse";
 import { Result } from "effect";
+import { parseSync, type ESTree } from "rolldown/utils";
 import { normalizePath } from "vite";
-
-// Babel's CommonJS entry exports the traversal function as `default`.
-const traverse = createRequire(import.meta.url)("@babel/traverse")
-	.default as typeof traverseModule;
-
-type ResolvedImport = {
-	readonly id: string;
-	readonly isClientEntry: boolean;
-};
+import {
+	collectPatternIdentifiers,
+	findModuleExport,
+	readBindingExport,
+	readModuleExports,
+	type AnyIdentifier,
+	type LexicalBinding,
+	type LexicalScope,
+	type ModuleExports,
+	type ResolvedImport,
+} from "./module-exports.js";
 
 type AssetValue =
 	| { readonly kind: "assets" }
 	| { readonly kind: "namespace"; readonly source: ResolvedImport };
 
-type Module = {
-	readonly program: NodePath;
-	readonly candidates: ReadonlyArray<NodePath>;
-	readonly imports: ReadonlyMap<string, ResolvedImport>;
+type CandidateNode =
+	| AnyIdentifier
+	| ESTree.MemberExpression
+	| ESTree.ObjectPattern
+	| ESTree.ObjectAssignmentTarget
+	| ESTree.ArrayPattern
+	| ESTree.ArrayAssignmentTarget;
+
+type Module = ModuleExports & {
+	readonly candidates: ReadonlyArray<CandidateNode>;
+	readonly parentMap: WeakMap<ESTree.Node, ESTree.Node>;
+	readonly scopeMap: WeakMap<ESTree.Node, LexicalScope>;
 };
+
+/** Extracts all static import, re-export, and string-literal dynamic import specifiers using OXC. */
+export function scanModuleImportSpecifiers(input: {
+	readonly id: string;
+	readonly code: string;
+	readonly language: "js" | "jsx" | "ts" | "tsx";
+}): {
+	readonly specifiers: ReadonlyArray<string>;
+	readonly program: ESTree.Program | undefined;
+} {
+	const parsed = Result.try(() => {
+		return parseSync(input.id, input.code, {
+			lang: input.language,
+			sourceType: "module",
+			preserveParens: false,
+		});
+	});
+	if (Result.isFailure(parsed) || parsed.success.errors.length > 0) {
+		return { specifiers: [], program: undefined };
+	}
+	const { module: mod, program } = parsed.success;
+	const specifiers = new Set<string>();
+	for (const imp of mod.staticImports) {
+		specifiers.add(imp.moduleRequest.value);
+	}
+	for (const exp of mod.staticExports) {
+		for (const entry of exp.entries) {
+			if (!entry.isType && entry.moduleRequest !== null) {
+				specifiers.add(entry.moduleRequest.value);
+			}
+		}
+	}
+	for (const dyn of mod.dynamicImports) {
+		const raw = input.code.slice(
+			dyn.moduleRequest.start,
+			dyn.moduleRequest.end,
+		);
+		const unquoted = parseQuotedStringLiteral(raw);
+		if (unquoted !== undefined) {
+			specifiers.add(unquoted);
+		}
+	}
+	return { specifiers: [...specifiers], program };
+}
+
+function parseQuotedStringLiteral(raw: string): string | undefined {
+	const trimmed = raw.trim();
+	if (trimmed.length < 2) {
+		return undefined;
+	}
+	const quote = trimmed[0];
+	if (quote === '"' && trimmed.endsWith('"')) {
+		const parsed = Result.try(() => JSON.parse(trimmed) as unknown);
+		return Result.isSuccess(parsed) && typeof parsed.success === "string"
+			? parsed.success
+			: undefined;
+	}
+	if (quote === "'" && trimmed.endsWith("'")) {
+		const inner = trimmed.slice(1, -1);
+		if (!inner.includes("\\")) {
+			return inner;
+		}
+		const normalized = `"${inner.replaceAll('"', '\\"').replaceAll("\\'", "'")}"`;
+		const parsed = Result.try(() => JSON.parse(normalized) as unknown);
+		return Result.isSuccess(parsed) && typeof parsed.success === "string"
+			? parsed.success
+			: undefined;
+	}
+	if (quote === "`" && trimmed.endsWith("`") && !trimmed.includes("${")) {
+		return trimmed.slice(1, -1);
+	}
+	return undefined;
+}
+
+function lookupBinding(
+	scope: LexicalScope | undefined,
+	name: string,
+): LexicalBinding | undefined {
+	let current = scope;
+	while (current !== undefined) {
+		const found = current.bindings.get(name);
+		if (found !== undefined) {
+			return found;
+		}
+		current = current.parent;
+	}
+	return undefined;
+}
+
+function nearestVarScope(scope: LexicalScope): LexicalScope {
+	let current = scope;
+	while (current.kind === "block" && current.parent !== undefined) {
+		current = current.parent;
+	}
+	return current;
+}
+
+function createScope(
+	kind: LexicalScope["kind"],
+	parent: LexicalScope | undefined,
+): LexicalScope {
+	return { kind, parent, bindings: new Map() };
+}
+
+function readExportImportName(
+	node: ESTree.IdentifierName | ESTree.StringLiteral,
+): string {
+	return node.type === "Identifier" ? node.name : node.value;
+}
+
+function hoistDeclarations(
+	statements: ReadonlyArray<ESTree.Statement | ESTree.ModuleDeclaration>,
+	scope: LexicalScope,
+): void {
+	const varScope = nearestVarScope(scope);
+	for (const stmt of statements) {
+		if (stmt.type === "ImportDeclaration") {
+			if (stmt.importKind === "type") {
+				continue;
+			}
+			const source = stmt.source.value;
+			for (const spec of stmt.specifiers) {
+				if (spec.type === "ImportNamespaceSpecifier") {
+					scope.bindings.set(spec.local.name, {
+						kind: "import-namespace",
+						source,
+					});
+				} else if (spec.type === "ImportDefaultSpecifier") {
+					scope.bindings.set(spec.local.name, {
+						kind: "import-named",
+						source,
+						imported: "default",
+					});
+				} else if (
+					spec.type === "ImportSpecifier" &&
+					spec.importKind !== "type"
+				) {
+					scope.bindings.set(spec.local.name, {
+						kind: "import-named",
+						source,
+						imported: readExportImportName(spec.imported),
+					});
+				}
+			}
+			continue;
+		}
+		const decl =
+			stmt.type === "ExportNamedDeclaration" && stmt.exportKind !== "type"
+				? stmt.declaration
+				: stmt.type === "ExportDefaultDeclaration"
+					? stmt.declaration
+					: stmt;
+		if (decl === null) {
+			continue;
+		}
+		if (decl.type === "VariableDeclaration") {
+			for (const declarator of decl.declarations) {
+				const ids: Array<AnyIdentifier> = [];
+				collectPatternIdentifiers(declarator.id, ids);
+				if (decl.kind === "const") {
+					for (const id of ids) {
+						scope.bindings.set(id.name, {
+							kind: "const",
+							declarator,
+							idNode: id,
+							scope,
+						});
+					}
+				} else {
+					const targetScope = decl.kind === "var" ? varScope : scope;
+					for (const id of ids) {
+						targetScope.bindings.set(id.name, { kind: "other" });
+					}
+				}
+			}
+		} else if (
+			(decl.type === "FunctionDeclaration" ||
+				decl.type === "ClassDeclaration") &&
+			decl.id !== null
+		) {
+			scope.bindings.set(decl.id.name, { kind: "other" });
+		}
+	}
+}
+
+function analyzeProgram(program: ESTree.Program): {
+	readonly moduleScope: LexicalScope;
+	readonly candidates: ReadonlyArray<CandidateNode>;
+	readonly parentMap: WeakMap<ESTree.Node, ESTree.Node>;
+	readonly scopeMap: WeakMap<ESTree.Node, LexicalScope>;
+	readonly sources: Set<string>;
+} {
+	const moduleScope = createScope("module", undefined);
+	const candidates: Array<CandidateNode> = [];
+	const parentMap = new WeakMap<ESTree.Node, ESTree.Node>();
+	const scopeMap = new WeakMap<ESTree.Node, LexicalScope>();
+	const sources = new Set<string>();
+
+	function recordNode(
+		node: ESTree.Node,
+		parent: ESTree.Node | undefined,
+		scope: LexicalScope,
+	): void {
+		if (parent !== undefined) {
+			parentMap.set(node, parent);
+		}
+		scopeMap.set(node, scope);
+	}
+
+	function declarePatternAsOther(
+		pattern: ESTree.BindingPattern | ESTree.Node | null | undefined,
+		scope: LexicalScope,
+	): void {
+		const ids: Array<AnyIdentifier> = [];
+		collectPatternIdentifiers(pattern, ids);
+		for (const id of ids) {
+			scope.bindings.set(id.name, { kind: "other" });
+		}
+	}
+
+	function visitPattern(
+		pattern: ESTree.Node | null | undefined,
+		parent: ESTree.Node,
+		scope: LexicalScope,
+	): void {
+		if (pattern === null || pattern === undefined) {
+			return;
+		}
+		recordNode(pattern, parent, scope);
+		switch (pattern.type) {
+			case "Identifier":
+				return;
+			case "ObjectPattern":
+				candidates.push(pattern);
+				for (const prop of pattern.properties) {
+					recordNode(prop, pattern, scope);
+					if (prop.type === "RestElement") {
+						visitPattern(prop.argument, prop, scope);
+					} else {
+						recordNode(prop.key, prop, scope);
+						if (prop.computed) {
+							visitExpr(prop.key, prop, scope);
+						}
+						visitPattern(prop.value, prop, scope);
+					}
+				}
+				return;
+			case "ArrayPattern":
+				candidates.push(pattern);
+				for (const element of pattern.elements) {
+					if (element !== null) {
+						visitPattern(element, pattern, scope);
+					}
+				}
+				return;
+			case "AssignmentPattern":
+				visitPattern(pattern.left, pattern, scope);
+				visitExpr(pattern.right, pattern, scope);
+				return;
+			case "RestElement":
+				visitPattern(pattern.argument, pattern, scope);
+				return;
+			default:
+				visitExpr(pattern, parent, scope);
+		}
+	}
+
+	function visitFunction(
+		node: ESTree.Function | ESTree.ArrowFunctionExpression,
+		parent: ESTree.Node,
+		outerScope: LexicalScope,
+	): void {
+		recordNode(node, parent, outerScope);
+		const fnScope = createScope("function", outerScope);
+		if (node.type === "FunctionExpression" && node.id !== null) {
+			fnScope.bindings.set(node.id.name, { kind: "other" });
+		}
+		for (const param of node.params) {
+			declarePatternAsOther(param, fnScope);
+			visitPattern(param, node, fnScope);
+		}
+		if (node.body !== null) {
+			if (node.body.type === "BlockStatement") {
+				visitBlockContents(node.body, node, fnScope);
+			} else {
+				visitExpr(node.body, node, fnScope);
+			}
+		}
+	}
+
+	function visitBlockContents(
+		block: ESTree.BlockStatement,
+		parent: ESTree.Node,
+		scope: LexicalScope,
+	): void {
+		recordNode(block, parent, scope);
+		hoistDeclarations(block.body, scope);
+		for (const stmt of block.body) {
+			visitStmt(stmt, block, scope);
+		}
+	}
+
+	function visitStmt(
+		stmt: ESTree.Statement | ESTree.ModuleDeclaration | null | undefined,
+		parent: ESTree.Node,
+		scope: LexicalScope,
+	): void {
+		if (stmt === null || stmt === undefined) {
+			return;
+		}
+		recordNode(stmt, parent, scope);
+		switch (stmt.type) {
+			case "ImportDeclaration":
+				if (stmt.importKind !== "type") {
+					sources.add(stmt.source.value);
+				}
+				return;
+			case "ExportAllDeclaration":
+				if (stmt.exportKind !== "type") {
+					sources.add(stmt.source.value);
+				}
+				return;
+			case "ExportNamedDeclaration":
+				if (stmt.exportKind === "type") {
+					return;
+				}
+				if (stmt.source !== null) {
+					sources.add(stmt.source.value);
+				}
+				if (stmt.declaration !== null) {
+					visitStmt(stmt.declaration, stmt, scope);
+				}
+				return;
+			case "ExportDefaultDeclaration":
+				if (
+					stmt.declaration.type === "FunctionDeclaration" ||
+					stmt.declaration.type === "ClassDeclaration"
+				) {
+					visitStmt(stmt.declaration, stmt, scope);
+				} else {
+					visitExpr(stmt.declaration, stmt, scope);
+				}
+				return;
+			case "VariableDeclaration":
+				for (const decl of stmt.declarations) {
+					recordNode(decl, stmt, scope);
+					visitPattern(decl.id, decl, scope);
+					if (decl.init !== null) {
+						visitExpr(decl.init, decl, scope);
+					}
+				}
+				return;
+			case "FunctionDeclaration":
+				visitFunction(stmt, parent, scope);
+				return;
+			case "ClassDeclaration":
+				visitClassBody(stmt.body, stmt, scope);
+				if (stmt.superClass !== null) {
+					visitExpr(stmt.superClass, stmt, scope);
+				}
+				return;
+			case "BlockStatement": {
+				const blockScope = createScope("block", scope);
+				visitBlockContents(stmt, parent, blockScope);
+				return;
+			}
+			case "ExpressionStatement":
+				visitExpr(stmt.expression, stmt, scope);
+				return;
+			case "ReturnStatement":
+			case "ThrowStatement":
+				if (stmt.argument !== null) {
+					visitExpr(stmt.argument, stmt, scope);
+				}
+				return;
+			case "IfStatement":
+				visitExpr(stmt.test, stmt, scope);
+				visitStmt(stmt.consequent, stmt, scope);
+				visitStmt(stmt.alternate, stmt, scope);
+				return;
+			case "WhileStatement":
+			case "DoWhileStatement":
+				visitExpr(stmt.test, stmt, scope);
+				visitStmt(stmt.body, stmt, scope);
+				return;
+			case "ForStatement": {
+				const loopScope = createScope("block", scope);
+				if (stmt.init !== null) {
+					if (stmt.init.type === "VariableDeclaration") {
+						hoistDeclarations([stmt.init], loopScope);
+						visitStmt(stmt.init, stmt, loopScope);
+					} else {
+						visitExpr(stmt.init, stmt, loopScope);
+					}
+				}
+				if (stmt.test !== null) {
+					visitExpr(stmt.test, stmt, loopScope);
+				}
+				if (stmt.update !== null) {
+					visitExpr(stmt.update, stmt, loopScope);
+				}
+				visitStmt(stmt.body, stmt, loopScope);
+				return;
+			}
+			case "ForInStatement":
+			case "ForOfStatement": {
+				const loopScope = createScope("block", scope);
+				if (stmt.left.type === "VariableDeclaration") {
+					hoistDeclarations([stmt.left], loopScope);
+					visitStmt(stmt.left, stmt, loopScope);
+				} else {
+					visitPattern(stmt.left, stmt, loopScope);
+				}
+				visitExpr(stmt.right, stmt, loopScope);
+				visitStmt(stmt.body, stmt, loopScope);
+				return;
+			}
+			case "SwitchStatement": {
+				visitExpr(stmt.discriminant, stmt, scope);
+				const switchScope = createScope("block", scope);
+				for (const item of stmt.cases) {
+					hoistDeclarations(item.consequent, switchScope);
+				}
+				for (const item of stmt.cases) {
+					recordNode(item, stmt, switchScope);
+					if (item.test !== null) {
+						visitExpr(item.test, item, switchScope);
+					}
+					for (const child of item.consequent) {
+						visitStmt(child, item, switchScope);
+					}
+				}
+				return;
+			}
+			case "TryStatement":
+				visitStmt(stmt.block, stmt, scope);
+				if (stmt.handler !== null) {
+					const catchScope = createScope("block", scope);
+					recordNode(stmt.handler, stmt, catchScope);
+					if (stmt.handler.param !== null) {
+						declarePatternAsOther(stmt.handler.param, catchScope);
+						visitPattern(
+							stmt.handler.param,
+							stmt.handler,
+							catchScope,
+						);
+					}
+					visitBlockContents(
+						stmt.handler.body,
+						stmt.handler,
+						catchScope,
+					);
+				}
+				if (stmt.finalizer !== null) {
+					visitStmt(stmt.finalizer, stmt, scope);
+				}
+				return;
+			case "LabeledStatement":
+				visitStmt(stmt.body, stmt, scope);
+				return;
+			case "WithStatement":
+				visitExpr(stmt.object, stmt, scope);
+				visitStmt(stmt.body, stmt, scope);
+				return;
+			default:
+				return;
+		}
+	}
+
+	function visitClassBody(
+		body: ESTree.ClassBody,
+		parent: ESTree.Node,
+		scope: LexicalScope,
+	): void {
+		recordNode(body, parent, scope);
+		for (const element of body.body) {
+			recordNode(element, body, scope);
+			if (element.type === "StaticBlock") {
+				const blockScope = createScope("block", scope);
+				hoistDeclarations(element.body, blockScope);
+				for (const stmt of element.body) {
+					visitStmt(stmt, element, blockScope);
+				}
+			} else if (
+				element.type === "MethodDefinition" ||
+				element.type === "PropertyDefinition" ||
+				element.type === "AccessorProperty"
+			) {
+				if (element.computed) {
+					visitExpr(element.key, element, scope);
+				}
+				if (element.value !== null) {
+					visitExpr(element.value, element, scope);
+				}
+			}
+		}
+	}
+
+	function visitExpr(
+		node: ESTree.Node | null | undefined,
+		parent: ESTree.Node,
+		scope: LexicalScope,
+	): void {
+		if (node === null || node === undefined) {
+			return;
+		}
+		recordNode(node, parent, scope);
+		switch (node.type) {
+			case "Identifier":
+				candidates.push(node);
+				return;
+			case "MemberExpression":
+				candidates.push(node);
+				visitExpr(node.object, node, scope);
+				if (node.computed) {
+					visitExpr(node.property, node, scope);
+				}
+				return;
+			case "ChainExpression":
+				visitExpr(node.expression, node, scope);
+				return;
+			case "ImportExpression":
+				if (
+					node.source.type === "Literal" &&
+					typeof node.source.value === "string"
+				) {
+					sources.add(node.source.value);
+				}
+				visitExpr(node.source, node, scope);
+				return;
+			case "AwaitExpression":
+			case "UnaryExpression":
+			case "UpdateExpression":
+			case "SpreadElement":
+			case "TSAsExpression":
+			case "TSSatisfiesExpression":
+			case "TSNonNullExpression":
+			case "TSTypeAssertion":
+			case "ParenthesizedExpression":
+				visitExpr(
+					"argument" in node ? node.argument : node.expression,
+					node,
+					scope,
+				);
+				return;
+			case "YieldExpression":
+				if (node.argument !== null) {
+					visitExpr(node.argument, node, scope);
+				}
+				return;
+			case "AssignmentExpression":
+				if (
+					node.left.type === "ObjectPattern" ||
+					node.left.type === "ArrayPattern"
+				) {
+					visitPattern(node.left, node, scope);
+				} else {
+					visitExpr(node.left, node, scope);
+				}
+				visitExpr(node.right, node, scope);
+				return;
+			case "BinaryExpression":
+			case "LogicalExpression":
+				visitExpr(node.left, node, scope);
+				visitExpr(node.right, node, scope);
+				return;
+			case "ConditionalExpression":
+				visitExpr(node.test, node, scope);
+				visitExpr(node.consequent, node, scope);
+				visitExpr(node.alternate, node, scope);
+				return;
+			case "CallExpression":
+			case "NewExpression":
+				visitExpr(node.callee, node, scope);
+				for (const arg of node.arguments) {
+					visitExpr(arg, node, scope);
+				}
+				return;
+			case "SequenceExpression":
+				for (const expr of node.expressions) {
+					visitExpr(expr, node, scope);
+				}
+				return;
+			case "ArrayExpression":
+				for (const element of node.elements) {
+					if (element !== null) {
+						visitExpr(element, node, scope);
+					}
+				}
+				return;
+			case "ObjectExpression":
+				for (const prop of node.properties) {
+					recordNode(prop, node, scope);
+					if (prop.type === "SpreadElement") {
+						visitExpr(prop.argument, prop, scope);
+					} else {
+						if (prop.computed) {
+							visitExpr(prop.key, prop, scope);
+						}
+						visitExpr(prop.value, prop, scope);
+					}
+				}
+				return;
+			case "TemplateLiteral":
+				for (const expr of node.expressions) {
+					visitExpr(expr, node, scope);
+				}
+				return;
+			case "TaggedTemplateExpression":
+				visitExpr(node.tag, node, scope);
+				visitExpr(node.quasi, node, scope);
+				return;
+			case "FunctionExpression":
+			case "ArrowFunctionExpression":
+				visitFunction(node, parent, scope);
+				return;
+			case "ClassExpression": {
+				const classScope = createScope("block", scope);
+				if (node.id !== null) {
+					classScope.bindings.set(node.id.name, { kind: "other" });
+				}
+				if (node.superClass !== null) {
+					visitExpr(node.superClass, node, classScope);
+				}
+				visitClassBody(node.body, node, classScope);
+				return;
+			}
+			case "JSXElement":
+				visitJsxOpening(node.openingElement, node, scope);
+				for (const child of node.children) {
+					visitJsxChild(child, node, scope);
+				}
+				return;
+			case "JSXFragment":
+				for (const child of node.children) {
+					visitJsxChild(child, node, scope);
+				}
+				return;
+			case "JSXExpressionContainer":
+				if (node.expression.type !== "JSXEmptyExpression") {
+					visitExpr(node.expression, node, scope);
+				}
+				return;
+			default:
+				return;
+		}
+	}
+
+	function visitJsxOpening(
+		opening: ESTree.JSXOpeningElement,
+		parent: ESTree.Node,
+		scope: LexicalScope,
+	): void {
+		recordNode(opening, parent, scope);
+		visitJsxName(opening.name, opening, scope);
+		for (const attr of opening.attributes) {
+			recordNode(attr, opening, scope);
+			if (attr.type === "JSXSpreadAttribute") {
+				visitExpr(attr.argument, attr, scope);
+			} else if (attr.value !== null) {
+				visitExpr(attr.value, attr, scope);
+			}
+		}
+	}
+
+	function visitJsxName(
+		name: ESTree.JSXElementName,
+		parent: ESTree.Node,
+		scope: LexicalScope,
+	): void {
+		recordNode(name, parent, scope);
+		if (name.type === "JSXMemberExpression") {
+			visitJsxName(name.object, name, scope);
+		}
+	}
+
+	function visitJsxChild(
+		child: ESTree.JSXChild,
+		parent: ESTree.Node,
+		scope: LexicalScope,
+	): void {
+		recordNode(child, parent, scope);
+		if (
+			child.type === "JSXElement" ||
+			child.type === "JSXFragment" ||
+			child.type === "JSXExpressionContainer"
+		) {
+			visitExpr(child, parent, scope);
+		} else if (child.type === "JSXSpreadChild") {
+			visitExpr(child.expression, child, scope);
+		}
+	}
+
+	hoistDeclarations(program.body, moduleScope);
+	for (const stmt of program.body) {
+		visitStmt(stmt, program, moduleScope);
+	}
+	return { moduleScope, candidates, parentMap, scopeMap, sources };
+}
 
 /** Tracks the exported asset binding through ESM imports and constant aliases. */
 export function createStaticPublicAssetsReadGraph() {
@@ -33,254 +739,223 @@ export function createStaticPublicAssetsReadGraph() {
 		readonly name: string;
 		readonly visited: ReadonlySet<unknown>;
 	}): AssetValue | undefined {
-		const { source, name } = input;
-		if (source.isClientEntry && name === "staticPublicAssets") {
-			return { kind: "assets" };
-		}
-		const key = `${source.id}\0${name}`;
-		if (input.visited.has(key)) {
-			return undefined;
-		}
-		const visited = new Set(input.visited).add(key);
-		const module = modules.get(source.id);
-		if (module === undefined) {
-			return undefined;
-		}
-		for (const statement of module.program.get("body") as Array<NodePath>) {
-			if (statement.isExportDefaultDeclaration() && name === "default") {
-				return resolveExpression({
-					module,
-					path: statement.get("declaration"),
-					visited,
+		const target = findModuleExport({
+			modules,
+			source: input.source,
+			name: input.name,
+		});
+		switch (target?.kind) {
+			case "assets":
+			case "namespace":
+				return target;
+			case "binding":
+				return resolveBinding({
+					module: target.module,
+					binding: target.identity,
+					visited: input.visited,
 				});
-			}
-			if (statement.isExportAllDeclaration()) {
-				const imported = module.imports.get(
-					statement.node.source.value,
-				);
-				if (imported !== undefined) {
-					const found = resolveExport({
-						source: imported,
-						name,
-						visited,
-					});
-					if (found !== undefined) {
-						return found;
-					}
-				}
-			}
-			if (!statement.isExportNamedDeclaration()) {
-				continue;
-			}
-			const source = statement.node.source;
-			for (const specifier of statement.get("specifiers")) {
-				if (readName(specifier.node.exported) !== name) {
-					continue;
-				}
-				const imported =
-					source == null
-						? undefined
-						: module.imports.get(source.value);
-				if (specifier.isExportNamespaceSpecifier()) {
-					return imported === undefined
-						? undefined
-						: { kind: "namespace", source: imported };
-				}
-				if (!specifier.isExportSpecifier()) {
-					continue;
-				}
-				return imported === undefined
-					? resolveExpression({
-							module,
-							path: specifier.get("local"),
-							visited,
-						})
-					: resolveExport({
-							source: imported,
-							name: readName(specifier.node.local),
-							visited,
-						});
-			}
-			const declaration = statement.get("declaration");
-			if (declaration.isVariableDeclaration()) {
-				const binding = statement.scope.getBinding(name);
-				if (
-					binding !== undefined &&
-					binding.path.parentPath === declaration
-				) {
-					return resolveBinding({ module, binding, visited });
-				}
-			}
+			case "expression":
+				return resolveExpression({
+					module: target.module,
+					node: target.identity,
+					scope: target.scope,
+					visited: input.visited,
+				});
+			case "external":
+			case undefined:
+				return undefined;
 		}
-		return undefined;
 	}
 
 	function resolveBinding(input: {
 		readonly module: Module;
-		readonly binding: Binding;
+		readonly binding: LexicalBinding;
 		readonly visited: ReadonlySet<unknown>;
 	}): AssetValue | undefined {
 		const { module, binding, visited } = input;
-		const path = binding.path;
-		if (
-			path.isImportSpecifier() ||
-			path.isImportDefaultSpecifier() ||
-			path.isImportNamespaceSpecifier()
-		) {
-			const declaration = path.parentPath;
-			if (
-				!declaration.isImportDeclaration() ||
-				declaration.node.importKind === "type"
-			) {
-				return undefined;
-			}
-			const source = module.imports.get(declaration.node.source.value);
+		const exported = readBindingExport(binding);
+		if (exported.kind !== "local") {
+			const source = module.imports.get(exported.source);
 			if (source === undefined) {
 				return undefined;
 			}
-			if (path.isImportNamespaceSpecifier()) {
-				return { kind: "namespace", source };
-			}
-			if (path.isImportSpecifier() && path.node.importKind === "type") {
-				return undefined;
-			}
-			return resolveExport({
-				source,
-				name: path.isImportDefaultSpecifier()
-					? "default"
-					: readName(path.node.imported),
-				visited,
-			});
+			return exported.kind === "namespace"
+				? { kind: "namespace", source }
+				: resolveExport({ source, name: exported.name, visited });
 		}
-		if (
-			!binding.constant ||
-			binding.kind !== "const" ||
-			!path.isVariableDeclarator()
-		) {
+		if (binding.kind !== "const") {
 			return undefined;
 		}
-		const identifierPath = findBoundIdentifierPath({
-			root: path.get("id") as NodePath,
-			identifier: binding.identifier,
+		return resolveTargetValue({
+			module,
+			node: binding.idNode,
+			visited,
 		});
-		return identifierPath === undefined
-			? undefined
-			: resolveTargetValue({
-					module,
-					path: identifierPath,
-					visited,
-				});
 	}
 
 	function resolveTargetValue(input: {
 		readonly module: Module;
-		readonly path: NodePath;
+		readonly node: ESTree.Node;
 		readonly visited: ReadonlySet<unknown>;
 	}): AssetValue | undefined {
 		const { module, visited } = input;
-		let target = input.path;
-		while (
-			target.parentPath?.isAssignmentPattern() &&
-			target.parentPath.get("left") === target
-		) {
-			target = target.parentPath;
+		let target: ESTree.Node = input.node;
+		while (true) {
+			const parent = module.parentMap.get(target);
+			if (
+				parent?.type === "AssignmentPattern" &&
+				parent.left === target
+			) {
+				target = parent;
+			} else {
+				break;
+			}
 		}
-		const parent = target.parentPath;
-		if (parent?.isVariableDeclarator() && parent.get("id") === target) {
+		const parent = module.parentMap.get(target);
+		if (
+			parent?.type === "VariableDeclarator" &&
+			parent.id === target &&
+			parent.init !== null
+		) {
 			return resolveExpression({
 				module,
-				path: parent.get("init") as NodePath,
+				node: parent.init,
+				scope: module.scopeMap.get(parent.init),
 				visited,
 			});
 		}
 		if (
-			parent?.isAssignmentExpression({ operator: "=" }) &&
-			parent.get("left") === target
+			parent?.type === "AssignmentExpression" &&
+			parent.operator === "=" &&
+			parent.left === target
 		) {
 			return resolveExpression({
 				module,
-				path: parent.get("right") as NodePath,
+				node: parent.right,
+				scope: module.scopeMap.get(parent.right),
 				visited,
 			});
 		}
-		if (
-			parent?.isObjectProperty() &&
-			parent.get("value") === target &&
-			parent.parentPath.isObjectPattern()
-		) {
-			const container = resolveTargetValue({
-				module,
-				path: parent.parentPath,
-				visited,
-			});
-			const name = readPropertyName(parent);
-			return container?.kind === "namespace" && name !== undefined
-				? resolveExport({ source: container.source, name, visited })
-				: undefined;
+		if (parent?.type === "Property" && parent.value === target) {
+			const grandParent = module.parentMap.get(parent);
+			if (grandParent?.type === "ObjectPattern") {
+				const container = resolveTargetValue({
+					module,
+					node: grandParent,
+					visited,
+				});
+				const name = readPropertyName(parent);
+				return container?.kind === "namespace" && name !== undefined
+					? resolveExport({ source: container.source, name, visited })
+					: undefined;
+			}
 		}
 		return undefined;
 	}
 
 	function resolveExpression(input: {
 		readonly module: Module;
-		readonly path: NodePath;
+		readonly node: ESTree.Node | null | undefined;
+		readonly scope: LexicalScope | undefined;
 		readonly visited: ReadonlySet<unknown>;
 	}): AssetValue | undefined {
-		const { module, path } = input;
-		if (path.node == null) {
+		const { module, node } = input;
+		if (node === null || node === undefined) {
 			return undefined;
 		}
-		if (input.visited.has(path.node)) {
+		if (input.visited.has(node)) {
 			return undefined;
 		}
-		const visited = new Set(input.visited).add(path.node);
-		if (path.isIdentifier()) {
-			const binding = path.scope.getBinding(path.node.name);
+		const visited = new Set(input.visited).add(node);
+		const scope = input.scope ?? module.scopeMap.get(node);
+		if (node.type === "Identifier") {
+			const binding = lookupBinding(scope, node.name);
 			return binding === undefined
 				? undefined
 				: resolveBinding({ module, binding, visited });
 		}
-		if (path.isMemberExpression() || path.isOptionalMemberExpression()) {
-			const object = resolveExpression({
+		if (node.type === "ChainExpression") {
+			return resolveExpression({
 				module,
-				path: path.get("object") as NodePath,
+				node: node.expression,
+				scope,
 				visited,
 			});
-			const name = readPropertyName(path);
+		}
+		if (node.type === "MemberExpression") {
+			const object = resolveExpression({
+				module,
+				node: node.object,
+				scope,
+				visited,
+			});
+			const name = readPropertyName(node);
 			return object?.kind !== "namespace" || name === undefined
 				? undefined
 				: resolveExport({ source: object.source, name, visited });
 		}
-		if (path.isAwaitExpression()) {
-			const argument = path.get("argument");
+		if (node.type === "AwaitExpression") {
+			const argument = node.argument;
 			if (
-				argument.isCallExpression() &&
-				argument.get("callee").isImport()
+				argument.type === "ImportExpression" &&
+				argument.source.type === "Literal" &&
+				typeof argument.source.value === "string"
 			) {
-				const [specifier] = argument.node.arguments;
-				const source =
-					specifier?.type === "StringLiteral"
-						? module.imports.get(specifier.value)
-						: undefined;
+				const source = module.imports.get(argument.source.value);
 				return source === undefined
 					? undefined
 					: { kind: "namespace", source };
 			}
 		}
 		if (
-			path.isTSAsExpression() ||
-			path.isTSSatisfiesExpression() ||
-			path.isTSNonNullExpression() ||
-			path.isTSTypeAssertion() ||
-			path.isParenthesizedExpression()
+			node.type === "TSAsExpression" ||
+			node.type === "TSSatisfiesExpression" ||
+			node.type === "TSNonNullExpression" ||
+			node.type === "TSTypeAssertion" ||
+			node.type === "ParenthesizedExpression"
 		) {
 			return resolveExpression({
 				module,
-				path: path.get("expression") as NodePath,
+				node: node.expression,
+				scope,
 				visited,
 			});
 		}
 		return undefined;
+	}
+
+	async function recordParsedProgram(input: {
+		readonly id: string;
+		readonly program: ESTree.Program;
+		readonly resolveImportFn: (
+			source: string,
+		) => Promise<ResolvedImport | undefined>;
+	}): Promise<void> {
+		const analyzed = analyzeProgram(input.program);
+		const imports = new Map<string, ResolvedImport>();
+		const module: Module = {
+			exports: new Map(),
+			starExports: [],
+			imports,
+			candidates: analyzed.candidates,
+			parentMap: analyzed.parentMap,
+			scopeMap: analyzed.scopeMap,
+		};
+		readModuleExports({
+			program: input.program,
+			moduleScope: analyzed.moduleScope,
+			module,
+			sources: analyzed.sources,
+		});
+		await Promise.all(
+			[...analyzed.sources].map(async (name) => {
+				const source = await input.resolveImportFn(name);
+				if (source !== undefined) {
+					imports.set(name, source);
+				}
+			}),
+		);
+		modules.set(input.id, module);
 	}
 
 	return {
@@ -327,6 +1002,7 @@ export function createStaticPublicAssetsReadGraph() {
 			}
 			return evicted;
 		},
+		recordParsedProgram,
 		async recordModule(input: {
 			readonly id: string;
 			readonly code: string;
@@ -336,69 +1012,20 @@ export function createStaticPublicAssetsReadGraph() {
 			) => Promise<ResolvedImport | undefined>;
 		}): Promise<void> {
 			const parsed = Result.try(() => {
-				return parse(input.code, {
+				return parseSync(input.id, input.code, {
+					lang: input.language,
 					sourceType: "module",
-					plugins: [
-						...(input.language === "ts" || input.language === "tsx"
-							? ["typescript" as const]
-							: []),
-						...(input.language === "jsx" || input.language === "tsx"
-							? ["jsx" as const]
-							: []),
-					],
+					preserveParens: false,
 				});
 			});
-			if (Result.isFailure(parsed)) {
+			if (Result.isFailure(parsed) || parsed.success.errors.length > 0) {
 				return;
 			}
-			const program = parsed.success;
-			const sources = new Set<string>();
-			const candidates: Array<NodePath> = [];
-			let root: NodePath | undefined;
-			traverse(program, {
-				Program(path) {
-					root = path;
-				},
-				ImportDeclaration(path) {
-					sources.add(path.node.source.value);
-				},
-				ExportNamedDeclaration(path) {
-					if (path.node.source != null) {
-						sources.add(path.node.source.value);
-					}
-				},
-				ExportAllDeclaration(path) {
-					sources.add(path.node.source.value);
-				},
-				CallExpression(path) {
-					const [source] = path.node.arguments;
-					if (
-						path.get("callee").isImport() &&
-						source?.type === "StringLiteral"
-					) {
-						sources.add(source.value);
-					}
-				},
-				ReferencedIdentifier(path) {
-					candidates.push(path);
-				},
-				"MemberExpression|OptionalMemberExpression"(path) {
-					candidates.push(path);
-				},
-				"ObjectPattern|ArrayPattern"(path) {
-					candidates.push(path);
-				},
+			await recordParsedProgram({
+				id: input.id,
+				program: parsed.success.program,
+				resolveImportFn: input.resolveImportFn,
 			});
-			const imports = new Map<string, ResolvedImport>();
-			await Promise.all(
-				[...sources].map(async (name) => {
-					const source = await input.resolveImportFn(name);
-					if (source !== undefined) {
-						imports.set(name, source);
-					}
-				}),
-			);
-			modules.set(input.id, { program: root!, candidates, imports });
 		},
 		findRead(
 			id: string,
@@ -407,30 +1034,30 @@ export function createStaticPublicAssetsReadGraph() {
 			if (module === undefined) {
 				return undefined;
 			}
-			for (const path of module.candidates.toSorted(
-				(a, b) => (a.node.start ?? 0) - (b.node.start ?? 0),
+			for (const node of module.candidates.toSorted(
+				(a, b) => a.start - b.start,
 			)) {
-				if (path.findParent((parent) => parent.isTSType())) {
-					continue;
-				}
-				if (path.isObjectPattern() || path.isArrayPattern()) {
+				if (
+					node.type === "ObjectPattern" ||
+					node.type === "ArrayPattern"
+				) {
 					const targetValue = resolveTargetValue({
 						module,
-						path,
+						node,
 						visited: new Set(),
 					});
 					if (targetValue?.kind === "assets") {
 						return {
 							kind: "read",
-							offset: path.node.start ?? 0,
+							offset: node.start,
 						};
 					}
 					if (
-						path.isObjectPattern() &&
+						node.type === "ObjectPattern" &&
 						targetValue?.kind === "namespace"
 					) {
-						for (const property of path.get("properties")) {
-							if (!property.isObjectProperty()) {
+						for (const property of node.properties) {
+							if (property.type !== "Property") {
 								continue;
 							}
 							const name = readPropertyName(property);
@@ -444,81 +1071,89 @@ export function createStaticPublicAssetsReadGraph() {
 							) {
 								continue;
 							}
-							let boundTarget = property.get("value") as NodePath;
-							while (boundTarget.isAssignmentPattern()) {
-								boundTarget = boundTarget.get(
-									"left",
-								) as NodePath;
+							let boundTarget: ESTree.Node = property.value;
+							while (boundTarget.type === "AssignmentPattern") {
+								boundTarget = boundTarget.left;
 							}
 							if (
-								boundTarget.isObjectPattern() ||
-								boundTarget.isArrayPattern()
+								boundTarget.type === "ObjectPattern" ||
+								boundTarget.type === "ArrayPattern"
 							) {
 								continue;
 							}
-							if (boundTarget.isIdentifier()) {
-								const binding = boundTarget.scope.getBinding(
-									boundTarget.node.name,
+							if (boundTarget.type === "Identifier") {
+								const binding = lookupBinding(
+									module.scopeMap.get(boundTarget),
+									boundTarget.name,
 								);
 								if (
 									binding !== undefined &&
-									binding.identifier === boundTarget.node &&
-									binding.constant &&
 									binding.kind === "const" &&
-									binding.path.isVariableDeclarator()
+									binding.idNode === boundTarget
 								) {
 									continue;
 								}
 							}
 							return {
 								kind: "read",
-								offset:
-									property.node.key.start ??
-									property.node.start ??
-									path.node.start ??
-									0,
+								offset: property.key.start ?? property.start,
 							};
 						}
 					}
 					continue;
 				}
 				if (
-					resolveExpression({ module, path, visited: new Set() })
-						?.kind !== "assets"
+					resolveExpression({
+						module,
+						node,
+						scope: module.scopeMap.get(node),
+						visited: new Set(),
+					})?.kind !== "assets"
 				) {
 					continue;
 				}
-				let expression = path;
-				while (
-					expression.parentPath?.isTSAsExpression() ||
-					expression.parentPath?.isTSSatisfiesExpression() ||
-					expression.parentPath?.isTSNonNullExpression() ||
-					expression.parentPath?.isParenthesizedExpression()
-				) {
-					expression = expression.parentPath;
+				let expression: ESTree.Node = node;
+				while (true) {
+					const parent = module.parentMap.get(expression);
+					if (
+						parent?.type === "TSAsExpression" ||
+						parent?.type === "TSSatisfiesExpression" ||
+						parent?.type === "TSNonNullExpression" ||
+						parent?.type === "TSTypeAssertion" ||
+						parent?.type === "ParenthesizedExpression" ||
+						parent?.type === "ChainExpression"
+					) {
+						expression = parent;
+					} else {
+						break;
+					}
 				}
-				const parent = expression.parentPath;
+				const parent = module.parentMap.get(expression);
 				if (
-					parent?.isExportSpecifier() ||
-					parent?.isExportDefaultDeclaration()
+					parent?.type === "ExportSpecifier" ||
+					parent?.type === "ExportDefaultDeclaration"
 				) {
 					continue;
 				}
 				if (
-					parent?.isVariableDeclarator() &&
-					parent.get("id").isIdentifier() &&
-					parent.get("init") === expression &&
-					parent.parentPath.isVariableDeclaration({ kind: "const" })
+					parent?.type === "VariableDeclarator" &&
+					parent.id.type === "Identifier" &&
+					parent.init === expression
 				) {
-					continue;
+					const grandParent = module.parentMap.get(parent);
+					if (
+						grandParent?.type === "VariableDeclaration" &&
+						grandParent.kind === "const"
+					) {
+						continue;
+					}
 				}
 				return {
 					kind: "read",
 					offset:
-						(path.isMemberExpression() ||
-						path.isOptionalMemberExpression()
-							? path.node.property.start
-							: path.node.start) ?? 0,
+						node.type === "MemberExpression"
+							? node.property.start
+							: node.start,
 				};
 			}
 			return undefined;
@@ -532,48 +1167,20 @@ function normalizeModuleFilePath(id: string): string {
 	return normalizePath(filePath);
 }
 
-function findBoundIdentifierPath(input: {
-	readonly root: NodePath;
-	readonly identifier: unknown;
-}): NodePath | undefined {
-	if (input.root.node === input.identifier) {
-		return input.root;
-	}
-	let found: NodePath | undefined;
-	input.root.traverse({
-		Identifier(candidate) {
-			if (candidate.node === input.identifier) {
-				found = candidate;
-				candidate.stop();
-			}
-		},
-	});
-	return found;
-}
-
-type NameNode = {
-	readonly type: string;
-	readonly name?: string;
-	readonly value?: unknown;
-};
-function readName(node: NameNode): string {
-	return node.type === "StringLiteral" ? String(node.value) : node.name!;
-}
-function readPropertyName(path: NodePath): string | undefined {
-	if (
-		!path.isMemberExpression() &&
-		!path.isOptionalMemberExpression() &&
-		!path.isObjectProperty()
-	) {
-		return undefined;
-	}
-	const property = path.isObjectProperty()
-		? path.node.key
-		: path.node.property;
-	if (property.type === "StringLiteral") {
+function readPropertyName(
+	node:
+		| ESTree.MemberExpression
+		| ESTree.BindingProperty
+		| ESTree.ObjectProperty
+		| ESTree.AssignmentTargetPropertyIdentifier
+		| ESTree.AssignmentTargetPropertyProperty,
+): string | undefined {
+	const property =
+		node.type === "MemberExpression" ? node.property : node.key;
+	if (property.type === "Literal" && typeof property.value === "string") {
 		return property.value;
 	}
-	if (!path.node.computed && property.type === "Identifier") {
+	if (!node.computed && property.type === "Identifier") {
 		return property.name;
 	}
 	if (

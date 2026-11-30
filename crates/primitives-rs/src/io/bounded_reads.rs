@@ -71,14 +71,15 @@ pub fn read_to_end<R: io::Read + ?Sized>(
 	let initial_size = output.len();
 	let mut chunk = [0; READ_CHUNK_SIZE];
 	loop {
-		let available = prepare_read(output, options)?;
-		let count = match reader.read(&mut chunk[..available]) {
+		let step = prepare_read(output, options)?;
+		let read_len = step.read_len();
+		let count = match reader.read(&mut chunk[..read_len]) {
 			Ok(0) => return Ok(output.len() - initial_size),
 			Ok(count) => count,
 			Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
 			Err(error) => return Err(ReadError::Io(error)),
 		};
-		append_read(output, &chunk[..count], options)?;
+		apply_read(output, &chunk, read_len, count, step, options)?;
 	}
 }
 
@@ -94,45 +95,93 @@ pub async fn read_to_end_async<R: tokio::io::AsyncRead + Unpin + ?Sized>(
 ) -> Result<usize, ReadError> {
 	use tokio::io::AsyncReadExt;
 	let initial_size = output.len();
-	let mut chunk = [0; READ_CHUNK_SIZE];
+	let remaining = options
+		.max_size
+		.checked_sub(initial_size)
+		.ok_or(ReadError::LimitExceeded {
+			max: options.max_size,
+		})?;
+	let chunk_len = remaining.clamp(1, READ_CHUNK_SIZE);
+	let mut chunk = Vec::new();
+	chunk
+		.try_reserve_exact(chunk_len)
+		.map_err(|_| ReadError::AllocationFailed)?;
+	chunk.resize(chunk_len, 0);
 	loop {
-		let available = prepare_read(output, options)?;
-		let count = match reader.read(&mut chunk[..available]).await {
+		let step = prepare_read(output, options)?;
+		let read_len = step.read_len();
+		let count = match reader.read(&mut chunk[..read_len]).await {
 			Ok(0) => return Ok(output.len() - initial_size),
 			Ok(count) => count,
 			Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
 			Err(error) => return Err(ReadError::Io(error)),
 		};
-		append_read(output, &chunk[..count], options)?;
+		apply_read(output, &chunk, read_len, count, step, options)?;
 	}
 }
 
-fn prepare_read(output: &mut Vec<u8>, options: ReadOptions) -> Result<usize, ReadError> {
+#[derive(Clone, Copy)]
+enum ReadStep {
+	Fill(usize),
+	ProbeOverflow,
+}
+
+impl ReadStep {
+	fn read_len(self) -> usize {
+		match self {
+			Self::Fill(available) => available,
+			Self::ProbeOverflow => 1,
+		}
+	}
+}
+
+fn prepare_read(output: &mut Vec<u8>, options: ReadOptions) -> Result<ReadStep, ReadError> {
 	let remaining = options
 		.max_size
 		.checked_sub(output.len())
 		.ok_or(ReadError::LimitExceeded {
 			max: options.max_size,
 		})?;
+	if remaining == 0 {
+		return Ok(ReadStep::ProbeOverflow);
+	}
 	let available = remaining.min(READ_CHUNK_SIZE);
 	if output.capacity() - output.len() < available {
-		let capacity = output
+		let doubled = output
 			.capacity()
 			.saturating_mul(2)
 			.max(output.len() + available)
 			.min(options.max_size);
-		output
-			.try_reserve_exact(capacity - output.len())
-			.map_err(|_| ReadError::AllocationFailed)?;
+		if output.try_reserve_exact(doubled - output.len()).is_err() {
+			output
+				.try_reserve_exact(available)
+				.map_err(|_| ReadError::AllocationFailed)?;
+		}
 	}
-	Ok(available.max(1))
+	Ok(ReadStep::Fill(available))
 }
-fn append_read(output: &mut Vec<u8>, bytes: &[u8], options: ReadOptions) -> Result<(), ReadError> {
-	if output.len() == options.max_size {
-		return Err(ReadError::LimitExceeded {
-			max: options.max_size,
-		});
+
+fn apply_read(
+	output: &mut Vec<u8>,
+	chunk: &[u8],
+	read_len: usize,
+	count: usize,
+	step: ReadStep,
+	options: ReadOptions,
+) -> Result<(), ReadError> {
+	if count > read_len {
+		return Err(ReadError::Io(io::Error::new(
+			io::ErrorKind::InvalidData,
+			"reader returned more bytes than the provided buffer length",
+		)));
 	}
-	output.extend_from_slice(bytes);
-	Ok(())
+	match step {
+		ReadStep::ProbeOverflow => Err(ReadError::LimitExceeded {
+			max: options.max_size,
+		}),
+		ReadStep::Fill(_) => {
+			output.extend_from_slice(&chunk[..count]);
+			Ok(())
+		}
+	}
 }

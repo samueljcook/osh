@@ -1,15 +1,15 @@
 import { Result } from "effect";
 import { normalizePath } from "vite";
-import { getClientViewEntries } from "../generation/client-view-entries.ts";
-import { toClientBuildId } from "../output/content-hash.ts";
-import type { ServerBuildMetadata } from "../publication/assemble-artifacts.ts";
-import { projectBrowserContracts } from "../publication/browser-contracts.ts";
+import { getClientViewEntries } from "../generation/client-view-entries.js";
+import { toClientBuildId } from "../output/content-hash.js";
+import type { ServerBuildMetadata } from "../publication/assemble-artifacts.js";
+import { projectBrowserContracts } from "../publication/browser-contracts.js";
 import {
 	BUILD_METADATA_FORMAT_VERSION,
 	type ClientModule,
-} from "../publication/build-metadata.ts";
-import type { DevBuild, DevClient } from "./build.ts";
-import type { IndexHtmlParts } from "./index-html.ts";
+} from "../publication/build-metadata.js";
+import type { DevBuild, DevClient } from "./build.js";
+import type { IndexHtmlParts } from "./index-html.js";
 
 /**
  * The decoded URL path at which Vite serves a module id, as Vite's own import

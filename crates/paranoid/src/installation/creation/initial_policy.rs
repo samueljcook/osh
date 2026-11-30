@@ -1,5 +1,6 @@
 //! Initial metadata derived from actual code, explicit choices and the installation's real control.
 
+use crate::contract::{ComponentPolicy, StateContractError};
 use crate::fleet::counter::state::{
 	CounterComponent, CounterInitialOrigin, CounterInitialPolicyError, CounterInitialPolicyFields,
 };
@@ -10,14 +11,13 @@ use crate::fleet::scalar::{
 	FleetScalarCode, FleetScalarInitialOrigin, FleetScalarInitialPolicyFields,
 	NativeFleetScalarCodeError,
 };
-use crate::installation::contract::{ComponentPolicy, StateContractError};
 use crate::installation::control_state::InstallationControlComponent;
 use crate::kv::raw::core_component::CoreRawComponent;
+use crate::participant::ParticipantSchema;
 use crate::queue::{
 	QueueAuxiliaryComponent, QueueGroupError, QueueInitialSourcePolicyError, QueueJobComponent,
 	QueueJobInitialPolicyFields, QueueRecoveryPolicy,
 };
-use crate::runtime::participation::state::ParticipantSchema;
 use crate::scope::selection::ScopeSelectionError;
 
 use super::{NativeMappingOrigin, PgBackendRegistrationSchema};

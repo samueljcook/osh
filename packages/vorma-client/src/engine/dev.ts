@@ -1,19 +1,22 @@
 import { type ResourceScope } from "primitives-ts/resource-scopes";
 import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
-import type { AnyPatternMatch } from "../generated-types.ts";
-import { DEV_CONTROLS_PROTOCOL } from "../protocol/constants.ts";
-import type { RevalidationResult } from "../results.ts";
-import type { ClientLoaderCtx, RendererNeutralViewDef } from "../views.ts";
-import { invokeClientLoader, type RunningLoader } from "./client-loaders.ts";
-import { commitFrame } from "./commit.ts";
-import type { Frame, RouteEntry } from "./core-state.ts";
-import type { ClientCtx } from "./ctx.ts";
-import { reportFailure } from "./events.ts";
-import { enableDevModules } from "./modules.ts";
-import { restartActiveCandidate } from "./nav.ts";
-import { retirePreparationsAndOutputs } from "./prefetch.ts";
-import type { PreparedPage } from "./prepare.ts";
-import { registerRevalidationDemand } from "./revalidation.ts";
+import { DEV_CONTROLS_PROTOCOL } from "../protocol/constants.js";
+import type { AnyPatternMatch } from "../protocol/generated-types.js";
+import type { RevalidationResult } from "../protocol/results.js";
+import type {
+	ClientLoaderCtx,
+	RendererNeutralViewDef,
+} from "../protocol/views.js";
+import { invokeClientLoader, type RunningLoader } from "./client-loaders.js";
+import { commitFrame } from "./commit.js";
+import type { Frame, RouteEntry } from "./core-state.js";
+import type { ClientCtx } from "./ctx.js";
+import { reportFailure } from "./events.js";
+import { enableDevModules } from "./modules.js";
+import { restartActiveCandidate } from "./nav.js";
+import { retirePreparationsAndOutputs } from "./prefetch.js";
+import type { PreparedPage } from "./prepare.js";
+import { registerRevalidationDemand } from "./revalidation.js";
 
 /*
 Development controls: `vorma dev` reaches the client through

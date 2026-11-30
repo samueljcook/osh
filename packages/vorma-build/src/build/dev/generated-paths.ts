@@ -1,6 +1,6 @@
-import type { ResolvedDev } from "../config/resolve-config.ts";
-import type { ApplicationSourceLayout } from "../config/source-layout.ts";
-import type { CargoMetadata } from "./cargo-metadata.ts";
+import type { ResolvedDev } from "../config/resolve-config.js";
+import type { ApplicationSourceLayout } from "../config/source-layout.js";
+import type { CargoMetadata } from "./cargo-metadata.js";
 
 /**
  * The source layout, what Cargo reports for the server's manifest, and the

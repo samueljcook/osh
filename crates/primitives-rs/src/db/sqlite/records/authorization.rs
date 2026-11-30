@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Authorization state lasts for the enclosing transaction, including after a
 /// record view is dropped. No prepared statement escapes a transaction method.
-pub(in crate::db::sqlite) struct TableAuthorization {
+pub(crate) struct TableAuthorization {
 	state: AtomicU8,
 }
 
@@ -17,13 +17,13 @@ enum TableAuthorizationState {
 }
 
 impl TableAuthorization {
-	pub(in crate::db::sqlite) fn new() -> Self {
+	pub(crate) fn new() -> Self {
 		Self {
 			state: AtomicU8::new(TableAuthorizationState::Unprotected as u8),
 		}
 	}
 
-	pub(in crate::db::sqlite) fn reset(&self) {
+	pub(crate) fn reset(&self) {
 		assert!(
 			!matches!(self.state(), TableAuthorizationState::LibraryAccess),
 			"record access ends before transaction authorization resets"
@@ -60,7 +60,7 @@ impl TableAuthorization {
 		}
 	}
 
-	pub(in crate::db::sqlite) fn allows(&self, context: AuthContext<'_>) -> bool {
+	pub(crate) fn allows(&self, context: AuthContext<'_>) -> bool {
 		let library_access = match self.state() {
 			TableAuthorizationState::Unprotected => return true,
 			TableAuthorizationState::Protected => false,

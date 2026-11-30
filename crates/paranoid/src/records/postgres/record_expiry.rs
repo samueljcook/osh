@@ -4,13 +4,13 @@ use super::{DatabaseOperationKind, PgPointStorage, SchemaError, WriteTx, owned_p
 use crate::db::{AuditedSql, AuditedSqlBuilder, PgIdentifier, PgQualifiedTableName};
 use primitives_rs::crypto::algorithms::blake3;
 
-pub(crate) fn record_expiry_index_name(table: &PgQualifiedTableName) -> PgIdentifier {
+pub fn record_expiry_index_name(table: &PgQualifiedTableName) -> PgIdentifier {
 	let digest = blake3::hash(table.quoted().to_string().as_bytes()).to_hex();
 	PgIdentifier::new(format!("paranoid_record_expiry_{}", &digest[..24]))
 		.expect("the generated expiry index name is a valid identifier")
 }
 
-pub(crate) fn record_expiry_index_statement(
+pub fn record_expiry_index_statement(
 	table: &PgQualifiedTableName,
 	index: &PgIdentifier,
 	allow_existing: bool,
@@ -29,10 +29,7 @@ pub(crate) fn record_expiry_index_statement(
 	sql.finish()
 }
 
-pub(crate) fn record_expiry_index_check(
-	table: &PgQualifiedTableName,
-	index: &PgIdentifier,
-) -> AuditedSql {
+pub fn record_expiry_index_check(table: &PgQualifiedTableName, index: &PgIdentifier) -> AuditedSql {
 	let qualified_index = PgQualifiedTableName::new(table.schema().clone(), index.clone());
 	let index_name = qualified_index.quoted().to_string();
 	let table_name = table.quoted().to_string();
@@ -66,7 +63,7 @@ pub(crate) fn record_expiry_index_check(
 }
 
 impl PgPointStorage {
-	pub(crate) async fn create_record_expiry_index(
+	pub async fn create_record_expiry_index(
 		&self,
 		tx: &mut WriteTx<'_>,
 	) -> Result<(), SchemaError> {

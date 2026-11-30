@@ -190,20 +190,25 @@ impl HarnessClient {
 		}
 	}
 
-	/// Closes a connection that the harness opened. If both the work and closure fail,
-	/// the work error includes the closure failure in its cleanup failures.
+	/// Closes a connection that the harness opened under `client_connect_timeout`. If both the
+	/// work and closure fail, the work error includes the closure failure in its cleanup failures.
 	pub(crate) async fn close<T>(
 		&self,
 		connection: PgConnection,
 		outcome: Result<T, PgTestHarnessError>,
 	) -> Result<T, PgTestHarnessError> {
-		let closed = connection.close().await.map_err(|error| {
-			PgTestHarnessError::with_source(
+		let closed = match tokio::time::timeout(self.connect_timeout, connection.close()).await {
+			Ok(Ok(())) => Ok(()),
+			Ok(Err(error)) => Err(PgTestHarnessError::with_source(
 				PgTestHarnessPhase::ClientClose,
 				"could not close a harness connection",
 				error,
-			)
-		});
+			)),
+			Err(_) => Err(PgTestHarnessError::new(
+				PgTestHarnessPhase::ClientClose,
+				"could not close a harness connection: the client_connect_timeout elapsed",
+			)),
+		};
 		match (outcome, closed) {
 			(Ok(value), Ok(())) => Ok(value),
 			(Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),

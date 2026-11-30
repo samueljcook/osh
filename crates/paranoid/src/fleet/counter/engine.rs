@@ -6,13 +6,13 @@
 use crate::runtime::admission::observation::PgOperationAdmission;
 use std::{num::NonZeroU32, sync::Arc};
 
+use crate::contract::{ContractStateReadError, StateContractError};
+use crate::db::ProtocolError;
 use crate::db::{
 	Database, DatabaseError, TransactionFailure, WriteDatabase, run_transaction_read,
 	run_transaction_write,
 };
 use crate::fleet::scalar_codec::ValueError;
-use crate::installation::ProtocolError;
-use crate::installation::contract::{ContractStateReadError, StateContractError};
 use crate::records::postgres::v10::relocating_point::{
 	PgRelocatingPointStorage, RelocatingPointBinding, RelocatingPointError,
 };

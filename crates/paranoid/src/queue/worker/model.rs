@@ -95,14 +95,13 @@ pub struct WorkerConfig {
 	pub execution_heartbeat_interval: Duration,
 	/// What happens to a job that fails for the last time.
 	pub dead_letters: QueueDeadLetterPolicy,
-	/// Maximum graceful wait after a long-running worker receives a stop request.
+	/// Maximum wait for running jobs to finish after the worker stops claiming.
 	pub shutdown_grace_period: Duration,
 	/// Maximum wait for one worker-owned database operation. It is positive and at most
 	/// [`MAX_WORKER_DATABASE_OPERATION_TIMEOUT`](crate::queue::MAX_WORKER_DATABASE_OPERATION_TIMEOUT).
 	pub database_operation_timeout: Duration,
-	/// Wait after the first failed claim attempt of a long-running worker. Each further
-	/// consecutive failure doubles the wait up to `claim_error_max_backoff`, and a successful
-	/// claim resets it. It must be positive.
+	/// Positive wait after the first retryable claim failure. Each consecutive retryable
+	/// failure doubles the wait up to `claim_error_max_backoff`. A successful claim resets it.
 	pub claim_error_min_backoff: Duration,
 	/// Longest wait after consecutive failed claim attempts of a long-running worker. It must
 	/// be at least `claim_error_min_backoff`.
@@ -215,14 +214,6 @@ impl WorkerOwnerId {
 			.expect("a worker name and a generated suffix form a valid worker owner id"))
 	}
 
-	/// Validates and copies owner ID text that Queue did not generate, which means that tests
-	/// can exercise claims that share a label.
-	#[cfg(feature = "__internal")]
-	#[doc(hidden)]
-	pub fn from_text_for_tests(text: impl Into<String>) -> Result<Self, WorkerOwnerIdError> {
-		Self::from_validated_text(text.into())
-	}
-
 	/// Returns the worker owner label stored in running queue rows.
 	pub fn as_str(&self) -> &str {
 		&self.value
@@ -285,11 +276,10 @@ pub struct WorkerRunLoopSummary {
 	pub lost_ownership_count: u32,
 }
 
-#[cfg(feature = "__internal")]
+#[cfg(test)]
 impl WorkerRunLoopSummary {
 	/// Builds a value so that tests can state an expected result.
-	#[doc(hidden)]
-	pub fn for_tests(
+	pub(in crate::queue) fn for_tests(
 		claimed_count: u32,
 		succeeded_count: u32,
 		retried_count: u32,
@@ -329,12 +319,11 @@ pub(in crate::queue) enum WorkerTaskState {
 	Consumed,
 }
 
-#[cfg(feature = "__internal")]
-#[doc(hidden)]
+#[cfg(test)]
 impl WorkerHandle {
 	/// Builds a handle around an already-spawned worker task and the signal
 	/// that stops it.
-	pub fn from_signal_and_join_handle(
+	pub(in crate::queue) fn from_signal_and_join_handle(
 		worker_shutdown_signal: RuntimeCancellationSignal,
 		join_handle: tokio::task::JoinHandle<Result<WorkerRunLoopSummary, WorkerRunError>>,
 	) -> Self {
@@ -345,9 +334,8 @@ impl WorkerHandle {
 	}
 }
 
-#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ProcessedJobOutcome {
+pub(in crate::queue) enum ProcessedJobOutcome {
 	Succeeded,
 	Retried,
 	Failed,

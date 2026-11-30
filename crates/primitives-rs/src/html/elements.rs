@@ -1,17 +1,17 @@
 //! HTML construction with context-specific escaping and explicit raw-content forms.
 //!
-//! Ordinary strings are text. JavaScript, CSS, HTML, and JavaScript URLs require
+//! Ordinary strings are text. JavaScript, CSS, HTML, and URLs with other than the
+//! supported schemes require
 //! a matching `DangerousRaw*` form. An SVG animation that targets a URL
 //! attribute also requires `DangerousRawUrl`. These forms deliberately bypass
-//! content protection; attribute values still receive quotation and escaping,
+//! content checks. Attribute values still receive quotation and escaping,
 //! and the source of a `<style>` element still cannot end its element.
 //!
 //! Attribute sets preserve explicit removals and merge in caller-selected order.
 //! No document contribution, head identity, or navigation policy applies here.
 
 use super::escaping::{
-	escape_attr_value, escape_json_text_for_html_script, escape_style_text_content,
-	escape_text_content,
+	write_escaped_attr, write_escaped_json_script, write_escaped_style, write_escaped_text,
 };
 use super::names::is_valid_html_name;
 use std::fmt;
@@ -26,7 +26,8 @@ use std::fmt;
 /// attributes take
 /// [`AttrValue::DangerousRawJs`], `style` takes [`AttrValue::DangerousRawCss`],
 /// `srcdoc` takes [`AttrValue::DangerousRawHtml`], and a URL attribute takes
-/// [`AttrValue::DangerousRawUrl`] to supply a `javascript:` URL. The
+/// [`AttrValue::DangerousRawUrl`] for schemes other than HTTP, HTTPS, mailto, and tel. Relative
+/// URLs need no raw form. The content of a meta refresh takes the raw URL form. The
 /// `attributeName` of an SVG `set`, `animate`, `animateMotion`, or
 /// `animateTransform` element takes [`AttrValue::DangerousRawUrl`] to name `href`
 /// or `xlink:href` because the animation's `to`, `from`, and `values` text then
@@ -37,7 +38,7 @@ pub enum AttrValue {
 	Text(String),
 	/// Removes an earlier value of this attribute when attribute sets are merged.
 	Unset,
-	/// A URL that bypasses the `javascript:` URL check, or an SVG animation
+	/// An authored URL or meta refresh directive, or an SVG animation
 	/// `attributeName` that bypasses the check against animating a URL attribute.
 	DangerousRawUrl(String),
 	/// Authored JavaScript for an event handler attribute.
@@ -91,12 +92,14 @@ impl El {
 
 	/// Checks output contexts and prepares this element for rendering.
 	pub fn prepare(self) -> Result<PreparedEl, Error> {
-		prepare_el(self, "el")
+		prepare_el(self, "el", ElementContext::ROOT)
 	}
 
 	/// Checks output contexts and renders this element.
 	pub fn render(self) -> Result<String, Error> {
-		Ok(self.prepare()?.render())
+		let mut html = String::new();
+		render_el_into(self, "el", ElementContext::ROOT, &mut html)?;
+		Ok(html)
 	}
 
 	/// Creates an element without attributes or children.
@@ -135,10 +138,15 @@ pub enum Child {
 	Json(serde_json::Value),
 	/// Complete script source, valid only inside `<script>`.
 	DangerousRawJs(String),
-	/// Complete stylesheet source, valid only inside `<style>`. The renderer
-	/// writes it through
-	/// [`escape_style_text_content`](super::escaping::escape_style_text_content),
-	/// so the source cannot end its element early and keeps its meaning as CSS.
+	/// Complete stylesheet source, valid only inside `<style>`. Inside HTML
+	/// `<style>`, the renderer writes it through
+	/// [`escape_style_text_content`](super::escaping::escape_style_text_content)
+	/// so that the source cannot end its element early and keeps its meaning as
+	/// CSS. Inside foreign `<svg>` or `<math>` `<style>` (which HTML5 parses in
+	/// DATA state), the renderer writes it through
+	/// [`escape_text_content`](super::escaping::escape_text_content) so that
+	/// tags cannot break out of foreign content while the HTML parser decodes
+	/// character references back to the exact CSS text.
 	DangerousRawCss(String),
 	/// Markup inserted unchanged.
 	DangerousRawHtml(String),
@@ -207,21 +215,33 @@ impl PreparedEl {
 	}
 }
 
-/// Attribute settings in first-set order. `None` records `Unset` so that a
-/// later merge can remove an earlier value, and a later setting replaces an
-/// earlier one in place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AttrSetting {
+	Set(String),
+	Unset,
+}
+
+/// Attribute settings in first-set order. Explicit removals are retained so
+/// that a later merge can remove an earlier value, and a later setting replaces
+/// an earlier one in place.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Attrs(Vec<(String, Option<String>)>);
+pub struct Attrs(Vec<(String, AttrSetting)>);
 
 impl Attrs {
 	/// Checks attributes and retains explicit removals for later composition.
+	///
+	/// Because the destination tag is not known when standalone attributes are
+	/// parsed, `attributeName` is checked conservatively as an SVG animation
+	/// target and requires [`AttrValue::DangerousRawUrl`] to name `href` or
+	/// `xlink:href`. Use [`El`] for a meta refresh so that the renderer can
+	/// check its content together with its directive.
 	pub fn parse(attrs: impl IntoIterator<Item = (String, AttrValue)>) -> Result<Self, Error> {
 		let mut settings = Self::default();
 		for (authored_name, value) in attrs {
 			let name = authored_name.to_ascii_lowercase();
 			let prepared = prepare_attr_value(
 				ElSite {
-					tag: "element",
+					scope: AttrScope::StandaloneAttrs,
 					path: "attrs",
 				},
 				&name,
@@ -239,7 +259,7 @@ impl Attrs {
 		html
 	}
 
-	fn set(&mut self, name: String, value: Option<String>) {
+	fn set(&mut self, name: String, value: AttrSetting) {
 		match self.0.iter_mut().find(|(existing, _)| *existing == name) {
 			Some(entry) => entry.1 = value,
 			None => self.0.push((name, value)),
@@ -255,9 +275,10 @@ impl Attrs {
 
 	/// The resolved attributes, without removed ones.
 	pub fn resolve(&self) -> impl Iterator<Item = (&str, &str)> {
-		self.0
-			.iter()
-			.filter_map(|(name, value)| value.as_deref().map(|value| (name.as_str(), value)))
+		self.0.iter().filter_map(|(name, setting)| match setting {
+			AttrSetting::Set(value) => Some((name.as_str(), value.as_str())),
+			AttrSetting::Unset => None,
+		})
 	}
 }
 
@@ -295,10 +316,27 @@ const URL_ATTRS: &[&str] = &[
 /// selects the attribute set by their `to`, `from`, and `values` text.
 const SVG_ANIMATION_ELS: &[&str] = &["set", "animate", "animatemotion", "animatetransform"];
 
-/// Where an element is: its tag and the path that messages name.
+#[derive(Clone, Copy)]
+enum AttrScope<'a> {
+	Element(&'a str),
+	MetaRefresh,
+	StandaloneAttrs,
+}
+
+impl<'a> AttrScope<'a> {
+	fn display_tag(self) -> &'a str {
+		match self {
+			Self::Element(tag) => tag,
+			Self::MetaRefresh => "meta",
+			Self::StandaloneAttrs => "element",
+		}
+	}
+}
+
+/// Where an element or standalone attribute set is: its scope and the path that messages name.
 #[derive(Clone, Copy)]
 struct ElSite<'a> {
-	tag: &'a str,
+	scope: AttrScope<'a>,
 	path: &'a str,
 }
 
@@ -307,9 +345,29 @@ fn is_void_el(tag: &str) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum RawAttrCtx {
+	Url,
+	Js,
+	Css,
+	Html,
+}
+
+impl RawAttrCtx {
+	fn form_name(self) -> &'static str {
+		match self {
+			Self::Url => "DangerousRawUrl",
+			Self::Js => "DangerousRawJs",
+			Self::Css => "DangerousRawCss",
+			Self::Html => "DangerousRawHtml",
+		}
+	}
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum AttrCtx {
 	Url,
-	/// The `attributeName` of an SVG animation element.
+	RefreshContent,
+	/// The `attributeName` of an SVG animation element or standalone attribute set.
 	AnimationTarget,
 	Js,
 	Css,
@@ -318,10 +376,17 @@ enum AttrCtx {
 }
 
 impl AttrCtx {
-	fn of(tag: &str, name: &str) -> Self {
-		if URL_ATTRS.contains(&name) {
+	fn of(scope: AttrScope<'_>, name: &str) -> Self {
+		if matches!(scope, AttrScope::MetaRefresh) && name == "content" {
+			Self::RefreshContent
+		} else if URL_ATTRS.contains(&name) {
 			Self::Url
-		} else if name == "attributename" && SVG_ANIMATION_ELS.contains(&tag) {
+		} else if name == "attributename"
+			&& match scope {
+				AttrScope::Element(tag) => SVG_ANIMATION_ELS.contains(&tag),
+				AttrScope::StandaloneAttrs => true,
+				AttrScope::MetaRefresh => false,
+			} {
 			Self::AnimationTarget
 		} else if name.starts_with("on") {
 			Self::Js
@@ -334,36 +399,39 @@ impl AttrCtx {
 		}
 	}
 
-	/// The context of the raw form that this context accepts.
-	fn raw_form_ctx(self) -> Self {
+	/// The raw form that this context accepts, if any.
+	fn raw_form_ctx(self) -> Option<RawAttrCtx> {
 		match self {
-			Self::AnimationTarget => Self::Url,
-			ctx => ctx,
-		}
-	}
-
-	fn raw_form(self) -> &'static str {
-		match self {
-			Self::Url | Self::AnimationTarget => "DangerousRawUrl",
-			Self::Js => "DangerousRawJs",
-			Self::Css => "DangerousRawCss",
-			Self::Html | Self::Text => "DangerousRawHtml",
+			Self::Url | Self::RefreshContent | Self::AnimationTarget => Some(RawAttrCtx::Url),
+			Self::Js => Some(RawAttrCtx::Js),
+			Self::Css => Some(RawAttrCtx::Css),
+			Self::Html => Some(RawAttrCtx::Html),
+			Self::Text => None,
 		}
 	}
 }
 
-/// Recognizes a `javascript:` URL as browsers parse one: leading C0 controls
-/// and spaces are ignored, ASCII tabs and newlines inside the scheme are
-/// removed, and the scheme is case-insensitive. This is React's recognizer.
-fn is_javascript_url(value: &str) -> bool {
-	let mut characters = value
-		.trim_start_matches(|character: char| character <= '\u{1F}' || character == ' ')
-		.chars()
-		.filter(|character| !matches!(character, '\r' | '\n' | '\t'));
-	"javascript:".chars().all(|expected| {
-		characters
-			.next()
-			.is_some_and(|actual| actual.eq_ignore_ascii_case(&expected))
+/// Checks an explicit URL scheme after the URL parser's leading control and
+/// embedded tab and newline normalization. Relative references have no scheme.
+fn allows_text_url(value: &str) -> bool {
+	let value = value.trim_start_matches(|ch: char| ch <= ' ');
+	let Some((prefix, _)) = value.split_once(':') else {
+		return true;
+	};
+	let scheme = prefix
+		.bytes()
+		.filter(|b| !matches!(b, b'\t' | b'\r' | b'\n'));
+	let mut chars = scheme.clone();
+	if !chars.next().is_some_and(|b| b.is_ascii_alphabetic())
+		|| !chars.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+	{
+		return true;
+	}
+	["http", "https", "mailto", "tel"].iter().any(|allowed| {
+		scheme
+			.clone()
+			.map(|b| b.to_ascii_lowercase())
+			.eq(allowed.bytes())
 	})
 }
 
@@ -375,17 +443,14 @@ fn is_url_attr_name(value: &str) -> bool {
 	name.eq_ignore_ascii_case("href") || name.eq_ignore_ascii_case("xlink:href")
 }
 
-/// One attribute value as text, or `None` for `Unset`. A raw form must match
-/// the attribute's context, a source context requires its raw form, a URL
-/// attribute refuses a `javascript:` URL unless it is `DangerousRawUrl`, and an
-/// SVG animation's `attributeName` refuses to name a URL attribute unless it is
-/// `DangerousRawUrl`.
+/// Checks a value against its attribute context before escaping it.
 fn prepare_attr_value(
 	site: ElSite<'_>,
 	name: &str,
 	value: AttrValue,
-) -> Result<Option<String>, Error> {
-	let ElSite { tag: el, path } = site;
+) -> Result<AttrSetting, Error> {
+	let ElSite { scope, path } = site;
+	let el = scope.display_tag();
 	let location = format!("{path}.{name}");
 	if !is_valid_html_name(name) {
 		return Err(html_error(
@@ -393,36 +458,51 @@ fn prepare_attr_value(
 			format!("{name:?} is not an attribute name"),
 		));
 	}
-	let ctx = AttrCtx::of(el, name);
+	let ctx = AttrCtx::of(scope, name);
 	let (form_ctx, text) = match value {
-		AttrValue::Unset => return Ok(None),
+		AttrValue::Unset => return Ok(AttrSetting::Unset),
 		AttrValue::Text(text) => (None, text),
-		AttrValue::DangerousRawUrl(text) => (Some(AttrCtx::Url), text),
-		AttrValue::DangerousRawJs(text) => (Some(AttrCtx::Js), text),
-		AttrValue::DangerousRawCss(text) => (Some(AttrCtx::Css), text),
-		AttrValue::DangerousRawHtml(text) => (Some(AttrCtx::Html), text),
+		AttrValue::DangerousRawUrl(text) => (Some(RawAttrCtx::Url), text),
+		AttrValue::DangerousRawJs(text) => (Some(RawAttrCtx::Js), text),
+		AttrValue::DangerousRawCss(text) => (Some(RawAttrCtx::Css), text),
+		AttrValue::DangerousRawHtml(text) => (Some(RawAttrCtx::Html), text),
 	};
 	match form_ctx {
-		Some(form_ctx) if form_ctx == ctx.raw_form_ctx() => Ok(Some(text)),
+		Some(form_ctx) if Some(form_ctx) == ctx.raw_form_ctx() => Ok(AttrSetting::Set(text)),
 		Some(form_ctx) => Err(html_error(
 			location,
 			format!(
 				"{} is not valid for the {name} attribute of <{el}>",
-				form_ctx.raw_form()
+				form_ctx.form_name()
 			),
 		)),
-		None if matches!(ctx, AttrCtx::Js | AttrCtx::Css | AttrCtx::Html) => Err(html_error(
+		None if matches!(scope, AttrScope::StandaloneAttrs)
+			&& name == "http-equiv"
+			&& text.eq_ignore_ascii_case("refresh") =>
+		{
+			Err(html_error(
+				location,
+				"use a meta element to set a refresh directive and its content",
+			))
+		}
+		None if matches!(
+			ctx,
+			AttrCtx::Js | AttrCtx::Css | AttrCtx::Html | AttrCtx::RefreshContent
+		) =>
+		{
+			Err(html_error(
+				location,
+				format!(
+					"the {name} attribute of <{el}> takes {}, not text",
+					ctx.raw_form_ctx()
+						.expect("source attributes require a raw form")
+						.form_name()
+				),
+			))
+		}
+		None if ctx == AttrCtx::Url && !allows_text_url(&text) => Err(html_error(
 			location,
-			format!(
-				"the {name} attribute of <{el}> takes {}, not text",
-				ctx.raw_form()
-			),
-		)),
-		None if ctx == AttrCtx::Url && is_javascript_url(&text) => Err(html_error(
-			location,
-			format!(
-				"the {name} attribute of <{el}> cannot be a javascript: URL; use DangerousRawUrl to supply one intentionally"
-			),
+			format!("the {name} attribute of <{el}> requires DangerousRawUrl for this URL scheme"),
 		)),
 		None if ctx == AttrCtx::AnimationTarget && is_url_attr_name(&text) => Err(html_error(
 			location,
@@ -430,7 +510,7 @@ fn prepare_attr_value(
 				"the {name} attribute of <{el}> cannot name a URL attribute; use DangerousRawUrl to supply one intentionally"
 			),
 		)),
-		None => Ok(Some(text)),
+		None => Ok(AttrSetting::Set(text)),
 	}
 }
 
@@ -448,8 +528,70 @@ fn prepare_el_attrs(
 	Ok(settings
 		.0
 		.into_iter()
-		.filter_map(|(name, value)| value.map(|value| (name, value)))
+		.filter_map(|(name, setting)| match setting {
+			AttrSetting::Set(value) => Some((name, value)),
+			AttrSetting::Unset => None,
+		})
 		.collect())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ElementNamespace {
+	Html,
+	ForeignSvg,
+	ForeignMath,
+}
+
+impl ElementNamespace {
+	fn child_namespace(self, tag: &str, attrs: &[(String, String)]) -> Self {
+		match self {
+			Self::Html => match tag {
+				"svg" => Self::ForeignSvg,
+				"math" => Self::ForeignMath,
+				_ => Self::Html,
+			},
+			Self::ForeignSvg => match tag {
+				// WHATWG HTML5 SVG HTML integration points.
+				"foreignobject" | "desc" | "title" => Self::Html,
+				_ => Self::ForeignSvg,
+			},
+			Self::ForeignMath => match tag {
+				// WHATWG HTML5 MathML text integration points.
+				"mi" | "mo" | "mn" | "ms" | "mtext" => Self::Html,
+				"annotation-xml"
+					if attrs.iter().any(|(name, value)| {
+						name == "encoding"
+							&& (value.eq_ignore_ascii_case("text/html")
+								|| value.eq_ignore_ascii_case("application/xhtml+xml"))
+					}) =>
+				{
+					Self::Html
+				}
+				_ => Self::ForeignMath,
+			},
+		}
+	}
+}
+
+#[derive(Clone, Copy)]
+struct ElementContext {
+	namespace: ElementNamespace,
+	inside_noscript: bool,
+}
+
+impl ElementContext {
+	const ROOT: Self = Self {
+		namespace: ElementNamespace::Html,
+		inside_noscript: false,
+	};
+
+	fn for_children(self, tag: &str, attrs: &[(String, String)]) -> Self {
+		Self {
+			namespace: self.namespace.child_namespace(tag, attrs),
+			inside_noscript: self.inside_noscript
+				|| (self.namespace == ElementNamespace::Html && tag == "noscript"),
+		}
+	}
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -473,12 +615,16 @@ impl ContentCtx {
 	}
 }
 
-fn prepare_el(el: El, path: &str) -> Result<PreparedEl, Error> {
-	let tag = el.tag.to_ascii_lowercase();
+fn check_and_prepare_el_header(
+	el_tag: String,
+	el_attrs: Vec<(String, AttrValue)>,
+	path: &str,
+) -> Result<(String, Vec<(String, String)>), Error> {
+	let tag = el_tag.to_ascii_lowercase();
 	if !is_valid_html_name(&tag) {
 		return Err(html_error(
 			path.to_owned(),
-			format!("{:?} is not an element name", el.tag),
+			format!("{el_tag:?} is not an element name"),
 		));
 	}
 	if tag == "plaintext" {
@@ -487,16 +633,45 @@ fn prepare_el(el: El, path: &str) -> Result<PreparedEl, Error> {
 			"<plaintext> consumes the rest of the document and has no closing tag; use DangerousRawHtml to author it explicitly",
 		));
 	}
+	let refresh = tag == "meta"
+		&& el_attrs
+			.iter()
+			.rev()
+			.find(|(name, _)| name.eq_ignore_ascii_case("http-equiv"))
+			.is_some_and(
+				|(_, value)| matches!(value, AttrValue::Text(text) if text.eq_ignore_ascii_case("refresh")),
+			);
 	let attrs = prepare_el_attrs(
 		ElSite {
-			tag: &tag,
+			scope: if refresh {
+				AttrScope::MetaRefresh
+			} else {
+				AttrScope::Element(&tag)
+			},
 			path: &format!("{path}.attrs"),
 		},
-		el.attrs,
+		el_attrs,
 	)?;
-	let mut inner_html = render_children(ElSite { tag: &tag, path }, el.children)?;
-	// The HTML parser removes one initial LF in these elements.
-	if matches!(tag.as_str(), "textarea" | "pre" | "listing") && inner_html.starts_with('\n') {
+	Ok((tag, attrs))
+}
+
+fn prepare_el(el: El, path: &str, context: ElementContext) -> Result<PreparedEl, Error> {
+	let (tag, attrs) = check_and_prepare_el_header(el.tag, el.attrs, path)?;
+	let child_context = context.for_children(&tag, &attrs);
+	let mut inner_html = String::new();
+	render_children_into(
+		&tag,
+		path,
+		context,
+		child_context,
+		el.children,
+		&mut inner_html,
+	)?;
+	// The HTML parser normalizes leading CR/CRLF to LF and removes one initial LF in these elements.
+	if context.namespace == ElementNamespace::Html
+		&& matches!(tag.as_str(), "textarea" | "pre" | "listing")
+		&& inner_html.starts_with(['\n', '\r'])
+	{
 		inner_html.insert(0, '\n');
 	}
 	Ok(PreparedEl {
@@ -506,10 +681,57 @@ fn prepare_el(el: El, path: &str) -> Result<PreparedEl, Error> {
 	})
 }
 
-/// The serialized children of one element, checked against the element's
-/// content context.
-fn render_children(site: ElSite<'_>, children: Vec<Child>) -> Result<String, Error> {
-	let ElSite { tag, path } = site;
+fn render_el_into(
+	el: El,
+	path: &str,
+	context: ElementContext,
+	out: &mut String,
+) -> Result<(), Error> {
+	let (tag, attrs) = check_and_prepare_el_header(el.tag, el.attrs, path)?;
+	let child_context = context.for_children(&tag, &attrs);
+	out.push('<');
+	out.push_str(&tag);
+	write_attrs(
+		out,
+		attrs
+			.iter()
+			.map(|(name, value)| (name.as_str(), value.as_str())),
+	);
+	out.push('>');
+	if is_void_el(&tag) {
+		if !el.children.is_empty() {
+			return Err(html_error(
+				format!("{path}.children"),
+				format!("<{tag}> cannot have children"),
+			));
+		}
+		return Ok(());
+	}
+	let inner_start = out.len();
+	render_children_into(&tag, path, context, child_context, el.children, out)?;
+	// The HTML parser normalizes leading CR/CRLF to LF and removes one initial LF in these elements.
+	if context.namespace == ElementNamespace::Html
+		&& matches!(tag.as_str(), "textarea" | "pre" | "listing")
+		&& out[inner_start..].starts_with(['\n', '\r'])
+	{
+		out.insert(inner_start, '\n');
+	}
+	out.push_str("</");
+	out.push_str(&tag);
+	out.push('>');
+	Ok(())
+}
+
+/// Serializes the children of one element directly into `rendered`, checking
+/// each child against the element's content context and namespace.
+fn render_children_into(
+	tag: &str,
+	path: &str,
+	context: ElementContext,
+	child_context: ElementContext,
+	children: Vec<Child>,
+	rendered: &mut String,
+) -> Result<(), Error> {
 	if !children.is_empty() && is_void_el(tag) {
 		return Err(html_error(
 			format!("{path}.children"),
@@ -517,8 +739,9 @@ fn render_children(site: ElSite<'_>, children: Vec<Child>) -> Result<String, Err
 		));
 	}
 	let ctx = ContentCtx::of(tag);
+	let inner_start = rendered.len();
+	let mut stylesheet = String::new();
 	let count = children.len();
-	let mut rendered = String::new();
 	for (index, child) in children.into_iter().enumerate() {
 		let location = format!("{path}.children[{index}]");
 		match child {
@@ -535,7 +758,7 @@ fn render_children(site: ElSite<'_>, children: Vec<Child>) -> Result<String, Err
 						"a Json child must be the only child of its <script>",
 					));
 				}
-				rendered.push_str(&escape_json_text_for_html_script(&value.to_string()));
+				write_escaped_json_script(&value.to_string(), rendered);
 			}
 			Child::DangerousRawJs(source) => {
 				if ctx != ContentCtx::Script {
@@ -553,7 +776,11 @@ fn render_children(site: ElSite<'_>, children: Vec<Child>) -> Result<String, Err
 						format!("DangerousRawCss is valid only in <style>, not <{tag}>"),
 					));
 				}
-				rendered.push_str(&escape_style_text_content(&source));
+				if stylesheet.is_empty() {
+					stylesheet = source;
+				} else {
+					stylesheet.push_str(&source);
+				}
 			}
 			Child::DangerousRawHtml(markup) => {
 				if !matches!(ctx, ContentCtx::Markup | ContentCtx::RawText) {
@@ -586,7 +813,7 @@ fn render_children(site: ElSite<'_>, children: Vec<Child>) -> Result<String, Err
 					));
 				}
 				ContentCtx::EscapableText | ContentCtx::Markup => {
-					rendered.push_str(&escape_text_content(&text));
+					write_escaped_text(&text, rendered);
 				}
 			},
 			Child::El(el) => {
@@ -596,11 +823,38 @@ fn render_children(site: ElSite<'_>, children: Vec<Child>) -> Result<String, Err
 						format!("<{tag}> cannot contain elements"),
 					));
 				}
-				rendered.push_str(&render_el(&prepare_el(el, &location)?));
+				render_el_into(el, &location, child_context, rendered)?;
 			}
 		}
 	}
-	Ok(rendered)
+	if ctx == ContentCtx::Style {
+		match context.namespace {
+			ElementNamespace::Html => {
+				write_escaped_style(&stylesheet, context.inside_noscript, rendered)
+			}
+			ElementNamespace::ForeignSvg | ElementNamespace::ForeignMath => {
+				write_escaped_text(&stylesheet, rendered)
+			}
+		}
+	}
+	if context.namespace == ElementNamespace::Html
+		&& tag == "noscript"
+		&& rendered.as_bytes()[inner_start..]
+			.windows(b"</noscript".len() + 1)
+			.any(|window| {
+				let (name, delimiter) = window.split_at(b"</noscript".len());
+				name.eq_ignore_ascii_case(b"</noscript")
+					&& matches!(
+						delimiter[0],
+						b' ' | b'\t' | b'\n' | b'\x0c' | b'\r' | b'/' | b'>'
+					)
+			}) {
+		return Err(html_error(
+			format!("{path}.children"),
+			"noscript content contains a closing noscript tag",
+		));
+	}
+	Ok(())
 }
 
 /// Serializes a prepared element; its attribute values are escaped once, here.
@@ -628,7 +882,7 @@ fn write_attrs<'a>(html: &mut String, attrs: impl Iterator<Item = (&'a str, &'a 
 		html.push(' ');
 		html.push_str(name);
 		html.push_str("=\"");
-		html.push_str(&escape_attr_value(value));
+		write_escaped_attr(value, html);
 		html.push('"');
 	}
 }

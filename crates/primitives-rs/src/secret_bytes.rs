@@ -1,8 +1,5 @@
 //! Owned secret byte buffers with explicit access and zeroizing destruction.
 //!
-//! Enable the `secret-bytes` feature to use these buffers without encryption
-//! dependencies.
-//!
 //! ```
 //! use primitives_rs::secret_bytes::SecretBytes;
 //!
@@ -19,18 +16,19 @@ use std::error::Error as StdError;
 use std::fmt;
 
 use subtle::{Choice, ConstantTimeEq};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::random::secure_bytes::{RandomError, fill_random_bytes};
 
-/// An owned byte buffer that zeroizes its allocation on drop.
+/// An owned byte buffer that zeroizes its full allocation on drop.
 ///
 /// `Debug` reports only the length. Access to the contents requires
 /// [`expose_secret`](SecretBytes::expose_secret) or
-/// [`expose_secret_mut`](SecretBytes::expose_secret_mut). Copies that the
-/// application makes require their own protection and clearing.
+/// [`expose_secret_mut`](SecretBytes::expose_secret_mut). Equality comparisons
+/// use [`subtle::ConstantTimeEq`]. Copies that the application makes require
+/// their own protection and clearing.
 pub struct SecretBytes {
-	secret: Zeroizing<Vec<u8>>,
+	secret: Vec<u8>,
 }
 
 impl SecretBytes {
@@ -43,14 +41,12 @@ impl SecretBytes {
 		Ok(Self::from_vec(buffer))
 	}
 
-	/// Takes ownership of a byte buffer and zeroizes its contents on drop.
+	/// Takes ownership of a byte buffer and zeroizes its entire allocation on drop.
 	///
 	/// This transfers the existing buffer without copying its bytes. Copies that the
 	/// application made before this transfer require their own protection.
 	pub fn from_vec(bytes: Vec<u8>) -> Self {
-		Self {
-			secret: Zeroizing::new(bytes),
-		}
+		Self { secret: bytes }
 	}
 
 	/// Allocates a zeroizing buffer of exactly `size` zero bytes.
@@ -89,7 +85,37 @@ impl SecretBytes {
 	pub fn expose_secret_mut(&mut self) -> &mut [u8] {
 		self.secret.as_mut_slice()
 	}
+
+	/// Compares two secret byte buffers in constant time.
+	pub fn constant_time_eq(&self, other: &Self) -> bool {
+		bool::from(self.ct_eq(other))
+	}
 }
+
+impl ConstantTimeEq for SecretBytes {
+	fn ct_eq(&self, other: &Self) -> Choice {
+		self.secret.as_slice().ct_eq(other.secret.as_slice())
+	}
+}
+
+impl Zeroize for SecretBytes {
+	fn zeroize(&mut self) {
+		let capacity = self.secret.capacity();
+		// Resizing to existing capacity cannot reallocate and initializes spare
+		// bytes before volatile zeroization clears the entire buffer.
+		self.secret.resize(capacity, 0);
+		self.secret.as_mut_slice().zeroize();
+		self.secret.clear();
+	}
+}
+
+impl Drop for SecretBytes {
+	fn drop(&mut self) {
+		self.zeroize();
+	}
+}
+
+impl ZeroizeOnDrop for SecretBytes {}
 
 impl fmt::Debug for SecretBytes {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -244,6 +270,8 @@ impl<const LEN: usize> Drop for SecretByteArray<LEN> {
 	}
 }
 
+impl<const LEN: usize> ZeroizeOnDrop for SecretByteArray<LEN> {}
+
 impl<const LEN: usize> fmt::Debug for SecretByteArray<LEN> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.write_str("SecretByteArray([REDACTED])")
@@ -256,4 +284,29 @@ pub(crate) fn allocate_byte_buffer(capacity: usize) -> Result<Vec<u8>, Allocatio
 		.try_reserve_exact(capacity)
 		.map_err(|_| AllocationFailedError)?;
 	Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn secret_bytes_supports_constant_time_equality_and_zeroize_on_drop() {
+		fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+		assert_zeroize_on_drop::<SecretBytes>();
+		assert_zeroize_on_drop::<SecretByteArray<32>>();
+
+		let left = SecretBytes::from_slice(b"secret").expect("alloc");
+		let same = SecretBytes::from_slice(b"secret").expect("alloc");
+		let different = SecretBytes::from_slice(b"secreT").expect("alloc");
+		assert!(bool::from(left.ct_eq(&same)));
+		assert!(!bool::from(left.ct_eq(&different)));
+
+		let mut buffer = Vec::with_capacity(64);
+		buffer.extend_from_slice(b"secret-payload");
+		buffer.truncate(6);
+		let mut wrapped = SecretBytes::from_vec(buffer);
+		wrapped.zeroize();
+		assert!(wrapped.is_empty());
+	}
 }

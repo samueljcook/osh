@@ -151,7 +151,8 @@ pub(crate) struct CurrentPlanTargetResolver<State> {
 impl<State: Send + Sync + 'static> ResolveTarget for CurrentPlanTargetResolver<State> {
 	fn resolve_page_target(&self, target: &PageTarget) -> Result<String, String> {
 		self.plan
-			.read_serving_plan()?
+			.read_serving_plan()
+			.map_err(|error| error.to_string())?
 			.resolve_page_target(target, self.deployment_query_key)
 	}
 
@@ -161,12 +162,10 @@ impl<State: Send + Sync + 'static> ResolveTarget for CurrentPlanTargetResolver<S
 		target: &ApiEndpointTarget,
 		status: RedirectStatus,
 	) -> Result<String, String> {
-		self.plan.read_serving_plan()?.resolve_api_endpoint_target(
-			redirecting,
-			target,
-			status,
-			self.deployment_query_key,
-		)
+		self.plan
+			.read_serving_plan()
+			.map_err(|error| error.to_string())?
+			.resolve_api_endpoint_target(redirecting, target, status, self.deployment_query_key)
 	}
 }
 

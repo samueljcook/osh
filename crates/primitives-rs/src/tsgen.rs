@@ -1,16 +1,16 @@
 //! Rust-to-TypeScript type generation from `serde` shapes.
 //!
 //! This module describes Rust types as TypeScript declarations. A type that
-//! implements [`TsGen`](crate::tsgen::TsGen) reports the
-//! [`TypeRef`](crate::tsgen::TypeRef) that it renders as at a use site and
-//! registers the named [`TypeDef`](crate::tsgen::TypeDef)s that it depends
-//! on into a [`TypeRegistry`](crate::tsgen::TypeRegistry). The
-//! [`TsGen`](crate::tsgen::TsGen) derive macro generates a
-//! [`TsGen`](crate::tsgen::TsGen) implementation from a type's shape and its
+//! implements [`TsGen`] reports the
+//! [`TypeRef`] that it renders as at a use site and
+//! registers the named [`TypeDef`]s that it depends
+//! on into a [`TypeRegistry`]. The
+//! [`TsGen`] derive macro generates a
+//! [`TsGen`] implementation from a type's shape and its
 //! `serde` attributes, and the derive macro's documentation lists the shapes and
 //! attributes that it supports. The
-//! [`declarations`](crate::tsgen::declarations) module defines the
-//! declaration model, and the [`render`](crate::tsgen::render) module
+//! [`declarations`] module defines the
+//! declaration model, and the [`render`] module
 //! renders declarations as TypeScript source text.
 //!
 //! # Named types and generics
@@ -25,26 +25,29 @@
 //!
 //! # Complete modules
 //!
-//! [`TypeModule`](crate::tsgen::TypeModule) checks references and export names, orders declarations, and
-//! renders exported TypeScript with JSDoc. [`PhaseNaming::Shared`](crate::tsgen::PhaseNaming::Shared) merges
+//! [`TypeModule`] checks references and export names, orders declarations, and
+//! renders exported TypeScript with JSDoc. [`PhaseNaming::Shared`] merges
 //! compatible input/output definitions and reports incompatible definitions.
-//! [`PhaseNaming::Separate`](crate::tsgen::PhaseNaming::Separate) preserves exact phase shapes with explicit name
-//! suffixes. [`TypeRegistry::define_alias`](crate::tsgen::TypeRegistry::define_alias) names an arbitrary expression;
-//! [`TypeDef::new`](crate::tsgen::TypeDef::new) with [`TypeDef::set_docs`](crate::tsgen::TypeDef::set_docs) defines a documented alias.
+//! [`PhaseNaming::Separate`] preserves exact phase shapes with explicit name
+//! suffixes. [`TypeRegistry::define_alias`] names an arbitrary expression;
+//! [`TypeDef::new`] with [`TypeDef::set_docs`] defines a documented alias.
 //!
 //! ```
-//! use primitives_rs::tsgen::{TsGen, TypeRegistry, TypeModule, PhaseNaming};
+//! use primitives_rs::tsgen::{TypeIdentity, TsGen, TypeRegistry, TypeModule, PhaseNaming};
 //! #[derive(TsGen)]
 //! struct Page<T> { items: Vec<T> }
 //! let mut registry = TypeRegistry::default();
 //! Page::<String>::collect_type_defs(&mut registry)?;
-//! registry.define_alias("app::TextPage", "TextPage", Page::<String>::type_ref())?;
+//! registry.define_alias(
+//!     TypeIdentity { registry_key: "app::TextPage", export_name: "TextPage" },
+//!     Page::<String>::type_ref(),
+//! )?;
 //! let module = TypeModule::new(registry, PhaseNaming::Shared)?;
 //! assert!(module.render()?.contains("export type TextPage = Page<string>;"));
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! [`TypeGraph`](crate::tsgen::TypeGraph) resolves concrete arguments for consumers that inspect wire
+//! [`TypeGraph`] resolves concrete arguments for consumers that inspect wire
 //! shapes instead of generating TypeScript. Standard `PathBuf`, `Path`, and
 //! borrowed paths describe strings; Serde remains responsible for rejecting
 //! non-UTF-8 paths rather than converting them lossily.
@@ -52,7 +55,7 @@
 //! # Serialize and deserialize phases
 //!
 //! One Rust type can have a different TypeScript shape in each
-//! [`TypePhase`](crate::tsgen::TypePhase). For example, a
+//! [`TypePhase`]. For example, a
 //! `#[serde(skip_serializing_if = "...")]` field can be omitted from
 //! serialized output, so it is optional in the serialize-phase shape. A
 //! `#[serde(default)]` field can be omitted from deserialized input, so it is
@@ -60,9 +63,9 @@
 //! `skip_serializing_if` renders as `name: T | null` in the serialize phase
 //! and as `name?: T | null` in the deserialize phase. The derive macro registers
 //! each phase's definition under its own key, and
-//! [`TypeRegistry`](crate::tsgen::TypeRegistry) keeps one definition per
+//! [`TypeRegistry`] keeps one definition per
 //! key. When a consumer emits one TypeScript declaration per exported name,
-//! [`TypeDef::merge_shared_name_with`](crate::tsgen::TypeDef::merge_shared_name_with)
+//! [`TypeDef::merge_shared_name_with`]
 //! merges the two phases of one Rust type into one definition that
 //! describes both, or reports the conflict that prevents that.
 //!
@@ -71,7 +74,7 @@
 //! `#[derive(TsGen)]` supports the struct and enum shapes and the `serde`
 //! attributes that the derive macro's documentation lists. A type with a custom
 //! `serde` codec, a map with non-string keys, or a Rust `union` needs a
-//! hand-written [`TsGen`](crate::tsgen::TsGen) implementation. A hand-written
+//! hand-written [`TsGen`] implementation. A hand-written
 //! implementation can render a type inline:
 //!
 //! ```
@@ -93,18 +96,18 @@
 //!
 //! A type with its own named shape also implements
 //! [`collect_type_defs`](crate::tsgen::TsGen::collect_type_defs) to register a
-//! [`TypeDef`](crate::tsgen::TypeDef). Object types are
-//! [`TypeRef::Object`](crate::tsgen::TypeRef::Object) values with
-//! [`FieldDef`](crate::tsgen::FieldDef)s, and each field has a
-//! [`FieldPresence`](crate::tsgen::FieldPresence).
+//! [`TypeDef`]. Object types are
+//! [`TypeRef::Object`] values with
+//! [`FieldDef`]s, and each field has a
+//! [`FieldPresence`].
 //!
 //! The `TsGen` derive preserves Rust doc comments on types, fields, and enum
-//! variants in [`TypeDef`](crate::tsgen::TypeDef),
-//! [`FieldDef`](crate::tsgen::FieldDef), and documented
-//! [`TypeRef`](crate::tsgen::TypeRef) expressions. A hand-written implementation can
+//! variants in [`TypeDef`],
+//! [`FieldDef`], and documented
+//! [`TypeRef`] expressions. A hand-written implementation can
 //! set documentation text with
-//! [`TypeDef::set_docs`](crate::tsgen::TypeDef::set_docs) and
-//! [`FieldDef::set_docs`](crate::tsgen::FieldDef::set_docs).
+//! [`TypeDef::set_docs`] and
+//! [`FieldDef::set_docs`].
 
 pub mod declarations;
 mod integer_string;
@@ -119,7 +122,9 @@ use std::fmt;
 
 pub use primitives_rs_macros::TsGen;
 
-pub use crate::tsgen::declarations::{FieldDef, FieldPresence, RawTsPart, TypeDef, TypeRef};
+pub use crate::tsgen::declarations::{
+	FieldDef, FieldPresence, RawTsPart, RecordType, TsGen, TypeDef, TypeIdentity, TypeRef,
+};
 pub use crate::tsgen::integer_string::{IntegerString, WideInteger};
 pub use type_module::{ModuleError, PhaseNaming, TypeModule};
 
@@ -261,16 +266,9 @@ impl TypeRegistry {
 
 	/// Define a named alias for any expression, including a concrete generic application.
 	/// Collect the target's dependencies into this registry before rendering its module.
-	pub fn define_alias(
-		&mut self,
-		key: impl Into<String>,
-		name: impl Into<String>,
-		target: TypeRef,
-	) -> Result<TypeRef> {
-		let key = key.into();
-		let name = name.into();
-		self.try_define(TypeDef::new(&key, &name, target))?;
-		Ok(TypeRef::named_with_key(key, name))
+	pub fn define_alias(&mut self, identity: TypeIdentity<'_>, target: TypeRef) -> Result<TypeRef> {
+		self.try_define(TypeDef::new(identity, target))?;
+		Ok(TypeRef::named_with_key(identity))
 	}
 
 	/// Define a type and report whether it was newly inserted.
@@ -299,53 +297,6 @@ impl TypeRegistry {
 	/// Consume the registry into its collected definitions.
 	pub fn into_defs(self) -> Vec<TypeDef> {
 		self.defs
-	}
-}
-
-/// Trait implemented by Rust types that can describe their generated TypeScript shape.
-///
-/// [`Self::type_ref`] and [`Self::collect_type_defs`] describe a type that
-/// has the same shape in both phases. The default [`Self::type_ref_for`] and
-/// [`Self::collect_type_defs_for`] ignore the phase and call those two
-/// methods, and the primitive implementations in this module implement only
-/// those two methods. A type with different serialize-phase and
-/// deserialize-phase shapes (see [`TypePhase`]) also implements
-/// [`Self::type_ref_for`] and [`Self::collect_type_defs_for`], and the
-/// `TsGen` derive macro generates all four methods. A primitive's reference must
-/// describe the primitive's serde value wherever the primitive is nested,
-/// with one exception: the `number` reference of `f32` and `f64` describes
-/// only finite values because `serde_json` writes `null` for NaN and for
-/// infinity. Conventions for a consumer's contract boundary, such as
-/// omitting an exact top-level `()` input, belong in that consumer.
-///
-/// A named type can be reached in both phases. For example, one handler can
-/// accept a `User` type as input, and another handler can return it as
-/// output. The two phases register [`TypeDef`]s under different keys with
-/// the same exported name. [`TypeDef::merge_shared_name_with`] merges them
-/// into one TypeScript type when one type can describe both phases, for
-/// example when an `Option<T>` field or a `#[serde(default)]` field is
-/// optional only in the deserialize phase, and reports a conflict when it
-/// cannot. A hand-written `TsGen` implementation takes part in merging when
-/// it keys its two phases with the convention that the method's
-/// documentation describes.
-pub trait TsGen: Send + Sync + 'static {
-	/// Return this type's default TypeScript reference.
-	fn type_ref() -> TypeRef;
-
-	/// Collect any named definitions required by this type.
-	fn collect_type_defs(_registry: &mut TypeRegistry) -> Result<()> {
-		Ok(())
-	}
-
-	/// Return this type's TypeScript reference for a specific input/output phase.
-	fn type_ref_for(_phase: TypePhase) -> TypeRef {
-		Self::type_ref()
-	}
-
-	/// Collect named definitions required by this type for a specific phase.
-	fn collect_type_defs_for(phase: TypePhase, registry: &mut TypeRegistry) -> Result<()> {
-		let _ = phase;
-		Self::collect_type_defs(registry)
 	}
 }
 
@@ -572,11 +523,17 @@ impl<T: TsGen + ?Sized> TsGen for std::sync::Arc<T> {
 
 impl<T: TsGen> TsGen for BTreeMap<String, T> {
 	fn type_ref() -> TypeRef {
-		TypeRef::record(TypeRef::String, T::type_ref())
+		TypeRef::record(RecordType {
+			key: TypeRef::String,
+			value: T::type_ref(),
+		})
 	}
 
 	fn type_ref_for(phase: TypePhase) -> TypeRef {
-		TypeRef::record(TypeRef::String, T::type_ref_for(phase))
+		TypeRef::record(RecordType {
+			key: TypeRef::String,
+			value: T::type_ref_for(phase),
+		})
 	}
 
 	fn collect_type_defs(registry: &mut TypeRegistry) -> Result<()> {
@@ -588,13 +545,19 @@ impl<T: TsGen> TsGen for BTreeMap<String, T> {
 	}
 }
 
-impl<T: TsGen> TsGen for HashMap<String, T> {
+impl<T: TsGen, S: std::hash::BuildHasher + Send + Sync + 'static> TsGen for HashMap<String, T, S> {
 	fn type_ref() -> TypeRef {
-		TypeRef::record(TypeRef::String, T::type_ref())
+		TypeRef::record(RecordType {
+			key: TypeRef::String,
+			value: T::type_ref(),
+		})
 	}
 
 	fn type_ref_for(phase: TypePhase) -> TypeRef {
-		TypeRef::record(TypeRef::String, T::type_ref_for(phase))
+		TypeRef::record(RecordType {
+			key: TypeRef::String,
+			value: T::type_ref_for(phase),
+		})
 	}
 
 	fn collect_type_defs(registry: &mut TypeRegistry) -> Result<()> {
@@ -645,55 +608,79 @@ pub(crate) fn is_ts_identifier_reserved(name: &str) -> bool {
 	matches!(
 		name,
 		"abstract"
-			| "any" | "as"
-			| "async" | "await"
+			| "any"
+			| "as"
+			| "async"
+			| "await"
 			| "bigint"
 			| "boolean"
-			| "break" | "case"
-			| "catch" | "class"
-			| "const" | "constructor"
+			| "break"
+			| "case"
+			| "catch"
+			| "class"
+			| "const"
+			| "constructor"
 			| "continue"
 			| "debugger"
 			| "declare"
 			| "default"
 			| "delete"
-			| "do" | "else"
-			| "enum" | "export"
+			| "do"
+			| "else"
+			| "enum"
+			| "export"
 			| "extends"
-			| "false" | "finally"
-			| "for" | "from"
+			| "false"
+			| "finally"
+			| "for"
+			| "from"
 			| "function"
-			| "get" | "if"
+			| "get"
+			| "if"
 			| "implements"
 			| "import"
-			| "in" | "infer"
+			| "in"
+			| "infer"
 			| "instanceof"
 			| "interface"
-			| "is" | "keyof"
-			| "let" | "module"
+			| "intrinsic"
+			| "is"
+			| "keyof"
+			| "let"
+			| "module"
 			| "namespace"
-			| "never" | "new"
-			| "null" | "number"
+			| "never"
+			| "new"
+			| "null"
+			| "number"
 			| "object"
-			| "of" | "package"
+			| "of"
+			| "package"
 			| "private"
 			| "protected"
 			| "public"
 			| "readonly"
 			| "require"
 			| "return"
-			| "set" | "static"
+			| "set"
+			| "static"
 			| "string"
-			| "super" | "switch"
+			| "super"
+			| "switch"
 			| "symbol"
-			| "this" | "throw"
-			| "true" | "try"
-			| "type" | "typeof"
+			| "this"
+			| "throw"
+			| "true"
+			| "try"
+			| "type"
+			| "typeof"
 			| "undefined"
 			| "unique"
 			| "unknown"
-			| "var" | "void"
-			| "while" | "with"
+			| "var"
+			| "void"
+			| "while"
+			| "with"
 			| "yield"
 	)
 }

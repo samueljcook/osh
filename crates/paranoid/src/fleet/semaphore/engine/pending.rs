@@ -176,7 +176,8 @@ enum AttemptState {
 impl AttemptState {
 	fn ordering_mut(
 		&mut self,
-	) -> Result<&mut OriginOrderingProgress<OwnedPrimitiveOriginOrdering>, NativeSemaphoreError> {
+	) -> Result<&mut OriginOrderingProgress<OwnedPrimitiveOriginOrdering>, NativeSemaphoreError>
+	{
 		match self {
 			Self::Registered { ordering, .. } => Ok(ordering),
 			Self::Unregistered => Err(NativeSemaphoreError::OperationState),

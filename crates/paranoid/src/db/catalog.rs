@@ -13,7 +13,7 @@ use primitives_rs::encoding::binary_to_text::ByteEncoding;
 /// locale produces text that no required collation matches. The last column reports whether
 /// the column accepts the values that Paranoid writes: a stored generated column and an
 /// identity column that always generates do not.
-pub(crate) const PG_COLUMN_METADATA_SQL: &str = r#"
+pub const PG_COLUMN_METADATA_SQL: &str = r#"
 	SELECT
 		attr.attname,
 		CASE WHEN attr.atttypmod OPERATOR(pg_catalog.=) -1 AND attr.atttypid OPERATOR(pg_catalog.=) ANY (ARRAY[17, 20, 23, 25, 1184, 3802]::pg_catalog.oid[])
@@ -84,15 +84,16 @@ macro_rules! builtin_btree_index_conditions {
 		"#
 	};
 }
+
 pub(crate) use builtin_btree_index_conditions;
 
 /// The operator class that `timestamptz` indexes use.
-pub(crate) const TIMESTAMPTZ_OPERATOR_CLASS: &str = "timestamptz_ops";
+pub const TIMESTAMPTZ_OPERATOR_CLASS: &str = "timestamptz_ops";
 
 /// An ascending single-column btree index with a name, no predicate, and no expression.
 /// Its key uses the column's own collation and the operator class `$4` from `pg_catalog`.
 /// The bound values are the table, the index name, the column, and the operator class.
-pub(crate) const PG_SINGLE_COLUMN_INDEX_EXISTS_SQL: &str = concat!(
+pub const PG_SINGLE_COLUMN_INDEX_EXISTS_SQL: &str = concat!(
 	r#"
 	SELECT EXISTS (
 		SELECT 1
@@ -125,7 +126,7 @@ pub(crate) const PG_SINGLE_COLUMN_INDEX_EXISTS_SQL: &str = concat!(
 /// use. Its key uses the column's own collation and a text operator class from
 /// `pg_catalog`. The ordering of the key does not matter to the arbiter. The bound values are
 /// the table and the column.
-pub(crate) const PG_USABLE_SINGLE_COLUMN_UNIQUE_INDEX_EXISTS_SQL: &str = concat!(
+pub const PG_USABLE_SINGLE_COLUMN_UNIQUE_INDEX_EXISTS_SQL: &str = concat!(
 	r#"
 	SELECT EXISTS (
 		SELECT 1
@@ -194,7 +195,7 @@ fn expression_has_single_outer_parentheses(expression: &str) -> bool {
 /// Catalog expressions with no dependencies beyond their own relation and pinned built-ins.
 /// PostgreSQL omits dependencies on pinned objects; custom functions, operators,
 /// types, or collations cannot supply a required built-in constraint.
-pub(crate) const BUILTIN_CHECK_EXPRESSIONS_SQL: &str = r#"
+pub const BUILTIN_CHECK_EXPRESSIONS_SQL: &str = r#"
 SELECT pg_catalog.pg_get_expr(con.conbin, con.conrelid)
 FROM pg_catalog.pg_constraint con
 WHERE con.conrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)
@@ -212,7 +213,7 @@ WHERE con.conrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)
 "#;
 
 /// Normalizes only catalog expressions selected by `BUILTIN_CHECK_EXPRESSIONS_SQL`.
-pub(crate) fn normalize_builtin_check_expression(expression: &str) -> String {
+pub fn normalize_builtin_check_expression(expression: &str) -> String {
 	let mut normalized = normalize_check_constraint_expression(expression)
 		.replace("pg_catalog.octet_length(", "octet_length(")
 		.replace("::pg_catalog.text", "::text");
@@ -222,18 +223,22 @@ pub(crate) fn normalize_builtin_check_expression(expression: &str) -> String {
 	normalized
 }
 
+pub(crate) struct MigrationObjectIdentifierInput<'a> {
+	pub(crate) kind: &'a str,
+	pub(crate) table_name: &'a PgQualifiedTableName,
+	pub(crate) suffix: &'a str,
+}
+
 pub(crate) fn migration_object_identifier(
-	kind: &str,
-	table_name: &PgQualifiedTableName,
-	suffix: &str,
+	input: MigrationObjectIdentifierInput<'_>,
 ) -> PgIdentifier {
-	let quoted_table_name = table_name.quoted().to_string();
-	let hash_input = [kind, quoted_table_name.as_str(), suffix].join("\0");
+	let quoted_table_name = input.table_name.quoted().to_string();
+	let hash_input = [input.kind, quoted_table_name.as_str(), input.suffix].join("\0");
 	let hash = blake3::hash(hash_input.as_bytes());
 	PgIdentifier::new(format!(
 		"{}_{}_{}",
-		kind,
-		suffix,
+		input.kind,
+		input.suffix,
 		ByteEncoding::HexLower.encode(&hash.as_bytes()[..8]),
 	))
 	.expect("generated migration object name must be valid")
@@ -326,13 +331,19 @@ mod tests {
 
 	#[test]
 	fn migration_object_names_follow_the_blake3_naming_of_the_published_releases() {
+		let table_name = table("app");
 		for (suffix, expected) in [
 			("expires_at", "idx_expires_at_0c71bc52b7b36c08"),
 			("key_pattern", "idx_key_pattern_8e5a693c9fe9fde7"),
 			("updated_at", "idx_updated_at_d3e1044036db5058"),
 		] {
 			assert_eq!(
-				migration_object_identifier("idx", &table("app"), suffix).as_str(),
+				migration_object_identifier(MigrationObjectIdentifierInput {
+					kind: "idx",
+					table_name: &table_name,
+					suffix,
+				})
+				.as_str(),
 				expected
 			);
 		}
@@ -340,9 +351,63 @@ mod tests {
 
 	#[test]
 	fn migration_object_names_include_the_qualified_table_identity() {
+		let one = table("one");
+		let two = table("two");
 		assert_ne!(
-			migration_object_identifier("idx", &table("one"), "expires_at"),
-			migration_object_identifier("idx", &table("two"), "expires_at")
+			migration_object_identifier(MigrationObjectIdentifierInput {
+				kind: "idx",
+				table_name: &one,
+				suffix: "expires_at",
+			}),
+			migration_object_identifier(MigrationObjectIdentifierInput {
+				kind: "idx",
+				table_name: &two,
+				suffix: "expires_at",
+			})
+		);
+	}
+
+	#[test]
+	fn check_constraint_expression_matching_is_exact_after_normalization() {
+		assert_eq!(
+			normalize_check_constraint_expression("(( fencing_token > 0 ))"),
+			"fencing_token>0"
+		);
+		assert_eq!(
+			normalize_check_constraint_expression("(octet_length(lease_token) = 32)"),
+			"octet_length(lease_token)=32"
+		);
+		assert_eq!(
+			normalize_check_constraint_expression(
+				"(octet_length(key) > 0 AND octet_length(key) <= 2048)"
+			),
+			"octet_length(key)>0ANDoctet_length(key)<=2048"
+		);
+		assert_eq!(
+			normalize_check_constraint_expression(
+				"(octet_length(holder_id) > 0 AND octet_length(holder_id) <= 512)"
+			),
+			"octet_length(holder_id)>0ANDoctet_length(holder_id)<=512"
+		);
+		assert_ne!(
+			normalize_check_constraint_expression("(fencing_token > 0) OR true"),
+			"fencing_token>0"
+		);
+		assert_ne!(
+			normalize_check_constraint_expression("(octet_length(lease_token) = 32) OR true"),
+			"octet_length(lease_token)=32"
+		);
+		assert_ne!(
+			normalize_check_constraint_expression(
+				"(octet_length(key) > 0 AND octet_length(key) <= 2048) OR true"
+			),
+			"octet_length(key)>0ANDoctet_length(key)<=2048"
+		);
+		assert_ne!(
+			normalize_check_constraint_expression(
+				"(octet_length(holder_id) > 0 AND octet_length(holder_id) <= 512) OR true"
+			),
+			"octet_length(holder_id)>0ANDoctet_length(holder_id)<=512"
 		);
 	}
 }

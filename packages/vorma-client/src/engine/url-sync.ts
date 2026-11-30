@@ -1,12 +1,12 @@
 import { createDebouncedFunction } from "primitives-ts/async-work/debounce";
 import { callWithResult } from "primitives-ts/results";
-import type { PageTarget } from "../generated-types.ts";
-import type { RawTarget } from "../generated-types.ts";
-import type { ClientCtx } from "./ctx.ts";
-import { requireCtx } from "./current.ts";
-import { reportFailure } from "./events.ts";
-import { startNav } from "./nav.ts";
-import { resolveTargetHref } from "./targets.ts";
+import type { PageTarget } from "../protocol/generated-types.js";
+import type { RawTarget } from "../protocol/generated-types.js";
+import type { ClientCtx } from "./ctx.js";
+import { requireCtx } from "./current.js";
+import { reportFailure } from "./events.js";
+import { startNav } from "./nav.js";
+import { resolveTargetHref } from "./targets.js";
 
 /** How a synchronization navigates to each target. */
 export type UrlSyncOptions = {

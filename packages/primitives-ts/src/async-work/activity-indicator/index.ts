@@ -149,6 +149,7 @@ export function createActivityIndicator(input: {
 			});
 		}
 	}
+	const { onListenerErrorFn } = input;
 	const sources = [...new Set(input.sources)];
 	const showDelayMillis = input.showDelayMillis;
 	const hideDelayMillis = input.hideDelayMillis;
@@ -160,7 +161,7 @@ export function createActivityIndicator(input: {
 				left.isVisible === right.isVisible
 			);
 		},
-		onListenerErrorFn: input.onListenerErrorFn,
+		onListenerErrorFn,
 	});
 	let lifecycle: ObservingState | { readonly kind: "disposed" } = {
 		kind: "observing",
@@ -199,7 +200,7 @@ export function createActivityIndicator(input: {
 		const reportingErrors: Array<unknown> = [];
 		for (const failure of reading.failures) {
 			const reported = callWithResult(() => {
-				input.onListenerErrorFn(failure);
+				onListenerErrorFn(failure);
 			});
 			if (reported.kind === "error") {
 				reportingErrors.push(reported.error);

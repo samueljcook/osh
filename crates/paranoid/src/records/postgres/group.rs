@@ -16,12 +16,12 @@ use super::{
 	encode_index_fields,
 };
 
-pub(in crate::records) struct AcquiredPgRecordGroup {
-	pub(in crate::records) records: BTreeMap<RecordIdentity, HeldNativeRow<StoredRecord>>,
+pub struct AcquiredPgRecordGroup {
+	pub records: BTreeMap<RecordIdentity, HeldNativeRow<StoredRecord>>,
 }
 impl AcquiredPgRecordGroup {
 	/// The identities for which this acquisition inserted a reservation row.
-	pub(in crate::records) fn inserted_reservations(&self) -> BTreeSet<RecordIdentity> {
+	pub fn inserted_reservations(&self) -> BTreeSet<RecordIdentity> {
 		self.records
 			.iter()
 			.filter(|(_, row)| row.is_inserted_reservation())
@@ -33,10 +33,10 @@ impl AcquiredPgRecordGroup {
 /// The actual current member remains identified when its driver error has no record key.
 #[derive(Debug, thiserror::Error)]
 #[error("native group storage failed for record {identity:?}")]
-pub(crate) struct PgRecordGroupStorageError {
-	pub(crate) identity: RecordIdentity,
+pub struct PgRecordGroupStorageError {
+	pub identity: RecordIdentity,
 	#[source]
-	pub(crate) source: StateStorageError,
+	pub source: StateStorageError,
 }
 
 enum PreparedPgMutation {
@@ -49,11 +49,11 @@ enum PreparedPgMutation {
 }
 
 /// Every held identity has one prepared action, including omitted Keep actions.
-pub(crate) struct PreparedPgRecordGroupMutation {
+pub struct PreparedPgRecordGroupMutation {
 	actions: BTreeMap<RecordIdentity, PreparedPgMutation>,
 }
 impl PreparedPgRecordGroupMutation {
-	pub(crate) fn prepare(
+	pub fn prepare(
 		snapshot: &RecordGroupRead,
 		actions: Vec<(RecordIdentity, RecordMutation)>,
 	) -> Result<Self, InvalidGroupMutationError> {
@@ -88,7 +88,7 @@ impl PreparedPgRecordGroupMutation {
 		Ok(Self { actions })
 	}
 	/// Derives cleanup from actual prepared Keep actions and this acquisition's new reservations.
-	pub(crate) fn inserted_keep_reservations(
+	pub fn inserted_keep_reservations(
 		&self,
 		inserted: &BTreeSet<RecordIdentity>,
 	) -> BTreeSet<RecordIdentity> {
@@ -103,7 +103,7 @@ impl PreparedPgRecordGroupMutation {
 }
 
 /// Canonical native group authority paired with an external v10 source observation.
-pub(crate) struct PgExternalSourceGroupLock<'a, 'tx> {
+pub struct PgExternalSourceGroupLock<'a, 'tx> {
 	storage: &'a PgPointStorage,
 	tx: &'a mut WriteTx<'tx>,
 	acquired: AcquiredPgRecordGroup,
@@ -111,7 +111,7 @@ pub(crate) struct PgExternalSourceGroupLock<'a, 'tx> {
 }
 
 impl<'a, 'tx> PgExternalSourceGroupLock<'a, 'tx> {
-	pub(crate) fn records_and_source_tx(
+	pub fn records_and_source_tx(
 		&mut self,
 	) -> (
 		&BTreeMap<RecordIdentity, HeldNativeRow<StoredRecord>>,
@@ -120,7 +120,7 @@ impl<'a, 'tx> PgExternalSourceGroupLock<'a, 'tx> {
 		(&self.acquired.records, self.tx)
 	}
 
-	pub(crate) fn into_observed(
+	pub fn into_observed(
 		self,
 		observed_at: StateTimestampMicros,
 	) -> PgObservedExternalSourceGroupLock<'a, 'tx> {
@@ -135,7 +135,7 @@ impl<'a, 'tx> PgExternalSourceGroupLock<'a, 'tx> {
 		}
 	}
 
-	pub(crate) async fn abort_and_cleanup(mut self) -> Result<(), StateStorageError> {
+	pub async fn abort_and_cleanup(mut self) -> Result<(), StateStorageError> {
 		let inserted = self.acquired.inserted_reservations();
 		self.storage
 			.cleanup_group_reservations(self.tx, &inserted)
@@ -146,7 +146,7 @@ impl<'a, 'tx> PgExternalSourceGroupLock<'a, 'tx> {
 }
 
 /// Completed native-plus-source group lock ready to keep or atomically apply native and source changes.
-pub(crate) struct PgObservedExternalSourceGroupLock<'a, 'tx> {
+pub struct PgObservedExternalSourceGroupLock<'a, 'tx> {
 	storage: &'a PgPointStorage,
 	tx: &'a mut WriteTx<'tx>,
 	snapshot: RecordGroupRead,
@@ -154,7 +154,7 @@ pub(crate) struct PgObservedExternalSourceGroupLock<'a, 'tx> {
 	completion: StateMutationCompletion,
 }
 
-pub(crate) struct PgAppliedExternalSourceGroup<'a, 'tx> {
+pub struct PgAppliedExternalSourceGroup<'a, 'tx> {
 	storage: &'a PgPointStorage,
 	tx: &'a mut WriteTx<'tx>,
 	cleanup: BTreeSet<RecordIdentity>,
@@ -162,11 +162,11 @@ pub(crate) struct PgAppliedExternalSourceGroup<'a, 'tx> {
 }
 
 impl<'tx> PgAppliedExternalSourceGroup<'_, 'tx> {
-	pub(crate) fn source_tx(&mut self) -> &mut WriteTx<'tx> {
+	pub fn source_tx(&mut self) -> &mut WriteTx<'tx> {
 		self.tx
 	}
 
-	pub(crate) async fn cleanup_and_finish(mut self) -> Result<(), StateStorageError> {
+	pub async fn cleanup_and_finish(mut self) -> Result<(), StateStorageError> {
 		self.storage
 			.cleanup_group_reservations(self.tx, &self.cleanup)
 			.await?;
@@ -176,15 +176,15 @@ impl<'tx> PgAppliedExternalSourceGroup<'_, 'tx> {
 }
 
 impl<'a, 'tx> PgObservedExternalSourceGroupLock<'a, 'tx> {
-	pub(crate) fn snapshot(&self) -> &RecordGroupRead {
+	pub fn snapshot(&self) -> &RecordGroupRead {
 		&self.snapshot
 	}
 
-	pub(crate) fn inserted_reservations(&self) -> &BTreeSet<RecordIdentity> {
+	pub fn inserted_reservations(&self) -> &BTreeSet<RecordIdentity> {
 		&self.inserted
 	}
 
-	pub(crate) async fn keep(mut self) -> Result<(), StateStorageError> {
+	pub async fn keep(mut self) -> Result<(), StateStorageError> {
 		self.storage
 			.cleanup_group_reservations(self.tx, &self.inserted)
 			.await?;
@@ -192,7 +192,7 @@ impl<'a, 'tx> PgObservedExternalSourceGroupLock<'a, 'tx> {
 		Ok(())
 	}
 
-	pub(crate) async fn apply_native_before_source(
+	pub async fn apply_native_before_source(
 		self,
 		native: PreparedPgRecordGroupMutation,
 		cleanup: BTreeSet<RecordIdentity>,
@@ -208,7 +208,7 @@ impl<'a, 'tx> PgObservedExternalSourceGroupLock<'a, 'tx> {
 }
 
 /// Canonical native group lock for bounded upgrade conversion batches.
-pub(crate) struct PgRecordConversionBatchLock<'a, 'tx> {
+pub struct PgRecordConversionBatchLock<'a, 'tx> {
 	storage: &'a PgPointStorage,
 	tx: &'a mut WriteTx<'tx>,
 	records: BTreeMap<RecordIdentity, HeldNativeRow<StoredRecord>>,
@@ -216,7 +216,7 @@ pub(crate) struct PgRecordConversionBatchLock<'a, 'tx> {
 	completion: StateMutationCompletion,
 }
 
-pub(crate) struct PgWrittenConversionBatch<'a, 'tx> {
+pub struct PgWrittenConversionBatch<'a, 'tx> {
 	storage: &'a PgPointStorage,
 	tx: &'a mut WriteTx<'tx>,
 	unused_reservations: BTreeSet<RecordIdentity>,
@@ -224,7 +224,7 @@ pub(crate) struct PgWrittenConversionBatch<'a, 'tx> {
 }
 
 impl<'a, 'tx> PgRecordConversionBatchLock<'a, 'tx> {
-	pub(crate) fn into_records_and_guard(
+	pub fn into_records_and_guard(
 		self,
 	) -> (
 		BTreeMap<RecordIdentity, HeldNativeRow<StoredRecord>>,
@@ -242,7 +242,7 @@ impl<'a, 'tx> PgRecordConversionBatchLock<'a, 'tx> {
 	}
 }
 
-pub(crate) struct PgRecordConversionWriteGuard<'a, 'tx> {
+pub struct PgRecordConversionWriteGuard<'a, 'tx> {
 	storage: &'a PgPointStorage,
 	tx: &'a mut WriteTx<'tx>,
 	unused_reservations: BTreeSet<RecordIdentity>,
@@ -250,7 +250,7 @@ pub(crate) struct PgRecordConversionWriteGuard<'a, 'tx> {
 }
 
 impl<'a, 'tx> PgRecordConversionWriteGuard<'a, 'tx> {
-	pub(crate) async fn write_batch(
+	pub async fn write_batch(
 		mut self,
 		prepared: Vec<(RecordIdentity, EncodedRecord)>,
 	) -> Result<PgWrittenConversionBatch<'a, 'tx>, StateStorageError> {
@@ -266,7 +266,7 @@ impl<'a, 'tx> PgRecordConversionWriteGuard<'a, 'tx> {
 		})
 	}
 
-	pub(crate) async fn write_each_and_cleanup(
+	pub async fn write_each_and_cleanup(
 		mut self,
 		prepared: Vec<(RecordIdentity, EncodedRecord, String)>,
 	) -> Result<(), StateStorageError> {
@@ -285,7 +285,7 @@ impl<'a, 'tx> PgRecordConversionWriteGuard<'a, 'tx> {
 }
 
 impl PgWrittenConversionBatch<'_, '_> {
-	pub(crate) async fn cleanup_reservations(mut self) -> Result<(), StateStorageError> {
+	pub async fn cleanup_reservations(mut self) -> Result<(), StateStorageError> {
 		self.storage
 			.cleanup_group_reservations(self.tx, &self.unused_reservations)
 			.await?;
@@ -295,7 +295,7 @@ impl PgWrittenConversionBatch<'_, '_> {
 }
 
 impl PgPointStorage {
-	pub(crate) async fn lock_group_for_external_source<'a, 'tx>(
+	pub async fn lock_group_for_external_source<'a, 'tx>(
 		&'a self,
 		tx: &'a mut WriteTx<'tx>,
 		identities: BTreeSet<RecordIdentity>,
@@ -313,7 +313,7 @@ impl PgPointStorage {
 		})
 	}
 
-	pub(crate) async fn lock_conversion_batch<'a, 'tx>(
+	pub async fn lock_conversion_batch<'a, 'tx>(
 		&'a self,
 		tx: &'a mut WriteTx<'tx>,
 		identities: BTreeSet<RecordIdentity>,
@@ -334,7 +334,7 @@ impl PgPointStorage {
 	}
 
 	/// Acquires only the supplied complete set, in bytewise order, before source-row locks.
-	pub(in crate::records) async fn acquire_group_identities(
+	pub async fn acquire_group_identities(
 		&self,
 		tx: &mut WriteTx<'_>,
 		identities: BTreeSet<RecordIdentity>,
@@ -351,7 +351,7 @@ impl PgPointStorage {
 	}
 
 	/// Applies a fully prepared plan without completing the caller's aggregate token.
-	pub(in crate::records) async fn apply_group_mutation(
+	pub async fn apply_group_mutation(
 		&self,
 		tx: &mut WriteTx<'_>,
 		prepared: PreparedPgRecordGroupMutation,
@@ -364,7 +364,7 @@ impl PgPointStorage {
 
 	/// Applies native changes while retaining new Keep reservations for an owning source aggregate.
 	/// The same owner must clean its exact prepared subset before completing its mutation token.
-	pub(in crate::records) async fn apply_group_changes(
+	pub async fn apply_group_changes(
 		&self,
 		tx: &mut WriteTx<'_>,
 		prepared: PreparedPgRecordGroupMutation,
@@ -375,7 +375,7 @@ impl PgPointStorage {
 	}
 
 	/// Uses the same mutation loop while retaining the exact member for aggregate diagnostics.
-	pub(in crate::records) async fn apply_group_changes_identified(
+	pub async fn apply_group_changes_identified(
 		&self,
 		tx: &mut WriteTx<'_>,
 		prepared: PreparedPgRecordGroupMutation,
@@ -398,7 +398,7 @@ impl PgPointStorage {
 	}
 
 	/// Cleans only this attempt's new reservations; the caller still owns its token and locks.
-	pub(in crate::records) async fn cleanup_group_reservations(
+	pub async fn cleanup_group_reservations(
 		&self,
 		tx: &mut WriteTx<'_>,
 		inserted_reservations: &BTreeSet<RecordIdentity>,
@@ -409,7 +409,7 @@ impl PgPointStorage {
 	}
 
 	/// Retains exact reservation identity without changing cleanup semantics or query count.
-	pub(in crate::records) async fn cleanup_group_reservations_identified(
+	pub async fn cleanup_group_reservations_identified(
 		&self,
 		tx: &mut WriteTx<'_>,
 		inserted_reservations: &BTreeSet<RecordIdentity>,

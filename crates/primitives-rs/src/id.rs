@@ -1,4 +1,5 @@
 //! Public IDs with explicit generation and representation contracts.
+
 mod random_generation;
 /// Random text and word generation failures.
 pub use random_generation::RandomIdError;

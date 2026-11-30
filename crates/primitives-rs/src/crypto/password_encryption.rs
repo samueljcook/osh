@@ -44,10 +44,8 @@
 //! # }
 //! ```
 
-use crate::{
-	crypto::{algorithms::argon2id, password_derivation},
-	secret_bytes::{SecretBytes, allocate_byte_buffer},
-};
+use crate::crypto::{algorithms::argon2id, password_derivation};
+use crate::secret_bytes::{SecretBytes, allocate_byte_buffer};
 
 use super::password_record::{self, RecordFormat};
 

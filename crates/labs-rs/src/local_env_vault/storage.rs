@@ -1,16 +1,14 @@
 use super::{
 	LocalEnvVault, VaultEditSession, VaultError, VaultLimits,
-	record::{AuthenticatedVault, StoredVault, json_limits},
+	record::{AuthenticatedVault, CheckedVault, RawStoredVault, json_limits},
 };
-use primitives_rs::{
-	fs::{
-		CreateDirOptions, Dir, Durability, PermissionChangeOptions, Permissions, RelativePath,
-		UnixMode, WriteError, WriteMode, WriteOptions,
-	},
-	io::bounded_reads::{ReadError, ReadOptions},
-	processes::local_locks::{LockOptions, ProcessLock},
-	serialization::json::{self, JsonFormat, SerializeOptions},
+use primitives_rs::fs::{
+	CreateDirOptions, Dir, Durability, PermissionChangeOptions, Permissions, RelativePath,
+	UnixMode, WriteError, WriteMode, WriteOptions,
 };
+use primitives_rs::io::bounded_reads::{ReadError, ReadOptions};
+use primitives_rs::processes::local_locks::{LockOptions, ProcessLock};
+use primitives_rs::serialization::json::{self as json, JsonFormat, SerializeOptions};
 use std::io;
 
 const VAULT_FILE: &str = "vault.json";
@@ -28,46 +26,44 @@ const fn write_options(mode: WriteMode) -> WriteOptions {
 }
 
 impl LocalEnvVault {
-	pub(super) fn open_directory(&self) -> Result<Dir, VaultError> {
-		let directory = self
+	pub(super) fn open_dir(&self) -> Result<Dir, VaultError> {
+		let dir = self
 			.root_dir
 			.open_dir(&self.relative_vault_path)
 			.map_err(map_missing)?;
-		directory.restrict_permissions_to_owner(PERMISSION_OPTIONS)?;
-		Ok(directory)
+		dir.restrict_permissions_to_owner(PERMISSION_OPTIONS)?;
+		Ok(dir)
 	}
-	pub(super) fn lock_directory(&self) -> Result<(Dir, ProcessLock), VaultError> {
-		let directory = self.root_dir.create_dir_all(
+	pub(super) fn lock_dir(&self) -> Result<(Dir, ProcessLock), VaultError> {
+		let dir = self.root_dir.create_dir_all(
 			&self.relative_vault_path,
 			CreateDirOptions {
 				permissions: Permissions::Unix(UnixMode::OWNER_ALL),
 				synchronize: true,
 			},
 		)?;
-		directory.restrict_permissions_to_owner(PERMISSION_OPTIONS)?;
-		match directory
-			.restrict_file_permissions_to_owner(&relative_path(LOCK_FILE), PERMISSION_OPTIONS)
+		dir.restrict_permissions_to_owner(PERMISSION_OPTIONS)?;
+		match dir.restrict_file_permissions_to_owner(&relative_path(LOCK_FILE), PERMISSION_OPTIONS)
 		{
 			Ok(()) => {}
 			Err(error) if error.kind() == io::ErrorKind::NotFound => {}
 			Err(error) => return Err(error.into()),
 		}
 		let lock = ProcessLock::try_acquire(
-			&directory,
+			&dir,
 			&relative_path(LOCK_FILE),
 			LockOptions {
 				permissions: Permissions::Unix(UnixMode::OWNER_READ_WRITE),
 			},
 		)?;
-		ensure_ignore_file(&directory)?;
-		Ok((directory, lock))
+		ensure_ignore_file(&dir)?;
+		Ok((dir, lock))
 	}
-	pub(super) fn read_record(&self, directory: &Dir) -> Result<StoredVault, VaultError> {
+	pub(super) fn read_record(&self, dir: &Dir) -> Result<CheckedVault, VaultError> {
 		let path = relative_path(VAULT_FILE);
-		directory
-			.restrict_file_permissions_to_owner(&path, PERMISSION_OPTIONS)
+		dir.restrict_file_permissions_to_owner(&path, PERMISSION_OPTIONS)
 			.map_err(map_missing)?;
-		let bytes = directory
+		let bytes = dir
 			.read_secret_file(
 				&path,
 				ReadOptions {
@@ -80,18 +76,17 @@ impl LocalEnvVault {
 				}
 				other => VaultError::Read(other),
 			})?;
-		let record: StoredVault =
+		let record: RawStoredVault =
 			json::deserialize_slice(bytes.expose_secret(), json_limits(self.limits))?;
-		record.check_structure(&self.password_options, self.limits)?;
-		Ok(record)
+		record.into_checked(&self.password_options, self.limits)
 	}
 	/// Writes the first record only if no vault file exists at publication.
 	pub(super) fn publish_new_record(
 		&self,
-		directory: &Dir,
-		record: &StoredVault,
+		dir: &Dir,
+		record: &RawStoredVault,
 	) -> Result<(), VaultError> {
-		match write_record(directory, record, self.limits, WriteMode::CreateNew) {
+		match write_record(dir, record, self.limits, WriteMode::CreateNew) {
 			Err(VaultError::Write(WriteError::BeforePublication(error)))
 				if error.kind() == io::ErrorKind::AlreadyExists =>
 			{
@@ -104,7 +99,7 @@ impl LocalEnvVault {
 impl VaultEditSession<'_> {
 	pub(super) fn publish_record(&mut self, record: AuthenticatedVault) -> Result<(), VaultError> {
 		match write_record(
-			&self.directory,
+			&self.dir,
 			record.record(),
 			self.vault.limits,
 			WriteMode::IfChanged,
@@ -122,8 +117,8 @@ impl VaultEditSession<'_> {
 	}
 }
 fn write_record(
-	directory: &Dir,
-	record: &StoredVault,
+	dir: &Dir,
+	record: &RawStoredVault,
 	limits: VaultLimits,
 	mode: WriteMode,
 ) -> Result<(), VaultError> {
@@ -134,24 +129,46 @@ fn write_record(
 			format: JsonFormat::Pretty { indent: "\t" },
 		},
 	)?;
-	directory.write_file_atomically(&relative_path(VAULT_FILE), &bytes, write_options(mode))?;
+	dir.write_file_atomically(&relative_path(VAULT_FILE), &bytes, write_options(mode))?;
 	Ok(())
 }
-/// Writes the ignore file only when no entry with its name exists. Any other result
-/// of the probe, including a link, a directory, or an unreadable file, is an
-/// existing entry, which stays unchanged.
-fn ensure_ignore_file(directory: &Dir) -> Result<(), VaultError> {
+/// Writes the ignore file only when no entry with its name exists. Existing
+/// regular files, links, directories, and unreadable entries stay unchanged.
+fn ensure_ignore_file(dir: &Dir) -> Result<(), VaultError> {
 	let path = relative_path(IGNORE_FILE);
-	match directory.open_file(&path) {
-		Err(error) if error.kind() == io::ErrorKind::NotFound => {
-			directory.write_file_atomically(
-				&path,
-				IGNORE_CONTENT,
-				write_options(WriteMode::IfChanged),
-			)?;
+	match dir.write_file_atomically(&path, IGNORE_CONTENT, write_options(WriteMode::CreateNew)) {
+		Ok(_) => Ok(()),
+		Err(WriteError::BeforePublication(error))
+			if error.kind() == io::ErrorKind::AlreadyExists =>
+		{
 			Ok(())
 		}
-		Ok(_) | Err(_) => Ok(()),
+		Err(WriteError::BeforePublication(error)) if error.kind() == io::ErrorKind::Unsupported => {
+			// Fallback for Unix platforms without atomic no-replace rename.
+			match dir.open_file(&path) {
+				Err(error) if error.kind() == io::ErrorKind::NotFound => {
+					dir.write_file_atomically(
+						&path,
+						IGNORE_CONTENT,
+						write_options(WriteMode::IfChanged),
+					)?;
+					Ok(())
+				}
+				Ok(_) => Ok(()),
+				Err(error)
+					if matches!(
+						error.kind(),
+						io::ErrorKind::InvalidInput
+							| io::ErrorKind::PermissionDenied
+							| io::ErrorKind::IsADirectory
+					) =>
+				{
+					Ok(())
+				}
+				Err(error) => Err(error.into()),
+			}
+		}
+		Err(error) => Err(error.into()),
 	}
 }
 fn relative_path(name: &str) -> RelativePath {

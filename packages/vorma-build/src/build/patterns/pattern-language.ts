@@ -1,4 +1,4 @@
-import { PATTERN_PROTOCOL } from "@vorma/client/unstable";
+import { PATTERN_PROTOCOL } from "@vorma/client/protocol";
 import type * as Matcher from "primitives-ts/path-matcher";
 
 /** The view pattern language, with the markers that the client and the server use. */

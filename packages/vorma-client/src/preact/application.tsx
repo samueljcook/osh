@@ -2,17 +2,17 @@
 
 import { options, type ComponentType, type JSX } from "preact";
 import { callWithResult } from "primitives-ts/results";
-import { createClientCore } from "../adapter-api.ts";
+import { createClientCore } from "../engine/adapter-api.js";
 import type {
 	CoreOptions,
 	ViewDeclaredErrorOf,
 	PageError,
 	ViewPattern,
 	VormaClient,
-} from "../index.ts";
-import { AdapterProvider, type ErrorComponent } from "./context.ts";
-import type { DefaultLinkProps } from "./link.tsx";
-import { ViewOutlet } from "./outlet.tsx";
+} from "../engine/index.js";
+import { AdapterProvider, type ErrorComponent } from "./context.js";
+import type { DefaultLinkProps } from "./link.js";
+import { ViewOutlet } from "./outlet.js";
 
 export type VormaClientOptions = CoreOptions & {
 	/**
@@ -36,26 +36,21 @@ export type VormaClientOptions = CoreOptions & {
 };
 
 /**
- * Runs `apply` and renders the components that it marked for rendering before
- * it returns. Preact schedules a render through the public
- * `options.debounceRendering` hook, so the binding captures the scheduled
- * render while `apply` runs and calls it at once; the application's own hook
- * applies again afterward. A failure of `apply` reaches the caller as a throw,
+ * Runs `apply` and renders every component that `apply` marked for rendering
+ * before returning. Preact schedules renders through the public
+ * `options.debounceRendering` hook, so the binding queues every scheduled
+ * callback while `apply` runs, restores the application's own hook, and drains
+ * the queue in FIFO order. A failure of `apply` reaches the caller as a throw,
  * as the engine's renderer binding expects from a renderer's flush.
  */
-function flushPreactRender(apply: () => void): void {
-	type ScheduledRender =
-		| { readonly kind: "none" }
-		| { readonly kind: "scheduled"; readonly render: () => void };
-	const capture: { scheduled: ScheduledRender } = {
-		scheduled: { kind: "none" },
-	};
+export function flushPreactRender(apply: () => void): void {
+	const scheduledQueue: Array<() => void> = [];
 	// Preact declares the hook as a method; the binding keeps the application's
 	// own function only to put it back unchanged.
 	// oxlint-disable-next-line typescript/unbound-method
 	const applicationDebounce = options.debounceRendering;
 	options.debounceRendering = (render) => {
-		capture.scheduled = { kind: "scheduled", render };
+		scheduledQueue.push(render);
 	};
 	const applied = callWithResult(apply);
 	if (applicationDebounce === undefined) {
@@ -63,9 +58,11 @@ function flushPreactRender(apply: () => void): void {
 	} else {
 		options.debounceRendering = applicationDebounce;
 	}
-	const { scheduled } = capture;
-	if (scheduled.kind === "scheduled") {
-		scheduled.render();
+	while (scheduledQueue.length > 0) {
+		const render = scheduledQueue.shift();
+		if (render !== undefined) {
+			render();
+		}
 	}
 	if (applied.kind === "error") {
 		throw applied.error;

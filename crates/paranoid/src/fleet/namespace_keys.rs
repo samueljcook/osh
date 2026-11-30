@@ -82,11 +82,23 @@ pub(crate) fn build_mutex_lease_key(
 	LeaseKey::from_parts([root_key.as_str(), FLEET_MUTEX_KEY_PART, mutex_key.as_str()])
 }
 
+pub(crate) fn native_fresh_mutex_lease_key(
+	mutex_key: &MutexKey,
+) -> Result<LeaseKey, CoordinationKeyError> {
+	LeaseKey::from_parts(["paranoid.native-mutex.v1", mutex_key.as_str()])
+}
+
 pub(crate) fn build_cron_mutex_lease_key(
 	root_key: &RootKey,
 	cron_key: &CronKey,
 ) -> Result<LeaseKey, CoordinationKeyError> {
 	LeaseKey::from_parts([root_key.as_str(), FLEET_CRON_KEY_PART, cron_key.as_str()])
+}
+
+pub(crate) fn native_fresh_cron_lease_key(
+	cron_key: &CronKey,
+) -> Result<LeaseKey, CoordinationKeyError> {
+	LeaseKey::from_parts(["paranoid.native-cron.v1", cron_key.as_str()])
 }
 
 pub(super) fn build_coalescing_cache_entry_prefix(

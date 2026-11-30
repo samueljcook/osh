@@ -2,6 +2,7 @@ import { constants, type Dirent } from "node:fs";
 import { link, lstat, readdir, unlink } from "node:fs/promises";
 import { connect, type Server } from "node:net";
 import nodePath from "node:path";
+import { readErrorCode } from "../../../fs/node/file-metadata.ts";
 import {
 	callWithResultAsync,
 	createErrorResult,
@@ -14,7 +15,6 @@ import {
 	createRandomId,
 	listenExclusively,
 	openDescriptor,
-	readErrorCode,
 	toIoFailure,
 	type OwnershipAttempt,
 	type OwnershipFailure,

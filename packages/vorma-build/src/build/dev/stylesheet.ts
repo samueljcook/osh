@@ -1,8 +1,7 @@
-import { Effect, Result } from "effect";
+import { Effect } from "effect";
 import type { EnvironmentModuleNode, ViteDevServer } from "vite";
-import { minifyCriticalCss } from "../bundling/critical-css.ts";
-import { describeCause } from "../issues.ts";
-import { toDevModulePath } from "./artifacts.ts";
+import { describeCause } from "../issues.js";
+import { toDevModulePath } from "./artifacts.js";
 
 /** Vite could not prepare the critical CSS file. */
 export type DevStylesheetIssue = {
@@ -86,16 +85,6 @@ export function readDevStylesheet(input: {
 			}
 			pending.push(...module.importedModules);
 		}
-		const minified = minifyCriticalCss({ css: transformed.result.code });
-		if (Result.isFailure(minified)) {
-			return yield* Effect.fail(
-				createDevStylesheetIssue({
-					filePath: input.filePath,
-					problem: describeCause(minified.failure),
-					cause: minified.failure,
-				}),
-			);
-		}
-		return { css: minified.success, inputFilePaths: [...files] };
+		return { css: transformed.result.code, inputFilePaths: [...files] };
 	});
 }

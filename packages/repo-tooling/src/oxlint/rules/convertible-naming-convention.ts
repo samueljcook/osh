@@ -1,4 +1,5 @@
 import { defineRule, type ESTree } from "@oxlint/plugins";
+import { testInsideExternalDeclaration } from "./shared.ts";
 
 export const RULE_NAME = "convertible-naming-convention";
 
@@ -36,25 +37,6 @@ function testTypeParameterName(name: string): boolean {
 		testStrictPascalCase(name) ||
 		(name.startsWith("T") && testStrictPascalCase(name.slice(1)))
 	);
-}
-
-/**
- * Tests whether a node is inside `declare global` or inside a module declaration
- * with a string name. Those declarations augment or describe declarations that
- * another package owns, so the names inside them are not owned here.
- */
-function testInsideExternalDeclaration(node: ESTree.Node): boolean {
-	const parent = node.parent;
-	if (parent === null) {
-		return false;
-	}
-	if (
-		parent.type === "TSModuleDeclaration" &&
-		(parent.kind === "global" || parent.id.type === "Literal")
-	) {
-		return true;
-	}
-	return testInsideExternalDeclaration(parent);
 }
 
 type NameKind = "type" | "value";

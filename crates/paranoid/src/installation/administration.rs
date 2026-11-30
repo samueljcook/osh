@@ -2,13 +2,11 @@
 
 use std::sync::Arc;
 
-use crate::installation::contract::{
+use crate::contract::{
 	BoundComponentContract, ComponentDeclaration, ComponentPolicy, StateContractError,
 };
 use crate::installation::control_state::{InstallationControlComponent, InstallationControlError};
-use crate::runtime::participation::state::{
-	ParticipantSchema, ParticipantStateError, ParticipationSemantics,
-};
+use crate::participant::{ParticipantSchema, ParticipantStateError, ParticipationSemantics};
 
 use super::creation::{
 	PgBackendRegistrationBindingError, PgBackendRegistrationSchema, PgNativeStorageBindings,

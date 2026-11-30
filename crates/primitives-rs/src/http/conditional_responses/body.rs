@@ -23,9 +23,7 @@ enum BodyState<B: Body<Data = Bytes>> {
 		remainder: ReplayRemainder<B>,
 	},
 	ReplayRemainder(ReplayRemainder<B>),
-	Ended {
-		size_hint: SizeHint,
-	},
+	Ended,
 }
 
 enum ReplayRemainder<B: Body<Data = Bytes>> {
@@ -77,30 +75,21 @@ impl<B: Body<Data = Bytes>> Body for EtagBody<B> {
 				BodyState::Passthrough(body) => {
 					let polled = body.as_mut().poll_frame(cx);
 					if matches!(polled, Poll::Ready(None)) {
-						this.state = BodyState::Ended {
-							size_hint: SizeHint::with_exact(0),
-						};
+						this.state = BodyState::Ended;
 					}
 					return polled;
 				}
 				BodyState::ReplayRemainder(ReplayRemainder::Body(body)) => {
 					let polled = body.as_mut().poll_frame(cx);
 					if matches!(polled, Poll::Ready(None)) {
-						this.state = BodyState::Ended {
-							size_hint: SizeHint::new(),
-						};
+						this.state = BodyState::Ended;
 					}
 					return polled;
 				}
-				BodyState::Ended { .. } => return Poll::Ready(None),
+				BodyState::Ended => return Poll::Ready(None),
 				_ => {}
 			}
-			let state = std::mem::replace(
-				&mut this.state,
-				BodyState::Ended {
-					size_hint: SizeHint::with_exact(0),
-				},
-			);
+			let state = std::mem::replace(&mut this.state, BodyState::Ended);
 			match state {
 				BodyState::Buffered(bytes) => {
 					return Poll::Ready((!bytes.is_empty()).then(|| Ok(Frame::data(bytes))));
@@ -117,7 +106,7 @@ impl<B: Body<Data = Bytes>> Body for EtagBody<B> {
 				}
 				BodyState::Passthrough(_)
 				| BodyState::ReplayRemainder(ReplayRemainder::Body(_))
-				| BodyState::Ended { .. } => {
+				| BodyState::Ended => {
 					unreachable!("polled body states return before ownership transfer")
 				}
 			}
@@ -132,7 +121,7 @@ impl<B: Body<Data = Bytes>> Body for EtagBody<B> {
 				prefix.is_empty() && remainder.is_end_stream()
 			}
 			BodyState::ReplayRemainder(remainder) => remainder.is_end_stream(),
-			BodyState::Ended { .. } => true,
+			BodyState::Ended => true,
 		}
 	}
 
@@ -141,7 +130,7 @@ impl<B: Body<Data = Bytes>> Body for EtagBody<B> {
 			BodyState::Passthrough(body) => body.size_hint(),
 			BodyState::Buffered(bytes) => SizeHint::with_exact(bytes.len() as u64),
 			BodyState::ReplayPrefix { .. } | BodyState::ReplayRemainder(_) => SizeHint::new(),
-			BodyState::Ended { size_hint } => *size_hint,
+			BodyState::Ended => SizeHint::with_exact(0),
 		}
 	}
 }

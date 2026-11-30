@@ -6,15 +6,15 @@
 //! retirement or selects a native representation writer.
 
 use super::source_execution::LeaseSourceSqlKernel;
-use crate::fleet::lease::state::{
-	LeasePreservedClaim, LeasePreservedParts, LeaseState, LeaseStateError,
-};
-use crate::fleet::lease::{FencingToken, HolderId, LeaseKey, Token};
-use crate::installation::contract::{
+use crate::contract::{
 	BoundComponentContract, ComponentDeclaration, ComponentDeclarationFields, ComponentPolicy,
 	ComponentPolicyFields, ComponentSettings, ComponentSettingsDeclaration,
 	ComponentSettingsRequirement, SemanticContractDef, StateContractError,
 };
+use crate::fleet::lease::state::{
+	LeasePreservedClaim, LeasePreservedParts, LeaseState, LeaseStateError,
+};
+use crate::fleet::lease::{FencingToken, HolderId, LeaseKey, Token};
 use crate::records::{RecordMetadata, StateTimestampMicros};
 
 const LEASE_SOURCE_COMPONENT: &str = "paranoid.lease.source.v10";

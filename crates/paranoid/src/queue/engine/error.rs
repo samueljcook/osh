@@ -3,7 +3,7 @@
 use super::{
 	DatabaseError, NativeAdmissionError, NativeOperationError, QueueGroupError, TransactionFailure,
 };
-use crate::installation::ProtocolError;
+use crate::db::ProtocolError;
 use crate::records::postgres::StateStorageError;
 use crate::records::postgres::group_attempt::{GroupAttemptError, GroupAttemptRejectionError};
 use crate::records::{GroupMutationError, InvalidGroupMutationError};

@@ -77,17 +77,11 @@ impl FormData {
 		for entry in self.entries {
 			fields.entry(entry.name).or_default().push(entry.value);
 		}
-		T::deserialize(MapDeserializer::new(fields.into_iter().map(
-			|(name, values)| {
-				(
-					name,
-					FieldParts {
-						values,
-						allow_sequence: true,
-					},
-				)
-			},
-		)))
+		T::deserialize(MapDeserializer::new(
+			fields
+				.into_iter()
+				.map(|(name, values)| (name, FieldParts::Parts(values))),
+		))
 	}
 }
 
@@ -108,19 +102,24 @@ enum FileTransferState {
 
 /// The newtype-struct name through which [`UploadedFile`] asks for a file part.
 #[cfg(feature = "form-data-multipart")]
-const UPLOADED_FILE_TOKEN: &str = "$primitives_rs::UploadedFile";
+const UPLOADED_FILE_TOKEN: &str = "$crate::http::UploadedFile";
 
-/// Every part submitted under one field name.
-struct FieldParts {
-	values: Vec<FormValue>,
-	allow_sequence: bool,
+/// Every part submitted under one field name, or one element inside a sequence.
+enum FieldParts {
+	Parts(Vec<FormValue>),
+	Single(FormValue),
 }
 
 impl FieldParts {
 	fn into_single(self) -> Result<FormValue, FormDeserializeError> {
-		let [part] = <[FormValue; 1]>::try_from(self.values)
-			.map_err(|_| FormDeserializeError::MultipleValues)?;
-		Ok(part)
+		match self {
+			Self::Single(part) => Ok(part),
+			Self::Parts(values) => {
+				let [part] = <[FormValue; 1]>::try_from(values)
+					.map_err(|_| FormDeserializeError::MultipleValues)?;
+				Ok(part)
+			}
+		}
 	}
 
 	fn into_text(self) -> Result<String, FormDeserializeError> {
@@ -187,13 +186,10 @@ impl<'de> Deserializer<'de> for FieldParts {
 		self,
 		visitor: V,
 	) -> Result<V::Value, FormDeserializeError> {
-		if !self.allow_sequence {
+		let Self::Parts(values) = self else {
 			return Err(FormDeserializeError::InvalidValue);
-		}
-		let els = self.values.into_iter().map(|part| Self {
-			values: vec![part],
-			allow_sequence: false,
-		});
+		};
+		let els = values.into_iter().map(Self::Single);
 		visitor.visit_seq(SeqDeserializer::new(els))
 	}
 

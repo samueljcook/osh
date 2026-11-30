@@ -186,7 +186,8 @@ pub(super) async fn native(owner: &mut SlotOwner<'_, '_>) -> Result<(), RawSlotS
 				}
 				if row.12.is_none() {
 					if row.1.is_some()
-						|| row.2.is_some() || !super::super::delete::records::is_empty_frame(&row)
+						|| row.2.is_some()
+						|| !super::super::delete::records::is_empty_frame(&row)
 					{
 						return Err(RawSlotStorageError::Coverage);
 					}

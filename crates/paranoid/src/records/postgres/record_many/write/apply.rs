@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 
 const APPLY_LABEL: &str = "db.state_storage.record_many.apply";
 const CLEANUP_LABEL: &str = "db.state_storage.record_many.cleanup";
-pub(crate) type Row = (i64, Bytea, Bytea);
+pub type Row = (i64, Bytea, Bytea);
 pub(super) struct Prepared {
 	sql: AuditedSql,
 	keys: Vec<Vec<u8>>,
@@ -102,23 +102,23 @@ pub(super) fn prepare(
 		timestamps,
 	})
 }
-pub(crate) fn append_native_update(sql: &mut AuditedSqlBuilder, table: &PgQualifiedTableName) {
+pub fn append_native_update(sql: &mut AuditedSqlBuilder, table: &PgQualifiedTableName) {
 	sql.push_text("UPDATE ONLY ");
 	sql.push_argument(table);
 	sql.push_text(" AS target SET body = input.body, expires_at = $4::pg_catalog.int8, updated_at = $5::pg_catalog.int8, index_fields = input.indexes::pg_catalog.jsonb FROM ROWS FROM (pg_catalog.unnest($2::pg_catalog.bytea[]),pg_catalog.unnest($3::pg_catalog.bytea[]),pg_catalog.unnest($6::pg_catalog.text[])) input(key,body,indexes) WHERE target.namespace OPERATOR(pg_catalog.=) $1::pg_catalog.bytea AND target.key OPERATOR(pg_catalog.=) input.key RETURNING 0::pg_catalog.int8,target.namespace,target.key");
 }
-pub(crate) fn append_source_update(sql: &mut AuditedSqlBuilder, table: &PgQualifiedTableName) {
+pub fn append_source_update(sql: &mut AuditedSqlBuilder, table: &PgQualifiedTableName) {
 	sql.push_text("UPDATE ONLY ");
 	sql.push_argument(table);
 	sql.push_text(" AS target SET value = input.body, expires_at = (pg_catalog.timestamp '1970-01-01 00:00:00' OPERATOR(pg_catalog.+) $8::pg_catalog.interval) AT TIME ZONE INTERVAL '0 seconds', updated_at = (pg_catalog.timestamp '1970-01-01 00:00:00' OPERATOR(pg_catalog.+) $9::pg_catalog.interval) AT TIME ZONE INTERVAL '0 seconds' FROM ROWS FROM (pg_catalog.unnest($7::pg_catalog.text[]),pg_catalog.unnest($3::pg_catalog.bytea[])) input(key,body) WHERE target.key OPERATOR(pg_catalog.=) input.key RETURNING 0::pg_catalog.int8,$1::pg_catalog.bytea,pg_catalog.convert_to(target.key,'UTF8')");
 }
 /// The text array parameter that holds the v10 keys of a v10 row deletion.
 #[derive(Clone, Copy)]
-pub(crate) enum SourceDeleteKeysParam {
+pub enum SourceDeleteKeysParam {
 	Third,
 	Seventh,
 }
-pub(crate) fn append_source_delete(
+pub fn append_source_delete(
 	sql: &mut AuditedSqlBuilder,
 	table: &PgQualifiedTableName,
 	tag: i64,
@@ -273,19 +273,19 @@ fn check_coverage(
 		None => RecordManyWriteError::Coverage,
 	})
 }
-pub(crate) struct RecordWriteCoverageFields<'a> {
-	pub(crate) namespace: &'a crate::records::RecordNamespace,
-	pub(crate) keys: &'a [crate::records::RecordKey],
-	pub(crate) positions: &'a std::collections::BTreeMap<crate::records::RecordKey, usize>,
-	pub(crate) writes: &'a BTreeSet<usize>,
-	pub(crate) deletes: &'a BTreeSet<usize>,
+pub struct RecordWriteCoverageFields<'a> {
+	pub namespace: &'a crate::records::RecordNamespace,
+	pub keys: &'a [crate::records::RecordKey],
+	pub positions: &'a std::collections::BTreeMap<crate::records::RecordKey, usize>,
+	pub writes: &'a BTreeSet<usize>,
+	pub deletes: &'a BTreeSet<usize>,
 }
 #[derive(Debug)]
-pub(crate) struct RecordWriteCoverageFailure {
-	pub(crate) key: Option<crate::records::RecordKey>,
-	pub(crate) index: Option<usize>,
+pub struct RecordWriteCoverageFailure {
+	pub key: Option<crate::records::RecordKey>,
+	pub index: Option<usize>,
 }
-pub(crate) fn check_returned_coverage(
+pub fn check_returned_coverage(
 	fields: RecordWriteCoverageFields<'_>,
 	rows: Vec<Row>,
 ) -> Result<(), RecordWriteCoverageFailure> {

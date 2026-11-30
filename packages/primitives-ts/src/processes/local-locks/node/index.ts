@@ -1,4 +1,5 @@
 import { stat } from "node:fs/promises";
+import { encodeUtf8 } from "../../../encoding/utf8/index.ts";
 import {
 	callWithResultAsync,
 	createErrorResult,
@@ -243,34 +244,49 @@ export async function tryAcquireProcessLock(
 			msg: `Process locks are unsupported on ${process.platform}`,
 		});
 	}
-	if (typeof options.dir !== "string" || options.dir === "") {
+	const { dir, ownerRecord } = options;
+	if (typeof dir !== "string" || dir === "") {
 		return createErrorResult({
 			kind: "invalid-options",
 			msg: "The lock directory must be a nonempty path",
 		});
 	}
 	if (
-		typeof options.ownerRecord !== "string" ||
-		new TextEncoder().encode(options.ownerRecord).length >
-			OWNER_RECORD_SIZE_LIMIT
+		typeof ownerRecord !== "string" ||
+		ownerRecord.length > OWNER_RECORD_SIZE_LIMIT
 	) {
 		return createErrorResult({
 			kind: "invalid-options",
 			msg: `The owner record must be a string of at most ${OWNER_RECORD_SIZE_LIMIT} bytes in UTF-8`,
 		});
 	}
-	const entry = await callWithResultAsync(() => stat(options.dir));
+	const ownerRecordBytes = encodeUtf8(ownerRecord, {
+		invalidText: "reject",
+	});
+	if (ownerRecordBytes.kind === "error") {
+		return createErrorResult({
+			kind: "invalid-options",
+			msg: "The owner record must not contain unpaired UTF-16 surrogates",
+		});
+	}
+	if (ownerRecordBytes.value.length > OWNER_RECORD_SIZE_LIMIT) {
+		return createErrorResult({
+			kind: "invalid-options",
+			msg: `The owner record must be a string of at most ${OWNER_RECORD_SIZE_LIMIT} bytes in UTF-8`,
+		});
+	}
+	const entry = await callWithResultAsync(() => stat(dir));
 	if (entry.kind === "error" || !entry.value.isDirectory()) {
 		return createErrorResult({
 			kind: "io",
-			msg: `The lock directory ${options.dir} must be an existing directory${entry.kind === "error" ? `: ${describeError(entry.error)}` : ""}`,
+			msg: `The lock directory ${dir} must be an existing directory${entry.kind === "error" ? `: ${describeError(entry.error)}` : ""}`,
 			cause: entry.kind === "error" ? entry.error : undefined,
 		});
 	}
-	const attempt = await tryOwnOnPlatform(options.dir);
+	const attempt = await tryOwnOnPlatform(dir);
 	switch (attempt.kind) {
 		case "contended": {
-			const record = await readOwnerRecord(options.dir);
+			const record = await readOwnerRecord(dir);
 			return createErrorResult({
 				kind: "contended",
 				recordedOwnerRecord:
@@ -282,7 +298,7 @@ export async function tryAcquireProcessLock(
 		case "owned":
 			return completeOwnership({
 				ownership: attempt.ownership,
-				ownerRecord: options.ownerRecord,
+				ownerRecordBytes: ownerRecordBytes.value,
 			});
 	}
 }
@@ -295,11 +311,11 @@ function tryOwnOnPlatform(dir: string): Promise<OwnershipAttempt> {
 
 async function completeOwnership(input: {
 	readonly ownership: PlatformOwnership;
-	readonly ownerRecord: string;
+	readonly ownerRecordBytes: Uint8Array;
 }): Promise<Result<ProcessLock, ProcessLockError>> {
 	const written = await writeOwnerRecord({
 		dirPath: input.ownership.dirPath,
-		ownerRecord: input.ownerRecord,
+		ownerRecordBytes: input.ownerRecordBytes,
 	});
 	if (written.kind === "error") {
 		await input.ownership.end();

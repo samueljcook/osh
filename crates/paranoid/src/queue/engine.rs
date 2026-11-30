@@ -16,6 +16,7 @@ pub(in crate::queue) use super::group_state::{NativeClaimCheckRequest, NativeCla
 pub(crate) use super::group_state::{
 	NativeEnqueueRejection, QueueRelocationRecord, QueueSourceRelocationOutcome,
 };
+use super::postgres::due::{QueueDuePointStorage as _, QueueJobListStorage as _};
 use super::{ClaimedJob, DeadLetterReason, JobId, QueueJobComponent};
 use crate::db::{DatabaseError, TransactionFailure, WriteDatabase, WriteTx, run_transaction_write};
 use crate::installation::creation::PgNativeQueueStorage;
@@ -52,6 +53,16 @@ pub(crate) struct NativeQueueBindings {
 	pub(crate) storage: PgNativeQueueStorage,
 	pub(crate) admission: PgOperationAdmission,
 	pub(crate) attempt_budget: PgRecordGroupAttemptBudget,
+}
+
+enum BatchDeleteDispatch {
+	Deleted(u32),
+	FallbackPerItem,
+}
+
+fn deduplicate_job_ids(ids: &[JobId]) -> Vec<JobId> {
+	let mut seen = BTreeSet::new();
+	ids.iter().copied().filter(|id| seen.insert(*id)).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -339,6 +350,400 @@ impl PgNativeQueueGroup {
 			},
 		)
 		.await
+	}
+
+	/// Deletes expired finished jobs in canonical-order native batches, falling back to
+	/// single-job deletion when the installation is on a v10 source storage route.
+	pub(in crate::queue) async fn delete_finished_jobs_batch(
+		&self,
+		pool: &crate::db::WritePool,
+		job_ids: &[JobId],
+		retention_micros: i64,
+	) -> Result<u32, NativeQueueGroupError> {
+		use crate::records::{GroupMutationError, RecordMutationGroup};
+		const BATCH_SIZE: usize = 64;
+		let unique_ids = deduplicate_job_ids(job_ids);
+		if unique_ids.is_empty() {
+			return Ok(0);
+		}
+		let mut deleted_total = 0_u32;
+		for chunk in unique_ids.chunks(BATCH_SIZE) {
+			let outcome = run_transaction_write(
+				pool,
+				"queue.native_group.delete_finished_jobs_batch",
+				async |tx| {
+					self.inner
+						.bindings
+						.admission
+						.execute_write_with_contracts(tx, async |contracts, tx| {
+							match contracts.storage_route() {
+								InstallationStorageRoute::NativeFresh
+								| InstallationStorageRoute::NativeImported => {}
+								InstallationStorageRoute::SourceCoexistence
+								| InstallationStorageRoute::SourceRelocation => {
+									return Ok(BatchDeleteDispatch::FallbackPerItem);
+								}
+							}
+							let job_declaration = self.inner.bindings.jobs.declaration();
+							let auxiliary_declaration = self.inner.bindings.auxiliary.declaration();
+							let job_contract = contracts
+								.bind(&job_declaration)
+								.map_err(NativeOperationError::Admission)?;
+							let auxiliary_contract = contracts
+								.bind(&auxiliary_declaration)
+								.map_err(NativeOperationError::Admission)?;
+							let bound = self
+								.inner
+								.bindings
+								.auxiliary
+								.bind(
+									&auxiliary_contract,
+									&self.inner.bindings.jobs,
+									&job_contract,
+									&self.inner.namespaces,
+								)
+								.map_err(|error| {
+									NativeOperationError::Operation(
+										NativeQueueGroupError::PolicyBinding(error),
+									)
+								})?;
+							let include_payloads = self
+								.inner
+								.bindings
+								.jobs
+								.separate_payload_key_prefix(&job_contract)
+								.map_err(|error| {
+									NativeOperationError::Operation(
+										NativeQueueGroupError::PolicyBinding(
+											QueueGroupError::JobBinding(error),
+										),
+									)
+								})?
+								.is_some();
+							let jobs_ns = self.inner.bindings.storage.jobs();
+							let mut identities = Vec::with_capacity(
+								chunk.len() * if include_payloads { 2 } else { 1 },
+							);
+							for &job_id in chunk {
+								identities.push(RecordIdentity::new(
+									jobs_ns.clone(),
+									RecordKey::new(job_id.as_bytes().to_vec()),
+								));
+								if include_payloads {
+									identities.push(RecordIdentity::new(
+										jobs_ns.clone(),
+										super::state::QueueJobSchemaBinding::payload_record_key(
+											job_id,
+										),
+									));
+								}
+							}
+							let group = self
+								.inner
+								.bindings
+								.storage
+								.storage()
+								.lock_group(
+									tx,
+									identities,
+									self.inner.bindings.attempt_budget.conflict_attempts,
+								)
+								.await
+								.map_err(|error| {
+									NativeOperationError::Operation(NativeQueueGroupError::Storage(
+										error,
+									))
+								})?;
+							let source = operation::native_only_source_facts(
+								group.snapshot(),
+								&self.inner.bindings.storage,
+							);
+							let prepared = bound.prepare_delete_finished_jobs_batch(
+								&QueueGroupSnapshot {
+									native: group.snapshot(),
+									source: &source,
+									observed_at: group.snapshot().observed_at(),
+								},
+								chunk,
+								retention_micros,
+							);
+							match prepared {
+								Err(error) => {
+									let rejection =
+										NativeQueueGroupRejectionError::Preparation(error);
+									if let Err(cleanup) = group.keep().await {
+										return Err(NativeOperationError::Operation(
+											NativeQueueGroupError::RejectionCleanup {
+												rejection_error: rejection,
+												cleanup_error: Box::new(
+													NativeQueueCleanupError::Storage(cleanup),
+												),
+											},
+										));
+									}
+									Err(NativeOperationError::Operation(
+										NativeQueueGroupError::Rejected(rejection),
+									))
+								}
+								Ok((_, 0)) => {
+									group.keep().await.map_err(|error| {
+										NativeOperationError::Operation(
+											NativeQueueGroupError::Storage(error),
+										)
+									})?;
+									Ok(BatchDeleteDispatch::Deleted(0))
+								}
+								Ok((actions, deleted)) => match group.apply(actions).await {
+									Ok(()) => Ok(BatchDeleteDispatch::Deleted(deleted)),
+									Err(GroupMutationError::Rejected(rejection)) => {
+										Err(NativeOperationError::Operation(
+											NativeQueueGroupError::Rejected(
+												NativeQueueGroupRejectionError::Plan(rejection),
+											),
+										))
+									}
+									Err(error) => Err(NativeOperationError::Operation(
+										NativeQueueGroupError::GroupMutation(error),
+									)),
+								},
+							}
+						})
+						.await
+						.map_err(NativeQueueGroupError::from_operation)
+				},
+			)
+			.await?;
+			match outcome {
+				BatchDeleteDispatch::Deleted(count) => deleted_total += count,
+				BatchDeleteDispatch::FallbackPerItem => {
+					for &job_id in chunk {
+						if let NativeQueueGroupOutcome::JobDeleted = self
+							.delete_finished_job(pool, job_id, retention_micros)
+							.await?
+						{
+							deleted_total += 1;
+						}
+					}
+				}
+			}
+		}
+		Ok(deleted_total)
+	}
+
+	/// Deletes expired dead letters in canonical-order native batches, falling back to
+	/// single-item deletion when the installation is on a v10 source storage route.
+	pub(in crate::queue) async fn delete_expired_dead_letters_batch(
+		&self,
+		pool: &crate::db::WritePool,
+		dead_letter_ids: &[JobId],
+		retention_micros: i64,
+	) -> Result<u32, NativeQueueGroupError> {
+		use super::group_state::BatchDeadLetterDeletePreparation;
+		use crate::records::postgres::group_attempt::{
+			PgRecordGroupAttempt, PgRecordGroupAttemptBudget,
+		};
+		use std::num::{NonZeroU32, NonZeroUsize};
+		const BATCH_SIZE: usize = 64;
+		let unique_ids = deduplicate_job_ids(dead_letter_ids);
+		if unique_ids.is_empty() {
+			return Ok(0);
+		}
+		let mut deleted_total = 0_u32;
+		for chunk in unique_ids.chunks(BATCH_SIZE) {
+			let outcome = run_transaction_write(
+				pool,
+				"queue.native_group.delete_expired_dead_letters_batch",
+				async |tx| {
+					self.inner
+						.bindings
+						.admission
+						.execute_write_with_contracts(tx, async |contracts, tx| {
+							match contracts.storage_route() {
+								InstallationStorageRoute::NativeFresh
+								| InstallationStorageRoute::NativeImported => {}
+								InstallationStorageRoute::SourceCoexistence
+								| InstallationStorageRoute::SourceRelocation => {
+									return Ok(BatchDeleteDispatch::FallbackPerItem);
+								}
+							}
+							let job_declaration = self.inner.bindings.jobs.declaration();
+							let auxiliary_declaration = self.inner.bindings.auxiliary.declaration();
+							let job_contract = contracts
+								.bind(&job_declaration)
+								.map_err(NativeOperationError::Admission)?;
+							let auxiliary_contract = contracts
+								.bind(&auxiliary_declaration)
+								.map_err(NativeOperationError::Admission)?;
+							let bound = self
+								.inner
+								.bindings
+								.auxiliary
+								.bind(
+									&auxiliary_contract,
+									&self.inner.bindings.jobs,
+									&job_contract,
+									&self.inner.namespaces,
+								)
+								.map_err(|error| {
+									NativeOperationError::Operation(
+										NativeQueueGroupError::PolicyBinding(error),
+									)
+								})?;
+							let dead_letters_ns = self.inner.bindings.storage.dead_letters();
+							let initial_identities: BTreeSet<RecordIdentity> = chunk
+								.iter()
+								.map(|id| {
+									RecordIdentity::new(
+										dead_letters_ns.clone(),
+										RecordKey::new(id.as_bytes().to_vec()),
+									)
+								})
+								.collect();
+							let max_identities = NonZeroUsize::new(chunk.len() * 2)
+								.expect("non-empty batch has positive identity count");
+							let batch_budget = PgRecordGroupAttemptBudget {
+								identity_count: max_identities,
+								whole_set_attempts: NonZeroU32::new(2).expect("2 is non-zero"),
+								conflict_attempts: self
+									.inner
+									.bindings
+									.attempt_budget
+									.conflict_attempts,
+							};
+							let mut attempt = match PgRecordGroupAttempt::acquire(
+								self.inner.bindings.storage.storage(),
+								tx,
+								initial_identities,
+								batch_budget,
+							)
+							.await
+							.map_err(|error| {
+								NativeOperationError::Operation(NativeQueueGroupError::Attempt(
+									error,
+								))
+							})? {
+								Ok(attempt) => attempt,
+								Err(rejection) => {
+									return Err(NativeOperationError::Operation(
+										NativeQueueGroupError::Rejected(
+											NativeQueueGroupRejectionError::Acquisition(rejection),
+										),
+									));
+								}
+							};
+							loop {
+								let source = operation::native_only_source_facts(
+									attempt.snapshot(),
+									&self.inner.bindings.storage,
+								);
+								let prepared = bound.prepare_delete_expired_dead_letters_batch(
+									&QueueGroupSnapshot {
+										native: attempt.snapshot(),
+										source: &source,
+										observed_at: attempt.snapshot().observed_at(),
+									},
+									chunk,
+									retention_micros,
+								);
+								match prepared {
+									Err(error) => {
+										let rejection =
+											NativeQueueGroupRejectionError::Preparation(error);
+										if let Err(cleanup) = attempt.restore().await {
+											return Err(NativeOperationError::Operation(
+												NativeQueueGroupError::RejectionCleanup {
+													rejection_error: rejection,
+													cleanup_error: Box::new(
+														NativeQueueCleanupError::Attempt(cleanup),
+													),
+												},
+											));
+										}
+										return Err(NativeOperationError::Operation(
+											NativeQueueGroupError::Rejected(rejection),
+										));
+									}
+									Ok(BatchDeadLetterDeletePreparation::Unchanged) => {
+										attempt.restore().await.map_err(|error| {
+											NativeOperationError::Operation(
+												NativeQueueGroupError::Attempt(error),
+											)
+										})?;
+										return Ok(BatchDeleteDispatch::Deleted(0));
+									}
+									Ok(
+										BatchDeadLetterDeletePreparation::RequiresReacquisition(
+											identities,
+										),
+									) => {
+										attempt = match attempt
+											.reacquire(identities)
+											.await
+											.map_err(|error| {
+												NativeOperationError::Operation(
+													NativeQueueGroupError::Attempt(error),
+												)
+											})? {
+											Ok(attempt) => attempt,
+											Err(rejection) => {
+												return Err(NativeOperationError::Operation(
+													NativeQueueGroupError::Rejected(
+														NativeQueueGroupRejectionError::Acquisition(
+															rejection,
+														),
+													),
+												));
+											}
+										};
+									}
+									Ok(BatchDeadLetterDeletePreparation::Prepared {
+										actions,
+										deleted,
+									}) => {
+										match attempt.apply_native(actions).await.map_err(
+											|error| {
+												NativeOperationError::Operation(
+													NativeQueueGroupError::Attempt(error),
+												)
+											},
+										)? {
+											Ok(()) => {
+												return Ok(BatchDeleteDispatch::Deleted(deleted));
+											}
+											Err(rejection) => {
+												return Err(NativeOperationError::Operation(
+													NativeQueueGroupError::Rejected(
+														NativeQueueGroupRejectionError::Plan(
+															rejection,
+														),
+													),
+												));
+											}
+										}
+									}
+								}
+							}
+						})
+						.await
+						.map_err(NativeQueueGroupError::from_operation)
+				},
+			)
+			.await?;
+			match outcome {
+				BatchDeleteDispatch::Deleted(count) => deleted_total += count,
+				BatchDeleteDispatch::FallbackPerItem => {
+					for &dead_letter_id in chunk {
+						if let NativeQueueGroupOutcome::DeadLetterDeleted = self
+							.delete_expired_dead_letter(pool, dead_letter_id, retention_micros)
+							.await?
+						{
+							deleted_total += 1;
+						}
+					}
+				}
+			}
+		}
+		Ok(deleted_total)
 	}
 	pub(in crate::queue) async fn move_to_dead_letter(
 		&self,

@@ -1,12 +1,12 @@
 //! Exact ordinary borrowed declarations and optional matching retained code ownership.
 
+use crate::contract::ComponentDeclaration;
 use crate::fleet::payload::scope::cache::CacheEntryScopeDeclaration;
 use crate::fleet::payload::scope::retained::{
 	RetainedCacheEntryScopeCode, RetainedPayloadCode, RetainedTopicEventScopeCode,
 };
 use crate::fleet::payload::scope::topic::TopicEventScopeDeclaration;
 use crate::fleet::primitive_scope::ManagedPrimitiveRegistration;
-use crate::installation::contract::ComponentDeclaration;
 use crate::runtime::admission::NativeAdmissionError;
 use crate::scope::managed::{
 	ManagedScopeRegistration, ManagedScopeRegistry, ManagedScopeRegistryError,

@@ -8,6 +8,8 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
+
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use syn::ext::IdentExt;
@@ -81,25 +83,23 @@ pub fn expand_ts_gen(
 		.map(|param| format_ident!("__TsGen{}", param))
 		.collect();
 
-	let mut template_data = input.data;
-	let mut concrete_self: Type = if self_type_args.is_empty() {
-		syn::parse_quote!(#ident)
-	} else {
-		syn::parse_quote!(#ident<#(#self_type_args),*>)
-	};
-	let mut rewriter = SymbolicTypeRewriter {
-		params: &type_params,
-		replacements: &symbolic_params,
-		self_type: None,
-	};
-	rewriter.visit_type_mut(&mut concrete_self);
+	let mut shape = Shape::parse(input.data, &ident, &container)?;
 	if !container.concrete {
-		let shape = Shape::parse(template_data.clone(), &ident, &container)?;
 		shape.check_generic_projections(&type_params)?;
+		let mut concrete_self: Type = if self_type_args.is_empty() {
+			syn::parse_quote!(#ident)
+		} else {
+			syn::parse_quote!(#ident<#(#self_type_args),*>)
+		};
+		let mut rewriter = SymbolicTypeRewriter {
+			params: &type_params,
+			replacements: &symbolic_params,
+			self_type: None,
+		};
+		rewriter.visit_type_mut(&mut concrete_self);
 		rewriter.self_type = Some(concrete_self);
-		rewriter.visit_data_mut(&mut template_data);
+		shape.rewrite_template_types(&mut rewriter);
 	}
-	let shape = Shape::parse(template_data, &ident, &container)?;
 	if container.concrete {
 		let mut bounds = ConcreteBounds {
 			params: &type_params,
@@ -131,10 +131,12 @@ pub fn expand_ts_gen(
 	let deserialize_phase = Phase::Deserialize.type_phase_tokens();
 	let PhaseTokens {
 		type_ref: serialize_type_ref,
+		checks: serialize_checks,
 		collect: serialize_collect,
 	} = serialize;
 	let PhaseTokens {
 		type_ref: deserialize_type_ref,
+		checks: deserialize_checks,
 		collect: deserialize_collect,
 	} = deserialize;
 	let type_name_lit = syn::LitStr::new(&type_name, ident.span());
@@ -185,7 +187,10 @@ pub fn expand_ts_gen(
 	let type_ref_for = quote! {
 		fn type_ref_for(phase: __ts_gen::TypePhase) -> __ts_gen::TypeRef {
 			let key = match phase { #serialize_phase => #serialize_key, #deserialize_phase => #deserialize_key };
-			__ts_gen::TypeRef::generic(key, #type_name_expr, ::std::vec![#(<#exported_params as __ts_gen::TsGen>::type_ref_for(phase)),*])
+			__ts_gen::TypeRef::generic(
+				__ts_gen::TypeIdentity { registry_key: &key, export_name: &#type_name_expr },
+				::std::vec![#(<#exported_params as __ts_gen::TsGen>::type_ref_for(phase)),*],
+			)
 		}
 	};
 	let collect_type_defs_for = quote! {
@@ -193,12 +198,22 @@ pub fn expand_ts_gen(
 			registry.collect_type::<Self>(phase, |registry| {
 				match phase {
 					#serialize_phase => {
-						registry.try_define(__ts_gen::TypeDef::new(#serialize_key, #type_name_expr, #serialize_type_ref)
+						#(#serialize_checks)*
+						let identity = __ts_gen::TypeIdentity {
+							registry_key: &#serialize_key,
+							export_name: &#type_name_expr,
+						};
+						registry.try_define(__ts_gen::TypeDef::new(identity, #serialize_type_ref)
 							.set_type_params(::std::vec![#(::std::string::String::from(#param_names)),*]) #set_docs)?;
 						#(#serialize_collect)*
 					}
 					#deserialize_phase => {
-						registry.try_define(__ts_gen::TypeDef::new(#deserialize_key, #type_name_expr, #deserialize_type_ref)
+						#(#deserialize_checks)*
+						let identity = __ts_gen::TypeIdentity {
+							registry_key: &#deserialize_key,
+							export_name: &#type_name_expr,
+						};
+						registry.try_define(__ts_gen::TypeDef::new(identity, #deserialize_type_ref)
 							.set_type_params(::std::vec![#(::std::string::String::from(#param_names)),*]) #set_docs)?;
 						#(#deserialize_collect)*
 					}
@@ -213,27 +228,30 @@ pub fn expand_ts_gen(
 		.iter()
 		.map(|param| param.unraw().to_string())
 		.collect();
-	let markers = if container.concrete {
+	let markers = if container.concrete || type_params.is_empty() {
 		quote! {}
 	} else {
 		quote! {
-			#(
-				#[derive(
-					::core::clone::Clone,
-					::core::marker::Copy,
-					::core::fmt::Debug,
-					::core::default::Default,
-					::core::cmp::Eq,
-					::core::cmp::PartialEq,
-					::core::cmp::Ord,
-					::core::cmp::PartialOrd,
-					::core::hash::Hash,
-				)]
-				struct #symbolic_params;
-				impl __ts_gen::TsGen for #symbolic_params {
-					fn type_ref() -> __ts_gen::TypeRef { __ts_gen::TypeRef::Parameter(::std::string::String::from(#marker_names)) }
-				}
-			)*
+			mod __ts_gen_markers {
+				use #tsgen_module as __ts_gen;
+				#(
+					#[derive(
+						::core::clone::Clone,
+						::core::marker::Copy,
+						::core::fmt::Debug,
+						::core::default::Default,
+						::core::cmp::Eq,
+						::core::cmp::PartialEq,
+						::core::cmp::Ord,
+						::core::cmp::PartialOrd,
+						::core::hash::Hash,
+					)]
+					pub struct #symbolic_params;
+					impl __ts_gen::TsGen for #symbolic_params {
+						fn type_ref() -> __ts_gen::TypeRef { __ts_gen::TypeRef::Parameter(::std::string::String::from(#marker_names)) }
+					}
+				)*
+			}
 		}
 	};
 
@@ -299,11 +317,12 @@ impl Phase {
 	}
 }
 
-/// The TypeScript expression of one phase of a shape, and the statements
-/// that collect the definitions of the Rust types that the expression
-/// refers to.
+/// The TypeScript expression of one phase of a shape, the pre-definition
+/// validation checks, and the statements that collect the definitions of the
+/// Rust types that the expression refers to.
 struct PhaseTokens {
 	type_ref: TokenStream,
+	checks: Vec<TokenStream>,
 	collect: Vec<TokenStream>,
 }
 
@@ -344,9 +363,19 @@ impl Shape {
 							"serde(transparent) requires exactly one field for TsGen derive",
 						));
 					};
-					// Parsing rejects field codecs, which would change the
-					// serialized shape.
+					// Parsing rejects field codecs and unknown attributes with their
+					// own messages first.
 					FieldAttrs::from_attrs(&field.attrs)?;
+					if let Some(attr) = field
+						.attrs
+						.iter()
+						.find(|attr| attr.path().is_ident("serde"))
+					{
+						return Err(syn::Error::new_spanned(
+							attr,
+							"TsGen derive does not support serde attributes on the field of a serde(transparent) struct; use a manual TsGen implementation",
+						));
+					}
 					reject_non_string_map_key(&field.ty)?;
 					return Ok(Self::Inner(field.ty.clone()));
 				}
@@ -355,6 +384,7 @@ impl Shape {
 						fields.named,
 						container.rename_all,
 						container.default.is_some(),
+						None,
 					)?)),
 					syn::Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
 						Ok(Self::Inner(parse_unnamed_field(&fields.unnamed[0])?))
@@ -378,13 +408,64 @@ impl Shape {
 					.filter_map(|variant| {
 						Variant::parse(variant, container, &representation).transpose()
 					})
-					.collect::<syn::Result<_>>()?;
+					.collect::<syn::Result<Vec<_>>>()?;
+				if !matches!(representation, EnumRepresentation::Untagged) {
+					for phase in [Phase::Serialize, Phase::Deserialize] {
+						let mut seen = HashSet::new();
+						for variant in &variants {
+							if !variant.attrs.skips.retains(phase) {
+								continue;
+							}
+							let wire_name = variant.attrs.rename.resolve(
+								phase,
+								&variant.rust_name,
+								container.rename_all.for_phase(phase),
+								RenameRule::apply_to_variant,
+							);
+							if !seen.insert(wire_name.clone()) {
+								return Err(syn::Error::new(
+									variant.span,
+									format!(
+										"duplicate serialized enum variant name {wire_name:?} in TsGen derive"
+									),
+								));
+							}
+						}
+					}
+				}
 				Ok(Self::Enum {
 					representation,
 					rename_all: container.rename_all,
 					variants,
 				})
 			}
+		}
+	}
+
+	fn rewrite_template_types(&mut self, rewriter: &mut SymbolicTypeRewriter<'_>) {
+		match self {
+			Self::Record(fields) => fields.rewrite_template_types(rewriter),
+			Self::Enum { variants, .. } => {
+				for variant in variants {
+					match &mut variant.fields {
+						VariantFields::Unit => {}
+						VariantFields::Newtype { ty, .. } => rewriter.visit_type_mut(ty),
+						VariantFields::Tuple(tys) => {
+							for ty in tys {
+								rewriter.visit_type_mut(ty);
+							}
+						}
+						VariantFields::Named(fields) => fields.rewrite_template_types(rewriter),
+					}
+				}
+			}
+			Self::Tuple(tys) => {
+				for ty in tys {
+					rewriter.visit_type_mut(ty);
+				}
+			}
+			Self::Inner(ty) => rewriter.visit_type_mut(ty),
+			Self::Unit => {}
 		}
 	}
 
@@ -396,7 +477,7 @@ impl Shape {
 				for variant in variants {
 					match &variant.fields {
 						VariantFields::Unit => {}
-						VariantFields::Newtype(ty) => types.push(ty),
+						VariantFields::Newtype { ty, .. } => types.push(ty),
 						VariantFields::Tuple(tys) => types.extend(tys),
 						VariantFields::Named(fields) => types.extend(fields.rendered_types()),
 					}
@@ -434,10 +515,12 @@ impl Shape {
 			Self::Tuple(tys) => tuple_tokens(tys, phase),
 			Self::Inner(ty) => PhaseTokens {
 				type_ref: type_ref_tokens(ty, phase),
+				checks: Vec::new(),
 				collect: vec![collect_type_defs_tokens(ty, phase)],
 			},
 			Self::Unit => PhaseTokens {
 				type_ref: quote! { __ts_gen::TypeRef::Null },
+				checks: Vec::new(),
 				collect: Vec::new(),
 			},
 			Self::Enum {
@@ -446,6 +529,7 @@ impl Shape {
 				variants,
 			} => {
 				let mut members = Vec::new();
+				let mut checks = Vec::new();
 				let mut collect = Vec::new();
 				for variant in variants {
 					if let Some(tokens) =
@@ -458,6 +542,7 @@ impl Shape {
 							}
 							None => type_ref,
 						});
+						checks.extend(tokens.checks);
 						collect.extend(tokens.collect);
 					}
 				}
@@ -465,6 +550,7 @@ impl Shape {
 					type_ref: quote! {
 						__ts_gen::TypeRef::Union(::std::vec![#(#members),*])
 					},
+					checks,
 					collect,
 				}
 			}
@@ -480,10 +566,12 @@ impl<'ast> Visit<'ast> for ConcreteBounds<'_> {
 	fn visit_type(&mut self, ty: &'ast Type) {
 		if let Type::Path(path) = ty
 			&& (path.qself.is_some()
-				|| self
-					.params
-					.iter()
-					.any(|param| path.path.segments[0].ident == *param))
+				|| (path.path.leading_colon.is_none()
+					&& path
+						.path
+						.segments
+						.first()
+						.is_some_and(|first| self.params.contains(&first.ident))))
 		{
 			self.types.push(ty.clone());
 			return;
@@ -499,7 +587,9 @@ struct SymbolicTypeRewriter<'a> {
 }
 impl VisitMut for SymbolicTypeRewriter<'_> {
 	fn visit_type_mut(&mut self, ty: &mut Type) {
-		if let Type::Path(path) = ty {
+		if let Type::Path(path) = ty
+			&& path.qself.is_none()
+		{
 			if path.path.is_ident("Self")
 				&& let Some(replacement) = &self.self_type
 			{
@@ -512,7 +602,7 @@ impl VisitMut for SymbolicTypeRewriter<'_> {
 				.position(|param| path.path.is_ident(param))
 			{
 				let ident = &self.replacements[index];
-				*ty = syn::parse_quote!(#ident);
+				*ty = syn::parse_quote!(__ts_gen_markers::#ident);
 				return;
 			}
 		}
@@ -526,7 +616,10 @@ struct GenericParameterFinder<'a> {
 }
 impl<'ast> Visit<'ast> for GenericParameterFinder<'_> {
 	fn visit_type_path(&mut self, path: &'ast syn::TypePath) {
-		if path.path.is_ident("Self") || self.params.iter().any(|param| path.path.is_ident(param)) {
+		if path.qself.is_none()
+			&& (path.path.is_ident("Self")
+				|| self.params.iter().any(|param| path.path.is_ident(param)))
+		{
 			self.found = true;
 		}
 		syn::visit::visit_type_path(self, path);
@@ -545,11 +638,14 @@ impl<'ast> Visit<'ast> for GenericProjectionFinder<'_> {
 		};
 		parameters.visit_type_path(path);
 		if (path.qself.is_some() && parameters.found)
-			|| (path.path.segments.len() > 1
-				&& self
-					.params
-					.iter()
-					.any(|param| path.path.segments[0].ident == *param))
+			|| (path.qself.is_none()
+				&& path.path.leading_colon.is_none()
+				&& path.path.segments.len() > 1
+				&& path
+					.path
+					.segments
+					.first()
+					.is_some_and(|first| self.params.contains(&first.ident)))
 		{
 			self.found = true;
 		}
@@ -573,13 +669,17 @@ enum EnumRepresentation {
 struct Variant {
 	docs: Option<String>,
 	rust_name: String,
+	span: Span,
 	attrs: VariantAttrs,
 	fields: VariantFields,
 }
 
 enum VariantFields {
 	Unit,
-	Newtype(Type),
+	Newtype {
+		ty: Box<Type>,
+		concrete_ty: Box<Type>,
+	},
 	Tuple(Vec<Type>),
 	Named(NamedFields),
 }
@@ -594,10 +694,18 @@ impl Variant {
 		if !attrs.skips.retains(Phase::Serialize) && !attrs.skips.retains(Phase::Deserialize) {
 			return Ok(None);
 		}
+		let reserved_tag = match representation {
+			EnumRepresentation::Internal { tag } => Some(tag.as_str()),
+			_ => None,
+		};
 		let fields = match &variant.fields {
 			syn::Fields::Unit => VariantFields::Unit,
 			syn::Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
-				VariantFields::Newtype(parse_unnamed_field(&fields.unnamed[0])?)
+				let ty = parse_unnamed_field(&fields.unnamed[0])?;
+				VariantFields::Newtype {
+					concrete_ty: Box::new(ty.clone()),
+					ty: Box::new(ty),
+				}
 			}
 			syn::Fields::Unnamed(fields) => {
 				if matches!(representation, EnumRepresentation::Internal { .. }) {
@@ -618,10 +726,12 @@ impl Variant {
 				fields.named.clone(),
 				attrs.rename_all.or(container.rename_all_fields),
 				false,
+				reserved_tag,
 			)?),
 		};
 		Ok(Some(Self {
 			rust_name: variant.ident.unraw().to_string(),
+			span: variant.ident.span(),
 			docs: collect_doc_comment(&variant.attrs),
 			attrs,
 			fields,
@@ -647,26 +757,40 @@ impl Variant {
 		let tag_value = quote! { __ts_gen::TypeRef::string_literal(#name) };
 		let content = match &self.fields {
 			VariantFields::Unit => None,
-			VariantFields::Newtype(ty) => {
-				let mut collect = vec![collect_type_defs_tokens(ty, phase)];
+			VariantFields::Newtype { ty, concrete_ty } => {
+				let collect = vec![collect_type_defs_tokens(ty, phase)];
+				let mut checks = Vec::new();
 				// `serde` writes the tag into the object that the content
 				// writes.
 				if let EnumRepresentation::Internal { tag } = representation {
 					let variant = format!("{type_name}::{}", self.rust_name);
-					collect.push(merged_content_check_tokens(
+					checks.push(merged_content_check_tokens(
 						ty,
+						concrete_ty,
 						phase,
-						&format!(
-							"TsGen cannot describe the newtype variant {variant} of an internally tagged enum because its content is a map with values other than serde_json::Value, and TypeScript would require the tag field {tag:?} to have the map's value type; use a struct or a map with serde_json::Value values as the content"
-						),
-						Some(&format!(
-							"TsGen cannot describe the newtype variant {variant} of an internally tagged enum because its content serializes as null, and serde writes only the tag field {tag:?} for it; make {} a unit variant",
-							self.rust_name
-						)),
+						MergedContentMessages {
+							typed_map: &format!(
+								"TsGen cannot describe the newtype variant {variant} of an internally tagged enum because its content is a map with values other than serde_json::Value, and TypeScript would require the tag field {tag:?} to have the map's value type; use a struct or a map with serde_json::Value values as the content"
+							),
+							null: Some(&format!(
+								"TsGen cannot describe the newtype variant {variant} of an internally tagged enum because its content serializes as null, and serde writes only the tag field {tag:?} for it; make {} a unit variant",
+								self.rust_name
+							)),
+							optional: Some(&format!(
+								"TsGen cannot describe the newtype variant {variant} of an internally tagged enum because serde cannot serialize an optional value in a tagged newtype variant"
+							)),
+							non_object: &format!(
+								"TsGen cannot describe the newtype variant {variant} of an internally tagged enum because its content is not an object or map; serde can only serialize structs and maps in that position"
+							),
+							nullable_param: &format!(
+								"TsGen cannot describe the generic newtype variant {variant} of an internally tagged enum when its type parameter is instantiated with a nullable type; wrap the parameter in Option or use #[tsgen(concrete)]"
+							),
+						},
 					));
 				}
 				Some(PhaseTokens {
 					type_ref: type_ref_tokens(ty, phase),
+					checks,
 					collect,
 				})
 			}
@@ -685,9 +809,13 @@ impl Variant {
 				Some(fields.phase_tokens(phase, Vec::new(), &description))
 			}
 		};
-		let (content_type_ref, collect) = match content {
-			Some(PhaseTokens { type_ref, collect }) => (Some(type_ref), collect),
-			None => (None, Vec::new()),
+		let (content_type_ref, checks, collect) = match content {
+			Some(PhaseTokens {
+				type_ref,
+				checks,
+				collect,
+			}) => (Some(type_ref), checks, collect),
+			None => (None, Vec::new(), Vec::new()),
 		};
 		let type_ref = match (representation, content_type_ref) {
 			(EnumRepresentation::External, None) => tag_value,
@@ -721,7 +849,11 @@ impl Variant {
 			}
 			(EnumRepresentation::Untagged, Some(content)) => content,
 		};
-		Some(PhaseTokens { type_ref, collect })
+		Some(PhaseTokens {
+			type_ref,
+			checks,
+			collect,
+		})
 	}
 }
 
@@ -736,6 +868,7 @@ struct NamedFields {
 struct NamedField {
 	rust_name: String,
 	ty: Type,
+	concrete_ty: Type,
 	attrs: FieldAttrs,
 	docs: Option<String>,
 }
@@ -745,7 +878,14 @@ impl NamedFields {
 		fields: syn::punctuated::Punctuated<syn::Field, syn::Token![,]>,
 		rename_all: PhaseRenameRules,
 		default: bool,
+		reserved_tag: Option<&str>,
 	) -> syn::Result<Self> {
+		let mut seen_serialize = HashSet::new();
+		let mut seen_deserialize = HashSet::new();
+		if let Some(tag) = reserved_tag {
+			seen_serialize.insert(tag.to_owned());
+			seen_deserialize.insert(tag.to_owned());
+		}
 		let fields = fields
 			.into_iter()
 			.map(|field| {
@@ -767,9 +907,33 @@ impl NamedFields {
 				let Some(ident) = &field.ident else {
 					return Err(syn::Error::new_spanned(&field, "expected a named field"));
 				};
+				let rust_name = ident.unraw().to_string();
+				if !attrs.flatten {
+					for (phase, seen) in [
+						(Phase::Serialize, &mut seen_serialize),
+						(Phase::Deserialize, &mut seen_deserialize),
+					] {
+						if !attrs.skips.retains(phase) {
+							continue;
+						}
+						let wire_name = attrs.rename.resolve(
+							phase,
+							&rust_name,
+							rename_all.for_phase(phase),
+							RenameRule::apply_to_field,
+						);
+						if !seen.insert(wire_name.clone()) {
+							return Err(syn::Error::new_spanned(
+								&field,
+								format!("duplicate serialized field name {wire_name:?} in TsGen derive"),
+							));
+						}
+					}
+				}
 				Ok(NamedField {
-					rust_name: ident.unraw().to_string(),
+					rust_name,
 					docs: collect_doc_comment(&field.attrs),
+					concrete_ty: field.ty.clone(),
 					ty: field.ty,
 					attrs,
 				})
@@ -780,6 +944,12 @@ impl NamedFields {
 			rename_all,
 			default,
 		})
+	}
+
+	fn rewrite_template_types(&mut self, rewriter: &mut SymbolicTypeRewriter<'_>) {
+		for field in &mut self.fields {
+			rewriter.visit_type_mut(&mut field.ty);
+		}
 	}
 
 	/// The types of the fields that at least one phase renders.
@@ -804,6 +974,7 @@ impl NamedFields {
 	) -> PhaseTokens {
 		let mut object_fields = leading_fields;
 		let mut flattened = Vec::new();
+		let mut checks = Vec::new();
 		let mut collect = Vec::new();
 		for field in &self.fields {
 			if !field.attrs.skips.retains(phase) {
@@ -812,14 +983,26 @@ impl NamedFields {
 			collect.push(collect_type_defs_tokens(&field.ty, phase));
 			if field.attrs.flatten {
 				flattened.push(flattened_type_ref_tokens(&field.ty, phase));
-				collect.push(merged_content_check_tokens(
+				checks.push(merged_content_check_tokens(
 					&field.ty,
+					&field.concrete_ty,
 					phase,
-					&format!(
-						"TsGen cannot describe the flattened field {} of {description} because it is a map with values other than serde_json::Value, and TypeScript would require every property of the object to have the map's value type",
-						field.rust_name
-					),
-					None,
+					MergedContentMessages {
+						typed_map: &format!(
+							"TsGen cannot describe the flattened field {} of {description} because it is a map with values other than serde_json::Value, and TypeScript would require every property of the object to have the map's value type",
+							field.rust_name
+						),
+						null: None,
+						optional: None,
+						non_object: &format!(
+							"TsGen cannot describe the flattened field {} of {description} because its type is not an object or map; serde can only flatten structs and maps",
+							field.rust_name
+						),
+						nullable_param: &format!(
+							"TsGen cannot describe the generic flattened field {} of {description} when its type parameter is instantiated with a nullable type; wrap the parameter in Option or use #[tsgen(concrete)]",
+							field.rust_name
+						),
+					},
 				));
 				continue;
 			}
@@ -872,7 +1055,11 @@ impl NamedFields {
 				}
 			}
 		};
-		PhaseTokens { type_ref, collect }
+		PhaseTokens {
+			type_ref,
+			checks,
+			collect,
+		}
 	}
 }
 
@@ -906,6 +1093,7 @@ fn tuple_tokens(tys: &[Type], phase: Phase) -> PhaseTokens {
 	let items = tys.iter().map(|ty| type_ref_tokens(ty, phase));
 	PhaseTokens {
 		type_ref: quote! { __ts_gen::TypeRef::Tuple(::std::vec![#(#items),*]) },
+		checks: Vec::new(),
 		collect: tys
 			.iter()
 			.map(|ty| collect_type_defs_tokens(ty, phase))
@@ -940,37 +1128,88 @@ fn flattened_type_ref_tokens(ty: &Type, phase: Phase) -> TokenStream {
 /// property of the object, including the other fields or the tag, to have
 /// type `V`. Only `unknown` describes every such property, so content that is
 /// a map must have `serde_json::Value` values, and the statements return
-/// `typed_map_message` otherwise. When `null_message` is present, the
-/// statements return it for `null` content, which TypeScript intersects to
-/// `never`.
+/// `typed_map_message` otherwise. Non-object primitive, array, tuple, and null
+/// content also fails before the enclosing definition is inserted into the
+/// registry.
+struct MergedContentMessages<'a> {
+	typed_map: &'a str,
+	null: Option<&'a str>,
+	optional: Option<&'a str>,
+	non_object: &'a str,
+	nullable_param: &'a str,
+}
+
 fn merged_content_check_tokens(
-	ty: &Type,
+	template_ty: &Type,
+	concrete_ty: &Type,
 	phase: Phase,
-	typed_map_message: &str,
-	null_message: Option<&str>,
+	messages: MergedContentMessages<'_>,
 ) -> TokenStream {
-	let type_ref = type_ref_tokens(ty, phase);
-	let null_check = null_message.map(|message| {
+	let template_ref = type_ref_tokens(template_ty, phase);
+	let concrete_ref = type_ref_tokens(concrete_ty, phase);
+	let typed_map_message = messages.typed_map;
+	let null_check_message = messages.null.unwrap_or(messages.non_object);
+	let non_object_message = messages.non_object;
+	let nullable_param_message = messages.nullable_param;
+	let optional_check = messages.optional.map(|message| {
 		quote! {
-			if merged == __ts_gen::TypeRef::Null {
+			if concrete_is_nullable {
 				return ::core::result::Result::Err(__ts_gen::Error::new(#message));
 			}
 		}
 	});
-	quote! {
-		let merged = match #type_ref {
+	quote! {{
+		let mut template_unwrapped = #template_ref;
+		while let __ts_gen::TypeRef::Documented { type_ref, .. } = template_unwrapped {
+			template_unwrapped = *type_ref;
+		}
+		let mut concrete_unwrapped = #concrete_ref;
+		while let __ts_gen::TypeRef::Documented { type_ref, .. } = concrete_unwrapped {
+			concrete_unwrapped = *type_ref;
+		}
+		let concrete_is_nullable =
+			::core::matches!(&concrete_unwrapped, __ts_gen::TypeRef::Nullable(_));
+		let mut merged = match concrete_unwrapped {
 			__ts_gen::TypeRef::Nullable(inner) => *inner,
 			merged => merged,
 		};
+		while let __ts_gen::TypeRef::Documented { type_ref, .. } = merged {
+			merged = *type_ref;
+		}
 		if ::core::matches!(
 			&merged,
-			__ts_gen::TypeRef::Record(_, value)
-				if **value != __ts_gen::TypeRef::Unknown
+			__ts_gen::TypeRef::Record(record)
+				if record.value != __ts_gen::TypeRef::Unknown
 		) {
 			return ::core::result::Result::Err(__ts_gen::Error::new(#typed_map_message));
 		}
-		#null_check
-	}
+		#optional_check
+		if ::core::matches!(&template_unwrapped, __ts_gen::TypeRef::Parameter(_))
+			&& concrete_is_nullable
+		{
+			return ::core::result::Result::Err(__ts_gen::Error::new(#nullable_param_message));
+		}
+		if merged == __ts_gen::TypeRef::Null {
+			return ::core::result::Result::Err(__ts_gen::Error::new(#null_check_message));
+		}
+		if ::core::matches!(
+			&merged,
+			__ts_gen::TypeRef::Undefined
+				| __ts_gen::TypeRef::Bool
+				| __ts_gen::TypeRef::String
+				| __ts_gen::TypeRef::Number
+				| __ts_gen::TypeRef::Integer
+				| __ts_gen::TypeRef::WideInteger { .. }
+				| __ts_gen::TypeRef::Array(_)
+				| __ts_gen::TypeRef::Tuple(_)
+				| __ts_gen::TypeRef::StringLiteral(_)
+				| __ts_gen::TypeRef::Blob
+				| __ts_gen::TypeRef::FormData
+				| __ts_gen::TypeRef::Nullable(_)
+		) {
+			return ::core::result::Result::Err(__ts_gen::Error::new(#non_object_message));
+		}
+	}}
 }
 
 /// Parses an unnamed field of a tuple struct, a newtype struct, or a tuple or
@@ -1019,9 +1258,14 @@ struct ContainerAttrs {
 impl ContainerAttrs {
 	fn from_attrs(attrs: &[syn::Attribute]) -> syn::Result<Self> {
 		let mut out = Self::default();
+		let mut container_rename = PhaseNames::default();
+		let mut deny_unknown_fields = false;
 		for attr in attrs.iter().filter(|attr| attr.path().is_ident("tsgen")) {
 			attr.parse_nested_meta(|meta| {
 				if meta.path.is_ident("concrete") {
+					if out.concrete {
+						return Err(meta.error("duplicate tsgen attribute `concrete`"));
+					}
 					out.concrete = true;
 					Ok(())
 				} else {
@@ -1032,23 +1276,30 @@ impl ContainerAttrs {
 		for attr in attrs.iter().filter(|attr| attr.path().is_ident("serde")) {
 			attr.parse_nested_meta(|meta| {
 				if meta.path.is_ident("rename_all") {
-					out.rename_all = parse_rename_all(&meta)?;
+					out.rename_all.merge(parse_rename_all(&meta)?, &meta.path)?;
 					return Ok(());
 				}
 				if meta.path.is_ident("rename_all_fields") {
-					out.rename_all_fields = parse_rename_all(&meta)?;
+					out.rename_all_fields
+						.merge(parse_rename_all(&meta)?, &meta.path)?;
 					out.rename_all_fields_span = Some(meta.path.span());
 					return Ok(());
 				}
 				if meta.path.is_ident("transparent") {
+					if out.transparent.is_some() {
+						return Err(meta.error("duplicate serde attribute `transparent`"));
+					}
 					out.transparent = Some(meta.path.span());
 					return Ok(());
 				}
 				if meta.path.is_ident("rename") {
-					parse_phase_names(&meta)?;
+					container_rename.merge(parse_phase_names(&meta)?, &meta.path)?;
 					return Ok(());
 				}
 				if meta.path.is_ident("default") {
+					if out.default.is_some() {
+						return Err(meta.error("duplicate serde attribute `default`"));
+					}
 					if meta.input.peek(syn::Token![=]) {
 						let value = meta.value()?;
 						let _: syn::LitStr = value.parse()?;
@@ -1057,18 +1308,31 @@ impl ContainerAttrs {
 					return Ok(());
 				}
 				if meta.path.is_ident("tag") {
+					if out.tag.is_some() {
+						return Err(meta.error("duplicate serde attribute `tag`"));
+					}
 					out.tag = Some(meta.value()?.parse()?);
 					return Ok(());
 				}
 				if meta.path.is_ident("content") {
+					if out.content.is_some() {
+						return Err(meta.error("duplicate serde attribute `content`"));
+					}
 					out.content = Some(meta.value()?.parse()?);
 					return Ok(());
 				}
 				if meta.path.is_ident("untagged") {
+					if out.untagged.is_some() {
+						return Err(meta.error("duplicate serde attribute `untagged`"));
+					}
 					out.untagged = Some(meta.path.span());
 					return Ok(());
 				}
 				if meta.path.is_ident("deny_unknown_fields") {
+					if deny_unknown_fields {
+						return Err(meta.error("duplicate serde attribute `deny_unknown_fields`"));
+					}
+					deny_unknown_fields = true;
 					// This attribute makes decoding stricter without changing the
 					// fields or the TypeScript value types that the decoder accepts.
 					return Ok(());
@@ -1169,16 +1433,25 @@ enum SkipSerializingIf {
 
 impl SkipSerializingIf {
 	fn from_predicate(predicate: &syn::LitStr) -> Self {
-		let ends_in_option_is_none = predicate.parse::<syn::Path>().is_ok_and(|path| {
-			let mut segments = path.segments.iter().rev();
-			segments
-				.next()
-				.is_some_and(|segment| segment.ident == format_ident!("is_none"))
-				&& segments
-					.next()
-					.is_some_and(|segment| segment.ident == format_ident!("Option"))
+		let is_standard_option_is_none = predicate.parse::<syn::Path>().is_ok_and(|path| {
+			let last_is_plain = path
+				.segments
+				.last()
+				.is_some_and(|segment| matches!(segment.arguments, PathArguments::None));
+			let not_rooted_two_segment =
+				!(path.segments.len() == 2 && path.leading_colon.is_some());
+			last_is_plain
+				&& not_rooted_two_segment
+				&& path_segments_match(
+					&path,
+					&[
+						&["Option", "is_none"],
+						&["std", "option", "Option", "is_none"],
+						&["core", "option", "Option", "is_none"],
+					],
+				)
 		});
-		if ends_in_option_is_none {
+		if is_standard_option_is_none {
 			Self::OptionIsNone
 		} else {
 			Self::OtherPredicate
@@ -1202,19 +1475,25 @@ impl FieldAttrs {
 		for attr in attrs.iter().filter(|attr| attr.path().is_ident("serde")) {
 			attr.parse_nested_meta(|meta| {
 				if meta.path.is_ident("rename") {
-					out.rename = parse_phase_names(&meta)?;
+					out.rename.merge(parse_phase_names(&meta)?, &meta.path)?;
 					return Ok(());
 				}
-				if out.skips.parse(&meta) {
+				if out.skips.parse(&meta)? {
 					return Ok(());
 				}
 				if meta.path.is_ident("skip_serializing_if") {
+					if out.skip_serializing_if != SkipSerializingIf::Never {
+						return Err(meta.error("duplicate serde attribute `skip_serializing_if`"));
+					}
 					let value = meta.value()?;
 					let predicate: syn::LitStr = value.parse()?;
 					out.skip_serializing_if = SkipSerializingIf::from_predicate(&predicate);
 					return Ok(());
 				}
 				if meta.path.is_ident("default") {
+					if out.default {
+						return Err(meta.error("duplicate serde attribute `default`"));
+					}
 					if meta.input.peek(syn::Token![=]) {
 						let value = meta.value()?;
 						let _: syn::LitStr = value.parse()?;
@@ -1223,6 +1502,9 @@ impl FieldAttrs {
 					return Ok(());
 				}
 				if meta.path.is_ident("flatten") {
+					if out.flatten {
+						return Err(meta.error("duplicate serde attribute `flatten`"));
+					}
 					out.flatten = true;
 					return Ok(());
 				}
@@ -1258,14 +1540,14 @@ impl VariantAttrs {
 		for attr in attrs.iter().filter(|attr| attr.path().is_ident("serde")) {
 			attr.parse_nested_meta(|meta| {
 				if meta.path.is_ident("rename") {
-					out.rename = parse_phase_names(&meta)?;
+					out.rename.merge(parse_phase_names(&meta)?, &meta.path)?;
 					return Ok(());
 				}
 				if meta.path.is_ident("rename_all") {
-					out.rename_all = parse_rename_all(&meta)?;
+					out.rename_all.merge(parse_rename_all(&meta)?, &meta.path)?;
 					return Ok(());
 				}
-				if out.skips.parse(&meta) {
+				if out.skips.parse(&meta)? {
 					return Ok(());
 				}
 				Err(meta.error(
@@ -1301,20 +1583,23 @@ struct Skips {
 }
 
 impl Skips {
-	/// Records `meta` and returns `true` when it is one of the skip
+	/// Records `meta` and returns `Ok(true)` when it is one of the skip
 	/// attributes.
-	fn parse(&mut self, meta: &syn::meta::ParseNestedMeta<'_>) -> bool {
-		let slot = if meta.path.is_ident("skip") {
-			&mut self.skip
+	fn parse(&mut self, meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<bool> {
+		let (slot, name) = if meta.path.is_ident("skip") {
+			(&mut self.skip, "skip")
 		} else if meta.path.is_ident("skip_serializing") {
-			&mut self.skip_serializing
+			(&mut self.skip_serializing, "skip_serializing")
 		} else if meta.path.is_ident("skip_deserializing") {
-			&mut self.skip_deserializing
+			(&mut self.skip_deserializing, "skip_deserializing")
 		} else {
-			return false;
+			return Ok(false);
 		};
+		if *slot {
+			return Err(meta.error(format!("duplicate serde attribute `{name}`")));
+		}
 		*slot = true;
-		true
+		Ok(true)
 	}
 
 	/// Returns `true` when no skip attribute removes the field or variant
@@ -1337,6 +1622,28 @@ struct PhaseNames {
 }
 
 impl PhaseNames {
+	fn merge(&mut self, other: Self, spanned: &impl quote::ToTokens) -> syn::Result<()> {
+		if let Some(serialize) = other.serialize {
+			if self.serialize.is_some() {
+				return Err(syn::Error::new_spanned(
+					spanned,
+					"duplicate serde attribute `rename` for serialize",
+				));
+			}
+			self.serialize = Some(serialize);
+		}
+		if let Some(deserialize) = other.deserialize {
+			if self.deserialize.is_some() {
+				return Err(syn::Error::new_spanned(
+					spanned,
+					"duplicate serde attribute `rename` for deserialize",
+				));
+			}
+			self.deserialize = Some(deserialize);
+		}
+		Ok(())
+	}
+
 	/// Returns the name for `phase`: the explicit name, or `rust_name` with
 	/// `rule` applied by `apply`.
 	fn resolve(
@@ -1374,6 +1681,28 @@ struct PhaseRenameRules {
 }
 
 impl PhaseRenameRules {
+	fn merge(&mut self, other: Self, spanned: &impl quote::ToTokens) -> syn::Result<()> {
+		if let Some(serialize) = other.serialize {
+			if self.serialize.is_some() {
+				return Err(syn::Error::new_spanned(
+					spanned,
+					"duplicate serde rename_all rule for serialize",
+				));
+			}
+			self.serialize = Some(serialize);
+		}
+		if let Some(deserialize) = other.deserialize {
+			if self.deserialize.is_some() {
+				return Err(syn::Error::new_spanned(
+					spanned,
+					"duplicate serde rename_all rule for deserialize",
+				));
+			}
+			self.deserialize = Some(deserialize);
+		}
+		Ok(())
+	}
+
 	fn for_phase(self, phase: Phase) -> Option<RenameRule> {
 		match phase {
 			Phase::Serialize => self.serialize,
@@ -1413,15 +1742,24 @@ fn parse_phase_values(
 	meta.parse_nested_meta(|nested| {
 		let value: syn::LitStr = nested.value()?.parse()?;
 		if nested.path.is_ident("serialize") {
+			if serialize.is_some() {
+				return Err(nested.error("duplicate serde phase `serialize`"));
+			}
 			serialize = Some(value);
 			return Ok(());
 		}
 		if nested.path.is_ident("deserialize") {
+			if deserialize.is_some() {
+				return Err(nested.error("duplicate serde phase `deserialize`"));
+			}
 			deserialize = Some(value);
 			return Ok(());
 		}
 		Err(nested.error("unsupported serde phase for TsGen derive"))
 	})?;
+	if serialize.is_none() && deserialize.is_none() {
+		return Err(meta.error("expected serialize or deserialize phase"));
+	}
 	Ok((serialize, deserialize))
 }
 
@@ -1517,45 +1855,108 @@ fn snake_case_variant(variant: &str) -> String {
 	snake
 }
 
+fn strip_parens_and_groups(mut ty: &Type) -> &Type {
+	loop {
+		match ty {
+			Type::Paren(paren) => ty = &paren.elem,
+			Type::Group(group) => ty = &group.elem,
+			_ => return ty,
+		}
+	}
+}
+
+fn path_segments_match(path: &syn::Path, candidates: &[&[&str]]) -> bool {
+	let len = path.segments.len();
+	candidates.iter().any(|candidate| {
+		if candidate.len() != len {
+			return false;
+		}
+		if len == 1 && path.leading_colon.is_some() {
+			return false;
+		}
+		path.segments
+			.iter()
+			.zip(*candidate)
+			.enumerate()
+			.all(|(index, (segment, expected))| {
+				segment.ident == *expected
+					&& (index + 1 == len || matches!(segment.arguments, PathArguments::None))
+			})
+	})
+}
+
 fn is_option_type(ty: &Type) -> bool {
-	let Type::Path(path) = ty else {
-		return false;
-	};
-	path.path
-		.segments
-		.last()
-		.is_some_and(|segment| segment.ident == format_ident!("Option"))
+	option_inner_type(ty).is_some()
 }
 
 /// The type `T` of a field that is written as `Option<T>`.
 fn option_inner_type(ty: &Type) -> Option<&Type> {
-	let Type::Path(path) = ty else {
+	let Type::Path(path) = strip_parens_and_groups(ty) else {
 		return None;
 	};
-	let segment = path.path.segments.last()?;
-	if segment.ident != format_ident!("Option") {
+	if path.qself.is_some()
+		|| !path_segments_match(
+			&path.path,
+			&[
+				&["Option"],
+				&["std", "option", "Option"],
+				&["core", "option", "Option"],
+			],
+		) {
 		return None;
 	}
+	let segment = path.path.segments.last()?;
 	nth_generic_type(segment, 0)
 }
 
 fn find_non_string_map_key(ty: &Type) -> Option<&Type> {
 	match ty {
+		Type::Paren(paren) => find_non_string_map_key(&paren.elem),
+		Type::Group(group) => find_non_string_map_key(&group.elem),
 		Type::Array(array) => find_non_string_map_key(&array.elem),
-		Type::Path(path) => {
+		Type::Slice(slice) => find_non_string_map_key(&slice.elem),
+		Type::Reference(reference) => find_non_string_map_key(&reference.elem),
+		Type::Tuple(tuple) => tuple.elems.iter().find_map(find_non_string_map_key),
+		Type::Path(path) if path.qself.is_none() => {
 			let segment = path.path.segments.last()?;
-			let ident = &segment.ident;
-			if ident == &format_ident!("HashMap") || ident == &format_ident!("BTreeMap") {
+			if path_segments_match(
+				&path.path,
+				&[
+					&["HashMap"],
+					&["std", "collections", "HashMap"],
+					&["std", "collections", "hash_map", "HashMap"],
+					&["BTreeMap"],
+					&["std", "collections", "BTreeMap"],
+					&["std", "collections", "btree_map", "BTreeMap"],
+					&["alloc", "collections", "BTreeMap"],
+					&["alloc", "collections", "btree_map", "BTreeMap"],
+				],
+			) {
 				let key_ty = nth_generic_type(segment, 0)?;
-				if is_string_type(key_ty) {
-					return None;
+				if !is_string_type(key_ty) {
+					return Some(key_ty);
 				}
-				return Some(key_ty);
+				return nth_generic_type(segment, 1).and_then(find_non_string_map_key);
 			}
-			if ident == &format_ident!("Option")
-				|| ident == &format_ident!("Vec")
-				|| ident == &format_ident!("Box")
-			{
+			if path_segments_match(
+				&path.path,
+				&[
+					&["Option"],
+					&["std", "option", "Option"],
+					&["core", "option", "Option"],
+					&["Vec"],
+					&["std", "vec", "Vec"],
+					&["alloc", "vec", "Vec"],
+					&["Box"],
+					&["std", "boxed", "Box"],
+					&["alloc", "boxed", "Box"],
+					&["Arc"],
+					&["std", "sync", "Arc"],
+					&["alloc", "sync", "Arc"],
+					&["Zeroizing"],
+					&["zeroize", "Zeroizing"],
+				],
+			) {
 				return nth_generic_type(segment, 0).and_then(find_non_string_map_key);
 			}
 			None
@@ -1578,13 +1979,23 @@ fn nth_generic_type(segment: &syn::PathSegment, index: usize) -> Option<&Type> {
 }
 
 fn is_string_type(ty: &Type) -> bool {
-	let Type::Path(path) = ty else {
+	let Type::Path(path) = strip_parens_and_groups(ty) else {
 		return false;
 	};
-	path.path
-		.segments
-		.last()
-		.is_some_and(|segment| segment.ident == format_ident!("String"))
+	path.qself.is_none()
+		&& path
+			.path
+			.segments
+			.last()
+			.is_some_and(|segment| matches!(segment.arguments, PathArguments::None))
+		&& path_segments_match(
+			&path.path,
+			&[
+				&["String"],
+				&["std", "string", "String"],
+				&["alloc", "string", "String"],
+			],
+		)
 }
 
 /// Collect every `#[doc = "..."]` attribute into one documentation string.
@@ -1676,6 +2087,42 @@ mod tests {
 				quote! { struct Event { #[serde(alias = "when")] at: u32 } },
 				"the derive supports rename, skip, skip_serializing, skip_deserializing, skip_serializing_if, default, and flatten, and a type with another serde field attribute needs a manual TsGen implementation",
 			),
+			(
+				quote! { #[serde(transparent)] struct Wrapper { #[serde(skip)] inner: String } },
+				"does not support serde attributes on the field of a serde(transparent) struct",
+			),
+			(
+				quote! { struct DupField { #[serde(rename = "id")] a: u32, id: u32 } },
+				"duplicate serialized field name",
+			),
+			(
+				quote! { #[serde(tag = "kind")] enum TagCollision { Variant { kind: String } } },
+				"duplicate serialized field name",
+			),
+			(
+				quote! { enum DupVariant { #[serde(rename = "a")] First, #[serde(rename = "a")] Second } },
+				"duplicate serialized enum variant name",
+			),
+			(
+				quote! { struct DupRename { #[serde(rename = "a", rename = "b")] value: u32 } },
+				"duplicate serde attribute `rename`",
+			),
+			(
+				quote! { struct EmptyRename { #[serde(rename())] value: u32 } },
+				"expected nested attribute",
+			),
+			(
+				quote! { struct NestedBadMap { map: HashMap<String, HashMap<u32, String>> } },
+				"non-string map keys are not supported",
+			),
+			(
+				quote! { struct ArcBadMap { map: std::sync::Arc<BTreeMap<i32, String>> } },
+				"non-string map keys are not supported",
+			),
+			(
+				quote! { struct TupleBadMap { pair: (String, HashMap<u32, String>) } },
+				"non-string map keys are not supported",
+			),
 		];
 		for (input, expected) in cases {
 			let error = expand_ts_gen(
@@ -1688,5 +2135,18 @@ mod tests {
 				"{input}: expected an error containing {expected:?}, got {error}"
 			);
 		}
+		assert!(
+			expand_ts_gen(
+				syn::parse2(quote! {
+					struct SplitRename {
+						#[serde(rename(serialize = "out_name"), rename(deserialize = "in_name"))]
+						value: u32,
+					}
+				})
+				.expect("parsing split rename"),
+				&quote! { ::primitives_rs::tsgen },
+			)
+			.is_ok()
+		);
 	}
 }

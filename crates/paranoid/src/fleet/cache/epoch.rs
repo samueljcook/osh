@@ -4,9 +4,9 @@
 
 use std::{num::NonZeroU32, sync::Arc};
 
+use crate::contract::{BoundComponentContract, ComponentDeclaration};
+use crate::db::ProtocolError;
 use crate::db::{DatabaseError, TransactionFailure, Tx, WriteDatabase, run_transaction_write};
-use crate::installation::ProtocolError;
-use crate::installation::contract::{BoundComponentContract, ComponentDeclaration};
 use crate::records::postgres::v10::relocating_point::{
 	PgRelocatingPointStorage, RelocatingPointBinding, RelocatingPointError,
 };

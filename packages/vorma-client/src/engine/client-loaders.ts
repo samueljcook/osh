@@ -2,19 +2,22 @@ import { awaitWithAbort } from "primitives-ts/async-work/cancellation";
 import type { CompiledNestedPattern } from "primitives-ts/path-matcher";
 import { type ResourceScope } from "primitives-ts/resource-scopes";
 import { callWithResult } from "primitives-ts/results";
-import { canonicalizeRequestPath } from "../protocol/path.ts";
-import { parseSearch, type SearchShape } from "../protocol/search.ts";
-import type { RouteRecord } from "../protocol/wire.ts";
-import type { PatternMatchSummary } from "../results.ts";
-import type { ClientLoaderCtx, RendererNeutralViewDef } from "../views.ts";
+import { canonicalizeRequestPath } from "../protocol/path.js";
+import type { PatternMatchSummary } from "../protocol/results.js";
+import { parseSearch, type SearchShape } from "../protocol/search.js";
+import type {
+	ClientLoaderCtx,
+	RendererNeutralViewDef,
+} from "../protocol/views.js";
+import type { RouteRecord } from "../protocol/wire.js";
 import {
 	createClientOutputResources,
 	type ClientOutputResources,
-} from "./client-output-resources.ts";
+} from "./client-output-resources.js";
 import type {
 	createLearnedMatcher,
 	LearnedMatcher,
-} from "./learned-matching.ts";
+} from "./learned-matching.js";
 
 /*
 Client loaders can start before server confirmation for a recently confirmed

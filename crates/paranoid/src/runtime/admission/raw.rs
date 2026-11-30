@@ -1,6 +1,6 @@
 //! Raw scope admission excludes document/primitive ownership and undeclared byte access.
 
-use crate::installation::contract::{BoundComponentContract, ComponentDeclaration};
+use crate::contract::{BoundComponentContract, ComponentDeclaration};
 use crate::kv::raw::engine::store::RawKvComponent;
 use crate::scope::{RawRole, RawScopeDeclaration, ScopeError, ScopeOwner};
 

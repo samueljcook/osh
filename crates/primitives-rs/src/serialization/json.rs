@@ -7,7 +7,7 @@
 //! atomic file replacement belong to the caller's filesystem operations.
 //!
 //! ```
-//! use primitives_rs::serialization::json::{self, JsonFormat, JsonLimits, SerializeOptions};
+//! use primitives_rs::serialization::json::{self as json, JsonFormat, JsonLimits, SerializeOptions};
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let limits = JsonLimits { max_size: 1024, max_depth: 8 };
 //! let text = json::serialize_to_string(&vec![1, 2], SerializeOptions {
@@ -25,11 +25,11 @@ use std::io::Write;
 mod buffer;
 mod error;
 mod finite_floats;
-mod limits;
 mod safe_integer;
+pub use super::limits::exceeds_max_nesting_depth;
+use super::limits::{DepthScanner, LimitedJsonWriter};
 pub use error::{JsonDecodeFailureSummary, JsonError, JsonFailureCategory};
 pub use finite_floats::FiniteFloats;
-use limits::{DepthScanner, LimitedJsonWriter};
 pub use safe_integer::{JsSafeI64, JsSafeIntegerError, JsSafeU64};
 
 /// Bounds on one JSON document, including whitespace and delimiters.
@@ -155,12 +155,4 @@ where
 	T: Deserialize<'de>,
 {
 	Option::<T>::deserialize(deserializer)
-}
-
-/// Returns whether lexical JSON scanning of `bytes` encounters nested arrays or objects deeper
-/// than `max_depth`.
-///
-/// Brackets inside JSON string literals are ignored.
-pub fn exceeds_max_nesting_depth(bytes: &[u8], max_depth: usize) -> bool {
-	DepthScanner::new(max_depth).check(bytes).is_err()
 }

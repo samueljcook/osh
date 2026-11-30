@@ -11,7 +11,7 @@ mod sealed {
 }
 
 /// An integer type that JavaScript's number cannot hold in full: `i64`, `u64`, `i128`, `u128`,
-/// `isize`, or `usize`. No other type implements it.
+/// `isize`, `usize`, and their `std::num::NonZero*` variants. No other type implements it.
 pub trait WideInteger:
 	sealed::Sealed + Copy + fmt::Display + FromStr + Send + Sync + 'static
 {
@@ -26,7 +26,20 @@ macro_rules! wide_integer {
 	};
 }
 
-wide_integer!(i64, i128, isize, u64, u128, usize);
+wide_integer!(
+	i64,
+	i128,
+	isize,
+	u64,
+	u128,
+	usize,
+	std::num::NonZeroI64,
+	std::num::NonZeroI128,
+	std::num::NonZeroIsize,
+	std::num::NonZeroU64,
+	std::num::NonZeroU128,
+	std::num::NonZeroUsize
+);
 
 /// A 64-bit or 128-bit integer that crosses the wire as its decimal text.
 ///
@@ -120,6 +133,31 @@ mod tests {
 		check(&[u128::MIN, u128::MAX]);
 		check(&[isize::MIN, 0, isize::MAX]);
 		check(&[usize::MIN, usize::MAX]);
+		check(&[
+			std::num::NonZeroI64::new(i64::MIN).unwrap(),
+			std::num::NonZeroI64::new(i64::MAX).unwrap(),
+		]);
+		check(&[
+			std::num::NonZeroU64::new(1).unwrap(),
+			std::num::NonZeroU64::new(u64::MAX).unwrap(),
+		]);
+		check(&[
+			std::num::NonZeroI128::new(i128::MIN).unwrap(),
+			std::num::NonZeroI128::new(i128::MAX).unwrap(),
+		]);
+		check(&[
+			std::num::NonZeroU128::new(1).unwrap(),
+			std::num::NonZeroU128::new(u128::MAX).unwrap(),
+		]);
+		check(&[
+			std::num::NonZeroIsize::new(isize::MIN).unwrap(),
+			std::num::NonZeroIsize::new(isize::MAX).unwrap(),
+		]);
+		check(&[
+			std::num::NonZeroUsize::new(1).unwrap(),
+			std::num::NonZeroUsize::new(usize::MAX).unwrap(),
+		]);
+		assert!(serde_json::from_str::<IntegerString<std::num::NonZeroU64>>("\"0\"").is_err());
 	}
 
 	#[test]

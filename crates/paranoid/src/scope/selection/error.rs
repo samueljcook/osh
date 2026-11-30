@@ -2,11 +2,11 @@
 
 use std::fmt;
 
+use crate::contract::StateContractError;
 use crate::fleet::primitive_scope::PrimitiveScopeBindingError;
-use crate::installation::contract::StateContractError;
 use crate::kv::document::schema::DocumentBindingError;
+use crate::scope::selection::ScopeBindingError;
 use crate::scope::{ScopeError, ScopeIdentity};
-use crate::upgrade::policy::scope::ScopedUpgradeCompatibilityError;
 
 /// The class of a failure to derive a scope's installed writer, readers, and indexes from the
 /// declared code.
@@ -45,7 +45,7 @@ pub(super) enum ScopeSelectionInnerError {
 	#[error("intrinsic Primitive code cannot support its fixed initial policy")]
 	Primitive(#[source] PrimitiveScopeBindingError),
 	#[error("code cannot support the requested scope target")]
-	Candidate(#[source] ScopedUpgradeCompatibilityError),
+	Candidate(#[source] ScopeBindingError),
 	#[error("the code writes no representation as native JSON")]
 	NoJsonWriter,
 	#[error(
@@ -99,15 +99,6 @@ impl ScopeSelectionError {
 			source: ScopeSelectionInnerError::Scope(source),
 		})
 	}
-	pub(super) fn from_candidate(source: ScopedUpgradeCompatibilityError) -> Self {
-		Self::new(SelectionFailureFields {
-			scope: None,
-			schema_identifier: None,
-			version: None,
-			index_position: None,
-			source: ScopeSelectionInnerError::Candidate(source),
-		})
-	}
 	/// The scope, when the failure concerns one scope.
 	pub fn scope(&self) -> Option<&ScopeIdentity> {
 		self.diagnostic.scope.as_ref()
@@ -125,12 +116,12 @@ impl ScopeSelectionError {
 				ScopeSelectionInnerError::Contract(source) => contract_version(source),
 				ScopeSelectionInnerError::Scope(source) => scope_version(source),
 				ScopeSelectionInnerError::Primitive(source)
-				| ScopeSelectionInnerError::Candidate(
-					ScopedUpgradeCompatibilityError::Primitive(source),
-				) => primitive_version(source),
-				ScopeSelectionInnerError::Candidate(ScopedUpgradeCompatibilityError::Scope(
-					source,
-				)) => scope_version(source),
+				| ScopeSelectionInnerError::Candidate(ScopeBindingError::Primitive(source)) => {
+					primitive_version(source)
+				}
+				ScopeSelectionInnerError::Candidate(ScopeBindingError::Scope(source)) => {
+					scope_version(source)
+				}
 				_ => None,
 			})
 	}
@@ -140,9 +131,7 @@ impl ScopeSelectionError {
 		self.diagnostic.index_position.or_else(|| {
 			let scope = match &self.diagnostic.source {
 				ScopeSelectionInnerError::Scope(scope)
-				| ScopeSelectionInnerError::Candidate(ScopedUpgradeCompatibilityError::Scope(
-					scope,
-				)) => scope,
+				| ScopeSelectionInnerError::Candidate(ScopeBindingError::Scope(scope)) => scope,
 				_ => return None,
 			};
 			match scope {

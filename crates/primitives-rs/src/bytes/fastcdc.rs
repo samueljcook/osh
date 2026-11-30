@@ -195,6 +195,7 @@ impl Chunker {
 	///
 	/// Each call begins a separate input at offset zero. Do not call this method
 	/// separately on transport fragments that belong to the same input.
+	#[must_use]
 	pub fn chunks<'c, 'a>(&'c self, bytes: &'a [u8]) -> Chunks<'c, 'a> {
 		Chunks {
 			chunker: self,

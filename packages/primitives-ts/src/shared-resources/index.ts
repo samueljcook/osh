@@ -76,6 +76,7 @@ export function createSharedResource<DisposeReturnValue>(input: {
 			? unknown
 			: never);
 }): CreatedSharedResource {
+	const { disposeFn } = input;
 	let state: SharedResourceState = { kind: "held", holdCount: 1 };
 
 	function releaseOneHold(): void {
@@ -87,7 +88,7 @@ export function createSharedResource<DisposeReturnValue>(input: {
 			return;
 		}
 		state = { kind: "disposed" };
-		input.disposeFn();
+		disposeFn();
 	}
 
 	/** The release function of one hold, which releases that hold once. */
@@ -117,7 +118,11 @@ export function createSharedResource<DisposeReturnValue>(input: {
 	}
 
 	return {
-		sharedResource: { getState: () => state, hold, endWithoutDisposal },
+		sharedResource: {
+			getState: () => Object.freeze(state),
+			hold,
+			endWithoutDisposal,
+		},
 		releaseCreatorHold: createRelease(),
 	};
 }

@@ -1,4 +1,4 @@
-//! HTML element construction, context-specific escaping, and attribute composition.
+//! HTML element construction, context-specific escaping, attribute composition, and theme scripts.
 //!
 //! ```
 //! use primitives_rs::html::{Child, El};

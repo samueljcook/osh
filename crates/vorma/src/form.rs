@@ -2,7 +2,9 @@
 
 use bytes::Bytes;
 use futures_util::stream::BoxStream;
-use primitives_rs::tsgen::{self, TsGen, TypeDef, TypeGraph, TypePhase, TypeRef, TypeRegistry};
+use primitives_rs::tsgen::{
+	self as tsgen, TsGen, TypeDef, TypeGraph, TypePhase, TypeRef, TypeRegistry,
+};
 use std::error::Error as StdError;
 
 pub use primitives_rs::http::form_data::UploadedFile;
@@ -85,31 +87,33 @@ fn collect_form_type_defs<Fields: TsGen>(
 	Ok(())
 }
 
-/// The definition that `type_ref` stands for, following named references
-/// (a newtype of a named type refers to another definition).
-fn resolve_form_type<'a>(mut type_ref: &'a TypeRef, defs: &'a [TypeDef]) -> &'a TypeRef {
-	for _ in 0..=defs.len() {
-		let TypeRef::Named { key, .. } = type_ref else {
-			break;
-		};
-		match defs.iter().find(|def| def.key() == key) {
-			Some(def) => type_ref = def.type_ref(),
-			None => break,
-		}
-	}
-	type_ref
+/// A chain that follows more named references than there are definitions contains a cycle.
+fn resolve_form_definition<'a>(
+	key: &str,
+	defs: &'a [TypeDef],
+	remaining_defs: &mut usize,
+) -> Result<&'a TypeRef, &'static str> {
+	*remaining_defs = remaining_defs.checked_sub(1).ok_or("a recursive type")?;
+	let index = defs
+		.binary_search_by(|def| def.key().cmp(key))
+		.map_err(|_| "a type that the declarations do not define")?;
+	Ok(defs[index].type_ref())
 }
 
 /// Checks that the form decoder can read an input type of this shape: a
 /// struct with fields that the decoder can read.
-fn check_form_fields(type_ref: &TypeRef, defs: &[TypeDef]) -> Result<(), String> {
-	let TypeRef::Object(fields) = resolve_form_type(type_ref, defs) else {
+fn check_form_fields<'a>(mut type_ref: &'a TypeRef, defs: &'a [TypeDef]) -> Result<(), String> {
+	let mut remaining_defs = defs.len();
+	while let TypeRef::Named { key, .. } = type_ref {
+		type_ref = resolve_form_definition(key, defs, &mut remaining_defs)?;
+	}
+	let TypeRef::Object(fields) = type_ref else {
 		return Err(
 			"form input must be a struct with named fields, without flattened fields".to_owned(),
 		);
 	};
 	for field in fields {
-		check_form_field(field.type_ref(), true, defs).map_err(|problem| {
+		check_form_field(field.type_ref(), defs).map_err(|problem| {
 			format!(
 				"the form field `{}` is {problem}, which form input cannot read",
 				field.name()
@@ -120,40 +124,49 @@ fn check_form_fields(type_ref: &TypeRef, defs: &[TypeDef]) -> Result<(), String>
 }
 
 /// Checks one field's type. A field takes several parts only when it is a
-/// sequence at its top (`repeated`), so a sequence inside a sequence is not
+/// sequence at its top, so a sequence inside a sequence is not
 /// readable.
-fn check_form_field(type_ref: &TypeRef, repeated: bool, defs: &[TypeDef]) -> Result<(), String> {
-	let described = match resolve_form_type(type_ref, defs) {
-		TypeRef::Bool
-		| TypeRef::String
-		| TypeRef::Number
-		| TypeRef::Integer
-		| TypeRef::WideInteger { .. }
-		| TypeRef::Blob
-		| TypeRef::StringLiteral(_) => return Ok(()),
-		TypeRef::Nullable(inner) => return check_form_field(inner, repeated, defs),
-		TypeRef::Array(inner) if repeated => return check_form_field(inner, false, defs),
-		TypeRef::Union(members)
-			if !members.is_empty()
-				&& members
-					.iter()
-					.all(|member| matches!(member, TypeRef::StringLiteral(_))) =>
-		{
-			return Ok(());
-		}
-		TypeRef::Array(_) => "a sequence inside a sequence",
-		TypeRef::Object(_) => "a nested struct",
-		TypeRef::Record(..) => "a map",
-		TypeRef::Tuple(_) => "a tuple",
-		TypeRef::Intersection(_) => "a flattened struct",
-		TypeRef::Union(_) => "an enum with data",
-		TypeRef::Undefined | TypeRef::Null => "an empty value",
-		TypeRef::Unknown | TypeRef::Raw(_) => "a value of unknown shape",
-		TypeRef::FormData => "a form",
-		TypeRef::Parameter(_) | TypeRef::Documented { .. } => {
-			unreachable!("TypeGraph contains concrete undocumented expressions")
-		}
-		TypeRef::Named { .. } => "a type that the declarations do not define",
-	};
-	Err(described.to_owned())
+fn check_form_field<'a>(
+	mut type_ref: &'a TypeRef,
+	defs: &'a [TypeDef],
+) -> Result<(), &'static str> {
+	let mut allow_sequence = true;
+	let mut remaining_defs = defs.len();
+	loop {
+		type_ref = match type_ref {
+			TypeRef::Bool
+			| TypeRef::String
+			| TypeRef::Number
+			| TypeRef::Integer
+			| TypeRef::WideInteger { .. }
+			| TypeRef::Blob
+			| TypeRef::StringLiteral(_) => return Ok(()),
+			TypeRef::Nullable(inner) => inner,
+			TypeRef::Array(inner) if allow_sequence => {
+				allow_sequence = false;
+				inner
+			}
+			TypeRef::Union(members)
+				if !members.is_empty()
+					&& members
+						.iter()
+						.all(|member| matches!(member, TypeRef::StringLiteral(_))) =>
+			{
+				return Ok(());
+			}
+			TypeRef::Array(_) => return Err("a sequence inside a sequence"),
+			TypeRef::Object(_) => return Err("a nested struct"),
+			TypeRef::Record(_) => return Err("a map"),
+			TypeRef::Tuple(_) => return Err("a tuple"),
+			TypeRef::Intersection(_) => return Err("a flattened struct"),
+			TypeRef::Union(_) => return Err("an enum with data"),
+			TypeRef::Undefined | TypeRef::Null => return Err("an empty value"),
+			TypeRef::Unknown | TypeRef::Raw(_) => return Err("a value of unknown shape"),
+			TypeRef::FormData => return Err("a form"),
+			TypeRef::Parameter(_) | TypeRef::Documented { .. } => {
+				unreachable!("TypeGraph contains concrete undocumented expressions")
+			}
+			TypeRef::Named { key, .. } => resolve_form_definition(key, defs, &mut remaining_defs)?,
+		};
+	}
 }

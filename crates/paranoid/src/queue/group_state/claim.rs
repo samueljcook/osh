@@ -42,12 +42,13 @@ impl BoundQueueGroup<'_, '_, '_> {
 			if matches!(pauses, ClaimPauses::Held)
 				&& (self
 					.read_pause(snapshot, &QueuePauseScope::Global)?
-					.is_some() || self
-					.read_pause(
-						snapshot,
-						&QueuePauseScope::Task(before.job().task_name.clone()),
-					)?
-					.is_some())
+					.is_some()
+					|| self
+						.read_pause(
+							snapshot,
+							&QueuePauseScope::Task(before.job().task_name.clone()),
+						)?
+						.is_some())
 			{
 				return PlanBuilder::new()
 					.finish(snapshot, PreparedQueueGroupOutcome::ClaimSkipped);

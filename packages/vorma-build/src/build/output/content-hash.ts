@@ -1,8 +1,8 @@
 import { blake3 } from "@noble/hashes/blake3.js";
-import { utf8ToBytes } from "@noble/hashes/utils.js";
 import { Effect, Result, Stream, type Schema } from "effect";
 import * as FileSystem from "effect/FileSystem";
 import { encodeBytes } from "primitives-ts/encoding/binary-to-text";
+import { encodeUtf8 } from "primitives-ts/encoding/utf8";
 import { stringifyJsonStable } from "primitives-ts/serialization/json";
 
 /** Vorma could not serialize a client build's identity. */
@@ -13,9 +13,17 @@ export type ClientBuildIdIssue = {
 
 /** BLAKE3 content identity, encoded as lowercase base32 without padding. */
 export function toContentHash(source: string | Uint8Array): string {
-	return encodeContentHash(
-		blake3(typeof source === "string" ? utf8ToBytes(source) : source),
-	);
+	let bytes: Uint8Array;
+	if (typeof source === "string") {
+		const encoded = encodeUtf8(source, { invalidText: "replace" });
+		if (encoded.kind === "error") {
+			throw new Error("UTF-8 encoding with replacement cannot fail.");
+		}
+		bytes = encoded.value;
+	} else {
+		bytes = source;
+	}
+	return encodeContentHash(blake3(bytes));
 }
 
 /** Encodes an already computed BLAKE3 hash. */

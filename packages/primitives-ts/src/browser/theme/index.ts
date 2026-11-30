@@ -105,14 +105,14 @@ export function installTheme(input: {
 	readonly config: ThemeConfig;
 	readonly onErrorFn: (error: ThemeRuntimeError) => void;
 }): Result<ThemeController, ThemeInstallError> {
-	const targetWindow = input.window;
+	const { window: targetWindow, onErrorFn } = input;
 	if (installedWindows.has(targetWindow)) {
 		return { kind: "error", error: { kind: "already-installed" } };
 	}
 	const { storageKey, defaultPreference } = input.config;
 	const scope = createResourceScope({
 		onCleanupErrorFn: (cause) =>
-			input.onErrorFn({ kind: "cleanup-error", cause }),
+			onErrorFn({ kind: "cleanup-error", cause }),
 	});
 	installedWindows.add(targetWindow);
 	scope.addCleanup(() => installedWindows.delete(targetWindow));
@@ -173,7 +173,7 @@ export function installTheme(input: {
 				);
 			},
 			onListenerErrorFn: (cause) =>
-				input.onErrorFn({ kind: "listener-error", cause }),
+				onErrorFn({ kind: "listener-error", cause }),
 		});
 		function applyPreference(preference: ThemePreference): void {
 			const next = resolveState(preference);
@@ -187,7 +187,7 @@ export function installTheme(input: {
 			const preference = readPreference();
 			if (preference.kind === "error") {
 				applyPreference(state.getValue().preference);
-				input.onErrorFn(preference.error);
+				onErrorFn(preference.error);
 			} else {
 				applyPreference(preference.value);
 			}
@@ -209,7 +209,7 @@ export function installTheme(input: {
 			}
 			const storage = callWithResult(() => targetWindow.localStorage);
 			if (storage.kind === "error") {
-				input.onErrorFn({
+				onErrorFn({
 					kind: "storage-error",
 					operation: "read",
 					cause: storage.error,
@@ -279,7 +279,7 @@ export function installTheme(input: {
 	}
 	if (installed.value.initialPreference.kind === "error") {
 		const error = installed.value.initialPreference.error;
-		const reported = callWithResult(() => input.onErrorFn(error));
+		const reported = callWithResult(() => onErrorFn(error));
 		if (reported.kind === "error") {
 			scope.dispose();
 			throw reported.error;

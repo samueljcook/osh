@@ -1,14 +1,14 @@
 //! Counter schemas and transitions independent of storage mechanisms.
 
-use crate::fleet::scalar_codec::ValueError;
-use crate::fleet::scalar_codec::{decode_integer, encode_integer};
-use crate::fleet::v10::state_formats::decode_source_counter;
-use crate::installation::contract::{
+use crate::contract::{
 	BoundComponentContract, BoundStateSchema, ComponentDeclaration, ComponentDeclarationFields,
 	ComponentPolicy, ComponentPolicyFields, ComponentSettings, ComponentSettingsDeclaration,
 	ComponentSettingsRequirement, ContractStateReadError, RepresentationPolicy, SchemaPolicy,
 	SemanticContractDef, StateContractError, StateStorageEnvelope,
 };
+use crate::fleet::scalar_codec::ValueError;
+use crate::fleet::scalar_codec::{decode_integer, encode_integer};
+use crate::fleet::v10::state_formats::decode_source_counter;
 use crate::records::state_schema::{
 	StateRepresentationFormat, StateSchema, StateSchemaError, StateVersion,
 };
@@ -602,7 +602,7 @@ impl CounterComponent {
 			CounterPointRepresentation::NativeDocument => schema.require_native_writer()?,
 		}
 		let body = schema.schema.encode(&value)?;
-		EncodedRecord::derive(body, metadata, |_, _| Ok(IndexFields::new()))
+		Ok(EncodedRecord::new(body, metadata, IndexFields::new()))
 	}
 }
 

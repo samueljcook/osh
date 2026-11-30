@@ -20,7 +20,7 @@ export const SERVER_MODE_ENV_VARS = {
 } as const;
 
 /** Vorma's environment without the server mode variables. */
-function readInheritedEnvironment(): NodeJS.ProcessEnv {
+export function readInheritedEnvironment(): NodeJS.ProcessEnv {
 	const environment = { ...process.env };
 	for (const name of Object.values(SERVER_MODE_ENV_VARS)) {
 		delete environment[name];

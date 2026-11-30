@@ -10,6 +10,15 @@ use super::{
 	inconsistent, metadata, older_than, preparation,
 };
 
+pub(in crate::queue) enum BatchDeadLetterDeletePreparation {
+	Unchanged,
+	RequiresReacquisition(std::collections::BTreeSet<RecordIdentity>),
+	Prepared {
+		actions: Vec<(RecordIdentity, RecordMutation)>,
+		deleted: u32,
+	},
+}
+
 impl BoundQueueGroup<'_, '_, '_> {
 	pub(in crate::queue) fn prepare_move_to_dead_letter(
 		&self,
@@ -182,6 +191,52 @@ impl BoundQueueGroup<'_, '_, '_> {
 			self.remove_dead_letter(snapshot, &dead_letter, origin, &mut plan)?;
 			plan.finish(snapshot, PreparedQueueGroupOutcome::DeadLetterDeleted)
 		})())
+	}
+
+	/// Prepares native deletions for dead letters in `ids` that were created more than
+	/// `retention_micros` before `snapshot.observed_at`. Collects every missing original-job
+	/// mapping in one pass so that at most one reacquisition is needed per batch.
+	pub(in crate::queue) fn prepare_delete_expired_dead_letters_batch(
+		&self,
+		snapshot: &QueueGroupSnapshot<'_>,
+		ids: &[JobId],
+		retention_micros: i64,
+	) -> Result<BatchDeadLetterDeletePreparation, QueueGroupError> {
+		let mut plan = PlanBuilder::new();
+		let mut missing = std::collections::BTreeSet::new();
+		let mut deleted = 0_u32;
+		for &dead_letter_id in ids {
+			let Some((dead_letter, origin)) = self.read_dead_letter(snapshot, dead_letter_id)?
+			else {
+				continue;
+			};
+			if !older_than(
+				dead_letter.dead_letter().dead_lettered_at_unix_micros,
+				snapshot.observed_at,
+				retention_micros,
+			) {
+				continue;
+			}
+			match self.remove_dead_letter(snapshot, &dead_letter, origin, &mut plan) {
+				Ok(()) => deleted += 1,
+				Err(QueueGroupError::RequiredIdentity { identity }) => {
+					missing.insert(identity);
+				}
+				Err(error) => return Err(error),
+			}
+		}
+		if !missing.is_empty() {
+			return Ok(BatchDeadLetterDeletePreparation::RequiresReacquisition(
+				missing,
+			));
+		}
+		if deleted == 0 {
+			return Ok(BatchDeadLetterDeletePreparation::Unchanged);
+		}
+		Ok(BatchDeadLetterDeletePreparation::Prepared {
+			actions: plan.into_actions(),
+			deleted,
+		})
 	}
 	pub(in crate::queue) fn prepare_requeue_dead_letter(
 		&self,

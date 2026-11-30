@@ -12,7 +12,7 @@ use primitives_rs::serialization::json::{
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use crate::installation::contract::{
+use crate::contract::{
 	BoundStateSchema, ContractStateReadError, RepresentationPolicy, SchemaPolicy,
 	StateContractError, StateStorageEnvelope,
 };
@@ -203,6 +203,10 @@ impl PgBackendRegistration {
 
 	pub(crate) fn document_indexes(&self) -> &[PgDocumentIndexDescriptor] {
 		&self.document_indexes
+	}
+
+	pub(crate) fn is_native_fresh(&self) -> bool {
+		matches!(self.origin, BackendOrigin::NativeFresh)
 	}
 }
 

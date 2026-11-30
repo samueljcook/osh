@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use crate::installation::contract::ComponentPolicy;
+use crate::contract::ComponentPolicy;
 use crate::queue::{JobId, QueuePauseScope, source_pause_key};
 use crate::scope::{ScopeError, ScopeIdentity, ScopePolicySet};
 use crate::{

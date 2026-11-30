@@ -1,8 +1,8 @@
 //! HTTP response bodies that read a byte range of an open file while the
 //! server writes the response.
 //!
-//! Enable the `file-bodies` Cargo feature. A [`FileBody`] runs on a Tokio
-//! runtime because Tokio's file reads run on its blocking thread pool.
+//! A [`FileBody`] runs on a Tokio runtime because Tokio's file reads run on its
+//! blocking thread pool.
 //!
 //! ```no_run
 //! use std::num::NonZeroUsize;
@@ -28,10 +28,11 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use http_body::{Body, Frame, SizeHint};
 use tokio::fs::File;
-use tokio::io::{AsyncRead, AsyncSeekExt, ReadBuf};
+use tokio::io::AsyncSeekExt;
+use tokio_util::io::poll_read_buf;
 
 /// The bytes of a file that a [`FileBody`] reads, and the size of its frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,7 +71,7 @@ enum FileBodyState {
 	Reading {
 		file: File,
 		remaining: NonZeroU64,
-		frame: Vec<u8>,
+		frame: BytesMut,
 	},
 	/// The body sent its last data frame or its error frame, or it reads no
 	/// bytes, and it holds no file.
@@ -102,7 +103,7 @@ impl FileBody {
 			state: FileBodyState::Reading {
 				file,
 				remaining,
-				frame: Vec::new(),
+				frame: BytesMut::new(),
 			},
 		})
 	}
@@ -129,19 +130,18 @@ impl Body for FileBody {
 			.map_or(body.max_frame_size.get(), |remaining| {
 				remaining.min(body.max_frame_size.get())
 			});
-		if frame.len() != frame_len {
-			frame.resize(frame_len, 0);
+		if frame.capacity() < frame_len {
+			*frame = BytesMut::with_capacity(frame_len);
 		}
-		let mut read_buffer = ReadBuf::new(frame);
-		match Pin::new(file).poll_read(ctx, &mut read_buffer) {
-			Poll::Pending => return Poll::Pending,
-			Poll::Ready(Err(error)) => {
-				body.state = FileBodyState::Ended;
-				return Poll::Ready(Some(Err(error)));
-			}
-			Poll::Ready(Ok(())) => {}
-		}
-		let read_bytes = read_buffer.filled().len();
+		let read_bytes =
+			match poll_read_buf(Pin::new(file), ctx, &mut (&mut *frame).limit(frame_len)) {
+				Poll::Pending => return Poll::Pending,
+				Poll::Ready(Err(error)) => {
+					body.state = FileBodyState::Ended;
+					return Poll::Ready(Some(Err(error)));
+				}
+				Poll::Ready(Ok(read_bytes)) => read_bytes,
+			};
 		if read_bytes == 0 {
 			body.state = FileBodyState::Ended;
 			return Poll::Ready(Some(Err(io::Error::new(
@@ -149,13 +149,16 @@ impl Body for FileBody {
 				"the file ended before the last byte of the body's range",
 			))));
 		}
-		let mut chunk = std::mem::take(frame);
-		chunk.truncate(read_bytes);
+		let chunk = frame.split().freeze();
 		match NonZeroU64::new(remaining.get() - read_bytes as u64) {
 			Some(next) => *remaining = next,
 			None => body.state = FileBodyState::Ended,
 		}
-		Poll::Ready(Some(Ok(Frame::data(Bytes::from(chunk)))))
+		Poll::Ready(Some(Ok(Frame::data(chunk))))
+	}
+
+	fn is_end_stream(&self) -> bool {
+		matches!(self.state, FileBodyState::Ended)
 	}
 
 	fn size_hint(&self) -> SizeHint {

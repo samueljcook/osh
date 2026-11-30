@@ -6,11 +6,12 @@
 
 use std::{error::Error, fmt, sync::Arc};
 
+use crate::contract::CandidateComponentPolicy;
+use crate::contract::{ComponentPolicy, StateContractError};
 use crate::fleet::counter::engine::NativeCounterBindings;
 use crate::fleet::lease::{LeaseSourceBridge, NativeLeaseBindings};
 use crate::fleet::scalar::FleetScalarCode;
 use crate::installation::administration::PgNativeAdministration;
-use crate::installation::contract::{ComponentPolicy, StateContractError};
 use crate::kv::document::schema::managed::ManagedDocumentRegistry;
 use crate::kv::raw::engine::store::NativeRawKvBindings;
 use crate::queue::engine::PgNativeQueueGroup;
@@ -23,10 +24,10 @@ use crate::runtime::admission::bindings::PgInstallationAdmissionBinding;
 use crate::scope::managed::{ManagedScopeRegistry, ManagedScopeRegistryError};
 use crate::upgrade::policy::scope::ScopeUpgradeCandidatePolicies;
 use crate::upgrade::policy::{
-	CandidateComponentPolicy, InstallationUpgradeCandidate, UpgradeCandidatePolicies,
-	UpgradeCandidatePoliciesFields, UpgradeCompatibilityError,
+	InstallationUpgradeCandidate, UpgradeCandidatePolicies, UpgradeCandidatePoliciesFields,
+	UpgradeCompatibilityError,
 };
-use crate::upgrade::work::{CompleteUpgradeTarget, UpgradeSourceOrigin, UpgradeWorkError};
+use crate::upgrade::work::{CompleteUpgradeTarget, UpgradeWorkError};
 
 /// Exact configured native Queue code; source assignment definitions remain a separate owner.
 pub(crate) struct NativeRuntimeTargetQueueCode {
@@ -127,10 +128,7 @@ impl NativeRuntimeTargetCode {
 		target: Arc<CompleteUpgradeTarget>,
 	) -> Result<ResolvedNativeRuntimeTarget, NativeRuntimeTargetError> {
 		let fields = &self.fields;
-		let origin = match fields.installation.as_ref() {
-			PgInstallationAdmissionBinding::Fresh { .. } => UpgradeSourceOrigin::Fresh,
-			PgInstallationAdmissionBinding::Imported { .. } => UpgradeSourceOrigin::Imported,
-		};
+		let origin = fields.installation.current_upgrade_origin();
 		target.require_origin(origin).map_err(|error| {
 			NativeRuntimeTargetError::target(NativeRuntimeTargetResolutionError::Target(error))
 		})?;

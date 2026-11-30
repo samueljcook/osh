@@ -1,14 +1,18 @@
 {
 	"name": "@vorma/client",
-	"version": "0.86.0-pre.8",
+	"version": "0.86.0-pre.9",
 	"private": true,
 	"release": {
 		"family": "vorma",
 		"status": "implemented",
 		"readme": true
 	},
+	"scripts": {
+		"build": "tsc --build tsconfig.json && node finish-build.ts"
+	},
+	"description": "Browser runtime and JSX renderer adapters for Vorma applications.",
 	"type": "module",
-	"license": "(MIT OR Apache-2.0)",
+	"license": "MIT OR Apache-2.0",
 	"author": "Samuel J. Cook",
 	"repository": {
 		"type": "git",
@@ -26,21 +30,21 @@
 			"types": "./dist/index.d.ts",
 			"import": "./dist/index.js"
 		},
-		"./react": {
-			"types": "./dist/react/index.d.ts",
-			"import": "./dist/react/index.js"
-		},
 		"./preact": {
 			"types": "./dist/preact/index.d.ts",
 			"import": "./dist/preact/index.js"
+		},
+		"./react": {
+			"types": "./dist/react/index.d.ts",
+			"import": "./dist/react/index.js"
 		},
 		"./solid": {
 			"types": "./dist/solid/index.d.ts",
 			"import": "./dist/solid/index.js"
 		},
-		"./unstable": {
-			"types": "./dist/unstable/index.d.ts",
-			"import": "./dist/unstable/index.js"
+		"./protocol": {
+			"types": "./dist/protocol/index.d.ts",
+			"import": "./dist/protocol/index.js"
 		}
 	},
 	"dependencies": {
@@ -83,8 +87,8 @@
 		"preact": "11.1.0",
 		"react": "19.2.8",
 		"react-dom": "19.2.8",
+		"rolldown": "^1.2.6",
 		"solid-js": "2.0.0-rc.18",
-		"tsdown": "^0.22.14",
 		"typescript": "^7.0.2"
 	},
 	"sideEffects": false

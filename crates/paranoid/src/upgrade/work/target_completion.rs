@@ -1,15 +1,23 @@
 //! Exact complete-target Work preparation, separate from the executor's phase and inspection proof.
 
-use crate::installation::contract::ComponentPolicy;
+use std::num::NonZeroU64;
+
+use crate::contract::ComponentPolicy;
 use crate::installation::control_state::InstallationControlState;
 use crate::scope::{ScopeError, ScopeIdentity, ScopePolicySet};
 use crate::upgrade::policy::InstallationUpgradeCandidate;
 
 use super::v10::source_checkpoint::PgV10ConversionProcedure;
 use super::{
-	PgUpgradeStatus, UpgradeSourceOrigin, UpgradeWork, UpgradeWorkCheckpointContext,
-	UpgradeWorkError, UpgradeWorkGenerationChange,
+	CompleteUpgradeTarget, PgUpgradeStatus, SourceGoal, UpgradeSourceOrigin, UpgradeWork,
+	UpgradeWorkCheckpointContext, UpgradeWorkError, UpgradeWorkGenerationChange,
 };
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::upgrade) enum TargetCompletionBackendChange {
+	Unchanged,
+	FinalizedToNativeFresh,
+}
 
 pub(in crate::upgrade) struct TargetCompletionWorkFields<'a> {
 	pub(crate) control: &'a InstallationControlState,
@@ -18,6 +26,7 @@ pub(in crate::upgrade) struct TargetCompletionWorkFields<'a> {
 	pub(crate) expected: &'a UpgradeWorkCheckpointContext,
 	pub(crate) components: &'a [ComponentPolicy],
 	pub(crate) scopes: &'a ScopePolicySet,
+	pub(crate) backend_change: TargetCompletionBackendChange,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -98,6 +107,7 @@ impl UpgradeWork {
 			&& fields
 				.scopes
 				.matches_policies(fields.control.scope_policies())
+			&& fields.backend_change == TargetCompletionBackendChange::Unchanged
 		{
 			self.owned_generation()
 		} else {
@@ -113,6 +123,24 @@ impl UpgradeWork {
 			owned_generation: next,
 		};
 		Ok(result)
+	}
+
+	/// Builds a completed in-memory Work view after v10 finalization cleared `pending_upgrade`
+	/// while transitioning the installation to `NativeFresh`.
+	pub(in crate::upgrade) fn completed_v10_finalization(
+		target: CompleteUpgradeTarget,
+		owned_generation: NonZeroU64,
+	) -> Result<Self, UpgradeWorkError> {
+		if target.source_goal() != SourceGoal::DataRetired {
+			return Err(UpgradeWorkError::TargetMismatch);
+		}
+		if owned_generation <= target.request().identity().base_generation {
+			return Err(UpgradeWorkError::GenerationMismatch);
+		}
+		Ok(Self {
+			target,
+			state: super::UpgradeWorkState::Completed { owned_generation },
+		})
 	}
 
 	/// Reports the exact remaining procedure/scope without changing any checkpoint.

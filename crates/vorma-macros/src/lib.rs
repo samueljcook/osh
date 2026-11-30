@@ -1,4 +1,8 @@
 //! Correctness macros for typed Vorma declarations.
+//!
+//! This crate is an internal implementation crate of `vorma`. Application
+//! developers should depend on `vorma` instead of depending on this crate
+//! directly.
 
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]

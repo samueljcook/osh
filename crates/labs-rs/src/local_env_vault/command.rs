@@ -30,13 +30,24 @@ pub enum CmdEnvironmentInheritance {
 	InheritSelected(Vec<EnvironmentVariableName>),
 }
 
-/// Environment and lifecycle choices for every command started by a wrapper.
+/// Terminal prompt styling for interactive menus and password inputs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PromptStyle {
+	/// Uses `inquire`'s default terminal styling and ANSI color codes.
+	Styled,
+	/// Uses plain ASCII prompts without ANSI color or decoration sequences.
+	Plain,
+}
+
+/// Environment, process, and terminal choices for every command started by a wrapper.
 pub struct VaultCmdOptions {
 	/// Chooses ambient inheritance; profile values are applied afterward.
 	pub environment_inheritance: CmdEnvironmentInheritance,
 	/// Selects process ownership and termination deadlines. Use `ChildOnly` for
 	/// commands that need the existing foreground terminal process group.
 	pub process_options: ChildProcessOptions,
+	/// Selects styled or plain terminal prompt rendering.
+	pub prompt_style: PromptStyle,
 }
 
 /// A completed wrapper action. Nonzero child exit status is an ordinary outcome.
@@ -50,7 +61,9 @@ pub enum VaultCmdOutcome {
 	ChildExited(ExitStatus),
 	/// A signal or cancellation requested termination, and cleanup completed.
 	Interrupted {
+		/// The shutdown signal or cancellation event that triggered termination.
 		event: ShutdownEvent,
+		/// The exit status reported after child termination and cleanup finished.
 		status: ExitStatus,
 	},
 }
@@ -194,9 +207,14 @@ impl fmt::Display for ValueMenuItem<'_> {
 				profile_count,
 			} => write!(
 				f,
-				"{} — {}; required by {profile_count} profiles",
+				"{} — {}; required by {profile_count} {}",
 				name.as_str(),
-				if *is_stored { "stored" } else { "missing" }
+				if *is_stored { "stored" } else { "missing" },
+				if *profile_count == 1 {
+					"profile"
+				} else {
+					"profiles"
+				}
 			),
 			Self::Back => f.write_str("Back"),
 		}
@@ -282,7 +300,7 @@ impl<'a> VaultCmdRunner<'a> {
 		cancellation: &CancellationToken,
 	) -> Result<VaultCmdOutcome, VaultError> {
 		let (profile, record) = self.vault.read_profile_record(profile_name)?;
-		let password = prompt_secret("Vault password:")?;
+		let password = prompt_secret("Vault password:", self.options.prompt_style)?;
 		let environment =
 			self.vault
 				.decrypt_profile_record(profile, record, password.expose_secret())?;
@@ -299,27 +317,36 @@ impl<'a> VaultCmdRunner<'a> {
 	}
 
 	fn configure(&self) -> Result<(), VaultError> {
-		let (directory, lock) = self.vault.lock_directory()?;
-		let mut editor = match self.vault.read_record(&directory) {
+		let prompt_style = self.options.prompt_style;
+		let (dir, lock) = self.vault.lock_dir()?;
+		let mut editor = match self.vault.read_record(&dir) {
 			Ok(record) => {
-				let password = prompt_secret("Vault password:")?;
+				let password = prompt_secret("Vault password:", prompt_style)?;
 				self.vault
-					.edit_locked(directory, lock, record, password.expose_secret())?
+					.edit_locked(dir, lock, record, password.expose_secret())?
 			}
 			Err(VaultError::MissingVault) => {
-				let password = prompt_new_password(&self.vault.password_options)?;
+				let password = prompt_new_password(&self.vault.password_options, prompt_style)?;
 				self.vault
-					.create_locked(directory, lock, password.expose_secret())?
+					.create_locked(dir, lock, password.expose_secret())?
 			}
 			Err(error) => return Err(error),
 		};
 		loop {
-			match select_menu_option("Local environment vault", ConfigureAction::MENU.to_vec())? {
+			match select_menu_option(
+				"Local environment vault",
+				ConfigureAction::MENU.to_vec(),
+				prompt_style,
+			)? {
 				None | Some(ConfigureAction::Done) => return Ok(()),
-				Some(ConfigureAction::SetValue) => configure_value(&mut editor)?,
+				Some(ConfigureAction::SetValue) => configure_value(&mut editor, prompt_style)?,
 				Some(ConfigureAction::ReviewProfiles) => review_profiles(&editor)?,
-				Some(ConfigureAction::RemoveUnusedValues) => remove_unused_values(&mut editor)?,
-				Some(ConfigureAction::ChangePassword) => change_password(&mut editor)?,
+				Some(ConfigureAction::RemoveUnusedValues) => {
+					remove_unused_values(&mut editor, prompt_style)?
+				}
+				Some(ConfigureAction::ChangePassword) => {
+					change_password(&mut editor, prompt_style)?
+				}
 			}
 		}
 	}
@@ -390,22 +417,30 @@ async fn run_child(
 	tokio::select! {
 		biased;
 		status = child.wait_for_completion() => Ok(VaultCmdOutcome::ChildExited(status.map_err(VaultError::Process)?)),
-		event = signals.recv(cancellation) => {
-			let event = event?;
-			let status = child.terminate().await.map_err(VaultError::Process)?;
-			Ok(VaultCmdOutcome::Interrupted { event, status })
+		event = signals.recv(cancellation) => match event {
+			Ok(event) => {
+				let status = child.terminate().await.map_err(VaultError::Process)?;
+				Ok(VaultCmdOutcome::Interrupted { event, status })
+			}
+			Err(signal_error) => {
+				let _ = child.terminate().await;
+				Err(VaultError::Io(signal_error))
+			}
 		}
 	}
 }
 
-fn configure_value(editor: &mut VaultEditSession<'_>) -> Result<(), VaultError> {
+fn configure_value(
+	editor: &mut VaultEditSession<'_>,
+	prompt_style: PromptStyle,
+) -> Result<(), VaultError> {
 	let vault = editor.vault;
 	let mut items: Vec<_> = vault
 		.required_variable_names
 		.iter()
 		.map(|name| ValueMenuItem::Variable {
 			name,
-			is_stored: editor.record.body().entries.contains_key(name.as_str()),
+			is_stored: editor.record.checked().contains_entry(name),
 			profile_count: vault
 				.profiles
 				.values()
@@ -414,11 +449,11 @@ fn configure_value(editor: &mut VaultEditSession<'_>) -> Result<(), VaultError> 
 		})
 		.collect();
 	items.push(ValueMenuItem::Back);
-	let name = match select_submenu_option("Select a value", items)? {
+	let name = match select_submenu_option("Select a value", items, prompt_style)? {
 		Some(ValueMenuItem::Variable { name, .. }) => name,
 		Some(ValueMenuItem::Back) | None => return Ok(()),
 	};
-	let value = match prompt_secret(&format!("{}:", name.as_str())) {
+	let value = match prompt_secret(&format!("{}:", name.as_str()), prompt_style) {
 		Ok(value) => value,
 		Err(VaultError::Cancelled) => {
 			return write_line(&format!("{} was not changed", name.as_str()));
@@ -435,14 +470,21 @@ fn configure_value(editor: &mut VaultEditSession<'_>) -> Result<(), VaultError> 
 				"nonempty"
 			}
 		)),
-		Err(error @ VaultError::InvalidValue) => {
-			write_line(&format!("{} was not changed: {error}", name.as_str()))
-		}
+		Err(
+			error @ (VaultError::InvalidValue
+			| VaultError::EntryLimitExceeded
+			| VaultError::Json(primitives_rs::serialization::json::JsonError::TooLarge {
+				..
+			})),
+		) => write_line(&format!("{} was not changed: {error}", name.as_str())),
 		Err(error) => Err(error),
 	}
 }
-fn change_password(editor: &mut VaultEditSession<'_>) -> Result<(), VaultError> {
-	let password = match prompt_new_password(&editor.vault.password_options) {
+fn change_password(
+	editor: &mut VaultEditSession<'_>,
+	prompt_style: PromptStyle,
+) -> Result<(), VaultError> {
+	let password = match prompt_new_password(&editor.vault.password_options, prompt_style) {
 		Ok(password) => password,
 		Err(VaultError::Cancelled) => return write_line("The password was not changed"),
 		Err(
@@ -452,8 +494,16 @@ fn change_password(editor: &mut VaultEditSession<'_>) -> Result<(), VaultError> 
 		) => return write_line(&format!("The password was not changed: {error}")),
 		Err(error) => return Err(error),
 	};
-	editor.change_password(password.expose_secret())?;
-	write_line("Password changed")
+	match editor.change_password(password.expose_secret()) {
+		Ok(()) => write_line("Password changed"),
+		Err(
+			error @ (VaultError::InvalidValue
+			| VaultError::Json(primitives_rs::serialization::json::JsonError::TooLarge {
+				..
+			})),
+		) => write_line(&format!("The password was not changed: {error}")),
+		Err(error) => Err(error),
+	}
 }
 fn review_profiles(editor: &VaultEditSession<'_>) -> Result<(), VaultError> {
 	for profile in editor.vault.profiles() {
@@ -468,7 +518,10 @@ fn review_profiles(editor: &VaultEditSession<'_>) -> Result<(), VaultError> {
 	}
 	Ok(())
 }
-fn remove_unused_values(editor: &mut VaultEditSession<'_>) -> Result<(), VaultError> {
+fn remove_unused_values(
+	editor: &mut VaultEditSession<'_>,
+	prompt_style: PromptStyle,
+) -> Result<(), VaultError> {
 	let unused = editor.unused_variable_names();
 	if unused.is_empty() {
 		return write_line("There are no unused values");
@@ -479,6 +532,7 @@ fn remove_unused_values(editor: &mut VaultEditSession<'_>) -> Result<(), VaultEr
 	match select_submenu_option(
 		"Remove these unused values?",
 		vec![UnusedValueAction::Keep, UnusedValueAction::Remove],
+		prompt_style,
 	)? {
 		Some(UnusedValueAction::Remove) => {
 			let removed = editor.remove_unused_values()?;
@@ -487,22 +541,27 @@ fn remove_unused_values(editor: &mut VaultEditSession<'_>) -> Result<(), VaultEr
 		Some(UnusedValueAction::Keep) | None => Ok(()),
 	}
 }
-fn prompt_secret(prompt: &str) -> Result<SecretBytes, VaultError> {
-	let text = Zeroizing::new(
+fn prompt_secret(prompt: &str, prompt_style: PromptStyle) -> Result<SecretBytes, VaultError> {
+	let mut text = Zeroizing::new(
 		Password::new(prompt)
 			.without_confirmation()
 			.with_display_mode(PasswordDisplayMode::Hidden)
-			.with_render_config(terminal_render_config())
+			.with_render_config(terminal_render_config(prompt_style))
 			.prompt()
 			.map_err(prompt_error)?,
 	);
-	SecretBytes::from_slice(text.as_bytes()).map_err(|_| VaultError::Crypto)
+	Ok(SecretBytes::from_vec(
+		std::mem::take(&mut *text).into_bytes(),
+	))
 }
-fn prompt_new_password(options: &VaultPasswordOptions) -> Result<SecretBytes, VaultError> {
-	let password = prompt_secret("New vault password:")?;
+fn prompt_new_password(
+	options: &VaultPasswordOptions,
+	prompt_style: PromptStyle,
+) -> Result<SecretBytes, VaultError> {
+	let password = prompt_secret("New vault password:", prompt_style)?;
 	options.check_new_password(password.expose_secret())?;
-	let confirmation = prompt_secret("Confirm vault password:")?;
-	if password.expose_secret() != confirmation.expose_secret() {
+	let confirmation = prompt_secret("Confirm vault password:", prompt_style)?;
+	if !password.constant_time_eq(&confirmation) {
 		return Err(VaultError::PasswordConfirmationMismatch);
 	}
 	Ok(password)
@@ -511,9 +570,10 @@ fn prompt_new_password(options: &VaultPasswordOptions) -> Result<SecretBytes, Va
 fn select_menu_option<T: fmt::Display>(
 	prompt: &str,
 	options: Vec<T>,
+	prompt_style: PromptStyle,
 ) -> Result<Option<T>, VaultError> {
 	Select::new(prompt, options)
-		.with_render_config(terminal_render_config())
+		.with_render_config(terminal_render_config(prompt_style))
 		.prompt_skippable()
 		.map_err(prompt_error)
 }
@@ -521,17 +581,17 @@ fn select_menu_option<T: fmt::Display>(
 fn select_submenu_option<T: fmt::Display>(
 	prompt: &str,
 	options: Vec<T>,
+	prompt_style: PromptStyle,
 ) -> Result<Option<T>, VaultError> {
-	match select_menu_option(prompt, options) {
+	match select_menu_option(prompt, options, prompt_style) {
 		Err(VaultError::Cancelled) => Ok(None),
 		result => result,
 	}
 }
-fn terminal_render_config() -> inquire::ui::RenderConfig<'static> {
-	if std::env::var_os("NO_COLOR").is_some() {
-		inquire::ui::RenderConfig::empty()
-	} else {
-		inquire::ui::RenderConfig::default()
+fn terminal_render_config(prompt_style: PromptStyle) -> inquire::ui::RenderConfig<'static> {
+	match prompt_style {
+		PromptStyle::Styled => inquire::ui::RenderConfig::default_colored(),
+		PromptStyle::Plain => inquire::ui::RenderConfig::empty(),
 	}
 }
 fn prompt_error(error: InquireError) -> VaultError {
@@ -547,4 +607,17 @@ fn write_line(line: &str) -> Result<(), VaultError> {
 	writeln!(output, "{line}")?;
 	output.flush()?;
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{PromptStyle, terminal_render_config};
+
+	#[test]
+	fn terminal_render_config_follows_explicit_prompt_style() {
+		let plain = terminal_render_config(PromptStyle::Plain);
+		let styled = terminal_render_config(PromptStyle::Styled);
+		assert_eq!(plain.prompt_prefix.style, inquire::ui::StyleSheet::empty());
+		assert_ne!(styled.prompt_prefix.style, inquire::ui::StyleSheet::empty());
+	}
 }

@@ -1,7 +1,15 @@
 import { constants, type BigIntStats } from "node:fs";
-import { lstat, open, rename, unlink, type FileHandle } from "node:fs/promises";
+import {
+	lstat,
+	open,
+	realpath,
+	rename,
+	unlink,
+	type FileHandle,
+} from "node:fs/promises";
 import nodePath from "node:path";
 import { encodeBytes } from "../../../encoding/binary-to-text/index.ts";
+import { getErrorMsg } from "../../../error-msgs/index.ts";
 import { fillRandomBytes } from "../../../random/secure-bytes/index.ts";
 import {
 	callWithResultAsync,
@@ -10,6 +18,7 @@ import {
 	mapResultError,
 	type Result,
 } from "../../../results/index.ts";
+import { readErrorCode, testSameFile } from "../../node/file-metadata.ts";
 
 /*
 Replaces a file's contents atomically. The writer writes the complete contents
@@ -110,6 +119,7 @@ export function testAtomicWriteTemporaryFileName(fileName: string): boolean {
  * destination must be a regular file with one hard link; the write refuses a
  * symbolic link, so it never writes through a link to another location. The
  * new file does not keep the previous file's owner, ACL, or other metadata.
+ * The caller must keep the contents of `bytes` stable until the promise settles.
  *
  * The temporary file is created exclusively, without following a symbolic
  * link, and on Unix with mode `0o600` so that no other user can open the file
@@ -126,25 +136,51 @@ export async function writeFileAtomically(input: {
 	readonly replacement: AtomicWriteReplacement;
 	readonly durability: AtomicWriteDurability;
 }): Promise<Result<AtomicWriteOutcome, AtomicWriteError>> {
-	const checked = checkOptions(input);
+	const { filePath: requestedPath, bytes, replacement, durability } = input;
+	const options = {
+		bytes,
+		replacement,
+		durability,
+		permissions: { ...input.permissions },
+	};
+	const checked = checkOptions(options);
 	if (checked.kind === "error") {
 		return checked;
 	}
-	const filePath = nodePath.resolve(input.filePath);
-	const dir = nodePath.dirname(filePath);
-	if (dir === filePath) {
+	const name = nodePath.basename(requestedPath);
+	if (
+		name === "" ||
+		name === "." ||
+		name === ".." ||
+		requestedPath.endsWith("/") ||
+		requestedPath.endsWith(nodePath.sep)
+	) {
 		return createErrorResult({
 			kind: "invalid-destination",
-			msg: `${filePath} is a root directory`,
+			msg: `${requestedPath} must name a file`,
 		});
 	}
+	// Resolving the parent preserves POSIX parent steps and leaves the destination link visible to lstat.
+	const parent = await callWithResultAsync(() =>
+		realpath(nodePath.dirname(requestedPath)),
+	);
+	if (parent.kind === "error") {
+		return createErrorResult(
+			toBeforePublicationError({
+				filePath: requestedPath,
+				cause: parent.error,
+			}),
+		);
+	}
+	const dir = parent.value;
+	const filePath = nodePath.join(dir, name);
 	const existing = await inspectDestination(filePath);
 	if (existing.kind === "error") {
 		return existing;
 	}
-	if (input.replacement === "if-changed" && existing.value !== undefined) {
+	if (replacement === "if-changed" && existing.value !== undefined) {
 		const unchanged = await testDestinationUnchanged({
-			...input,
+			...options,
 			filePath,
 			dir,
 			existing: existing.value,
@@ -155,7 +191,7 @@ export async function writeFileAtomically(input: {
 				: createSuccessResult({ kind: "unchanged" });
 		}
 	}
-	return publishFile({ ...input, filePath, dir });
+	return publishFile({ ...options, filePath, dir });
 }
 
 function checkOptions(input: {
@@ -277,36 +313,44 @@ async function testDestinationUnchanged(input: {
 	}
 	const handle = opened.value;
 	const compared = await callWithResultAsync(async () => {
-		const contents = new Uint8Array(input.bytes.length + 1);
-		let length = 0;
+		const contents = Buffer.allocUnsafe(
+			Math.min(input.bytes.length + 1, 64 * 1024),
+		);
+		let offset = 0;
 		for (;;) {
 			const { bytesRead } = await handle.read(
 				contents,
-				length,
-				contents.length - length,
+				0,
+				contents.length,
 				null,
 			);
 			if (bytesRead === 0) {
 				break;
 			}
-			length += bytesRead;
-			if (length === contents.length) {
+			if (
+				!contents
+					.subarray(0, bytesRead)
+					.equals(input.bytes.subarray(offset, offset + bytesRead))
+			) {
 				return false;
 			}
+			offset += bytesRead;
 		}
-		if (
-			length !== input.bytes.length ||
-			!contents
-				.subarray(0, length)
-				.every((byte, index) => byte === input.bytes[index])
-		) {
+		if (offset !== input.bytes.length) {
 			return false;
 		}
 		const [opened, current] = await Promise.all([
 			handle.stat({ bigint: true }),
 			lstat(input.filePath, { bigint: true }),
 		]);
-		if (!testSameFile({ opened, current }) || current.nlink !== 1n) {
+		if (
+			!testSameFile({ opened, current }) ||
+			current.nlink !== 1n ||
+			!testPermissionsMatch({
+				existing: current,
+				permissions: input.permissions,
+			})
+		) {
 			return false;
 		}
 		if (input.durability !== "none") {
@@ -440,16 +484,24 @@ async function resolvePublishedMode(input: {
 		);
 	}
 	const stats = await callWithResultAsync(() => probe.value.handle.stat());
-	await callWithResultAsync(() => probe.value.handle.close());
-	await callWithResultAsync(() => unlink(probe.value.temporaryPath));
-	return stats.kind === "error"
+	const closed = await callWithResultAsync(() => probe.value.handle.close());
+	const removed = await callWithResultAsync(() =>
+		unlink(probe.value.temporaryPath),
+	);
+	const result =
+		closed.kind === "error"
+			? closed
+			: removed.kind === "error"
+				? removed
+				: stats;
+	return result.kind === "error"
 		? createErrorResult(
 				toBeforePublicationError({
 					filePath: input.filePath,
-					cause: stats.error,
+					cause: result.error,
 				}),
 			)
-		: createSuccessResult(stats.value.mode & 0o777);
+		: createSuccessResult(result.value.mode & 0o777);
 }
 
 const NO_FOLLOW_FLAG = process.platform === "win32" ? 0 : constants.O_NOFOLLOW;
@@ -531,38 +583,13 @@ async function synchronizeDir(dir: string): Promise<Result<void, unknown>> {
 	return synchronized.kind === "error" ? synchronized : closed;
 }
 
-function readErrorCode(error: unknown): string | undefined {
-	return typeof error === "object" &&
-		error !== null &&
-		"code" in error &&
-		typeof error.code === "string"
-		? error.code
-		: undefined;
-}
-
 function toBeforePublicationError(input: {
 	readonly filePath: string;
 	readonly cause: unknown;
 }): AtomicWriteError {
 	return {
 		kind: "before-publication",
-		msg: `Cannot write ${input.filePath}: ${input.cause instanceof Error ? input.cause.message : String(input.cause)}`,
+		msg: `Cannot write ${input.filePath}: ${getErrorMsg(input.cause) ?? String(input.cause)}`,
 		cause: input.cause,
 	};
-}
-
-/** Windows volume serial numbers occupy the low 32 bits of libuv's device field. */
-function testSameFile(input: {
-	readonly opened: BigIntStats;
-	readonly current: BigIntStats;
-}): boolean {
-	const openedDev =
-		process.platform === "win32"
-			? BigInt.asUintN(32, input.opened.dev)
-			: input.opened.dev;
-	const currentDev =
-		process.platform === "win32"
-			? BigInt.asUintN(32, input.current.dev)
-			: input.current.dev;
-	return openedDev === currentDev && input.opened.ino === input.current.ino;
 }

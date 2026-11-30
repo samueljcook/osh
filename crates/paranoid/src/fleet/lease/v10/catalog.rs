@@ -1,4 +1,4 @@
-use crate::db::{PgIdentifier, migration_object_identifier};
+use crate::db::{MigrationObjectIdentifierInput, PgIdentifier, migration_object_identifier};
 use crate::fleet::lease::{LEASE_TOKEN_LEN, MAX_HOLDER_ID_LEN, MAX_LEASE_KEY_LEN, StoreConfig};
 
 const INDEX_KIND: &str = "idx";
@@ -146,5 +146,9 @@ pub(super) fn migration_index_identifier(
 	config: &StoreConfig,
 	suffix: &'static str,
 ) -> PgIdentifier {
-	migration_object_identifier(INDEX_KIND, &config.claim_table, suffix)
+	migration_object_identifier(MigrationObjectIdentifierInput {
+		kind: INDEX_KIND,
+		table_name: &config.claim_table,
+		suffix,
+	})
 }

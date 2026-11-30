@@ -27,8 +27,7 @@ pub(super) fn scale_duration_for_throttler_activity_ttl(duration: Duration) -> D
 		.min(max_duration)
 }
 
-#[doc(hidden)]
-pub fn max_kv_ttl_duration() -> Duration {
+pub(crate) fn max_kv_ttl_duration() -> Duration {
 	Duration::from_micros(i64::MAX as u64)
 }
 
@@ -43,8 +42,7 @@ pub(in crate::fleet) fn is_positive_duration_in_micros(duration: Duration) -> bo
 	!duration.is_zero() && duration_to_rounded_micros(duration).is_some()
 }
 
-#[doc(hidden)]
-pub fn duration_to_rounded_micros(duration: Duration) -> Option<i64> {
+pub(crate) fn duration_to_rounded_micros(duration: Duration) -> Option<i64> {
 	primitives_rs::time::duration_to_ceil_micros_i64(duration).ok()
 }
 
@@ -52,18 +50,13 @@ pub(super) fn duration_to_micros_lossy(duration: Duration) -> i64 {
 	duration_to_rounded_micros(duration).unwrap_or(i64::MAX)
 }
 
-#[doc(hidden)]
-pub struct RateLimitRetryInput {
-	#[doc(hidden)]
-	pub current_tokens: f64,
-	#[doc(hidden)]
-	pub refill_rate_per_sec: f64,
-	#[doc(hidden)]
-	pub required_tokens: std::num::NonZeroU32,
+pub(crate) struct RateLimitRetryInput {
+	pub(crate) current_tokens: f64,
+	pub(crate) refill_rate_per_sec: f64,
+	pub(crate) required_tokens: std::num::NonZeroU32,
 }
 
-#[doc(hidden)]
-pub fn compute_rate_limit_retry_after_duration(input: RateLimitRetryInput) -> Duration {
+pub(crate) fn compute_rate_limit_retry_after_duration(input: RateLimitRetryInput) -> Duration {
 	if input.refill_rate_per_sec <= 0.0 {
 		return max_kv_ttl_duration();
 	}
@@ -82,4 +75,49 @@ pub fn compute_rate_limit_retry_after_duration(input: RateLimitRetryInput) -> Du
 		max_kv_ttl_duration(),
 	);
 	retry_after.max(Duration::from_millis(1))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn throttler_retry_after_duration_matches_token_refill_math() {
+		assert_eq!(
+			compute_rate_limit_retry_after_duration(RateLimitRetryInput {
+				current_tokens: 0.0,
+				refill_rate_per_sec: 0.0,
+				required_tokens: std::num::NonZeroU32::MIN,
+			}),
+			max_kv_ttl_duration()
+		);
+		assert_eq!(
+			compute_rate_limit_retry_after_duration(RateLimitRetryInput {
+				current_tokens: 0.999_999_999,
+				refill_rate_per_sec: 1_000.0,
+				required_tokens: std::num::NonZeroU32::MIN,
+			}),
+			Duration::from_millis(1)
+		);
+		assert_eq!(
+			compute_rate_limit_retry_after_duration(RateLimitRetryInput {
+				current_tokens: 0.25,
+				refill_rate_per_sec: 2.0,
+				required_tokens: std::num::NonZeroU32::MIN,
+			}),
+			Duration::from_millis(375)
+		);
+	}
+
+	#[test]
+	fn weighted_throttler_retry_waits_for_the_complete_cost() {
+		assert_eq!(
+			compute_rate_limit_retry_after_duration(RateLimitRetryInput {
+				current_tokens: 3.5,
+				refill_rate_per_sec: 2.0,
+				required_tokens: std::num::NonZeroU32::new(8).unwrap(),
+			}),
+			Duration::from_millis(2250)
+		);
+	}
 }

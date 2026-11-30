@@ -74,39 +74,71 @@ pub async fn execute_cmd(
 	let mut stdin = process.take_stdin().expect("execution creates piped input");
 	let stdout = process.take_stdout();
 	let stderr = process.take_stderr();
-	let result = tokio::select! {
+	enum ExecutionFailure {
+		IoOrLimit(ProcessError),
+		Supervisor(ProcessError),
+	}
+	enum SelectOutcome {
+		Cancelled,
+		Finished(Result<CmdOutput, ExecutionFailure>),
+	}
+	let process_ref = &process;
+	let selected = tokio::select! {
 		biased;
-		_ = cancellation.cancelled() => {
-			return match process.terminate().await {
-				Ok(_) => Err(ProcessError::Cancelled),
-				Err(cleanup) => Err(ProcessError::CleanupFailed { cause: Box::new(ProcessError::Cancelled), cleanup: Box::new(cleanup) }),
-			};
-		},
-		result = async {
+		_ = cancellation.cancelled() => SelectOutcome::Cancelled,
+		result = async move {
 			let write = async {
 				match stdin.write_all(input).await {
 					// A child can close its standard input or exit before it reads all input.
 					Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
-					result => result?,
+					result => result
+						.map_err(|error| ExecutionFailure::IoOrLimit(ProcessError::from(error)))?,
 				}
 				drop(stdin);
-				Ok::<(), ProcessError>(())
+				Ok::<(), ExecutionFailure>(())
 			};
-			let (_, stdout, stderr, status) = tokio::try_join!(write,
-				read_output(stdout, options.stdout, "stdout"),
-				read_output(stderr, options.stderr, "stderr"), process.wait_for_completion())?;
+			let (_, stdout, stderr, status) = tokio::try_join!(
+				write,
+				async {
+					read_output(stdout, options.stdout, "stdout")
+						.await
+						.map_err(ExecutionFailure::IoOrLimit)
+				},
+				async {
+					read_output(stderr, options.stderr, "stderr")
+						.await
+						.map_err(ExecutionFailure::IoOrLimit)
+				},
+				async {
+					process_ref
+						.wait_for_completion()
+						.await
+						.map_err(ExecutionFailure::Supervisor)
+				},
+			)?;
 			Ok(CmdOutput { status, stdout, stderr })
-		} => result,
+		} => SelectOutcome::Finished(result),
 	};
-	match result {
-		Ok(output) => Ok(output),
-		Err(cause) => match process.kill().await {
-			Ok(_) => Err(cause),
+	// `stdin`, `stdout`, and `stderr` have now been dropped before termination or cleanup.
+	match selected {
+		SelectOutcome::Cancelled => match process.terminate().await {
+			Ok(_) => Err(ProcessError::Cancelled),
 			Err(cleanup) => Err(ProcessError::CleanupFailed {
-				cause: Box::new(cause),
+				cause: Box::new(ProcessError::Cancelled),
 				cleanup: Box::new(cleanup),
 			}),
 		},
+		SelectOutcome::Finished(Ok(output)) => Ok(output),
+		SelectOutcome::Finished(Err(ExecutionFailure::Supervisor(error))) => Err(error),
+		SelectOutcome::Finished(Err(ExecutionFailure::IoOrLimit(cause))) => {
+			match process.kill().await {
+				Ok(_) => Err(cause),
+				Err(cleanup) => Err(ProcessError::CleanupFailed {
+					cause: Box::new(cause),
+					cleanup: Box::new(cleanup),
+				}),
+			}
+		}
 	}
 }
 async fn read_output<R: tokio::io::AsyncRead + Unpin>(

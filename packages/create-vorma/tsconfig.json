@@ -1,9 +1,14 @@
 {
 	"extends": "@sjcx/repo-tooling/tsconfig.package.json",
 	"compilerOptions": {
+		"composite": false,
+		"declaration": false,
+		"declarationMap": false,
+		"lib": ["ESNext"],
 		"outDir": "dist",
 		"rootDir": "src",
-		"tsBuildInfoFile": "dist/tsconfig.tsbuildinfo",
+		"sourceMap": true,
+		"target": "ESNext",
 		"types": ["node"]
 	},
 	"include": ["src"]

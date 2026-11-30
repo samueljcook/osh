@@ -3,16 +3,16 @@
 use super::sequence::validate_nonnegative_topic_sequence;
 use crate::fleet::{NegativeTopicSequenceError, TopicKey};
 
-use crate::fleet::payload::identity::NativeFleetPayloadIdentity;
-use crate::fleet::payload::state::{FleetPayload, FleetPayloadError};
-use crate::fleet::primitive_scope::NativePrimitiveCodeAccess;
-use crate::installation::contract::role_binding::BoundSchemaReader;
-use crate::installation::contract::{
+use crate::contract::role_binding::BoundSchemaReader;
+use crate::contract::{
 	BoundStateSchema, ComponentDeclaration, ComponentDeclarationFields, ComponentPolicy,
 	ComponentPolicyFields, ComponentSettings, ComponentSettingsDeclaration,
 	ComponentSettingsRequirement, ContractStateReadError, RepresentationPolicy, SchemaPolicy,
 	SemanticContractDef, StateContractError, StateStorageEnvelope,
 };
+use crate::fleet::payload::identity::NativeFleetPayloadIdentity;
+use crate::fleet::payload::state::{FleetPayload, FleetPayloadError};
+use crate::fleet::primitive_scope::NativePrimitiveCodeAccess;
 use crate::records::state_schema::{
 	StateRepresentationFormat, StateSchema, StateSchemaError, StateVersion,
 };
@@ -268,16 +268,7 @@ impl TopicEventWriter<'_> {
 		require_identity(self.expected, self.namespace, identity)?;
 		require_resource(self.expected, state)?;
 		let body = self.writer.encode(state)?;
-		EncodedRecord::derive(body, metadata, |body, _metadata| {
-			let (_, actual) = self.writer.decode_document(body)?;
-			require_resource(self.expected, &actual)?;
-			if actual.published_at != state.published_at
-				|| !actual.payload.matches_payload(&state.payload)
-			{
-				return Err(TopicEventStateError::EncodedStateMismatch);
-			}
-			Ok(IndexFields::new())
-		})
+		Ok(EncodedRecord::new(body, metadata, IndexFields::new()))
 	}
 }
 fn require_identity(
@@ -344,8 +335,6 @@ pub(crate) enum TopicEventStateError {
 	ResourceMismatch,
 	#[error("TopicEvent has stored fields not derived by this family")]
 	UnexpectedIndexFields,
-	#[error("TopicEvent encoded state differs from its prepared semantic value")]
-	EncodedStateMismatch,
 	#[error("TopicEvent body is not readable under its selected policy")]
 	Read(#[from] ContractStateReadError<TopicEventCodecError>),
 	#[error("TopicEvent body cannot encode its selected writer")]

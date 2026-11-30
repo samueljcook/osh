@@ -1,6 +1,6 @@
 import { callWithResult } from "primitives-ts/results";
-import type { ClientEvent, FailureSource } from "../results.ts";
-import type { ClientCtx } from "./ctx.ts";
+import type { ClientEvent, FailureSource } from "../protocol/results.js";
+import type { ClientCtx } from "./ctx.js";
 
 /** Delivers an event to every listener; a throwing listener is reported and never reaches the others. */
 export function publishEvent(ctx: ClientCtx, event: ClientEvent): void {

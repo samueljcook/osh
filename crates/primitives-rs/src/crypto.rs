@@ -1,34 +1,35 @@
 //! Hedged cryptographic protocols, purpose-bound keysets, and named algorithms.
 //!
 //! [`EncryptedValue`](crate::crypto::encrypted_value::EncryptedValue) adds parsed
-//! ownership, payload markers, and rotation results over the same envelope. The
-//! `crypto-json` feature adds explicit JSON operations with bounded, zeroizing
-//! serialization. Applications
-//! bind schema versions and record identities through purpose and associated data.
+//! ownership, payload markers, and rotation results over the same envelope,
+//! including explicit JSON operations with bounded, zeroizing serialization.
+//! Applications bind schema versions and record identities through purpose and
+//! associated data.
 //! [`SecretVerifier`](crate::crypto::secret_verifier::SecretVerifier) provides
 //! versioned, purpose-bound verification of secret values through the shared
 //! hedged derivation protocol.
-//! [`keyed_content_address`](crate::crypto::keyed_content_address) provides stable, secret-keyed content identifiers
+//! [`keyed_content_address`] provides stable, secret-keyed content identifiers
 //! with a combined KDF output and an addressing key independent of encryption
 //! rotation.
 //!
-//! The `password-derivation` feature adds an algorithm-specific Argon2id API,
-//! password-derived roots with explicit resource limits, and password-sealed keys
-//! through the shared envelope. Argon2id supplies the password-stretching cost;
-//! the subsequent hedged KDF does not preserve that cost if Argon2id fails.
+//! [`password_derivation`], [`password_encryption`], and
+//! [`password_encrypted_key`] provide an algorithm-specific Argon2id API,
+//! password-derived roots with explicit resource limits, and password-sealed
+//! payloads and keys through the shared envelope. Argon2id supplies the
+//! password-stretching cost; the subsequent hedged KDF does not preserve that
+//! cost if Argon2id fails.
 //!
-//! The `signatures` feature adds the owned, versioned `signature` protocol,
-//! which requires both SLH-DSA-SHA2-256f and ML-DSA-87. It also exposes named
-//! algorithm modules with FIPS encodings. The independent `ed25519` feature
-//! supports RFC 8032 interoperability with strict verification.
+//! [`signature`] provides the owned, versioned composite signature protocol,
+//! which requires both SLH-DSA-SHA2-256f and ML-DSA-87, and [`algorithms`]
+//! exposes named algorithm modules with FIPS and RFC 8032 encodings.
 //!
 //! Encryption is a byte protocol: [`encrypt`](crate::crypto::encryption::encrypt) turns plaintext bytes and
 //! associated data into the bytes of an ENVL envelope, and [`decrypt`](crate::crypto::encryption::decrypt) reverses
 //! it. How a value becomes bytes is the caller's choice. A [`Keyset`](crate::crypto::keysets::Keyset) binds its
 //! keys to a purpose string, which separates the domains of different uses of
 //! the same keys. Randomness comes from the platform's secure random source.
-//! [`crate::random::secure_bytes`] and [`crate::secret_bytes`] also provide entropy and
-//! secret buffers through features that do not enable encryption.
+//! [`primitives_rs::random::secure_bytes`] and [`primitives_rs::secret_bytes`] also provide entropy and
+//! secret buffers without requiring encryption.
 //!
 //! Browser WASM consumers must enable `getrandom` 0.3's `wasm_js` feature in
 //! their application manifest. That backend uses Web Crypto; this crate does not
@@ -239,14 +240,15 @@
 //! and enabled RustCrypto keyed states clear their owned storage on drop. This
 //! does not erase every compiler-generated copy or dependency temporary. For
 //! example, RustCrypto HMAC does not explicitly clear every temporary key-pad
-//! buffer or inner digest. Recovering such remnants requires access to process
+//! buffer or inner digest, and `argon2` depends on `blake2` 0.10 without zeroized
+//! internal hash state. Recovering such remnants requires access to process
 //! or WASM linear memory; zeroization is not protection against that access.
 //! Applications must protect any secret copies that they explicitly make.
 //! Algorithm APIs and owned protocols use the same implementation on native and
 //! WASM targets. Applications select the platform entropy backend.
 //!
-//! The optional `serde` feature serializes digests and MAC tags as fixed-length
-//! byte tuples and rejects other lengths. Keys require explicit secret exposure;
+//! Serde implementations serialize digests and MAC tags as fixed-length
+//! byte tuples and reject other lengths. Keys require explicit secret exposure;
 //! they do not implement ordinary serialization.
 //!
 //! ## References
@@ -262,7 +264,7 @@
 //! An envelope encrypts at most 1,048,576 plaintext bytes and authenticates at most
 //! 1,048,576 caller-associated-data bytes. It does not store associated data or the
 //! keyset purpose. Decryption requires both values. The size-planning functions in
-//! [`encryption`](crate::crypto::encryption) calculate complete envelope sizes and plaintext capacity, including
+//! [`encryption`] calculate complete envelope sizes and plaintext capacity, including
 //! nested framing.
 //!
 //! ## Header and working keys
@@ -322,8 +324,8 @@
 //! ```
 //!
 //! The minimum envelope is 192 bytes, a 32-byte plaintext produces 224 bytes, and
-//! the maximum envelope is 1,081,344 bytes. Encryption draws random bytes for the
-//! padded payload, overwrites its length and plaintext, and then draws the salt,
+//! the maximum envelope is 1,081,344 bytes. Encryption writes the length and plaintext,
+//! fills any trailing padding with random bytes, and then draws the salt,
 //! XChaCha nonce, and AES nonce in that order.
 //!
 //! Padding is less than 8% of the unrounded complete envelope, less than 6.25%
@@ -394,8 +396,8 @@ mod algorithm_macros;
 mod aead;
 pub mod algorithms;
 pub mod encrypted_value;
-mod error;
-mod framing;
+pub(crate) mod error;
+pub(crate) mod framing;
 pub mod hash;
 pub mod key_derivation;
 pub mod keyed_content_address;
@@ -407,11 +409,11 @@ pub mod password_encrypted_key;
 #[cfg(feature = "password-derivation")]
 pub mod password_encryption;
 #[cfg(feature = "password-derivation")]
-mod password_record;
+pub(crate) mod password_record;
 pub mod proof_of_work;
 pub mod secret_verifier;
 #[cfg(any(feature = "signatures", feature = "ed25519"))]
-mod signature_support;
+pub(crate) mod signature_support;
 #[cfg(feature = "totp")]
 pub mod totp;
 #[cfg(any(feature = "signatures", feature = "ed25519"))]
@@ -419,7 +421,7 @@ pub use signature_support::{SignatureError, SignatureMsg};
 pub mod encryption;
 pub mod keysets;
 #[cfg(feature = "signatures")]
-mod ml_dsa_impl;
+pub(crate) mod ml_dsa_impl;
 #[cfg(feature = "signatures")]
 pub mod signature;
 
@@ -433,9 +435,6 @@ use zeroize::Zeroize;
 
 use crate::random::secure_bytes::fill_random_bytes;
 
-#[cfg(feature = "__internal")]
-#[doc(hidden)]
-pub use error::AllocationFailedError;
 pub use error::{AeadError, Key32Error, OutputLengthError, RandomError, VerificationError};
 /// Size, in bytes, of a `Key32`.
 pub const KEY32_LEN: usize = 32;

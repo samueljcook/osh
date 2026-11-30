@@ -1,13 +1,13 @@
 import { dirname, resolve } from "node:path";
 import { Result } from "effect";
 import { normalizePath, type Plugin } from "vite";
-import type { VormaConfig } from "../config.ts";
+import type { VormaConfig } from "../config.js";
 import {
 	CLIENT_SHARED_PACKAGES,
 	VORMA_PLUGIN_NAME,
 	readConfigFilePath,
-} from "./plugin-api.ts";
-import type { VormaPluginApi } from "./types.ts";
+} from "./plugin-api.js";
+import type { VormaPluginApi } from "./types.js";
 
 /**
  * Connects the application's Vite configuration to its Vorma configuration.

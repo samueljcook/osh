@@ -4,9 +4,9 @@ import {
 	createSuccessResult,
 	type Result,
 } from "primitives-ts/results";
-import type { RawTarget } from "../generated-types.ts";
-import { buildHref } from "../protocol/href.ts";
-import { getCurrentCtx } from "./current.ts";
+import type { RawTarget } from "../protocol/generated-types.js";
+import { buildHref } from "../protocol/href.js";
+import { getCurrentCtx } from "./current.js";
 
 /** Whether the URL is a `javascript:` URL, which runs script when a browser follows it, so that no target accepts it. */
 export function checkJavascriptUrl(url: URL): boolean {

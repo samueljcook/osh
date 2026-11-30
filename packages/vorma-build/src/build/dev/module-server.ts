@@ -7,12 +7,19 @@ import {
 } from "node:http";
 import type { Duplex } from "node:stream";
 import { Effect } from "effect";
-import { MODULE_SERVER_HOST } from "../config/vite-options.ts";
-import { describeCause } from "../issues.ts";
+import { MODULE_SERVER_HOST } from "../config/vite-options.js";
+import { describeCause } from "../issues.js";
 import {
 	DEV_RECONNECT_PATHNAME,
 	type DevUpdateOutcome,
-} from "./browser-source.ts";
+} from "./browser-source.js";
+import { createHeldConnections } from "./held-connections.js";
+import {
+	activateUpgradeListener,
+	forgetUpgradeListener,
+	registerUpgradeListener,
+	type UpgradeListeners,
+} from "./upgrade-listeners.js";
 
 /** The module server could not listen on its port, which another process took. */
 export type DevModuleServerIssue = {
@@ -65,37 +72,19 @@ type HeldUpgrade = {
 };
 
 /**
- * The `upgrade` listeners of Vite's servers. Each Vite server registers its
- * listener when it creates its WebSocket server, before Vite configures and
- * starts that server, so a new listener is a candidate until Vorma activates
- * it. A later registration replaces a candidate that never became active.
- * While no listener is active, the module server holds the upgrades that
- * arrive and hands them to the next listener that Vorma activates.
- */
-type ViteUpgradeListeners =
-	| { readonly kind: "none"; readonly held: Array<HeldUpgrade> }
-	| {
-			readonly kind: "candidate";
-			readonly candidate: UpgradeListener;
-			readonly held: Array<HeldUpgrade>;
-	  }
-	| { readonly kind: "active"; readonly active: UpgradeListener }
-	| {
-			readonly kind: "active-and-candidate";
-			readonly active: UpgradeListener;
-			readonly candidate: UpgradeListener;
-	  };
-
-/**
  * The imports of the reconnect module (see `DEV_RECONNECT_PATHNAME`).
- * `answering`: the latest update completed and no restart of Vite began
- * since, so an import receives that completion at once. `waiting`: the
- * session's first update has not ended, a restart of Vite began, or the
- * latest update failed, so each import waits for the end of the next update.
+ * During startup, server work, a restart, or recovery from a failed update,
+ * each import waits for the next update's outcome. After a successful update,
+ * Vorma can return that outcome immediately.
  */
 type ReconnectImports =
 	| { readonly kind: "answering" }
-	| { readonly kind: "waiting"; readonly responses: Array<ServerResponse> };
+	| {
+			readonly kind: "waiting";
+			readonly responses: ReturnType<
+				typeof createHeldConnections<ServerResponse>
+			>;
+	  };
 
 /**
  * Answers an upgrade that arrives or waits when the module server closes.
@@ -129,26 +118,25 @@ function endReconnectModule(
  * of the reconnect module, from reaching Vite until `endUpdate`, which passes
  * them to Vite in their order.
  *
- * Vite registers its WebSocket server's `upgrade` listener on this server with
- * `on` and removes it with `off`. The module server keeps those listeners out
+ * Vite registers its WebSocket server's `upgrade` listener on this server
+ * through `EventEmitter` methods (`on`, `addListener`, `once`) and removes it
+ * with `off` or `removeListener`. The module server keeps those listeners out
  * of its own event dispatch: its one `upgrade` listener hands each upgrade to
  * the listener of the Vite server that is active when the upgrade arrives,
  * also while it holds requests, so the WebSocket server of a Vite server that
  * a failed restart created never receives a connection.
  * `activateUpgradeCandidate` makes the latest registered listener the active
- * one. An upgrade that arrives while no Vite server is active waits for the
- * next activation.
+ * one. A hot update connection that arrives while no Vite server is active
+ * waits for the next activation. Vorma refuses Vite's reload ping until the
+ * reconnect module can report a successful update.
  *
  * The module server also answers the imports of the reconnect module, through
  * which a browser that lost its connection to Vite learns the outcome of each
  * update (see `DEV_RECONNECT_PATHNAME` for the protocol). It passes these
  * requests to Vite also while it holds requests, so that Vite's CORS and host
- * checks run first; Vorma's Vite plugin then calls `answerReconnect`. An
- * import waits before the session's first update ends, after a restart of
- * Vite began (`holdRequests` for Vorma's restart, `holdReconnects` for a
- * plugin's), and after an update failed, and `endUpdate` answers the imports
- * that wait with the outcome of the update that ends. The session calls `endUpdate` for every update that completes or
- * fails, and not for an update that server work supersedes.
+ * checks run first. Vorma's Vite plugin then calls `answerReconnect`. When
+ * an update completes or fails, `endUpdate` answers waiting imports with its
+ * outcome. If server work interrupts the update, the imports keep waiting.
  */
 export function createDevModuleServer(address: DevModuleServerAddress) {
 	return Effect.gen(function* () {
@@ -158,11 +146,19 @@ export function createDevModuleServer(address: DevModuleServerAddress) {
 			| {
 					readonly kind: "holding";
 					readonly handler: RequestListener;
-					readonly held: Array<HeldRequest>;
+					readonly held: ReturnType<
+						typeof createHeldConnections<HeldRequest>
+					>;
 			  }
 			| { readonly kind: "closed" } = { kind: "unavailable" };
-		let upgradeListeners: ViteUpgradeListeners = { kind: "none", held: [] };
-		let reconnects: ReconnectImports = { kind: "waiting", responses: [] };
+		let upgradeListeners: UpgradeListeners<UpgradeListener> = {
+			kind: "none",
+		};
+		const heldUpgrades = createHeldConnections<HeldUpgrade>();
+		let reconnects: ReconnectImports = {
+			kind: "waiting",
+			responses: createHeldConnections(),
+		};
 		function dispatchUpgrade(
 			request: IncomingMessage,
 			socket: Duplex,
@@ -171,7 +167,13 @@ export function createDevModuleServer(address: DevModuleServerAddress) {
 			// Node's HTTP server leaves an upgraded socket without an error
 			// listener, and a client can reset the connection at any time.
 			socket.on("error", () => undefined);
-			if (handling.kind === "closed") {
+			// Vite reloads the document as soon as its ping opens. The next
+			// application process may still be starting on a separate port.
+			if (
+				handling.kind === "closed" ||
+				(reconnects.kind === "waiting" &&
+					request.headers["sec-websocket-protocol"] === "vite-ping")
+			) {
 				refuseUpgrade(socket);
 				return;
 			}
@@ -183,49 +185,7 @@ export function createDevModuleServer(address: DevModuleServerAddress) {
 				listeners.active(request, socket, head);
 				return;
 			}
-			listeners.held.push({ request, socket, head });
-		}
-		function registerUpgradeListener(listener: UpgradeListener) {
-			const listeners = upgradeListeners;
-			upgradeListeners =
-				listeners.kind === "none" || listeners.kind === "candidate"
-					? {
-							kind: "candidate",
-							candidate: listener,
-							held: listeners.held,
-						}
-					: {
-							kind: "active-and-candidate",
-							active: listeners.active,
-							candidate: listener,
-						};
-		}
-		function forgetUpgradeListener(listener: UpgradeListener) {
-			const listeners = upgradeListeners;
-			if (
-				listeners.kind === "candidate" &&
-				listeners.candidate === listener
-			) {
-				upgradeListeners = { kind: "none", held: listeners.held };
-			} else if (
-				listeners.kind === "active" &&
-				listeners.active === listener
-			) {
-				upgradeListeners = { kind: "none", held: [] };
-			} else if (listeners.kind === "active-and-candidate") {
-				if (listeners.active === listener) {
-					upgradeListeners = {
-						kind: "candidate",
-						candidate: listeners.candidate,
-						held: [],
-					};
-				} else if (listeners.candidate === listener) {
-					upgradeListeners = {
-						kind: "active",
-						active: listeners.active,
-					};
-				}
-			}
+			heldUpgrades.add({ request, socket, head }, socket);
 		}
 		const server = yield* Effect.acquireRelease(
 			Effect.sync(() => {
@@ -237,32 +197,99 @@ export function createDevModuleServer(address: DevModuleServerAddress) {
 					) {
 						handling.handler(request, response);
 					} else if (handling.kind === "holding") {
-						handling.held.push({ request, response });
+						handling.held.add({ request, response }, response);
 					} else {
 						response.writeHead(503).end();
 					}
 				});
 				created.on("upgrade", dispatchUpgrade);
 				const addServerListener = created.on.bind(created);
+				const addServerListenerAlias =
+					created.addListener.bind(created);
+				const addServerOnceListener = created.once.bind(created);
 				const removeServerListener = created.off.bind(created);
-				// Vite calls only `on` and `off` on the server of its WebSocket,
-				// each with `upgrade`; other events keep their own dispatch.
+				const removeServerListenerAlias =
+					created.removeListener.bind(created);
+				const onceUpgradeWrappers = new WeakMap<
+					UpgradeListener,
+					UpgradeListener
+				>();
+				function registerUpgrade(listener: EventListener) {
+					upgradeListeners = registerUpgradeListener(
+						upgradeListeners,
+						listener as UpgradeListener,
+					);
+					return created;
+				}
+				function forgetUpgrade(listener: EventListener) {
+					const upgradeListener = listener as UpgradeListener;
+					const wrapped = onceUpgradeWrappers.get(upgradeListener);
+					if (wrapped !== undefined) {
+						onceUpgradeWrappers.delete(upgradeListener);
+						upgradeListeners = forgetUpgradeListener(
+							upgradeListeners,
+							wrapped,
+						);
+					}
+					upgradeListeners = forgetUpgradeListener(
+						upgradeListeners,
+						upgradeListener,
+					);
+					return created;
+				}
+				// Intercept every EventEmitter registration and removal method for
+				// `upgrade` so that Vite's WebSocket server listeners always pass through
+				// Vorma's active-server upgrade gating; other events keep their own dispatch.
 				return Object.assign(created, {
 					on(event: string | symbol, listener: EventListener) {
-						if (event === "upgrade") {
-							registerUpgradeListener(
-								listener as UpgradeListener,
-							);
-							return created;
+						return event === "upgrade"
+							? registerUpgrade(listener)
+							: addServerListener(event, listener);
+					},
+					addListener(
+						event: string | symbol,
+						listener: EventListener,
+					) {
+						return event === "upgrade"
+							? registerUpgrade(listener)
+							: addServerListenerAlias(event, listener);
+					},
+					once(event: string | symbol, listener: EventListener) {
+						if (event !== "upgrade") {
+							return addServerOnceListener(event, listener);
 						}
-						return addServerListener(event, listener);
+						const upgradeListener = listener as UpgradeListener;
+						function onceWrapper(
+							request: IncomingMessage,
+							socket: Duplex,
+							head: Buffer,
+						) {
+							upgradeListeners = forgetUpgradeListener(
+								upgradeListeners,
+								onceWrapper,
+							);
+							onceUpgradeWrappers.delete(upgradeListener);
+							upgradeListener(request, socket, head);
+						}
+						onceUpgradeWrappers.set(upgradeListener, onceWrapper);
+						upgradeListeners = registerUpgradeListener(
+							upgradeListeners,
+							onceWrapper,
+						);
+						return created;
 					},
 					off(event: string | symbol, listener: EventListener) {
-						if (event === "upgrade") {
-							forgetUpgradeListener(listener as UpgradeListener);
-							return created;
-						}
-						return removeServerListener(event, listener);
+						return event === "upgrade"
+							? forgetUpgrade(listener)
+							: removeServerListener(event, listener);
+					},
+					removeListener(
+						event: string | symbol,
+						listener: EventListener,
+					) {
+						return event === "upgrade"
+							? forgetUpgrade(listener)
+							: removeServerListenerAlias(event, listener);
 					},
 				});
 			}),
@@ -271,25 +298,22 @@ export function createDevModuleServer(address: DevModuleServerAddress) {
 					const previous = handling;
 					handling = { kind: "closed" };
 					if (previous.kind === "holding") {
-						for (const held of previous.held) {
+						for (const held of previous.held.takeAll()) {
 							held.response.writeHead(503).end();
 						}
 					}
-					const listeners = upgradeListeners;
-					if (
-						listeners.kind === "none" ||
-						listeners.kind === "candidate"
-					) {
-						for (const held of listeners.held) {
-							refuseUpgrade(held.socket);
-						}
+					for (const held of heldUpgrades.takeAll()) {
+						refuseUpgrade(held.socket);
 					}
 					const previousReconnects = reconnects;
-					reconnects = { kind: "waiting", responses: [] };
+					reconnects = {
+						kind: "waiting",
+						responses: createHeldConnections(),
+					};
 					if (previousReconnects.kind === "waiting") {
 						// The headers left already, so the import fails only when
 						// the connection ends.
-						for (const response of previousReconnects.responses) {
+						for (const response of previousReconnects.responses.takeAll()) {
 							response.destroy();
 						}
 					}
@@ -318,7 +342,10 @@ export function createDevModuleServer(address: DevModuleServerAddress) {
 		/** Makes the imports of the reconnect module wait for the end of the next update. */
 		function holdReconnects() {
 			if (reconnects.kind === "answering") {
-				reconnects = { kind: "waiting", responses: [] };
+				reconnects = {
+					kind: "waiting",
+					responses: createHeldConnections(),
+				};
 			}
 		}
 		return {
@@ -338,26 +365,12 @@ export function createDevModuleServer(address: DevModuleServerAddress) {
 			 * arrived while no listener was active.
 			 */
 			activateUpgradeCandidate() {
-				const listeners = upgradeListeners;
-				if (listeners.kind === "candidate") {
-					upgradeListeners = {
-						kind: "active",
-						active: listeners.candidate,
-					};
-					for (const held of listeners.held) {
-						if (!held.socket.destroyed) {
-							listeners.candidate(
-								held.request,
-								held.socket,
-								held.head,
-							);
-						}
+				upgradeListeners = activateUpgradeListener(upgradeListeners);
+				if (upgradeListeners.kind === "active") {
+					const { active } = upgradeListeners;
+					for (const held of heldUpgrades.takeAll()) {
+						active(held.request, held.socket, held.head);
 					}
-				} else if (listeners.kind === "active-and-candidate") {
-					upgradeListeners = {
-						kind: "active",
-						active: listeners.candidate,
-					};
 				}
 			},
 			/** Holds requests for Vorma's restart of Vite, and makes the imports of the reconnect module wait. */
@@ -366,18 +379,18 @@ export function createDevModuleServer(address: DevModuleServerAddress) {
 					handling = {
 						kind: "holding",
 						handler: handling.handler,
-						held: [],
+						held: createHeldConnections(),
 					};
 				}
 				holdReconnects();
 			},
-			/** Makes the imports of the reconnect module wait, for a restart of Vite that a plugin began. */
+			/** Makes reconnect imports wait and refuses reload pings until an update completes. */
 			holdReconnects,
 			/** Whether a browser waits for the outcome of an update. */
 			testReconnectsWaiting(): boolean {
 				return (
 					reconnects.kind === "waiting" &&
-					reconnects.responses.some((response) => !response.destroyed)
+					reconnects.responses.testWaiting()
 				);
 			},
 			/**
@@ -399,7 +412,7 @@ export function createDevModuleServer(address: DevModuleServerAddress) {
 					endReconnectModule(response, { kind: "completed" });
 					return;
 				}
-				reconnects.responses.push(response);
+				reconnects.responses.add(response, response);
 			},
 			/**
 			 * Ends an update that completed or failed: passes the held requests
@@ -414,16 +427,21 @@ export function createDevModuleServer(address: DevModuleServerAddress) {
 				if (handling.kind === "holding") {
 					const { handler, held } = handling;
 					handling = { kind: "serving", handler };
-					for (const item of held) {
+					for (const item of held.takeAll()) {
 						handler(item.request, item.response);
 					}
 				}
 				const waiting =
-					reconnects.kind === "waiting" ? reconnects.responses : [];
+					reconnects.kind === "waiting"
+						? reconnects.responses.takeAll()
+						: [];
 				reconnects =
 					outcome.kind === "completed"
 						? { kind: "answering" }
-						: { kind: "waiting", responses: [] };
+						: {
+								kind: "waiting",
+								responses: createHeldConnections(),
+							};
 				for (const response of waiting) {
 					endReconnectModule(response, outcome);
 				}

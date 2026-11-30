@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use crate::db::{Database, DatabaseError, run_transaction_read};
 use crate::kv::raw::postgres::many::{
-	RawManyStorageError, RawPhysicalManyRequest, SourceRawPhysicalManyRequest,
+	RawManyStorageError, RawNativeManyPointStorage as _, RawPhysicalManyRequest,
+	RawSourceManyPointStorage as _, SourceRawPhysicalManyRequest,
 };
 use crate::records::RecordIdentity;
 use crate::records::postgres::PgPointStorage;

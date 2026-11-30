@@ -3,7 +3,7 @@ use sqlx::postgres::{PgTypeInfo, PgValueFormat, PgValueRef};
 use sqlx::{Decode, Postgres, Type, error::BoxDynError};
 
 /// Owned protocol bytes decoded independently of PostgreSQL's bytea_output setting.
-pub(crate) struct Bytea(pub(crate) Vec<u8>);
+pub struct Bytea(pub Vec<u8>);
 
 impl Type<Postgres> for Bytea {
 	fn type_info() -> PgTypeInfo {
@@ -21,13 +21,20 @@ impl Decode<'_, Postgres> for Bytea {
 }
 
 /// Decodes the actual PostgreSQL hex or escape text output without a session assumption.
-pub(crate) fn decode_text_output(input: &[u8]) -> Result<Vec<u8>, BoxDynError> {
+pub fn decode_text_output(input: &[u8]) -> Result<Vec<u8>, BoxDynError> {
 	let Some(hex) = input.strip_prefix(br"\x") else {
 		return decode_escape_bytes(input);
 	};
 	let hex = std::str::from_utf8(hex)?;
+	let lowercase;
+	let hex = if hex.bytes().any(|byte| byte.is_ascii_uppercase()) {
+		lowercase = hex.to_ascii_lowercase();
+		lowercase.as_str()
+	} else {
+		hex
+	};
 	Ok(ByteEncoding::HexLower.decode(
-		&hex.to_ascii_lowercase(),
+		hex,
 		DecodeOptions {
 			max_decoded_size: hex.len() / 2,
 		},

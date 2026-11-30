@@ -1,6 +1,6 @@
 import { useRef } from "preact/hooks";
-import { createClientStateHook } from "../adapter-shared/client-state.ts";
-import { useSyncExternalStore } from "./external-store.ts";
+import { createClientStateHook } from "../engine/adapter-shared/client-state.js";
+import { useSyncExternalStore } from "./external-store.js";
 /**
  * Selects committed client state and subscribes for the component's lifetime.
  * Equal selections retain their identity. Comparison inspects own enumerable

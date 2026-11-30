@@ -24,7 +24,9 @@ use std::fmt;
 use cookie::Cookie;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use primitives_rs::serialization::json::FiniteFloats;
-use primitives_rs::tsgen::{FieldDef, FieldPresence, TsGen, TypeDef, TypeRef, TypeRegistry};
+use primitives_rs::tsgen::{
+	FieldDef, FieldPresence, TsGen, TypeDef, TypeIdentity, TypeRef, TypeRegistry,
+};
 use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 
@@ -800,13 +802,18 @@ const REQUEST_REJECTED_TYPE_KEY: &str = "vorma::RequestRejected";
 
 impl TsGen for RequestRejected {
 	fn type_ref() -> TypeRef {
-		TypeRef::named_with_key(REQUEST_REJECTED_TYPE_KEY, "RequestRejected")
+		TypeRef::named_with_key(TypeIdentity {
+			registry_key: REQUEST_REJECTED_TYPE_KEY,
+			export_name: "RequestRejected",
+		})
 	}
 
 	fn collect_type_defs(registry: &mut TypeRegistry) -> primitives_rs::tsgen::Result<()> {
 		registry.try_define(TypeDef::new(
-			REQUEST_REJECTED_TYPE_KEY,
-			"RequestRejected",
+			TypeIdentity {
+				registry_key: REQUEST_REJECTED_TYPE_KEY,
+				export_name: "RequestRejected",
+			},
 			TypeRef::Object(vec![FieldDef::new(
 				"client_msg",
 				TypeRef::String,

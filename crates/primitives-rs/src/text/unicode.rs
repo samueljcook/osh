@@ -38,19 +38,17 @@ use writeable::Writeable;
 pub use icu_properties::props::GeneralCategory;
 
 /// An explicitly selected Unicode data version.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum UnicodeVersion {
 	/// Unicode 18.0.0, implemented with pinned ICU4X 2.4.0 algorithms and data.
-	#[cfg_attr(feature = "serde", serde(rename = "18.0.0"))]
+	#[serde(rename = "18.0.0")]
 	V18_0_0,
 }
 
 /// A Unicode normalization form.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum NormalizationForm {
 	/// Canonical decomposition followed by canonical composition.
 	Nfc,
@@ -63,9 +61,8 @@ pub enum NormalizationForm {
 }
 
 /// The mapping rules for full, context-insensitive case folding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum CaseFoldMode {
 	/// Unicode default full case folding (CaseFolding.txt statuses C and F).
 	Default,
@@ -200,12 +197,15 @@ impl UnicodeVersion {
 	) -> Result<String, TransformError> {
 		check_input_size(input, options.limits)?;
 		match self {
-			Self::V18_0_0 => collect_output(
-				input
-					.chars()
-					.flat_map(|scalar| fold_scalar(scalar, options.mode)),
-				options.limits,
-			),
+			Self::V18_0_0 => {
+				let mapper = CaseMapper::new();
+				let mut writer = BoundedStringWriter::new(options.limits.max_output_size);
+				let _ = match options.mode {
+					CaseFoldMode::Default => mapper.fold(input).write_to(&mut writer),
+					CaseFoldMode::Turkic => mapper.fold_turkic(input).write_to(&mut writer),
+				};
+				writer.into_result()
+			}
 		}
 	}
 
@@ -223,9 +223,10 @@ impl UnicodeVersion {
 		match self {
 			Self::V18_0_0 => {
 				let nfd = DecomposingNormalizer::new_nfd();
+				let mapper = CaseMapper::new();
 				let folded = nfd
 					.normalize_iter(input.chars())
-					.flat_map(|scalar| fold_scalar(scalar, CaseFoldMode::Default));
+					.flat_map(|scalar| fold_scalar(mapper, scalar, CaseFoldMode::Default));
 				collect_output(nfd.normalize_iter(folded), limits)
 			}
 		}
@@ -255,23 +256,80 @@ fn check_input_size(input: &str, limits: TransformLimits) -> Result<(), Transfor
 	Ok(())
 }
 
+fn reserve_bounded(
+	output: &mut String,
+	additional: usize,
+	max_output_size: usize,
+) -> Result<(), TransformError> {
+	if additional > max_output_size - output.len() {
+		return Err(TransformError::OutputTooLarge {
+			limit: max_output_size,
+		});
+	}
+	if output.capacity() - output.len() < additional {
+		let target = output
+			.capacity()
+			.saturating_mul(2)
+			.max(16)
+			.max(output.len() + additional)
+			.min(max_output_size);
+		output
+			.try_reserve_exact(target - output.len())
+			.map_err(TransformError::OutputAllocation)?;
+	}
+	Ok(())
+}
+
 fn collect_output(
 	chars: impl Iterator<Item = char>,
 	limits: TransformLimits,
 ) -> Result<String, TransformError> {
 	let mut output = String::new();
 	for scalar in chars {
-		if scalar.len_utf8() > limits.max_output_size - output.len() {
-			return Err(TransformError::OutputTooLarge {
-				limit: limits.max_output_size,
-			});
-		}
-		output
-			.try_reserve(scalar.len_utf8())
-			.map_err(TransformError::OutputAllocation)?;
+		reserve_bounded(&mut output, scalar.len_utf8(), limits.max_output_size)?;
 		output.push(scalar);
 	}
 	Ok(output)
+}
+
+enum BoundedWriterState {
+	Active(String),
+	Failed(TransformError),
+}
+
+struct BoundedStringWriter {
+	max_output_size: usize,
+	state: BoundedWriterState,
+}
+
+impl BoundedStringWriter {
+	fn new(max_output_size: usize) -> Self {
+		Self {
+			max_output_size,
+			state: BoundedWriterState::Active(String::new()),
+		}
+	}
+
+	fn into_result(self) -> Result<String, TransformError> {
+		match self.state {
+			BoundedWriterState::Active(output) => Ok(output),
+			BoundedWriterState::Failed(error) => Err(error),
+		}
+	}
+}
+
+impl fmt::Write for BoundedStringWriter {
+	fn write_str(&mut self, value: &str) -> fmt::Result {
+		let BoundedWriterState::Active(output) = &mut self.state else {
+			return Err(fmt::Error);
+		};
+		if let Err(error) = reserve_bounded(output, value.len(), self.max_output_size) {
+			self.state = BoundedWriterState::Failed(error);
+			return Err(fmt::Error);
+		}
+		output.push_str(value);
+		Ok(())
+	}
 }
 
 // Unicode 18 full case folding maps each scalar to at most three scalars.
@@ -291,10 +349,13 @@ impl fmt::Write for FoldedScalar {
 	}
 }
 
-fn fold_scalar(scalar: char, mode: CaseFoldMode) -> impl Iterator<Item = char> {
+fn fold_scalar(
+	mapper: icu_casemap::CaseMapperBorrowed<'_>,
+	scalar: char,
+	mode: CaseFoldMode,
+) -> impl Iterator<Item = char> {
 	let mut utf8 = [0; 4];
 	let input = scalar.encode_utf8(&mut utf8);
-	let mapper = CaseMapper::new();
 	let mut folded = FoldedScalar {
 		scalars: ['\0'; 3],
 		len: 0,

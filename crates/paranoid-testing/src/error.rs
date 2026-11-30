@@ -8,7 +8,7 @@ pub enum PgTestHarnessPhase {
 	Config,
 	/// The process environment rejects the harness: the local container runtime has no address
 	/// or does not answer, the platform's random source fails, an environment variable that the
-	/// harness rejects is set, or leftover recovery exceeds the startup deadline.
+	/// harness rejects is set, or an operation during leftover recovery fails.
 	Environment,
 	/// A loopback TCP port could not be reserved.
 	PortReserve,
@@ -71,6 +71,7 @@ pub struct PgTestHarnessError {
 	reason: String,
 	source: Option<Box<dyn Error + Send + Sync>>,
 	cleanup_failures: Vec<PgTestHarnessError>,
+	recovery_failures: Vec<PgTestHarnessError>,
 }
 
 impl PgTestHarnessError {
@@ -80,6 +81,7 @@ impl PgTestHarnessError {
 			reason: reason.into(),
 			source: None,
 			cleanup_failures: Vec::new(),
+			recovery_failures: Vec::new(),
 		}
 	}
 
@@ -105,6 +107,16 @@ impl PgTestHarnessError {
 		self
 	}
 
+	pub(crate) fn with_recovery_failures(mut self, failures: Vec<Self>) -> Self {
+		self.recovery_failures = failures;
+		self
+	}
+
+	/// Failures that startup observed while recovering reservations or containers from earlier harnesses.
+	pub fn recovery_failures(&self) -> &[Self] {
+		&self.recovery_failures
+	}
+
 	/// The step that failed.
 	pub fn phase(&self) -> PgTestHarnessPhase {
 		self.phase
@@ -124,6 +136,13 @@ impl PgTestHarnessError {
 impl fmt::Display for PgTestHarnessError {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		write!(formatter, "test harness {}: {}", self.phase, self.reason)?;
+		if !self.recovery_failures.is_empty() {
+			write!(
+				formatter,
+				" ({} leftover recovery failures)",
+				self.recovery_failures.len()
+			)?;
+		}
 		if !self.cleanup_failures.is_empty() {
 			write!(
 				formatter,

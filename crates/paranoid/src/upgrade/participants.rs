@@ -8,21 +8,21 @@
 
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
-use crate::installation::contract::{ContractStateReadError, StateContractError};
+use crate::contract::{ContractStateReadError, StateContractError};
 use crate::installation::control_state::{
 	DecodedInstallationControl, InstallationControlError, InstallationControlState,
 };
+use crate::participant::ParticipantStateError;
 use crate::records::{
 	EncodedRecord, PointRecordRead, RecordMetadata, RecordNamespace, StateTimestampMicros,
 };
-use crate::runtime::participation::state::ParticipantStateError;
 use crate::scope::{ScopeError, ScopeIdentity};
 use crate::upgrade::policy::{InstallationUpgradeCandidate, UpgradeCompatibilityError};
 use crate::upgrade::wait::require_valid_wait;
 use crate::upgrade::work::UpgradeWorkError;
 
+use crate::db::ProtocolError;
 use crate::db::{DatabaseError, TransactionFailure, WritePool, WriteTx};
-use crate::installation::ProtocolError;
 use crate::installation::administration::{NativeAdministrationError, PgNativeAdministration};
 use crate::installation::control_storage::{ControlPinError, PgControlStorage};
 use crate::installation::creation::PgBackendRegistration;
@@ -485,6 +485,7 @@ impl NativeUpgradeParticipantsError {
 		match self {
 			Self::ScopeAddition(source) => source.database_error(),
 			Self::SourceData(source) => source.database_error(),
+			Self::TargetCompletion(source) => source.database_error(),
 			Self::Admission(error) => error.database_error(),
 			Self::DocumentIndex(error) => error.database_error(),
 			Self::DocumentReadiness(error) => error.database_error(),
@@ -507,6 +508,7 @@ impl NativeUpgradeParticipantsError {
 		match self {
 			Self::ScopeAddition(source) => source.commit_outcome_is_unknown(),
 			Self::SourceData(source) => source.commit_outcome_is_unknown(),
+			Self::TargetCompletion(source) => source.commit_outcome_is_unknown(),
 			Self::Admission(error) => error.commit_outcome_is_unknown(),
 			Self::DocumentIndex(error) => error.commit_outcome_is_unknown(),
 			Self::DocumentReadiness(error) => error.commit_outcome_is_unknown(),
@@ -529,6 +531,7 @@ impl NativeUpgradeParticipantsError {
 		match self {
 			Self::ScopeAddition(source) => source.involves_database_failure(),
 			Self::SourceData(source) => source.involves_database_failure(),
+			Self::TargetCompletion(source) => source.involves_database_failure(),
 			Self::Admission(error) => error.involves_database_failure(),
 			Self::DocumentIndex(error) => error.involves_database_failure(),
 			Self::DocumentReadiness(error) => error.involves_database_failure(),

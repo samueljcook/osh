@@ -1,12 +1,15 @@
 //! Consistent SQLite snapshots and offline recovery with atomic, create-only file publication.
 //!
-//! Enable `sqlite-backup` on Unix or Windows. [`Connection::backup_to_file`] uses
+//! This module is available on Unix and Windows. [`Connection::backup_to_file`] uses
 //! SQLite's online backup API to copy a pinned read snapshot, including committed
 //! WAL data. [`recover_offline_to_file`] copies an offline database and any
 //! sibling `-journal` or `-wal` files into a private temporary dir, replays
 //! recovery there without modifying the source, and verifies `PRAGMA integrity_check`.
 //! In both operations, the published output is a standalone database in
 //! rollback-journal mode, and only a completed database is published.
+//! Both operations require the destination filesystem and [`primitives_rs::fs::WriteMode::CreateNew`]
+//! to support atomic rename without replacement. On Windows, the filesystem backend
+//! returns [`std::io::ErrorKind::Unsupported`] for this publication mode.
 //! Applications must not rename or unlink an open database or its journal files.
 //!
 //! A backup or recovered copy contains database pages, including any recoverable
@@ -47,10 +50,14 @@ use std::time::{Duration, Instant};
 
 use cap_fs_ext::MetadataExt;
 use rusqlite::backup::{Backup, StepResult};
+use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
 use rusqlite::{OpenFlags, OptionalExtension};
 
-use super::{Connection, TransactionError};
+use super::{
+	BeginError, Connection, ConnectionOwnership, FailureCompletion, FailureOutcome,
+	TransactionError,
+};
 use crate::fs::{
 	Dir, Durability, FileMoveSource, Permissions, RelativePath, WriteError, WriteMode, WriteOptions,
 };
@@ -257,8 +264,34 @@ impl Connection {
 	) -> Result<BackupOutcome, BackupError> {
 		let pages_per_step = i32::try_from(options.pages_per_step.get())
 			.map_err(|_| BackupError::InvalidPageStep)?;
+		let write_options = WriteOptions {
+			permissions: options.permissions,
+			mode: WriteMode::CreateNew,
+			durability: options.durability,
+		};
+		write_options.check_supported().map_err(WriteError::from)?;
+		let source_path = match &self.ownership {
+			ConnectionOwnership::Open(open) => open.path.clone(),
+			ConnectionOwnership::Discarded => {
+				return Err(BackupError::Snapshot(TransactionError::Begin {
+					source: BeginError::ConnectionDiscarded,
+					completion: FailureCompletion {
+						outcome: FailureOutcome::NotStarted,
+						cleanup_error: None,
+					},
+				}));
+			}
+		};
+		let destination_input = destination.as_ref();
+		if destination_input.as_os_str().is_empty() || destination_input == Path::new(":memory:") {
+			return Err(std::io::Error::new(
+				std::io::ErrorKind::InvalidInput,
+				"SQLite backup destination must name a persistent file",
+			)
+			.into());
+		}
 		let started = Instant::now();
-		let destination = super::resolve_database_path(destination.as_ref())?;
+		let destination = super::resolve_database_path(destination_input)?;
 		let parent_path = destination.parent().ok_or_else(|| {
 			std::io::Error::new(
 				std::io::ErrorKind::InvalidInput,
@@ -274,15 +307,14 @@ impl Connection {
 		let destination_name = RelativePath::new(name).map_err(std::io::Error::other)?;
 		let destination_dir = Dir::open(parent_path)?;
 		let source_dir_meta = Dir::open(
-			self.path
+			source_path
 				.parent()
 				.expect("a resolved database path has a parent dir"),
 		)?
 		.inner
 		.dir_metadata()?;
 		let destination_dir_meta = destination_dir.inner.dir_metadata()?;
-		let source_name = self
-			.path
+		let source_name = source_path
 			.file_name()
 			.expect("a resolved database path names a file");
 		if source_dir_meta.dev() == destination_dir_meta.dev()
@@ -299,7 +331,10 @@ impl Connection {
 		}
 		// Reject an existing destination before spending work on a snapshot. The
 		// final no-replace rename also handles a competing creator.
-		match std::fs::symlink_metadata(&destination) {
+		match destination_dir
+			.inner
+			.symlink_metadata(destination_name.as_path())
+		{
 			Ok(_) => {
 				return Err(std::io::Error::new(
 					std::io::ErrorKind::AlreadyExists,
@@ -313,77 +348,89 @@ impl Connection {
 		let temporary = tempfile::Builder::new()
 			.prefix(".primitives-sqlite-backup-")
 			.tempdir_in(parent_path)?;
-		let staged_file = tempfile::NamedTempFile::new_in(temporary.path())?;
+		let staged_dir = Dir::open(temporary.path())?;
+		let staged_file_name = "backup.db";
+		create_private_staged_file(&staged_dir, staged_file_name)?;
+		let staged_dir_meta = staged_dir.inner.dir_metadata()?;
+		let staged_path_meta = Dir::open(temporary.path())?.inner.dir_metadata()?;
+		if staged_path_meta.dev() != staged_dir_meta.dev()
+			|| staged_path_meta.ino() != staged_dir_meta.ino()
+		{
+			return Err(io::Error::other("SQLite backup staging dir was replaced").into());
+		}
+		let staged_db_path = temporary.path().join(staged_file_name);
 		let mut output = rusqlite::Connection::open_with_flags(
-			staged_file.path(),
+			&staged_db_path,
 			OpenFlags::SQLITE_OPEN_READ_WRITE
 				| OpenFlags::SQLITE_OPEN_NO_MUTEX
 				| OpenFlags::SQLITE_OPEN_NOFOLLOW,
 		)?;
 		output.busy_timeout(Duration::ZERO)?;
-		output.pragma_update(None, "journal_mode", "delete")?;
-		output.pragma_update(None, "synchronous", "EXTRA")?;
 		#[cfg(target_vendor = "apple")]
 		output.pragma_update(None, "fullfsync", true)?;
-		let outcome = self
-			.read(|tx| {
-				// BEGIN DEFERRED alone does not pin a snapshot. This schema read starts
-				// the read transaction before the page count and first backup step.
-				tx.owner
-					.raw()
-					.query_row("SELECT 1 FROM main.sqlite_schema LIMIT 1", [], |row| {
-						row.get::<_, i64>(0)
-					})
-					.optional()?;
-				let (page_count, page_size): (u32, u32) = tx.owner.with_library_control(|db| {
-					Ok((
-						db.pragma_query_value(None, "page_count", |row| row.get(0))?,
-						db.pragma_query_value(None, "page_size", |row| row.get(0))?,
-					))
-				})?;
-				// SQLite materializes one schema page when it backs up an empty database.
-				let page_count = page_count.max(1);
-				let size = u64::from(page_count) * u64::from(page_size);
-				if size > options.max_size {
-					return Err(BackupCopyError::SizeLimitExceeded {
-						max_size: options.max_size,
-					});
+		output.pragma_update(None, "synchronous", "EXTRA")?;
+		output.pragma_update(None, "journal_mode", "delete")?;
+		self.read(|tx| {
+			// BEGIN DEFERRED alone does not pin a snapshot. This schema read starts
+			// the read transaction before the page count and first backup step.
+			tx.owner
+				.raw()
+				.query_row("SELECT 1 FROM main.sqlite_schema LIMIT 1", [], |row| {
+					row.get::<_, i64>(0)
+				})
+				.optional()?;
+			let (page_count, page_size): (u32, u32) = tx.owner.with_library_control(|db| {
+				Ok((
+					db.pragma_query_value(None, "page_count", |row| row.get(0))?,
+					db.pragma_query_value(None, "page_size", |row| row.get(0))?,
+				))
+			})?;
+			// SQLite materializes one schema page when it backs up an empty database.
+			let page_count = page_count.max(1);
+			let size = u64::from(page_count) * u64::from(page_size);
+			if size > options.max_size {
+				return Err(BackupCopyError::SizeLimitExceeded {
+					max_size: options.max_size,
+				});
+			}
+			if started.elapsed() >= options.timeout {
+				return Err(BackupCopyError::TimedOut);
+			}
+			let mut progress = BackupProgress {
+				copied_pages: 0,
+				total_pages: page_count,
+			};
+			if progress_fn(progress).is_break() {
+				return Err(BackupCopyError::Cancelled);
+			}
+			let backup = Backup::new(tx.owner.raw(), &mut output)?;
+			loop {
+				if started.elapsed() >= options.timeout {
+					return Err(BackupCopyError::TimedOut);
 				}
-				let mut progress = BackupProgress {
-					copied_pages: 0,
-					total_pages: page_count,
+				let state = backup.step(pages_per_step)?;
+				let done = match state {
+					StepResult::Done => true,
+					StepResult::More => false,
+					StepResult::Busy | StepResult::Locked => return Err(BackupCopyError::Busy),
+					_ => return Err(BackupCopyError::UnexpectedState),
+				};
+				let current = backup.progress();
+				progress.copied_pages = if done {
+					page_count
+				} else {
+					current.pagecount.saturating_sub(current.remaining).max(0) as u32
 				};
 				if progress_fn(progress).is_break() {
 					return Err(BackupCopyError::Cancelled);
 				}
-				let backup = Backup::new(tx.owner.raw(), &mut output)?;
-				loop {
-					if started.elapsed() >= options.timeout {
-						return Err(BackupCopyError::TimedOut);
-					}
-					let state = backup.step(pages_per_step)?;
-					let current = backup.progress();
-					progress.copied_pages = if state == StepResult::Done {
-						page_count
-					} else {
-						(current.pagecount - current.remaining).max(0) as u32
-					};
-					if progress_fn(progress).is_break() {
-						return Err(BackupCopyError::Cancelled);
-					}
-					match state {
-						StepResult::Done => break,
-						StepResult::More => {}
-						StepResult::Busy | StepResult::Locked => return Err(BackupCopyError::Busy),
-						_ => return Err(BackupCopyError::UnexpectedState),
-					}
+				if done {
+					break;
 				}
-				Ok(BackupOutcome {
-					pages: page_count,
-					size,
-				})
-			})
-			.map_err(BackupError::Snapshot)?;
+			}
+			Ok(())
+		})
+		.map_err(BackupError::Snapshot)?;
 		// The copied header can describe WAL mode. Complete the journal-mode
 		// transition before closing so that the published file is self-contained.
 		let mode: String =
@@ -391,20 +438,38 @@ impl Connection {
 		if mode != "delete" {
 			return Err(BackupError::Sqlite(rusqlite::Error::InvalidQuery));
 		}
+		let pages: u32 = output.pragma_query_value(None, "page_count", |row| row.get(0))?;
 		output
 			.close()
 			.map_err(|(_, error)| BackupError::Sqlite(error))?;
+		for companion in ["backup.db-journal", "backup.db-wal", "backup.db-shm"] {
+			match staged_dir.inner.symlink_metadata(companion) {
+				Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+				Ok(_) => {
+					return Err(io::Error::other(
+						"SQLite backup left an unconsumed companion file",
+					)
+					.into());
+				}
+				Err(error) => return Err(error.into()),
+			}
+		}
+		let staged_name = RelativePath::new(staged_file_name).map_err(std::io::Error::other)?;
+		let size = staged_dir
+			.inner
+			.symlink_metadata(staged_name.as_path())?
+			.len();
+		if size > options.max_size {
+			return Err(io::Error::new(
+				io::ErrorKind::InvalidData,
+				"SQLite backup output exceeded max_size",
+			)
+			.into());
+		}
 		if started.elapsed() >= options.timeout {
 			return Err(BackupError::TimedOut);
 		}
-		let staged_dir = Dir::open(temporary.path())?;
-		let staged_name = RelativePath::new(
-			staged_file
-				.path()
-				.file_name()
-				.expect("temporary file has a name"),
-		)
-		.map_err(std::io::Error::other)?;
+		let permissions = resolve_publication_permissions(&staged_dir, options.permissions)?;
 		destination_dir.move_file_atomically(
 			&destination_name,
 			FileMoveSource {
@@ -412,12 +477,12 @@ impl Connection {
 				path: &staged_name,
 			},
 			WriteOptions {
-				permissions: options.permissions,
+				permissions,
 				mode: WriteMode::CreateNew,
 				durability: options.durability,
 			},
 		)?;
-		Ok(outcome)
+		Ok(BackupOutcome { pages, size })
 	}
 }
 
@@ -484,6 +549,13 @@ pub fn recover_offline_to_file(
 	{
 		return Err(OfflineRecoveryError::NonPersistentPath);
 	}
+	WriteOptions {
+		permissions: options.permissions,
+		mode: WriteMode::CreateNew,
+		durability: options.durability,
+	}
+	.check_supported()
+	.map_err(WriteError::from)?;
 	let started = Instant::now();
 	let source_path = super::resolve_database_path(paths.source)?;
 	let destination_path = super::resolve_database_path(paths.destination)?;
@@ -573,12 +645,15 @@ pub fn recover_offline_to_file(
 		.ok_or(OfflineRecoveryError::SizeLimitExceeded {
 			max_size: options.max_size,
 		})?;
-	if total_bytes > options.max_size {
+	if options.max_size < 512 || total_bytes > options.max_size {
 		return Err(OfflineRecoveryError::SizeLimitExceeded {
 			max_size: options.max_size,
 		});
 	}
 
+	if started.elapsed() >= options.timeout {
+		return Err(OfflineRecoveryError::TimedOut);
+	}
 	if progress_fn(OfflineRecoveryProgress {
 		copied_bytes: 0,
 		total_bytes,
@@ -640,12 +715,14 @@ pub fn recover_offline_to_file(
 	{
 		return Err(io::Error::other("SQLite recovery staging dir was replaced").into());
 	}
-	let output = rusqlite::Connection::open_with_flags(
+	let mut output = rusqlite::Connection::open_with_flags(
 		&staged_db_path,
 		OpenFlags::SQLITE_OPEN_READ_WRITE
 			| OpenFlags::SQLITE_OPEN_NO_MUTEX
 			| OpenFlags::SQLITE_OPEN_NOFOLLOW,
 	)?;
+	output.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
+	output.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
 	// SQLite caps a larger value at its compile-time maximum.
 	let length_limit = i32::try_from(options.max_size).unwrap_or(i32::MAX);
 	output.set_limit(Limit::SQLITE_LIMIT_LENGTH, length_limit)?;
@@ -728,6 +805,7 @@ pub fn recover_offline_to_file(
 		return Err(OfflineRecoveryError::TimedOut);
 	}
 
+	let permissions = resolve_publication_permissions(&staged_dir, options.permissions)?;
 	destination_dir.move_file_atomically(
 		&destination_name,
 		FileMoveSource {
@@ -735,7 +813,7 @@ pub fn recover_offline_to_file(
 			path: &staged_name,
 		},
 		WriteOptions {
-			permissions: options.permissions,
+			permissions,
 			mode: WriteMode::CreateNew,
 			durability: options.durability,
 		},
@@ -744,6 +822,40 @@ pub fn recover_offline_to_file(
 		pages: recovered,
 		size,
 	})
+}
+
+fn create_private_staged_file(staged_dir: &Dir, name: &str) -> io::Result<()> {
+	let mut open_options = cap_std::fs::OpenOptions::new();
+	open_options.create_new(true).read(true).write(true);
+	#[cfg(unix)]
+	{
+		use cap_std::fs::OpenOptionsExt;
+		open_options.mode(0o600);
+	}
+	drop(staged_dir.inner.open_with(name, &open_options)?);
+	Ok(())
+}
+
+fn resolve_publication_permissions(
+	staged_dir: &Dir,
+	permissions: Permissions,
+) -> io::Result<Permissions> {
+	#[cfg(unix)]
+	if matches!(permissions, Permissions::PlatformDefault) {
+		use cap_std::fs::PermissionsExt;
+		let probe_name = ".permissions-probe";
+		let mut open_options = cap_std::fs::OpenOptions::new();
+		open_options.create_new(true).write(true);
+		let probe = staged_dir.inner.open_with(probe_name, &open_options)?;
+		let mode_bits = probe.metadata()?.permissions().mode() & 0o777;
+		drop(probe);
+		let _ = staged_dir.inner.remove_file(probe_name);
+		let mode =
+			crate::fs::UnixMode::new(mode_bits).expect("masked 9-bit Unix mode is always valid");
+		return Ok(Permissions::Unix(mode));
+	}
+	let _ = staged_dir;
+	Ok(permissions)
 }
 
 const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];

@@ -28,7 +28,7 @@ use crate::scope::{
 	ScopeReadError,
 };
 
-use crate::installation::contract::ContractStateReadError;
+use crate::contract::ContractStateReadError;
 use crate::kv::Ttl;
 use crate::kv::document::schema::DocumentProjectionError;
 use crate::records::{

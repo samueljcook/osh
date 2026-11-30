@@ -2,7 +2,7 @@
 
 use std::{error::Error, fmt};
 
-use crate::installation::contract::ContractStateReadError;
+use crate::contract::ContractStateReadError;
 use crate::kv::document::schema::DocumentProjectionError;
 use crate::kv::document::state::DocumentMutationError;
 use crate::records::RecordIdentity;

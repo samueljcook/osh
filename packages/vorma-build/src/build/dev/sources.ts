@@ -1,15 +1,14 @@
 import { Effect, Path } from "effect";
 import { testPathContained } from "primitives-ts/fs/path-containment/node";
 import { normalizePath } from "vite";
-import { withApplicationInspection } from "../inspection/inspect-application.ts";
-import type { ClientInspection } from "../inspection/inspect-projects.ts";
+import { withApplicationInspection } from "../inspection/inspect-application.js";
+import type { ClientInspection } from "../inspection/inspect-projects.js";
 import {
 	inspectCompiledRustServer,
 	type CompiledRustServer,
-} from "../inspection/rust-server.ts";
-import { runTsOperation } from "../inspection/typescript-projects.ts";
-import type { DevLayout } from "./generated-paths.ts";
-import { readServerSourceFiles } from "./server-sources.ts";
+} from "../inspection/rust-server.js";
+import type { DevLayout } from "./generated-paths.js";
+import { readServerSourceFiles } from "./server-sources.js";
 
 export type DevSourceInputs = {
 	/** The Rust server's inspection, which an inspection after a client-only change reuses. */
@@ -30,6 +29,16 @@ export type DevClientSources = {
 	/** See `DevSourceInputs.resolutionFiles`. */
 	readonly resolutionFiles: ReadonlySet<string>;
 };
+
+/** The files that the client compiler read and that are not program source files. */
+function readResolutionFiles(input: {
+	readonly fsFiles: ReadonlySet<string>;
+	readonly clientFiles: ReadonlySet<string>;
+}): ReadonlySet<string> {
+	return new Set(
+		[...input.fsFiles].filter((file) => !input.clientFiles.has(file)),
+	);
+}
 
 /**
  * Inspects declarations and records the server's and the client compiler's
@@ -54,80 +63,57 @@ export function inspectDevSources<
 	) => Effect.Effect<void, ClientE, ClientR>;
 }) {
 	const { layout } = input;
-	return Effect.suspend(() => {
-		const files = new Set<string>();
-		const dirs = new Set<string>();
-		/** The files that the client compiler read and that are not program source files. */
-		function readResolutionFiles(clientFiles: ReadonlySet<string>) {
-			return new Set([...files].filter((file) => !clientFiles.has(file)));
-		}
-		return withApplicationInspection({
-			layout,
-			readServer:
-				input.server._tag === "Reuse"
-					? Effect.succeed(input.server.previous.server)
-					: inspectCompiledRustServer({
-							cargoManifestFilePath:
-								layout.dev.server.cargoManifestFilePath,
-							cargoBin: layout.dev.server.cargoBin,
-							cargoArgs: layout.dev.server.cargoArgs,
-							binArgs: layout.dev.server.binArgs,
-							configDir: layout.configDir,
-						}),
-			fileSystem: {
-				readFile(filePath) {
-					files.add(normalizePath(filePath));
-					return undefined;
-				},
-				getAccessibleEntries(dir) {
-					dirs.add(normalizePath(dir));
-					return undefined;
-				},
-			},
-			onClientInspectedFn({ inspection, client }) {
-				return runTsOperation(() => {
-					return client.program.getSourceFileNames();
-				}).pipe(
-					Effect.flatMap((sourceFileNames) => {
-						return input.onClientSourcesFn({
-							inspection,
-							resolutionFiles: readResolutionFiles(
-								new Set(sourceFileNames.map(normalizePath)),
-							),
-						});
+	return withApplicationInspection({
+		layout,
+		readServer:
+			input.server._tag === "Reuse"
+				? Effect.succeed(input.server.previous.server)
+				: inspectCompiledRustServer({
+						cargoManifestFilePath:
+							layout.dev.server.cargoManifestFilePath,
+						cargoBin: layout.dev.server.cargoBin,
+						cargoArgs: layout.dev.server.cargoArgs,
+						binArgs: layout.dev.server.binArgs,
+						configDir: layout.configDir,
 					}),
+		recordFsInputs: true,
+		onClientInspectedFn({ inspection, sourceFileNames, fsFiles }) {
+			const clientFiles = new Set(sourceFileNames.map(normalizePath));
+			return input.onClientSourcesFn({
+				inspection,
+				resolutionFiles: readResolutionFiles({ fsFiles, clientFiles }),
+			});
+		},
+		useFn({ inspection, client, server }) {
+			return Effect.gen(function* () {
+				const clientFiles = new Set(
+					client.sourceFileNames.map(normalizePath),
 				);
-			},
-			useFn({ inspection, client, server }) {
-				return Effect.gen(function* () {
-					const clientFiles = new Set(
-						(yield* runTsOperation(() => {
-							return client.program.getSourceFileNames();
-						})).map(normalizePath),
-					);
-					const serverFiles =
-						input.server._tag === "Reuse"
-							? input.server.previous.serverFiles
-							: yield* readServerSourceFiles({
-									executable: server.executable,
-									cargoManifestFilePath:
-										layout.dev.server.cargoManifestFilePath,
-									cargo: layout.cargo,
-								});
-					const inputs: DevSourceInputs = {
-						server,
-						serverFiles,
+				const serverFiles =
+					input.server._tag === "Reuse"
+						? input.server.previous.serverFiles
+						: yield* readServerSourceFiles({
+								executable: server.executable,
+								cargoManifestFilePath:
+									layout.dev.server.cargoManifestFilePath,
+								cargo: layout.cargo,
+							});
+				const inputs: DevSourceInputs = {
+					server,
+					serverFiles,
+					clientFiles,
+					clientRootFiles: new Set(
+						client.rootFiles.map(normalizePath),
+					),
+					resolutionFiles: readResolutionFiles({
+						fsFiles: client.fsFiles,
 						clientFiles,
-						clientRootFiles: new Set(
-							client.rootFiles.map(normalizePath),
-						),
-						resolutionFiles: readResolutionFiles(clientFiles),
-						dirs,
-					};
-					return { inspection, inputs };
-				});
-			},
-		});
+					}),
+					dirs: client.fsDirs,
+				};
+				return { inspection, inputs };
+			});
+		},
 	});
 }
 

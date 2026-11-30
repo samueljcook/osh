@@ -6,7 +6,7 @@ use primitives_rs::serialization::json::JsonDecodeFailureSummary;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use crate::installation::contract::policy_wire::ComponentPolicyWire;
+use crate::contract::policy_wire::ComponentPolicyWire;
 
 use super::super::policy::request::{PolicyUpgradeRequest, ScopesWire};
 use super::{CompleteUpgradeTarget, PgUpgradeStatus, SourceGoal, UpgradeWork, UpgradeWorkError};

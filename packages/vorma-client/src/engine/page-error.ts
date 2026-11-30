@@ -1,6 +1,6 @@
 import { callWithResult } from "primitives-ts/results";
-import type { ServerFailure } from "../protocol/wire.ts";
-import type { PageError } from "../results.ts";
+import type { PageError } from "../protocol/results.js";
+import type { ServerFailure } from "../protocol/wire.js";
 
 const GENERIC_CLIENT_MSG = "An unexpected error occurred.";
 

@@ -86,8 +86,23 @@ impl RawManyStorageError {
 	}
 }
 
-impl PgPointStorage {
-	pub(crate) async fn read_raw_many(
+pub(crate) trait RawNativeManyPointStorage {
+	fn read_raw_many(
+		&self,
+		tx: &mut Tx<'_>,
+		fields: RawPhysicalManyRequest<'_>,
+	) -> impl std::future::Future<Output = Result<RawManyReadResult, RawManyStorageError>> + Send;
+}
+pub(crate) trait RawSourceManyPointStorage {
+	fn read_raw_many(
+		&self,
+		tx: &mut Tx<'_>,
+		fields: SourceRawPhysicalManyRequest<'_>,
+	) -> impl std::future::Future<Output = Result<RawManyReadResult, RawManyStorageError>> + Send;
+}
+
+impl RawNativeManyPointStorage for PgPointStorage {
+	async fn read_raw_many(
 		&self,
 		tx: &mut Tx<'_>,
 		fields: RawPhysicalManyRequest<'_>,
@@ -104,8 +119,8 @@ impl PgPointStorage {
 		.await
 	}
 }
-impl PgSourcePointStorage {
-	pub(crate) async fn read_raw_many(
+impl RawSourceManyPointStorage for PgSourcePointStorage {
+	async fn read_raw_many(
 		&self,
 		tx: &mut Tx<'_>,
 		fields: SourceRawPhysicalManyRequest<'_>,
@@ -122,8 +137,8 @@ impl PgSourcePointStorage {
 		.await
 	}
 }
-impl PgRelocatingPointStorage {
-	pub(crate) async fn read_raw_many(
+impl RawSourceManyPointStorage for PgRelocatingPointStorage {
+	async fn read_raw_many(
 		&self,
 		tx: &mut Tx<'_>,
 		fields: SourceRawPhysicalManyRequest<'_>,

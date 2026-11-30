@@ -1,4 +1,4 @@
-import type { ClientCtx } from "./ctx.ts";
+import type { ClientCtx } from "./ctx.js";
 
 /*
 A document has exactly one Vorma client: it owns the document's history, scroll

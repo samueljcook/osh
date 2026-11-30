@@ -8,8 +8,8 @@ use crate::fleet::cache::entry_state::CacheEntryComponent;
 use crate::fleet::primitive_scope::PrimitiveScopeDeclaration;
 use crate::fleet::topic::event_state::TopicEventComponent;
 use crate::scope::payload::managed::{ManagedPayloadError, ManagedPayloadRegistration};
+use crate::scope::selection::{ScopeBindingError, ScopeSelection};
 use crate::scope::{PrimitivePayloadPolicy, ScopeError, ScopeIdentity, ScopeOwner, ScopePolicy};
-use crate::upgrade::policy::scope::{CandidateScopePolicy, ScopedUpgradeCompatibilityError};
 
 /// Explicit application codec retention, separate from installed payload policy and active use.
 pub(crate) enum RetainedPayloadCode {
@@ -21,7 +21,7 @@ impl RetainedPayloadCode {
 		&self,
 		intrinsic: &PrimitiveScopeDeclaration<'_, '_>,
 		policy: ScopePolicy,
-	) -> Result<CandidateScopePolicy, RetainedPayloadError> {
+	) -> Result<ScopeSelection, RetainedPayloadError> {
 		let ScopeOwner::Primitive(primitive) = policy.owner() else {
 			return Err(ScopeError::WrongOwner.into());
 		};
@@ -74,7 +74,7 @@ impl RetainedCacheEntryScopeCode {
 	pub(crate) fn bind_final_candidate(
 		&self,
 		policy: ScopePolicy,
-	) -> Result<CandidateScopePolicy, RetainedPayloadError> {
+	) -> Result<ScopeSelection, RetainedPayloadError> {
 		self.payload.bind_final_candidate(
 			&PrimitiveScopeDeclaration::CacheEntry(self.declaration()),
 			policy,
@@ -122,7 +122,7 @@ impl RetainedTopicEventScopeCode {
 	pub(crate) fn bind_final_candidate(
 		&self,
 		policy: ScopePolicy,
-	) -> Result<CandidateScopePolicy, RetainedPayloadError> {
+	) -> Result<ScopeSelection, RetainedPayloadError> {
 		self.payload.bind_final_candidate(
 			&PrimitiveScopeDeclaration::TopicEvent(self.declaration()),
 			policy,
@@ -136,7 +136,7 @@ pub(crate) enum RetainedPayloadError {
 	#[error("family does not bind its scoped policy")]
 	Scope(#[from] ScopeError),
 	#[error("intrinsic family does not bind its full target")]
-	Candidate(#[from] ScopedUpgradeCompatibilityError),
+	Candidate(#[from] ScopeBindingError),
 	#[error("application payload does not bind its full target")]
 	Payload(#[from] ManagedPayloadError),
 }

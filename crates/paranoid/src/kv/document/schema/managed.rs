@@ -5,17 +5,13 @@
 
 use std::{any::Any, fmt, sync::Arc};
 
-use crate::installation::contract::{
-	ContractStateReadError, RepresentationPolicy, StateContractError,
-};
+use crate::contract::{ContractStateReadError, RepresentationPolicy, StateContractError};
 use crate::records::state_schema::StateSchemaError;
 use crate::records::{EncodedMetadataUpdate, EncodedRecord, RecordIdentity, StoredRecord};
+use crate::scope::selection::{CandidateDocumentScopePolicy, ScopeBindingError};
 use crate::scope::{
 	DocumentRole, DocumentRoleSupport, DocumentScopeDeclaration, DocumentScopeDeclarationFields,
 	ScopeError, ScopeIdentity, ScopeOwner, ScopePolicy,
-};
-use crate::upgrade::policy::scope::{
-	CandidateDocumentScopePolicy, ScopedUpgradeCompatibilityError,
 };
 
 use super::owned::DocumentCode;
@@ -42,7 +38,7 @@ pub(in crate::kv) enum ManagedDocumentFailureStage {
 
 enum ManagedDocumentCause {
 	Scope(ScopeError),
-	Candidate(ScopedUpgradeCompatibilityError),
+	Candidate(ScopeBindingError),
 	App(ManagedAppCause),
 }
 

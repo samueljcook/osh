@@ -16,7 +16,7 @@ export default defineConfig({
 	},
 	client: {
 		tsConfigFile: "client/tsconfig.json",
-		viteConfigFile: "client/vite.config.ts",
+		viteConfigFile: "vite.config.ts",
 		tsGenOutFile: "client/vorma.gen.ts",
 		criticalCssFile: "client/critical.css",
 		entryFile: "client/main.tsx",

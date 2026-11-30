@@ -113,9 +113,6 @@ impl PgUpgradeStartError {
 			NativeRuntimeUpgradeStartError::NotImportedFromV10 => {
 				PgUpgradeStartErrorKind::NotImportedFromV10
 			}
-			NativeRuntimeUpgradeStartError::V10AlreadyRetired => {
-				PgUpgradeStartErrorKind::V10AlreadyRetired
-			}
 			NativeRuntimeUpgradeStartError::Scopes(_) => PgUpgradeStartErrorKind::Selection,
 		}
 	}
@@ -129,8 +126,6 @@ impl PgUpgradeStartError {
 			_ => return None,
 		};
 		Some(match source.as_ref() {
-			UpgradeTargetSelectionError::Scopes(_) => Kind::Scopes,
-			UpgradeTargetSelectionError::ScopeCode(_) => Kind::ScopeCode,
 			UpgradeTargetSelectionError::ImportedSourceRequired
 			| UpgradeTargetSelectionError::QueueSourceCodeMissing
 			| UpgradeTargetSelectionError::DerivedComponentAbsent
@@ -150,10 +145,6 @@ impl PgUpgradeStartError {
 	/// the cause.
 	pub fn scope_selection_error(&self) -> Option<&ScopeSelectionError> {
 		match self.source.as_ref() {
-			NativeRuntimeUpgradeStartError::Selection(source) => match source.as_ref() {
-				UpgradeTargetSelectionError::Scopes(source) => Some(source),
-				_ => None,
-			},
 			NativeRuntimeUpgradeStartError::Scopes(source) => Some(source),
 			_ => None,
 		}
@@ -171,11 +162,6 @@ impl PgUpgradeStartError {
 	/// The scope that the failure belongs to, when it belongs to one.
 	pub fn scope(&self) -> Option<&ScopeIdentity> {
 		match self.source.as_ref() {
-			NativeRuntimeUpgradeStartError::Selection(source) => match source.as_ref() {
-				UpgradeTargetSelectionError::Scopes(source) => source.scope(),
-				UpgradeTargetSelectionError::ScopeCode(source) => Some(source.scope()),
-				_ => None,
-			},
 			NativeRuntimeUpgradeStartError::Scopes(source) => source.scope(),
 			NativeRuntimeUpgradeStartError::Code(source) => match source.as_ref().typed_source() {
 				NativeRuntimeTargetResolutionError::Scope(source) => Some(source.scope()),
@@ -209,7 +195,6 @@ impl PgUpgradeStartError {
 			| NativeRuntimeUpgradeStartError::Unfinished
 			| NativeRuntimeUpgradeStartError::V10RetirementUnfinished
 			| NativeRuntimeUpgradeStartError::NotImportedFromV10
-			| NativeRuntimeUpgradeStartError::V10AlreadyRetired
 			| NativeRuntimeUpgradeStartError::Scopes(_) => None,
 		}
 	}
@@ -253,7 +238,6 @@ impl PgUpgradeStartError {
 			| NativeRuntimeUpgradeStartError::Unfinished
 			| NativeRuntimeUpgradeStartError::V10RetirementUnfinished
 			| NativeRuntimeUpgradeStartError::NotImportedFromV10
-			| NativeRuntimeUpgradeStartError::V10AlreadyRetired
 			| NativeRuntimeUpgradeStartError::Scopes(_) => (false, false),
 		}
 	}

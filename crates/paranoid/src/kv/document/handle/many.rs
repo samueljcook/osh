@@ -159,7 +159,9 @@ impl<T, C, P> PgDocument<'_, T, C, P> {
 																P,
 																Infallible,
 																_,
-															>::Projection(*source),
+															>::Projection(
+																*source
+															),
 														),
 												},
 											)),

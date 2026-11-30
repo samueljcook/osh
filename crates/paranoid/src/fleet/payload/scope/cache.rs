@@ -1,16 +1,16 @@
 //! CacheEntry intrinsic metadata access and separately declared typed replacement.
 
 use super::{PayloadScopeError, PayloadScopeValueError, payload_policy, require_record_identity};
+use crate::contract::{
+	BoundComponentContract, BoundComponentReader, ComponentDeclaration, ComponentPolicy,
+	StateContractError, StateStorageEnvelope,
+};
 use crate::fleet::cache::entry_state::{
 	CacheEntryComponent, CacheEntryIdentity, CacheEntryReaderFields, CacheEntryWriterFields,
 	NativeCacheEntryState, NativeCacheEntryStateFields,
 };
 use crate::fleet::payload::identity::NativeFleetPayloadIdentity;
 use crate::fleet::payload::state::{FleetPayload, require_payload_policy};
-use crate::installation::contract::{
-	BoundComponentContract, BoundComponentReader, ComponentDeclaration, ComponentPolicy,
-	StateContractError, StateStorageEnvelope,
-};
 use crate::records::{EncodedRecord, RecordIdentity, RecordMetadata, StoredRecord};
 use crate::scope::payload::{BoundPayloadProducer, BoundPayloadReader, PayloadSchemaDeclaration};
 use crate::scope::{
@@ -217,7 +217,8 @@ impl<'binding, 'code> BoundCacheEntryScopeWriter<'binding, 'code> {
 	pub(crate) fn prepare_payload<'writer, T, C>(
 		&'writer self,
 		fields: CacheEntryPayloadPrepareFields<'_, '_, '_, '_, T, C>,
-	) -> Result<PreparedCacheEntryPayload<'writer, 'binding, 'code>, PayloadScopeValueError<C>> {
+	) -> Result<PreparedCacheEntryPayload<'writer, 'binding, 'code>, PayloadScopeValueError<C>>
+	{
 		require_record_identity(
 			self.reader.identity,
 			NativeFleetPayloadIdentity::CacheEntry(fields.cache_entry_identity),

@@ -1,7 +1,7 @@
 import {
 	DEV_CONTROLS_PROTOCOL,
 	DOCUMENT_PROTOCOL,
-} from "@vorma/client/unstable";
+} from "@vorma/client/protocol";
 
 export const DEV_BROWSER_MODULE = "\0vorma:development-browser";
 
@@ -25,9 +25,9 @@ export const DEV_BROWSER_MODULE = "\0vorma:development-browser";
  * - An update that server work supersedes does not end, so the import waits
  *   for the update that replaces it.
  *
- * While the latest update has completed and no restart of Vite has begun
- * since, the module server answers an import with `{ kind: "completed" }` at
- * once. The module server sends the answer's headers when the import arrives
+ * After a successful update, the module server can answer an import with
+ * `{ kind: "completed" }` until server work or a restart begins. The module
+ * server sends the answer's headers when the import arrives
  * so that no browser stops waiting for them during a long failure. When the
  * module server closes, at the end of the session, it ends the imports that
  * wait, which then fail; the browser module returns, and Vite's client pings
@@ -136,9 +136,8 @@ function showBuildError(msg) {
 let reconnectImports = 0;
 // After the browser lost its connection to Vite, this function imports the
 // reconnect module. The module server answers the import with the outcome of
-// the next update that ends (an update that server work supersedes does not
-// end), or with the latest update's completion at once when no restart of
-// Vite began since that update completed. When the update completed, this
+// the next update that ends, or with the most recent successful outcome if
+// server work or a restart has not begun since that update. When the update completed, this
 // function returns, and Vite's client pings the module server and reloads the
 // document. When the update failed, this function shows the failure and
 // imports the module again, which waits for the next update, so the browser
@@ -147,6 +146,7 @@ let reconnectImports = 0;
 // answers. Each import has a new URL, so the browser never reuses an earlier
 // answer.
 function waitForCompletedUpdate() {
+  if (lifetime.kind !== "active") return;
   reconnectImports += 1;
   return import(/* @vite-ignore */ ${JSON.stringify(input.reconnectModuleUrl)} + "?t=" + Date.now() + "-" + reconnectImports).then(
     ({ outcome }) => {

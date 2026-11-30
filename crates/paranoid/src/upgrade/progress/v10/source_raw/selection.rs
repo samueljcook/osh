@@ -2,7 +2,7 @@
 //! that its checkpoint records.
 
 use super::SourceRawConversionError;
-use crate::installation::contract::{BoundComponentContract, ComponentDeclaration};
+use crate::contract::{BoundComponentContract, ComponentDeclaration};
 use crate::kv::raw::engine::store::RawKvComponent;
 use crate::records::postgres::v10::relocating_point::PgRelocatingPointStorage;
 use crate::runtime::admission::upgrade::contracts::NativeUpgradeContracts;

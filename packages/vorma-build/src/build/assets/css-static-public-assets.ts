@@ -6,7 +6,7 @@ import {
 	type Rolldown,
 	type UserConfig,
 } from "vite";
-import type { StaticPublicAssetProjection } from "./static-public-assets.ts";
+import type { StaticPublicAssetProjection } from "./static-public-assets.js";
 
 export type CssStaticPublicAssets = {
 	readonly jsAssets: ReadonlyMap<string, ReadonlyArray<JsAssetReference>>;
@@ -80,7 +80,8 @@ type CssParenthesis = "image-set" | "other";
  * for `%`, `?`, and `#` in file names, and optionally a query
  * and a fragment, written as the whole URL of a `url()` or as a string in
  * `image-set()` or `-webkit-image-set()`. A reference to a key that is not
- * the key of an asset, and any other `@public/` outside a comment, fails the
+ * the key of an asset, and any other `@public/` in a `url()`, `image-set()`, or
+ * unquoted token outside comments and ordinary string literals, fails the
  * build. Vite rewrites a `url()` of a Sass file that a file in another
  * directory imports relative to the importing file, so a reference there
  * keeps its `@public/` form only in an unquoted Sass variable, as in
@@ -147,7 +148,7 @@ export function createCssStaticPublicAssets(
 			readonly offset: number;
 			readonly length: number;
 		}) {
-			unreplacedParts.push(css.slice(unreplacedEnd, input.offset));
+			unreplacedParts.push(css.slice(unreplacedEnd, input.offset), " ");
 			unreplacedEnd = input.offset + input.length;
 		}
 		const replaced = css.replace(
@@ -174,11 +175,19 @@ export function createCssStaticPublicAssets(
 					}
 					return matched;
 				}
+				if (
+					quotedString !== undefined &&
+					parentheses.at(-1) !== "image-set"
+				) {
+					// Ordinary CSS string literals outside `url()` and
+					// `image-set()`, such as `content: "@public/note"`, are not
+					// asset URL references.
+					recordReplacement({ offset, length: matched.length });
+					return matched;
+				}
 				const token =
 					quotedString !== undefined
-						? parentheses.at(-1) === "image-set"
-							? quotedString.slice(1, -1)
-							: undefined
+						? quotedString.slice(1, -1)
 						: (doubleQuoted ?? singleQuoted ?? unquoted);
 				if (token === undefined) {
 					return matched;

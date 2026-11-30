@@ -627,7 +627,8 @@ impl Driver {
 			|| !matches!(
 				state.phase.stage(),
 				DriverStage::DeliveredIdle | DriverStage::Running
-			) || (state.availability.is_closed() && state.phase.stage() != DriverStage::Running)
+			)
+			|| (state.availability.is_closed() && state.phase.stage() != DriverStage::Running)
 		{
 			return None;
 		}

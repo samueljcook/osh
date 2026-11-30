@@ -1,6 +1,6 @@
 [package]
 name = "paranoid-macros"
-version = "0.0.1-pre.10"
+version = "0.0.1-pre.11"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
@@ -13,6 +13,7 @@ include = ["/Cargo.toml", "/LICENSE", "/src/**/*.rs"]
 proc-macro = true
 
 [dependencies]
+paranoid-sql-lexer = { path = "../paranoid-sql-lexer", version = "0.0.1-pre.11" }
 proc-macro2 = "1"
 quote = "1"
 syn = { version = "2", features = ["full"] }

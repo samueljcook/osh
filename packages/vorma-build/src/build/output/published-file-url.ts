@@ -1,5 +1,5 @@
 import { Result } from "effect";
-import type { StaticPublicAssetsServeUrlPathPrefix } from "../config/resolve-config.ts";
+import type { StaticPublicAssetsServeUrlPathPrefix } from "../config/resolve-config.js";
 
 /*
 Vite percent-encodes asset URLs with encodeURI. Native chunk and source-map

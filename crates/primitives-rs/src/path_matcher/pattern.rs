@@ -125,7 +125,35 @@ impl NestedPattern {
 	}
 }
 
+/// A lookup key for patterns that can match one path at equal specificity.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct MatchTieKey<'a>(Vec<MatchSegment<'a>>);
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum MatchSegment<'a> {
+	Static(&'a str),
+	Dynamic,
+	Splat,
+}
+
 impl Pattern {
+	/// Two keys are equal when the patterns can match the same path and
+	/// [compare equally](compare_matching_patterns). Parameter names, trailing
+	/// slashes, and index markers do not affect this comparison.
+	pub fn match_tie_key(&self) -> MatchTieKey<'_> {
+		MatchTieKey(
+			self.segments()
+				.iter()
+				.filter_map(|segment| match segment {
+					Segment::Static { value } => Some(MatchSegment::Static(value)),
+					Segment::Dynamic { .. } => Some(MatchSegment::Dynamic),
+					Segment::Splat => Some(MatchSegment::Splat),
+					Segment::Index => None,
+				})
+				.collect(),
+		)
+	}
+
 	/// Returns the text from which this pattern was compiled.
 	pub fn as_str(&self) -> &str {
 		match &self.0 {
@@ -189,7 +217,7 @@ impl Pattern {
 				}
 				segments.push(Segment::Index);
 			} else if value.starts_with(options.splat_segment_identifier)
-				&& value.chars().count() == 1
+				&& value.len() == options.splat_segment_identifier.len_utf8()
 			{
 				if !terminal || trailing {
 					return Err(PatternError::NonterminalSplat(pattern.to_owned()));
@@ -242,7 +270,8 @@ impl Pattern {
 /// segment ranks before a dynamic segment, and a dynamic segment ranks
 /// before a splat. When one pattern's segment kinds are a prefix of the
 /// other pattern's segment kinds, the shorter pattern ranks first, so `/a`
-/// ranks before both `/a/*` and `/a/:x`. The comparison ignores static text,
+/// ranks before `/a/*` and `/` ranks before `/*`. A nested matcher can select
+/// the root catch-all as a child of the root route. The comparison ignores static text,
 /// parameter names, and trailing slashes. `Less` means that the left pattern
 /// ranks first, and `Equal` means that both patterns have the same segment
 /// kinds in the same order.

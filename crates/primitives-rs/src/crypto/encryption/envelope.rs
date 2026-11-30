@@ -9,20 +9,15 @@ pub use crate::crypto::error::{DecryptError, EncryptError};
 use crate::crypto::{
 	Key32,
 	algorithms::{aes256_gcm_siv, xchacha20_poly1305},
-	error::AllocationFailedError,
+	error::{AllocationFailedError, RandomError},
+	key_derivation,
+	keysets::{KeyMatch, Keyset},
+	mac,
 };
+use crate::random::secure_bytes::{fill_random_bytes, fill_random_bytes_with_source};
 use crate::secret_bytes::{SecretBytes, allocate_byte_buffer};
-use crate::{
-	crypto::{
-		error::RandomError,
-		key_derivation,
-		keysets::{KeyMatch, Keyset},
-		mac,
-	},
-	random::secure_bytes::{fill_random_bytes, fill_random_bytes_with_source},
-};
 use subtle::ConstantTimeEq;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Maximum plaintext size, in bytes, that encryption accepts.
 pub const MAX_PLAINTEXT_LEN: usize = 1 << 20;
@@ -130,73 +125,7 @@ pub(crate) fn decrypt_with_key_match(
 	decrypted.ok_or(DecryptError::DecryptionFailed)
 }
 
-/// Encrypts like [`encrypt`], drawing every random value (padding fill, salt,
-/// and both nonces) from `random_fill_fn`.
-///
-/// Every successful callback invocation must overwrite the entire slice with
-/// fresh CSPRNG output. Repeating deterministic output can reuse encryption
-/// nonces and keys, so only test vectors use this. If the callback reports an
-/// error after a partial write, this function clears that destination before
-/// returning the error.
-#[cfg(feature = "__internal")]
-#[doc(hidden)]
-pub fn encrypt_with_random_fill(
-	keyset: &Keyset,
-	input: EncryptInput<'_>,
-	random_fill_fn: impl FnMut(&mut [u8]) -> Result<(), RandomError>,
-) -> Result<Vec<u8>, EncryptError> {
-	encrypt_with_key_and_fill(input, keyset.latest_key(), random_fill_fn)
-}
-
-#[cfg(feature = "__internal")]
-impl Keyset {
-	/// Seals raw bytes under this keyset's newest key.
-	#[doc(hidden)]
-	pub fn encrypt_bytes(&self, plaintext: &[u8]) -> Result<Vec<u8>, EncryptError> {
-		self.encrypt_bytes_with_associated_data(plaintext, &[])
-	}
-
-	/// Seals raw bytes under this keyset's newest key, authenticating
-	/// `associated_data` alongside them without sealing it.
-	#[doc(hidden)]
-	pub fn encrypt_bytes_with_associated_data(
-		&self,
-		plaintext: &[u8],
-		associated_data: &[u8],
-	) -> Result<Vec<u8>, EncryptError> {
-		encrypt(
-			self,
-			EncryptInput {
-				plaintext,
-				associated_data,
-			},
-		)
-	}
-
-	/// Opens an envelope of raw bytes, trying each rotation key newest first.
-	#[doc(hidden)]
-	pub fn decrypt_bytes(&self, envelope: &[u8]) -> Result<SecretBytes, DecryptError> {
-		self.decrypt_bytes_with_associated_data(envelope, &[])
-	}
-
-	/// Opens an envelope of raw bytes that authenticated `associated_data`.
-	#[doc(hidden)]
-	pub fn decrypt_bytes_with_associated_data(
-		&self,
-		envelope: &[u8],
-		associated_data: &[u8],
-	) -> Result<SecretBytes, DecryptError> {
-		decrypt(
-			self,
-			DecryptInput {
-				envelope,
-				associated_data,
-			},
-		)
-	}
-}
-
-fn encrypt_with_key_and_fill(
+pub(crate) fn encrypt_with_key_and_fill(
 	input: EncryptInput<'_>,
 	key: &Key32,
 	mut random_fill_fn: impl FnMut(&mut [u8]) -> Result<(), RandomError>,
@@ -220,12 +149,15 @@ fn encrypt_with_key_and_fill(
 	}
 
 	let mut padded_payload = SecretBytes::zeroed(padded_payload_len)?;
-	fill_random_bytes_with_source(padded_payload.expose_secret_mut(), &mut random_fill_fn)?;
-	padded_payload.expose_secret_mut()[..TRUE_LENGTH_FIELD_LEN]
-		.copy_from_slice(&(plaintext.len() as u64).to_le_bytes());
-	padded_payload.expose_secret_mut()
-		[TRUE_LENGTH_FIELD_LEN..TRUE_LENGTH_FIELD_LEN + plaintext.len()]
-		.copy_from_slice(plaintext);
+	let (length, payload) = padded_payload
+		.expose_secret_mut()
+		.split_at_mut(TRUE_LENGTH_FIELD_LEN);
+	let (message, padding) = payload.split_at_mut(plaintext.len());
+	length.copy_from_slice(&(plaintext.len() as u64).to_le_bytes());
+	message.copy_from_slice(plaintext);
+	if !padding.is_empty() {
+		fill_random_bytes_with_source(padding, &mut random_fill_fn)?;
+	}
 
 	let mut salt = [0_u8; SALT_LEN];
 	fill_random_bytes_with_source(&mut salt, &mut random_fill_fn)?;
@@ -252,6 +184,7 @@ fn encrypt_with_key_and_fill(
 		)
 		.map_err(encrypt_error)?,
 	);
+	drop(padded_payload);
 	let ciphertext = aes256_gcm_siv::encrypt(
 		&keys.aes_gcm_siv,
 		aes256_gcm_siv::EncryptInput {
@@ -261,6 +194,9 @@ fn encrypt_with_key_and_fill(
 		},
 	)
 	.map_err(encrypt_error)?;
+	drop(inner_ciphertext);
+	drop(keys);
+	drop(associated_data_for_layers);
 	let mut envelope = allocate_byte_buffer(header.len() + ciphertext.len())?;
 	envelope.extend_from_slice(&header);
 	envelope.extend_from_slice(&ciphertext);
@@ -269,38 +205,17 @@ fn encrypt_with_key_and_fill(
 	Ok(envelope)
 }
 
-/// Opens an envelope with one working key directly, bypassing keyset rotation.
-///
-/// The caller supplies the exact purpose key that the envelope was sealed
-/// under, so no rotation candidate is tried and a mismatched key fails
-/// rather than falling through to an older key.
-#[cfg(feature = "__internal")]
-#[doc(hidden)]
-pub fn decrypt_with_key_and_associated_data(
-	envelope: &[u8],
-	associated_data: &[u8],
-	key: &Key32,
-) -> Result<SecretBytes, DecryptError> {
-	validate_envelope_size(envelope)?;
-	let parsed = ParsedEnvelope::parse(envelope)?;
-	validate_decrypt_associated_data_len(associated_data.len())?;
-	let associated_data_for_layers = build_layer_associated_data(LayerAssociatedDataInput {
-		header: parsed.header,
-		associated_data,
-	})?;
-
-	decrypt_parsed_with_key(parsed, &associated_data_for_layers, key)
-}
-
 fn decrypt_parsed_with_key(
 	parsed: ParsedEnvelope<'_>,
 	associated_data_for_layers: &[u8],
 	key: &Key32,
 ) -> Result<SecretBytes, DecryptError> {
-	let expected_commitment = key_commitment_for_base_header(key, parsed.base_header);
-	if !bool::from(expected_commitment.ct_eq(parsed.commitment)) {
+	let expected_commitment =
+		Zeroizing::new(key_commitment_for_base_header(key, parsed.base_header));
+	if !bool::from(expected_commitment.as_slice().ct_eq(parsed.commitment)) {
 		return Err(DecryptError::DecryptionFailed);
 	}
+	drop(expected_commitment);
 	let keys = derive_envelope_keys(key, parsed.salt);
 	let inner_ciphertext = aes256_gcm_siv::decrypt(
 		&keys.aes_gcm_siv,
@@ -320,14 +235,15 @@ fn decrypt_parsed_with_key(
 		},
 	)
 	.map_err(decrypt_error)?;
+	drop(inner_ciphertext);
+	drop(keys);
 	plaintext_from_padded_payload(&padded_payload)
 }
 
 fn encrypt_error(error: crate::crypto::AeadError) -> EncryptError {
 	match error {
 		crate::crypto::AeadError::AllocationFailed => EncryptError::AllocationFailed,
-		crate::crypto::AeadError::MsgTooLarge
-		| crate::crypto::AeadError::AuthenticationFailed => {
+		crate::crypto::AeadError::MsgTooLarge | crate::crypto::AeadError::AuthenticationFailed => {
 			unreachable!("envelope input bounds fit both encryption algorithms")
 		}
 	}
@@ -336,8 +252,9 @@ fn encrypt_error(error: crate::crypto::AeadError) -> EncryptError {
 fn decrypt_error(error: crate::crypto::AeadError) -> DecryptError {
 	match error {
 		crate::crypto::AeadError::AllocationFailed => DecryptError::AllocationFailed,
-		crate::crypto::AeadError::MsgTooLarge
-		| crate::crypto::AeadError::AuthenticationFailed => DecryptError::DecryptionFailed,
+		crate::crypto::AeadError::MsgTooLarge | crate::crypto::AeadError::AuthenticationFailed => {
+			DecryptError::DecryptionFailed
+		}
 	}
 }
 
@@ -375,12 +292,13 @@ fn key_commitment_for_base_header(
 			fields: &[],
 		},
 	);
-	let tag = mac::authenticate_fields_with_key(&commitment_key, &[base_header]);
+	let mut tag = Zeroizing::new([0_u8; mac::TAG_LEN]);
+	mac::authenticate_fields_with_key_into(&commitment_key, &[base_header], &mut tag);
 	let mut commitment = [0; KEY_COMMITMENT_LEN];
 	commitment[..KEY_COMMITMENT_COMPONENT_LEN]
-		.copy_from_slice(&tag.as_bytes()[..KEY_COMMITMENT_COMPONENT_LEN]);
+		.copy_from_slice(&tag[..KEY_COMMITMENT_COMPONENT_LEN]);
 	commitment[KEY_COMMITMENT_COMPONENT_LEN..].copy_from_slice(
-		&tag.as_bytes()[mac::COMPONENT_TAG_LEN..mac::COMPONENT_TAG_LEN + KEY_COMMITMENT_COMPONENT_LEN],
+		&tag[mac::COMPONENT_TAG_LEN..mac::COMPONENT_TAG_LEN + KEY_COMMITMENT_COMPONENT_LEN],
 	);
 	commitment
 }
@@ -429,8 +347,12 @@ pub struct LayerAssociatedDataInput<'a> {
 pub fn build_layer_associated_data(
 	input: LayerAssociatedDataInput<'_>,
 ) -> Result<Vec<u8>, AllocationFailedError> {
-	let mut combined =
-		allocate_byte_buffer(input.header.len() + input.associated_data.len())?;
+	let total_len = input
+		.header
+		.len()
+		.checked_add(input.associated_data.len())
+		.ok_or(AllocationFailedError)?;
+	let mut combined = allocate_byte_buffer(total_len)?;
 	combined.extend_from_slice(input.header);
 	combined.extend_from_slice(input.associated_data);
 	Ok(combined)
@@ -551,6 +473,22 @@ fn validate_envelope_size(envelope: &[u8]) -> Result<(), DecryptError> {
 	Ok(())
 }
 
+/// Checks the format identifier before a streaming reader accepts the remaining bytes.
+pub(crate) fn validate_prefix(prefix: &[u8; SALT_OFFSET]) -> Result<(), DecryptError> {
+	if &prefix[..MAGIC.len()] != MAGIC {
+		return Err(DecryptError::InvalidMagic);
+	}
+	let version = prefix[MAGIC.len()];
+	if version != VERSION {
+		return Err(DecryptError::UnsupportedVersion { version });
+	}
+	let suite = prefix[MAGIC.len() + 1];
+	if suite != SUITE_V2 {
+		return Err(DecryptError::UnsupportedSuite { suite });
+	}
+	Ok(())
+}
+
 #[derive(Clone, Copy)]
 struct ParsedEnvelope<'a> {
 	header: &'a [u8],
@@ -570,17 +508,11 @@ impl<'a> ParsedEnvelope<'a> {
 				min: MIN_ENVELOPE_LEN,
 			});
 		}
-		if &envelope[..MAGIC.len()] != MAGIC {
-			return Err(DecryptError::InvalidMagic);
-		}
-		let version = envelope[MAGIC.len()];
-		if version != VERSION {
-			return Err(DecryptError::UnsupportedVersion { version });
-		}
-		let suite = envelope[MAGIC.len() + 1];
-		if suite != SUITE_V2 {
-			return Err(DecryptError::UnsupportedSuite { suite });
-		}
+		validate_prefix(
+			envelope
+				.first_chunk()
+				.expect("a complete envelope contains the prefix"),
+		)?;
 
 		let ciphertext_len = envelope.len() - HEADER_LEN;
 		let padded_payload_len = ciphertext_len - CASCADE_TAG_OVERHEAD_LEN;
@@ -600,14 +532,10 @@ impl<'a> ParsedEnvelope<'a> {
 				.expect("the parsed salt has a fixed size"),
 			xchacha_nonce: envelope[XCHACHA_NONCE_OFFSET..AES_GCM_SIV_NONCE_OFFSET]
 				.try_into()
-				.map_err(|_| DecryptError::InvalidEnvelopeLength {
-					actual: envelope.len(),
-				})?,
+				.expect("the parsed XChaCha20-Poly1305 nonce has a fixed size"),
 			aes_gcm_siv_nonce: envelope[AES_GCM_SIV_NONCE_OFFSET..BASE_HEADER_LEN]
 				.try_into()
-				.map_err(|_| DecryptError::InvalidEnvelopeLength {
-					actual: envelope.len(),
-				})?,
+				.expect("the parsed AES-256-GCM-SIV nonce has a fixed size"),
 			ciphertext: &envelope[HEADER_LEN..],
 			commitment: envelope[BASE_HEADER_LEN..HEADER_LEN]
 				.try_into()

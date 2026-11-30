@@ -1,7 +1,7 @@
-import type { ClientCtx } from "./ctx.ts";
-import { reportFailure } from "./events.ts";
-import { retireDemand } from "./freshness.ts";
-import { applyFreshness } from "./revalidation.ts";
+import type { ClientCtx } from "./ctx.js";
+import { reportFailure } from "./events.js";
+import { retireDemand } from "./freshness.js";
+import { applyFreshness } from "./revalidation.js";
 
 /** Loads the browser's current URL as a document after client navigation cannot complete. */
 export function reloadDocument(ctx: ClientCtx, cause: unknown): void {

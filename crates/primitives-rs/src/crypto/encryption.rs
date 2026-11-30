@@ -40,12 +40,9 @@
 //! data is authenticated separately and does not consume either plaintext capacity.
 //! An additional outer output-size limit can first be converted to a plaintext
 //! capacity with [`max_plaintext_len_for_envelope_limit`].
-internal_modules!(crate; envelope);
+pub(crate) mod envelope;
 mod reencryption;
 pub use crate::crypto::error::{DecryptError, EncryptError};
-#[cfg(feature = "__internal")]
-#[doc(hidden)]
-pub use envelope::encrypt_with_random_fill;
 pub use envelope::{
 	DecryptInput, EncryptInput, MAX_ASSOCIATED_DATA_LEN, MAX_ENVELOPE_LEN, MAX_PLAINTEXT_LEN,
 	MIN_ENVELOPE_LEN, decrypt, encrypt, envelope_len_for_plaintext_len,

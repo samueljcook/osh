@@ -5,13 +5,13 @@ use std::{any::Any, fmt, sync::Arc};
 use super::{
 	PayloadRole, PayloadRoleSupport, PayloadSchemaDeclaration, PayloadSchemaDeclarationFields,
 };
+use crate::contract::RepresentationPolicy;
 use crate::fleet::payload::state::FleetPayload;
 use crate::fleet::primitive_scope::PrimitiveScopeDeclaration;
-use crate::installation::contract::RepresentationPolicy;
 use crate::records::RecordIdentity;
 use crate::records::state_schema::{StateSchema, StateSchemaCapabilities};
+use crate::scope::selection::{ScopeBindingError, ScopeSelection};
 use crate::scope::{ScopeError, ScopeIdentity, ScopeOwner, ScopePolicy};
-use crate::upgrade::policy::scope::{CandidateScopePolicy, ScopedUpgradeCompatibilityError};
 
 /// Actual shared application schema retained for fixed synchronous payload operations.
 pub(crate) struct TypedManagedPayloadSchemaFields<T, C> {
@@ -60,7 +60,7 @@ pub(crate) enum ManagedPayloadFailureStage {
 }
 enum ManagedPayloadCause {
 	Scope(ScopeError),
-	Candidate(ScopedUpgradeCompatibilityError),
+	Candidate(ScopeBindingError),
 	App,
 }
 struct ManagedPayloadFailureContext {
@@ -115,7 +115,7 @@ trait ErasedManagedPayload: Send + Sync {
 		&self,
 		intrinsic: &PrimitiveScopeDeclaration<'_, '_>,
 		policy: ScopePolicy,
-	) -> Result<CandidateScopePolicy, ManagedPayloadError>;
+	) -> Result<ScopeSelection, ManagedPayloadError>;
 	fn prepare_selected_writer_conversion(
 		&self,
 		scope: &ScopeIdentity,
@@ -196,7 +196,7 @@ where
 		&self,
 		intrinsic: &PrimitiveScopeDeclaration<'_, '_>,
 		policy: ScopePolicy,
-	) -> Result<CandidateScopePolicy, ManagedPayloadError> {
+	) -> Result<ScopeSelection, ManagedPayloadError> {
 		let scope = intrinsic.identity();
 		let payload = self.declaration(scope);
 		let context = self.failure_context(
@@ -204,7 +204,7 @@ where
 			ManagedPayloadOperation::BindFinalCandidate,
 			ManagedPayloadFailureStage::Binding,
 		);
-		CandidateScopePolicy::from_payload_primitive(intrinsic, &payload, policy).map_err(|error| {
+		ScopeSelection::from_payload_primitive(intrinsic, &payload, policy).map_err(|error| {
 			ManagedPayloadError {
 				context,
 				source: ManagedPayloadCause::Candidate(error),
@@ -281,7 +281,7 @@ impl ManagedPayloadRegistration {
 		&self,
 		intrinsic: &PrimitiveScopeDeclaration<'_, '_>,
 		policy: ScopePolicy,
-	) -> Result<CandidateScopePolicy, ManagedPayloadError> {
+	) -> Result<ScopeSelection, ManagedPayloadError> {
 		self.code.bind_final_candidate(intrinsic, policy)
 	}
 	pub(crate) fn prepare_selected_writer_conversion(

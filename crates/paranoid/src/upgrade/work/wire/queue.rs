@@ -1,7 +1,7 @@
 //! Queue payload conversion checkpoints use work format version 2.
 
 use super::super::UpgradeWorkError;
-use crate::installation::contract::policy_wire::ComponentPolicyWire;
+use crate::contract::policy_wire::ComponentPolicyWire;
 use crate::records::RecordKey;
 use crate::upgrade::policy::request::PolicyUpgradeRequestError;
 use crate::upgrade::work::queue_checkpoint::{QueueJobConversionCheckpoint, QueueJobScanProgress};

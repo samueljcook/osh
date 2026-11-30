@@ -7,9 +7,16 @@ import {
 	Queue,
 	Scope,
 } from "effect";
-import type { ResolvedDevServer } from "../config/resolve-config.ts";
-import type { DevPortIssue } from "./ports.ts";
-import { startDevServerProcess } from "./server-process.ts";
+import type { ResolvedDevServer } from "../config/resolve-config.js";
+import type { DevPortIssue } from "./ports.js";
+import {
+	beginProcessStop,
+	finishProcessStop,
+	observeProcessExit,
+	observeProcessReady,
+	type ProcessOwnership,
+} from "./process-ownership.js";
+import { startDevServerProcess } from "./server-process.js";
 
 /*
 The application's own server process during one development session. The
@@ -79,25 +86,10 @@ export function superviseApplicationProcess(input: {
 		// process, and the process sees that its end was requested.
 		const processScope = yield* Scope.fork(yield* Effect.scope);
 		const unexpectedExits = yield* Queue.unbounded<Cause.Cause<unknown>>();
-		type Process = {
-			readonly fiber: Deferred.Deferred<Fiber.Fiber<never, unknown>>;
-			observation: "starting" | "ready" | "exited";
+		type Process = Deferred.Deferred<Fiber.Fiber<never, unknown>>;
+		let ownership: ProcessOwnership<Process, Deferred.Deferred<void>> = {
+			kind: "idle",
 		};
-		/**
-		 * In `idle`, no process runs and Vorma holds the port, unless holding it
-		 * failed. In `stopping`, the process ends, either because the session
-		 * stops it or because it exited, and Vorma then holds the port again.
-		 */
-		type ProcessOwnership =
-			| { readonly kind: "idle" }
-			| { readonly kind: "running"; readonly process: Process }
-			| {
-					readonly kind: "stopping";
-					readonly process: Process;
-					/** Succeeds when the process has ended and Vorma holds the port again. */
-					readonly completed: Deferred.Deferred<void>;
-			  };
-		let ownership: ProcessOwnership = { kind: "idle" };
 
 		/** Holds the port after a process has ended, reporting a failure to hold it as an unexpected exit. */
 		const holdPortAfterExit = applicationPort.hold.pipe(
@@ -113,20 +105,17 @@ export function superviseApplicationProcess(input: {
 				if (ownership.kind === "stopping") {
 					return Deferred.await(ownership.completed);
 				}
-				const stopping = {
-					kind: "stopping",
-					process: ownership.process,
-					completed: Deferred.makeUnsafe<void>(),
-				} as const;
+				const stopping = beginProcessStop(
+					ownership,
+					Deferred.makeUnsafe<void>(),
+				);
 				ownership = stopping;
-				return Deferred.await(stopping.process.fiber).pipe(
+				return Deferred.await(stopping.process).pipe(
 					Effect.flatMap(Fiber.interrupt),
 					Effect.andThen(holdPortAfterExit),
 					Effect.ensuring(
 						Effect.sync(() => {
-							if (ownership === stopping) {
-								ownership = { kind: "idle" };
-							}
+							ownership = finishProcessStop(ownership, stopping);
 						}).pipe(
 							Effect.andThen(
 								Deferred.succeed(stopping.completed, undefined),
@@ -160,17 +149,15 @@ export function superviseApplicationProcess(input: {
 						server: input.server,
 						executable: launch.executable,
 					});
-					yield* applicationPort.release;
 					const ready = yield* Deferred.make<void, unknown>();
-					const process: Process = {
-						fiber: yield* Deferred.make<
-							Fiber.Fiber<never, unknown>
-						>(),
-						observation: "starting",
-					};
-					ownership = { kind: "running", process };
+					const process =
+						yield* Deferred.make<Fiber.Fiber<never, unknown>>();
+					ownership = { kind: "starting", process };
 					const fiber = yield* Effect.scoped(
 						Effect.gen(function* () {
+							yield* Effect.uninterruptible(
+								applicationPort.release,
+							);
 							const server = yield* startDevServerProcess({
 								cmd,
 								configDir: input.configDir,
@@ -180,50 +167,54 @@ export function superviseApplicationProcess(input: {
 									launch.expectedClientBuildId,
 								waitingMsgDelay: "10 seconds",
 							});
-							process.observation = "ready";
-							yield* Deferred.succeed(ready, undefined);
+							ownership = observeProcessReady(ownership, process);
+							if (
+								ownership.kind === "ready" &&
+								ownership.process === process
+							) {
+								yield* Deferred.succeed(ready, undefined);
+							}
 							return yield* server.unexpectedExit;
 						}),
 					).pipe(
 						Effect.interruptible,
 						Effect.tapCause((cause) => {
-							const wasReady = process.observation === "ready";
-							process.observation = "exited";
-							if (
-								ownership.kind === "stopping" &&
-								ownership.process === process
-							) {
-								// The session stops the process and holds the port.
+							const exit = observeProcessExit(ownership, process);
+							if (exit.kind === "settle-start") {
 								return Deferred.failCause(ready, cause);
 							}
-							const exited = {
-								kind: "stopping",
-								process,
-								completed: Deferred.makeUnsafe<void>(),
-							} as const;
+							const exited = beginProcessStop(
+								exit.active,
+								Deferred.makeUnsafe<void>(),
+							);
 							ownership = exited;
 							return Effect.gen(function* () {
 								yield* holdPortAfterExit;
-								if (ownership === exited) {
-									ownership = { kind: "idle" };
-								}
+								ownership = finishProcessStop(
+									ownership,
+									exited,
+								);
 								yield* Deferred.succeed(
 									exited.completed,
 									undefined,
 								);
 								yield* Deferred.failCause(ready, cause);
 								// An exit before readiness fails `start` instead.
-								if (wasReady) {
+								if (exit.reportExit) {
 									yield* Queue.offer(unexpectedExits, cause);
 								}
 							});
 						}),
 						Effect.forkIn(processScope),
 					);
-					yield* Deferred.succeed(process.fiber, fiber);
+					yield* Deferred.succeed(process, fiber);
 					yield* restore(Deferred.await(ready)).pipe(
 						Effect.onExit((exit) => {
-							return Exit.isFailure(exit) ? stop : Effect.void;
+							return Exit.isFailure(exit) &&
+								ownership.kind !== "idle" &&
+								ownership.process === process
+								? stop
+								: Effect.void;
 						}),
 					);
 				});
@@ -233,7 +224,8 @@ export function superviseApplicationProcess(input: {
 		return {
 			start,
 			stop,
-			testProcessRunning: () => ownership.kind === "running",
+			testProcessRunning: () =>
+				ownership.kind === "starting" || ownership.kind === "ready",
 			/** Reports each started process's unrequested exit, and each failure to hold the port after a process ended. */
 			unexpectedExit: Queue.take(unexpectedExits),
 		};

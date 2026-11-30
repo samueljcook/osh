@@ -1,12 +1,13 @@
 import { Effect, Result } from "effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import { encodeUtf8 } from "primitives-ts/encoding/utf8";
 import {
 	writeFileAtomically,
 	type AtomicWriteError,
 } from "primitives-ts/fs/atomic-writes/node";
-import { GENERATED_SOURCE_HEADER } from "../generation/render-source-text.ts";
-import { describeCause } from "../issues.ts";
+import { GENERATED_SOURCE_HEADER } from "../generation/render-source-text.js";
+import { describeCause } from "../issues.js";
 
 export type GeneratedSourceConflictIssue = {
 	readonly _tag: "GeneratedSourceConflictIssue";
@@ -64,10 +65,19 @@ export function writeOutputFile(input: {
 		yield* fileSystem.makeDirectory(path.dirname(input.filePath), {
 			recursive: true,
 		});
+		const encoded = encodeUtf8(input.source, { invalidText: "reject" });
+		if (encoded.kind === "error") {
+			return yield* Effect.fail({
+				_tag: "GeneratedSourceWriteIssue",
+				filePath: input.filePath,
+				msg: `Could not write ${input.filePath}: generated source contains an unpaired UTF-16 surrogate`,
+				cause: encoded.error,
+			} satisfies GeneratedSourceWriteIssue);
+		}
 		const written = yield* Effect.promise(() => {
 			return writeFileAtomically({
 				filePath: input.filePath,
-				bytes: new TextEncoder().encode(input.source),
+				bytes: encoded.value,
 				permissions: { kind: "platform-default" },
 				replacement: "if-changed",
 				durability: "none",

@@ -1,8 +1,8 @@
 //! Identified ordinary read errors retain typed codec causes without generic formatting bounds.
 
 use super::{PayloadPointError, PayloadPointFamily};
+use crate::db::ProtocolError;
 use crate::db::{DatabaseError, TransactionFailure};
-use crate::installation::ProtocolError;
 use crate::records::RecordIdentity;
 use crate::records::postgres::StateStorageError;
 use crate::runtime::admission::{NativeAdmissionError, NativeOperationError};

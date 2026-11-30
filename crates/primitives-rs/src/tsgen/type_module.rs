@@ -6,7 +6,7 @@ use super::declarations::{SharedTypeNameConflict, split_phase_key};
 use super::render::{
 	TsContractError, is_valid_type_name, render_exported_type_def, render_type_ref,
 };
-use super::{TypeDef, TypePhase, TypeRef, TypeRegistry};
+use super::{TypeDef, TypeIdentity, TypePhase, TypeRef, TypeRegistry};
 
 /// How a module names serialize and deserialize definitions.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -179,18 +179,17 @@ impl TypeModule {
 			for key in original_keys {
 				module.keys.insert(key, def.key().to_owned());
 			}
-			let mut resolved = TypeDef::new(def.key(), &name, def.type_ref().clone())
-				.set_type_params(def.type_params().to_vec());
+			let mut resolved = TypeDef::new(
+				TypeIdentity {
+					registry_key: def.key(),
+					export_name: &name,
+				},
+				def.type_ref().clone(),
+			)
+			.set_type_params(def.type_params().to_vec());
 			if let Some(docs) = def.docs() {
 				resolved = resolved.set_docs(docs);
 			}
-			let mut checked = String::new();
-			render_exported_type_def(&resolved, &mut checked).map_err(|source| {
-				ModuleError::Render {
-					name: Some(name),
-					source,
-				}
-			})?;
 			module.definitions.push(resolved);
 		}
 		for def in &mut module.definitions {
@@ -199,6 +198,13 @@ impl TypeModule {
 				&module.names,
 				&module.keys,
 			));
+		}
+		for def in &module.definitions {
+			let mut checked = String::new();
+			render_exported_type_def(def, &mut checked).map_err(|source| ModuleError::Render {
+				name: Some(def.name().to_owned()),
+				source,
+			})?;
 		}
 		Ok(module)
 	}
@@ -295,8 +301,10 @@ fn rename_references(
 			name,
 			type_args,
 		} => Some(TypeRef::generic(
-			keys.get(key).unwrap_or(key),
-			names.get(key).unwrap_or(name),
+			TypeIdentity {
+				registry_key: keys.get(key).unwrap_or(key),
+				export_name: names.get(key).unwrap_or(name),
+			},
 			type_args
 				.iter()
 				.map(|arg| rename_references(arg, names, keys))

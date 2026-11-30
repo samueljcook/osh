@@ -152,8 +152,8 @@ impl<E> Body<E> {
 		self.cancel.cancel();
 		delivery.receiver.close();
 		match producer {
-			ProducerState::Running(producer) => {
-				producer.abort();
+			ProducerState::Running(task) => {
+				task.abort();
 				None
 			}
 			ProducerState::Completed(result) => result.err(),
@@ -164,14 +164,7 @@ impl<E> Body<E> {
 impl<E> Unpin for Body<E> {}
 impl<E> Drop for Body<E> {
 	fn drop(&mut self) {
-		self.cancel.cancel();
-		if let BodyState::Streaming {
-			producer: ProducerState::Running(producer),
-			..
-		} = &self.state
-		{
-			producer.abort();
-		}
+		self.end();
 	}
 }
 impl<E> HttpBody for Body<E> {
@@ -196,13 +189,16 @@ impl<E> HttpBody for Body<E> {
 				Ok(result) => result.map_err(BodyError::Producer),
 				Err(error) => Err(BodyError::Task(error)),
 			});
-			// Escaped sender clones must not hold the response open after completion.
 			delivery.receiver.close();
 		}
 		match delivery.receiver.poll_recv(cx) {
 			Poll::Ready(Some(bytes)) => {
 				if let Some((interval, timer)) = &mut delivery.keepalive {
-					timer.as_mut().reset(Instant::now() + *interval);
+					if let Some(deadline) = Instant::now().checked_add(*interval) {
+						timer.as_mut().reset(deadline);
+					} else {
+						delivery.keepalive = None;
+					}
 				}
 				return Poll::Ready(Some(Ok(Frame::data(bytes))));
 			}
@@ -214,7 +210,11 @@ impl<E> HttpBody for Body<E> {
 		if let Some((interval, timer)) = &mut delivery.keepalive
 			&& timer.as_mut().poll(cx).is_ready()
 		{
-			timer.as_mut().reset(Instant::now() + *interval);
+			if let Some(deadline) = Instant::now().checked_add(*interval) {
+				timer.as_mut().reset(deadline);
+			} else {
+				delivery.keepalive = None;
+			}
 			return Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b":\n\n")))));
 		}
 		Poll::Pending
@@ -248,32 +248,34 @@ where
 		}) {
 		return Err(ServerOptionsError);
 	}
-	let cancel = options.cancellation_token.child_token();
+	let delivery_cancel = options.cancellation_token.child_token();
+	let task_cancel = delivery_cancel.child_token();
 	let (sender, receiver) = mpsc::channel(options.buffer_capacity.get());
 	let sink = EventSender {
 		sender,
 		max_size: options.max_frame_size.get(),
-		cancel: cancel.clone(),
+		cancel: task_cancel.clone(),
 	};
-	let producer_cancel = cancel.clone();
 	let producer = tokio::spawn(async move {
+		// Sender clones close when the producer exits, even while the body is idle.
+		let _close_senders = task_cancel.drop_guard_ref();
 		tokio::select! { biased;
-			_ = producer_cancel.cancelled() => Ok(()),
-			result = async { producer_fn(sink, producer_cancel.clone()).await } => result,
+			_ = task_cancel.cancelled() => Ok(()),
+			result = async { producer_fn(sink, task_cancel.clone()).await } => result,
 		}
 	});
 	let body = Body {
 		state: BodyState::Streaming {
 			delivery: BodyDelivery {
 				receiver,
-				cancelled: Box::pin(cancel.clone().cancelled_owned()),
+				cancelled: Box::pin(delivery_cancel.clone().cancelled_owned()),
 				keepalive: options
 					.keepalive_interval
 					.map(|interval| (interval, Box::pin(tokio::time::sleep(interval)))),
 			},
 			producer: ProducerState::Running(producer),
 		},
-		cancel,
+		cancel: delivery_cancel,
 	};
 	let mut response = Response::new(body);
 	response

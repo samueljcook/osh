@@ -12,11 +12,19 @@ enum CatchUnwindState<F> {
 	Completed,
 }
 
-/// Polls an [`Unpin`] future while catching unwinding panics from `poll` and `Drop`.
+enum PollStep<F, T> {
+	Pending(F),
+	Ready(T),
+}
+
+/// Polls an [`Unpin`] future while catching unwinding panics from `poll` and from
+/// dropping the inner future when `poll` completes or unwinds. Dropping
+/// [`CatchUnwind`] before completion drops the inner future without catching panics.
 ///
 /// Callers that hold an unpinned future can pin it on the stack with [`std::pin::pin!`] or on the
 /// heap with [`CatchUnwind::new_boxed`]. Returned panic payloads remain opaque so that callers do
 /// not accidentally format secret values from panic messages.
+#[must_use = "futures do nothing unless you `.await` or poll them"]
 pub struct CatchUnwind<F> {
 	state: CatchUnwindState<F>,
 }
@@ -54,20 +62,19 @@ impl<F: Future + Unpin> Future for CatchUnwind<F> {
 		};
 		let result = catch_unwind(AssertUnwindSafe(move || {
 			match Pin::new(&mut future).poll(ctx) {
-				Poll::Pending => (Some(future), None),
+				Poll::Pending => PollStep::Pending(future),
 				Poll::Ready(output) => {
 					drop(future);
-					(None, Some(output))
+					PollStep::Ready(output)
 				}
 			}
 		}));
 		match result {
-			Ok((Some(future), None)) => {
+			Ok(PollStep::Pending(future)) => {
 				this.state = CatchUnwindState::Polling(future);
 				Poll::Pending
 			}
-			Ok((None, Some(output))) => Poll::Ready(Ok(output)),
-			Ok(_) => unreachable!("CatchUnwind poll returns either Pending with future or Ready"),
+			Ok(PollStep::Ready(output)) => Poll::Ready(Ok(output)),
 			Err(payload) => Poll::Ready(Err(payload)),
 		}
 	}
