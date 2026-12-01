@@ -40,13 +40,15 @@ pub(crate) type VormaBody = Full<Bytes>;
 
 pub(crate) const CLIENT_BUILD_ID_HEADER: HeaderName =
 	HeaderName::from_static("x-vorma-client-build-id");
+pub(crate) const CONTRACT_VERSION_HEADER: HeaderName =
+	HeaderName::from_static("x-vorma-contract-version");
 pub(crate) const BUILD_SKEW_HEADER: HeaderName = HeaderName::from_static("x-vorma-build-skew");
-pub(crate) const CLIENT_REDIRECT_HEADER: HeaderName = HeaderName::from_static("x-client-redirect");
+pub(crate) const CLIENT_REDIRECT_HEADER: HeaderName = HeaderName::from_static("x-vorma-redirect");
 pub(crate) const CLIENT_REDIRECT_STATUS_HEADER: HeaderName =
-	HeaderName::from_static("x-client-redirect-status");
+	HeaderName::from_static("x-vorma-redirect-status");
 pub(crate) const NO_OUTPUT_HEADER: HeaderName = HeaderName::from_static("x-vorma-no-output");
 pub(crate) const ACCEPTS_CLIENT_REDIRECT_HEADER: HeaderName =
-	HeaderName::from_static("x-accepts-client-redirect");
+	HeaderName::from_static("x-vorma-accepts-client-redirect");
 
 const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
 const HTML_CONTENT_TYPE: &str = "text/html; charset=utf-8";
@@ -69,6 +71,7 @@ pub(crate) fn is_json_content_type(value: &HeaderValue) -> bool {
 fn is_framework_owned(name: &HeaderName) -> bool {
 	[
 		&CLIENT_BUILD_ID_HEADER,
+		&CONTRACT_VERSION_HEADER,
 		&BUILD_SKEW_HEADER,
 		&CLIENT_REDIRECT_HEADER,
 		&CLIENT_REDIRECT_STATUS_HEADER,
@@ -136,6 +139,7 @@ pub(crate) enum RedirectForm {
 fn replay_headers(
 	contribution: &Contribution,
 	client_build_id: &ClientBuildId,
+	contract_version: &HeaderValue,
 ) -> Result<HeaderMap, FinalizeError> {
 	let mut headers = HeaderMap::new();
 	for change in &contribution.header_changes {
@@ -154,6 +158,7 @@ fn replay_headers(
 		CLIENT_BUILD_ID_HEADER,
 		client_build_id.header_value().clone(),
 	);
+	headers.insert(CONTRACT_VERSION_HEADER, contract_version.clone());
 	Ok(headers)
 }
 
@@ -177,11 +182,16 @@ enum ResponseBody {
 struct Finalization<'a> {
 	contribution: &'a Contribution,
 	client_build_id: &'a ClientBuildId,
+	contract_version: &'a HeaderValue,
 	content: RequestedContent,
 }
 
 fn finalize_with(input: Finalization<'_>) -> Result<Response<VormaBody>, FinalizeError> {
-	let mut headers = replay_headers(input.contribution, input.client_build_id)?;
+	let mut headers = replay_headers(
+		input.contribution,
+		input.client_build_id,
+		input.contract_version,
+	)?;
 	let mut status = input.contribution.status.unwrap_or(StatusCode::OK);
 	let body = match input.content {
 		RequestedContent::Body(body) => body,
@@ -260,10 +270,12 @@ pub(crate) fn finalize_json(
 	json: String,
 	contribution: &Contribution,
 	client_build_id: &ClientBuildId,
+	contract_version: &HeaderValue,
 ) -> Result<Response<VormaBody>, FinalizeError> {
 	finalize_with(Finalization {
 		contribution,
 		client_build_id,
+		contract_version,
 		content: RequestedContent::Body(ResponseBody::NavPayloadJson(Bytes::from(json))),
 	})
 	.map(with_view_cache_control)
@@ -274,10 +286,12 @@ pub(crate) fn finalize_html(
 	html: String,
 	contribution: &Contribution,
 	client_build_id: &ClientBuildId,
+	contract_version: &HeaderValue,
 ) -> Result<Response<VormaBody>, FinalizeError> {
 	finalize_with(Finalization {
 		contribution,
 		client_build_id,
+		contract_version,
 		content: RequestedContent::Body(ResponseBody::Html(Bytes::from(html))),
 	})
 	.map(with_view_cache_control)
@@ -289,12 +303,14 @@ pub(crate) fn finalize_api_endpoint_success(
 	output: Option<&RawValue>,
 	contribution: &Contribution,
 	client_build_id: &ClientBuildId,
+	contract_version: &HeaderValue,
 ) -> Result<Response<VormaBody>, FinalizeError> {
 	let body = output.map(|output| Bytes::copy_from_slice(output.get().as_bytes()));
 	let has_body = body.is_some();
 	let mut response = finalize_with(Finalization {
 		contribution,
 		client_build_id,
+		contract_version,
 		content: RequestedContent::Body(
 			body.map_or(ResponseBody::Empty, ResponseBody::ApiEndpointJson),
 		),
@@ -312,10 +328,12 @@ pub(crate) fn finalize_api_endpoint_success(
 pub(crate) fn finalize_not_modified(
 	contribution: &Contribution,
 	client_build_id: &ClientBuildId,
+	contract_version: &HeaderValue,
 ) -> Result<Response<VormaBody>, FinalizeError> {
 	finalize_with(Finalization {
 		contribution,
 		client_build_id,
+		contract_version,
 		content: RequestedContent::Body(ResponseBody::Empty),
 	})
 }
@@ -326,6 +344,7 @@ pub(crate) fn finalize_api_endpoint_failure(
 	public_error: Option<&PublicError>,
 	contribution: &Contribution,
 	client_build_id: &ClientBuildId,
+	contract_version: &HeaderValue,
 ) -> Result<Response<VormaBody>, FinalizeError> {
 	let envelope = EndpointErrorEnvelope {
 		failure: FailureWire {
@@ -337,6 +356,7 @@ pub(crate) fn finalize_api_endpoint_failure(
 	finalize_with(Finalization {
 		contribution,
 		client_build_id,
+		contract_version,
 		content: RequestedContent::Body(ResponseBody::ApiEndpointJson(Bytes::from(body))),
 	})
 }
@@ -348,10 +368,12 @@ pub(crate) fn finalize_page_redirect(
 	redirect: ResolvedRedirect,
 	contribution: &Contribution,
 	client_build_id: &ClientBuildId,
+	contract_version: &HeaderValue,
 ) -> Result<Response<VormaBody>, FinalizeError> {
 	finalize_with(Finalization {
 		contribution,
 		client_build_id,
+		contract_version,
 		content: RequestedContent::Redirect(redirect),
 	})
 	.map(with_view_cache_control)
@@ -362,10 +384,12 @@ pub(crate) fn finalize_api_endpoint_redirect(
 	redirect: ResolvedRedirect,
 	contribution: &Contribution,
 	client_build_id: &ClientBuildId,
+	contract_version: &HeaderValue,
 ) -> Result<Response<VormaBody>, FinalizeError> {
 	finalize_with(Finalization {
 		contribution,
 		client_build_id,
+		contract_version,
 		content: RequestedContent::Redirect(redirect),
 	})
 }
@@ -420,6 +444,7 @@ pub(crate) fn finalize_or_report(
 pub(crate) fn finalize_api_endpoint_or_report(
 	result: Result<Response<VormaBody>, FinalizeError>,
 	client_build_id: &ClientBuildId,
+	contract_version: &HeaderValue,
 ) -> Response<VormaBody> {
 	result.unwrap_or_else(|error| {
 		tracing::error!(error = %error, "Vorma could not assemble a response");
@@ -432,6 +457,7 @@ pub(crate) fn finalize_api_endpoint_or_report(
 					..Contribution::default()
 				},
 				client_build_id,
+				contract_version,
 			),
 			client_build_id,
 		)
@@ -447,5 +473,16 @@ pub(crate) fn finalize_readiness(client_build_id: &ClientBuildId) -> Response<Vo
 		CLIENT_BUILD_ID_HEADER,
 		client_build_id.header_value().clone(),
 	);
+	response
+}
+
+pub(crate) fn finalize_dev_critical_css(css: &str) -> Response<VormaBody> {
+	let mut response = Response::new(Full::new(Bytes::copy_from_slice(css.as_bytes())));
+	let headers = response.headers_mut();
+	headers.insert(
+		CONTENT_TYPE,
+		HeaderValue::from_static("text/css; charset=utf-8"),
+	);
+	headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
 	response
 }

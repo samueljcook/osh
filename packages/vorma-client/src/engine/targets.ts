@@ -6,7 +6,7 @@ import {
 } from "primitives-ts/results";
 import type { RawTarget } from "../protocol/generated-types.js";
 import { buildHref } from "../protocol/href.js";
-import { getCurrentCtx } from "./current.js";
+import type { ClientCtx } from "./ctx.js";
 
 /** Whether the URL is a `javascript:` URL, which runs script when a browser follows it, so that no target accepts it. */
 export function checkJavascriptUrl(url: URL): boolean {
@@ -15,11 +15,12 @@ export function checkJavascriptUrl(url: URL): boolean {
 
 /**
  * Turns a target into an origin-relative href, or an error message. A raw
- * href is used as written, except that a `javascript:` URL is an error. Whether
- * Vercel skew protection is on comes from the current client, and it is off
- * when no client exists.
+ * href is used as written, except that a `javascript:` URL is an error.
  */
-export function resolveTargetHref(target: RawTarget): Result<string, string> {
+export function resolveTargetHref(
+	target: RawTarget,
+	reservedDeploymentQueryParam?: string,
+): Result<string, string> {
 	if (target.href !== undefined) {
 		const url = callWithResult(
 			() => new URL(target.href, window.location.href),
@@ -31,7 +32,6 @@ export function resolveTargetHref(target: RawTarget): Result<string, string> {
 	if (typeof target.pattern !== "string") {
 		return createErrorResult("a target needs an href or a pattern");
 	}
-	const metadata = getCurrentCtx()?.bootMetadata;
 	const built = buildHref({
 		kind: "view",
 		pattern: target.pattern,
@@ -39,11 +39,21 @@ export function resolveTargetHref(target: RawTarget): Result<string, string> {
 		splatValues: target.splatValues,
 		search: { kind: "input", input: target.input },
 		hash: target.hash,
-		skewProtectionEnabled:
-			metadata?.kind === "read" &&
-			metadata.metadata.deploymentId !== undefined,
+		reservedDeploymentQueryParam,
 	});
 	return built.kind === "ok" ? built : createErrorResult(built.error.msg);
+}
+
+/** Resolves a target href using `ctx`'s deployment skew-protection configuration. */
+export function resolveClientTargetHref(
+	ctx: ClientCtx,
+	target: RawTarget,
+): Result<string, string> {
+	const reservedDeploymentQueryParam =
+		ctx.bootMetadata.kind === "read"
+			? ctx.bootMetadata.metadata.deployment?.queryParam
+			: undefined;
+	return resolveTargetHref(target, reservedDeploymentQueryParam);
 }
 
 /** Whether `navigate` handles the URL in this document: HTTP or HTTPS on the document's origin. */

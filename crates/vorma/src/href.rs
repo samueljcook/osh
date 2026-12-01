@@ -20,8 +20,7 @@ use crate::outcome::{RedirectingApiEndpoint, ResolveTarget};
 use crate::plan::{ApiEndpointNode, ClassifiedRequest, CurrentPlan, Plan, ViewNode};
 use crate::result::{ApiEndpointTarget, PageTarget, RedirectStatus};
 use crate::search::{
-	DEPLOYMENT_QUERY_KEY, DeploymentQueryKey, PermittedStrings, QueryIndex, SearchShape,
-	VIEW_PAYLOAD_QUERY_KEY, serialize_search_params,
+	PermittedStrings, QueryIndex, SearchShape, VIEW_PAYLOAD_QUERY_KEY, serialize_search_params,
 };
 
 /// Turns page targets into hrefs. Every handler context has one as
@@ -145,7 +144,7 @@ impl std::error::Error for HrefError {}
 /// a request read.
 pub(crate) struct CurrentPlanTargetResolver<State> {
 	pub(crate) plan: Arc<CurrentPlan<State>>,
-	pub(crate) deployment_query_key: DeploymentQueryKey,
+	pub(crate) reserved_deployment_query_key: Option<String>,
 }
 
 impl<State: Send + Sync + 'static> ResolveTarget for CurrentPlanTargetResolver<State> {
@@ -153,7 +152,7 @@ impl<State: Send + Sync + 'static> ResolveTarget for CurrentPlanTargetResolver<S
 		self.plan
 			.read_serving_plan()
 			.map_err(|error| error.to_string())?
-			.resolve_page_target(target, self.deployment_query_key)
+			.resolve_page_target(target, self.reserved_deployment_query_key.as_deref())
 	}
 
 	fn resolve_api_endpoint_target(
@@ -165,20 +164,25 @@ impl<State: Send + Sync + 'static> ResolveTarget for CurrentPlanTargetResolver<S
 		self.plan
 			.read_serving_plan()
 			.map_err(|error| error.to_string())?
-			.resolve_api_endpoint_target(redirecting, target, status, self.deployment_query_key)
+			.resolve_api_endpoint_target(
+				redirecting,
+				target,
+				status,
+				self.reserved_deployment_query_key.as_deref(),
+			)
 	}
 }
 
 /// Resolves the targets of one request with the plan that the request uses.
 pub(crate) struct PlanTargetResolver<State> {
 	pub(crate) plan: Arc<Plan<State>>,
-	pub(crate) deployment_query_key: DeploymentQueryKey,
+	pub(crate) reserved_deployment_query_key: Option<String>,
 }
 
 impl<State: Send + Sync + 'static> ResolveTarget for PlanTargetResolver<State> {
 	fn resolve_page_target(&self, target: &PageTarget) -> Result<String, String> {
 		self.plan
-			.resolve_page_target(target, self.deployment_query_key)
+			.resolve_page_target(target, self.reserved_deployment_query_key.as_deref())
 	}
 
 	fn resolve_api_endpoint_target(
@@ -191,24 +195,24 @@ impl<State: Send + Sync + 'static> ResolveTarget for PlanTargetResolver<State> {
 			redirecting,
 			target,
 			status,
-			self.deployment_query_key,
+			self.reserved_deployment_query_key.as_deref(),
 		)
 	}
 }
 
 impl<State> Plan<State> {
-	/// The href of a page target. While skew protection reserves the query
-	/// key `dpl`, the target's search input cannot use it, because the server
+	/// The href of a page target. While deployment skew protection reserves a
+	/// query key, the target's search input cannot use it because the server
 	/// removes it from a page's query.
 	fn resolve_page_target(
 		&self,
 		target: &PageTarget,
-		deployment_query_key: DeploymentQueryKey,
+		reserved_deployment_query_key: Option<&str>,
 	) -> Result<String, String> {
 		let node = self
 			.find_view_node(target.pattern)
 			.ok_or_else(|| "no view loader or view declares this pattern".to_owned())?;
-		let search_entries = resolve_search(node, target, deployment_query_key)?;
+		let search_entries = resolve_search(node, target, reserved_deployment_query_key)?;
 		let parts = HrefParts {
 			kind: PatternKind::View,
 			pattern: &node.pattern,
@@ -223,15 +227,14 @@ impl<State> Plan<State> {
 		Ok(href)
 	}
 
-	/// The href of an endpoint target. While skew protection reserves the query
-	/// key `dpl`, the target's search input cannot use it, because Vercel reads
-	/// it to choose the deployment that serves the follow-up request.
+	/// The href of an endpoint target. While deployment skew protection
+	/// reserves a query key, the target's search input cannot use it.
 	fn resolve_api_endpoint_target(
 		&self,
 		redirecting: &RedirectingApiEndpoint,
 		target: &ApiEndpointTarget,
 		status: RedirectStatus,
-		deployment_query_key: DeploymentQueryKey,
+		reserved_deployment_query_key: Option<&str>,
 	) -> Result<String, String> {
 		let follow_up = follow_up_method(status, &redirecting.method);
 		let node = self
@@ -266,7 +269,7 @@ impl<State> Plan<State> {
 			}
 			Vec::new()
 		} else {
-			resolve_api_endpoint_search(node, target, deployment_query_key)?
+			resolve_api_endpoint_search(node, target, reserved_deployment_query_key)?
 		};
 		let parts = HrefParts {
 			kind: PatternKind::ApiEndpoint,
@@ -368,7 +371,7 @@ fn follow_up_method(status: RedirectStatus, method: &Method) -> Method {
 fn resolve_api_endpoint_search<State>(
 	node: &ApiEndpointNode<State>,
 	target: &ApiEndpointTarget,
-	deployment_query_key: DeploymentQueryKey,
+	reserved_deployment_query_key: Option<&str>,
 ) -> Result<Vec<(String, String)>, String> {
 	let input = match &target.input {
 		None => None,
@@ -394,7 +397,7 @@ fn resolve_api_endpoint_search<State>(
 		[shape],
 		SearchKeyRules {
 			kind: PatternKind::ApiEndpoint,
-			deployment_query_key,
+			reserved_deployment_query_key,
 			unread_by: "the endpoint's input type does not read",
 		},
 	)?;
@@ -511,7 +514,7 @@ fn accepts_search_key(shape: &SearchShape, key: &str) -> bool {
 struct SearchKeyRules<'a> {
 	/// Whether the target is a page or an endpoint.
 	kind: PatternKind,
-	deployment_query_key: DeploymentQueryKey,
+	reserved_deployment_query_key: Option<&'a str>,
 	/// The end of the message for keys that no shape reads.
 	unread_by: &'a str,
 }
@@ -520,24 +523,28 @@ struct SearchKeyRules<'a> {
 /// when it can.
 fn find_reserved_key_reason(
 	kind: PatternKind,
-	deployment_query_key: DeploymentQueryKey,
+	reserved_deployment_query_key: Option<&str>,
 	key: &str,
 ) -> Option<&'static str> {
-	match (kind, deployment_query_key, key) {
-		(PatternKind::View, _, VIEW_PAYLOAD_QUERY_KEY) => Some(
-			"which the server removes from a page's query because Vorma's wire protocol uses it",
-		),
-		(PatternKind::ApiEndpoint, _, VIEW_PAYLOAD_QUERY_KEY) => {
-			Some("which Vorma's wire protocol reserves")
-		}
-		(PatternKind::View, DeploymentQueryKey::Reserved, DEPLOYMENT_QUERY_KEY) => {
-			Some("which the server removes from a page's query while Vercel skew protection is on")
-		}
-		(PatternKind::ApiEndpoint, DeploymentQueryKey::Reserved, DEPLOYMENT_QUERY_KEY) => Some(
-			"which Vercel skew protection reads to choose the deployment that serves the request",
-		),
-		_ => None,
+	if key == VIEW_PAYLOAD_QUERY_KEY {
+		return Some(match kind {
+			PatternKind::View => {
+				"which the server removes from a page's query because Vorma's wire protocol uses it"
+			}
+			PatternKind::ApiEndpoint => "which Vorma's wire protocol reserves",
+		});
 	}
+	if reserved_deployment_query_key == Some(key) {
+		return Some(match kind {
+			PatternKind::View => {
+				"which the server removes from a page's query while deployment skew protection is on"
+			}
+			PatternKind::ApiEndpoint => {
+				"which deployment skew protection reads to choose the deployment that serves the request"
+			}
+		});
+	}
+	None
 }
 
 /// Fails for a search input with a key that the transport reserves or with
@@ -548,7 +555,7 @@ fn check_search_keys<'a>(
 	rules: SearchKeyRules<'_>,
 ) -> Result<(), String> {
 	let reserved = object.keys().find_map(|key| {
-		find_reserved_key_reason(rules.kind, rules.deployment_query_key, key)
+		find_reserved_key_reason(rules.kind, rules.reserved_deployment_query_key, key)
 			.map(|reason| (key, reason))
 	});
 	if let Some((key, reason)) = reserved {
@@ -585,7 +592,7 @@ fn check_search_keys<'a>(
 fn resolve_search<State>(
 	node: &ViewNode<State>,
 	target: &PageTarget,
-	deployment_query_key: DeploymentQueryKey,
+	reserved_deployment_query_key: Option<&str>,
 ) -> Result<Vec<(String, String)>, String> {
 	let input = match &target.input {
 		None => None,
@@ -616,7 +623,7 @@ fn resolve_search<State>(
 		owners().map(|(_, shape)| shape),
 		SearchKeyRules {
 			kind: PatternKind::View,
-			deployment_query_key,
+			reserved_deployment_query_key,
 			unread_by: "no loader at or above this pattern reads",
 		},
 	)?;
@@ -631,7 +638,7 @@ fn resolve_search<State>(
 		let parsed = query
 			.parse_search(shape)
 			.ok()
-			.filter(|value| (owner.declaration.is_search_input_valid_fn)(value.clone()))
+			.filter(|value| (owner.server.is_search_input_valid_fn)(value.clone()))
 			.ok_or_else(|| {
 				format!(
 					"the search input does not satisfy the input of the view loader {:?}",

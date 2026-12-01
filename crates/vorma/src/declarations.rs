@@ -24,7 +24,7 @@ use crate::outcome::{
 	from_task_middleware_result, from_view_loader_result, invalid_input_outcome,
 	invalid_server_result_outcome,
 };
-use crate::pattern::{ApiPatternParams, DecodedMatch, ViewPatternParams};
+use crate::pattern::{ApiPatternParams, DecodedMatch, ViewPatternParams, ViewPatternSearch};
 use crate::result::{ApiEndpointResult, Continue, Render, RequestRejected, TerminalOutcome};
 use crate::search::{SearchShape, SearchShapeError, derive_search_shape};
 use primitives_rs::http::form_data::{
@@ -114,7 +114,44 @@ impl<State> TaskMiddleware<State> {
 	}
 }
 
-/// A view loader: the server half of one view.
+/// A server view loader's compiled metadata and handler invoker.
+pub(crate) struct ServerViewLoader<State> {
+	pub(crate) derive_search_shape_fn: fn() -> Result<Option<SearchShape>, SearchShapeError>,
+	/// Whether a search value's fields decode as this loader's input.
+	pub(crate) is_search_input_valid_fn: fn(serde_json::Value) -> bool,
+	pub(crate) collect_types_fn: CollectTypes,
+	pub(crate) invoke_handler_fn: HandlerInvoker<Invocation<State, serde_json::Value>>,
+}
+
+impl<State> Clone for ServerViewLoader<State> {
+	fn clone(&self) -> Self {
+		Self {
+			derive_search_shape_fn: self.derive_search_shape_fn,
+			is_search_input_valid_fn: self.is_search_input_valid_fn,
+			collect_types_fn: self.collect_types_fn,
+			invoke_handler_fn: Arc::clone(&self.invoke_handler_fn),
+		}
+	}
+}
+
+/// Whether a view declaration runs a server loader or declares only a client view.
+pub(crate) enum ViewLoaderKind<State> {
+	/// A view position with a Rust server loader (and an optional client view file).
+	ServerLoader(ServerViewLoader<State>),
+	/// A client-only view position with no server loader and a required client view file.
+	ClientOnly,
+}
+
+impl<State> Clone for ViewLoaderKind<State> {
+	fn clone(&self) -> Self {
+		match self {
+			Self::ServerLoader(server) => Self::ServerLoader(server.clone()),
+			Self::ClientOnly => Self::ClientOnly,
+		}
+	}
+}
+
+/// A view declaration: a server loader, a client-only view, or both together.
 ///
 /// A view that defines no explicit component is a pass-through view: the
 /// client renders its child in its place. A view with a loader and no client
@@ -127,14 +164,12 @@ impl<State> TaskMiddleware<State> {
 /// computes travel in the request's extensions, which the context's `request_parts`
 /// holds.
 pub struct ViewLoader<State> {
-	/// Where the application declared the loader.
+	/// Where the application declared the view.
 	pub(crate) location: &'static Location<'static>,
 	pub(crate) pattern: &'static str,
-	pub(crate) derive_search_shape_fn: fn() -> Result<Option<SearchShape>, SearchShapeError>,
-	/// Whether a search value's fields decode as this loader's input.
-	pub(crate) is_search_input_valid_fn: fn(serde_json::Value) -> bool,
-	pub(crate) collect_types_fn: CollectTypes,
-	pub(crate) invoke_handler_fn: HandlerInvoker<Invocation<State, serde_json::Value>>,
+	pub(crate) client_view_file: Option<PathBuf>,
+	pub(crate) client_only_search_params: Vec<String>,
+	pub(crate) kind: ViewLoaderKind<State>,
 }
 
 impl<State> Clone for ViewLoader<State> {
@@ -142,10 +177,9 @@ impl<State> Clone for ViewLoader<State> {
 		Self {
 			location: self.location,
 			pattern: self.pattern,
-			derive_search_shape_fn: self.derive_search_shape_fn,
-			is_search_input_valid_fn: self.is_search_input_valid_fn,
-			collect_types_fn: self.collect_types_fn,
-			invoke_handler_fn: Arc::clone(&self.invoke_handler_fn),
+			client_view_file: self.client_view_file.clone(),
+			client_only_search_params: self.client_only_search_params.clone(),
+			kind: self.kind.clone(),
 		}
 	}
 }
@@ -227,6 +261,9 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 					let label = invocation.label;
 					let params = match Params::from_decoded_match(invocation.decoded_match) {
 						Ok(params) => params,
+						Err(crate::pattern::ParamDecodeError::Invalid { .. }) => {
+							return invalid_input_outcome();
+						}
 						Err(error) => {
 							return invalid_server_result_outcome(&label, &error.to_string());
 						}
@@ -254,10 +291,74 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 		Self {
 			location: Location::caller(),
 			pattern,
-			derive_search_shape_fn: derive_view_search_shape::<Input>,
-			is_search_input_valid_fn: is_search_input_valid::<Input>,
-			collect_types_fn: collect_types::<Input, Output, DeclaredError>,
-			invoke_handler_fn: Arc::new(invoke_handler),
+			client_view_file: None,
+			client_only_search_params: Vec::new(),
+			kind: ViewLoaderKind::ServerLoader(ServerViewLoader {
+				derive_search_shape_fn: derive_view_search_shape::<Input>,
+				is_search_input_valid_fn: is_search_input_valid::<Input>,
+				collect_types_fn: collect_types::<Input, Output, DeclaredError>,
+				invoke_handler_fn: Arc::new(invoke_handler),
+			}),
+		}
+	}
+
+	/// Declares a view loader with a search input type fixed at compile time to
+	/// [`ViewPatternSearch::Search`], matching [`crate::PageTarget::with_search`].
+	#[track_caller]
+	pub fn new_typed<Params, Output, DeclaredError, HandlerFn, Fut>(handler: HandlerFn) -> Self
+	where
+		Params: ViewPatternSearch,
+		Params::Search: DeserializeOwned + TsGen,
+		Output: Serialize + TsGen,
+		DeclaredError: Serialize + TsGen,
+		HandlerFn: Fn(ViewLoaderCtx<State, Params, Params::Search>) -> Fut + Send + Sync + 'static,
+		Fut: Future<Output = Result<Render<Output>, TerminalOutcome<DeclaredError>>>
+			+ Send
+			+ 'static,
+	{
+		Self::new::<Params, Params::Search, Output, DeclaredError, HandlerFn, Fut>(handler)
+	}
+
+	/// Associates a browser client view module file with this route declaration.
+	///
+	/// The `vorma-build` crate resolves relative paths against the application's
+	/// configured build directory root and bundles the file as an entry module
+	/// for this route pattern without scanning view files with globs.
+	pub fn set_client_view(mut self, file: impl Into<PathBuf>) -> Self {
+		self.client_view_file = Some(file.into());
+		self
+	}
+
+	/// Declares query parameter keys that the browser client may update locally
+	/// without a server round trip while staying on the same path.
+	///
+	/// Declared keys apply to this view and any descendant view rendered under
+	/// it. Keys must be non-empty, must not name Vorma's reserved transport
+	/// parameters (`vorma-json`, or `dpl` while skew protection is enabled), and
+	/// must not collide with any server loader search parameter on a route chain
+	/// that contains this view.
+	pub fn set_client_only_search_params<Keys, Key>(mut self, keys: Keys) -> Self
+	where
+		Keys: IntoIterator<Item = Key>,
+		Key: Into<String>,
+	{
+		self.client_only_search_params = keys.into_iter().map(Into::into).collect();
+		self
+	}
+
+	/// Declares a client-only view route with no Rust server loader.
+	///
+	/// The `vorma-build` crate bundles `file` for `Params::PATTERN`, and Vorma
+	/// serves the route as a client-only view position without executing a
+	/// server loader handler.
+	#[track_caller]
+	pub fn client_only<Params: ViewPatternParams>(file: impl Into<PathBuf>) -> Self {
+		Self {
+			location: Location::caller(),
+			pattern: Params::PATTERN,
+			client_view_file: Some(file.into()),
+			client_only_search_params: Vec::new(),
+			kind: ViewLoaderKind::ClientOnly,
 		}
 	}
 }
@@ -680,6 +781,9 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 				let label = invocation.label;
 				let params = match Params::from_decoded_match(invocation.decoded_match) {
 					Ok(params) => params,
+					Err(crate::pattern::ParamDecodeError::Invalid { .. }) => {
+						return input_failure_outcome(&label, InputError::Invalid);
+					}
 					Err(error) => return invalid_server_result_outcome(&label, &error.to_string()),
 				};
 				// The input type's own decoding then reads the same bytes so that it keeps
@@ -728,6 +832,105 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 		}
 	}
 
+	/// Declares a `GET` query API endpoint. Rejects [`FormInput`] at compile
+	/// time because `GET` endpoints read query parameters rather than request bodies.
+	#[track_caller]
+	pub fn get_query<Params, Input, Output, DeclaredError, HandlerFn, Fut>(
+		handler: HandlerFn,
+	) -> Self
+	where
+		Params: ApiPatternParams,
+		Input: DeserializeOwned + TsGen + Send + 'static,
+		Output: Serialize + TsGen + 'static,
+		DeclaredError: Serialize + TsGen + 'static,
+		HandlerFn: Fn(ApiEndpointCtx<State, Params, Input>) -> Fut + Send + Sync + 'static,
+		Fut: Future<Output = Result<ApiEndpointResult<Output>, TerminalOutcome<DeclaredError>>>
+			+ Send
+			+ 'static,
+	{
+		Self::new(ApiEndpointKind::Query, Method::GET, handler)
+	}
+
+	/// Declares a query API endpoint with the given HTTP method.
+	#[track_caller]
+	pub fn query<Params, Input, Output, DeclaredError, HandlerFn, Fut>(
+		method: Method,
+		handler: HandlerFn,
+	) -> Self
+	where
+		Params: ApiPatternParams,
+		Input: ApiEndpointInput,
+		Output: Serialize + TsGen + 'static,
+		DeclaredError: Serialize + TsGen + 'static,
+		HandlerFn: Fn(ApiEndpointCtx<State, Params, Input>) -> Fut + Send + Sync + 'static,
+		Fut: Future<Output = Result<ApiEndpointResult<Output>, TerminalOutcome<DeclaredError>>>
+			+ Send
+			+ 'static,
+	{
+		Self::new(ApiEndpointKind::Query, method, handler)
+	}
+
+	/// Declares a `POST` mutation API endpoint with JSON (or empty `()`) input.
+	/// Use [`Self::form_mutation`] for endpoints accepting [`FormInput`].
+	#[track_caller]
+	pub fn post_mutation<Params, Input, Output, DeclaredError, HandlerFn, Fut>(
+		handler: HandlerFn,
+	) -> Self
+	where
+		Params: ApiPatternParams,
+		Input: DeserializeOwned + TsGen + Send + 'static,
+		Output: Serialize + TsGen + 'static,
+		DeclaredError: Serialize + TsGen + 'static,
+		HandlerFn: Fn(ApiEndpointCtx<State, Params, Input>) -> Fut + Send + Sync + 'static,
+		Fut: Future<Output = Result<ApiEndpointResult<Output>, TerminalOutcome<DeclaredError>>>
+			+ Send
+			+ 'static,
+	{
+		Self::new(ApiEndpointKind::Mutation, Method::POST, handler)
+	}
+
+	/// Declares a mutation API endpoint with the given HTTP method and JSON
+	/// (or empty `()`) input. Use [`Self::form_mutation`] for [`FormInput`].
+	#[track_caller]
+	pub fn mutation<Params, Input, Output, DeclaredError, HandlerFn, Fut>(
+		method: Method,
+		handler: HandlerFn,
+	) -> Self
+	where
+		Params: ApiPatternParams,
+		Input: DeserializeOwned + TsGen + Send + 'static,
+		Output: Serialize + TsGen + 'static,
+		DeclaredError: Serialize + TsGen + 'static,
+		HandlerFn: Fn(ApiEndpointCtx<State, Params, Input>) -> Fut + Send + Sync + 'static,
+		Fut: Future<Output = Result<ApiEndpointResult<Output>, TerminalOutcome<DeclaredError>>>
+			+ Send
+			+ 'static,
+	{
+		Self::new(ApiEndpointKind::Mutation, method, handler)
+	}
+
+	/// Declares a mutation API endpoint with [`FormInput`] input and its
+	/// required [`FormInputLimits`] so form limits cannot be omitted.
+	#[track_caller]
+	pub fn form_mutation<Params, Form, Output, DeclaredError, HandlerFn, Fut>(
+		method: Method,
+		limits: FormInputLimits,
+		handler: HandlerFn,
+	) -> Self
+	where
+		Params: ApiPatternParams,
+		Form: DeserializeOwned + TsGen + Send + 'static,
+		Output: Serialize + TsGen + 'static,
+		DeclaredError: Serialize + TsGen + 'static,
+		HandlerFn:
+			Fn(ApiEndpointCtx<State, Params, FormInput<Form>>) -> Fut + Send + Sync + 'static,
+		Fut: Future<Output = Result<ApiEndpointResult<Output>, TerminalOutcome<DeclaredError>>>
+			+ Send
+			+ 'static,
+	{
+		Self::new(ApiEndpointKind::Mutation, method, handler).set_form_input_limits(limits)
+	}
+
 	/// Sets the largest request body, in bytes, that Vorma reads for this
 	/// endpoint, instead of [`App::max_request_body_size`](crate::App::max_request_body_size).
 	/// The limit applies to an endpoint with JSON or form input, and a form
@@ -765,13 +968,32 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 	}
 }
 
+/// A path filter registered on a [`TaskMiddleware`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MiddlewarePatternFilter {
+	/// Matches one flat route pattern exactly as written.
+	Exact(String),
+	/// Matches both the prefix itself (for example `/admin`) and all descendants
+	/// below it (`/admin/*`).
+	Subtree(String),
+}
+
+impl MiddlewarePatternFilter {
+	pub(crate) fn label(&self) -> String {
+		match self {
+			Self::Exact(pattern) => pattern.clone(),
+			Self::Subtree(prefix) => format!("subtree({prefix})"),
+		}
+	}
+}
+
 /// Task middleware: request work that runs before the request's view loaders
 /// or API endpoint.
 ///
 /// The middleware that matches a request starts concurrently: no middleware
 /// waits for an earlier one to finish. Only the commit of each middleware's
-/// contributions (its status, headers, cookies, and document changes) follows
-/// the order in [`App::task_middlewares`](crate::App::task_middlewares),
+/// contributions (its status, headers, cookies, extensions, and document
+/// changes) follows the order in [`App::task_middlewares`](crate::App::task_middlewares),
 /// whatever order the middleware finishes in. A middleware that redirects or
 /// fails ends the request, and the contributions of the middleware after it
 /// do not apply.
@@ -779,16 +1001,20 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 /// The handler runs in its own Tokio task, so a `tokio::task_local!` value that
 /// the host sets is not visible to it. Per-request values that the host
 /// computes travel in the request's extensions, which the context's `request_parts`
-/// holds.
+/// holds, and middleware can attach typed values for downstream handlers with
+/// [`Continue::set_extension`].
 pub struct TaskMiddleware<State> {
 	/// Where the application declared the middleware.
 	pub(crate) location: &'static Location<'static>,
-	/// `None` until [`Self::set_patterns`] sets them: the middleware runs for
-	/// every path.
-	pub(crate) patterns: Option<Vec<String>>,
+	/// `None` until [`Self::set_patterns`] or [`Self::set_subtrees`] sets them:
+	/// the middleware runs for every path.
+	pub(crate) patterns: Option<Vec<MiddlewarePatternFilter>>,
 	/// `None` until [`Self::set_methods`] sets them: the middleware runs for
 	/// every method.
 	pub(crate) methods: Option<Vec<Method>>,
+	/// When `true`, skips the startup error for patterns or methods that match
+	/// zero registered routes.
+	pub(crate) allow_unused: bool,
 	pub(crate) invoke_handler_fn: HandlerInvoker<Invocation<State, ()>>,
 }
 
@@ -807,6 +1033,7 @@ impl<State> Clone for TaskMiddleware<State> {
 			location: self.location,
 			patterns: self.patterns.clone(),
 			methods: self.methods.clone(),
+			allow_unused: self.allow_unused,
 			invoke_handler_fn: Arc::clone(&self.invoke_handler_fn),
 		}
 	}
@@ -818,13 +1045,15 @@ impl<State> fmt::Debug for TaskMiddleware<State> {
 			.debug_struct("TaskMiddleware")
 			.field("patterns", &self.patterns)
 			.field("methods", &self.methods)
+			.field("allow_unused", &self.allow_unused)
 			.finish()
 	}
 }
 
 impl<State: Send + Sync + 'static> TaskMiddleware<State> {
 	/// Declares middleware that runs for every request that Vorma handles
-	/// unless [`Self::set_patterns`] or [`Self::set_methods`] restricts it.
+	/// unless [`Self::set_patterns`], [`Self::set_subtrees`], or
+	/// [`Self::set_methods`] restricts it.
 	#[track_caller]
 	pub fn new<HandlerFn, Fut>(handler: HandlerFn) -> Self
 	where
@@ -859,23 +1088,58 @@ impl<State: Send + Sync + 'static> TaskMiddleware<State> {
 			location: Location::caller(),
 			patterns: None,
 			methods: None,
+			allow_unused: false,
 			invoke_handler_fn: Arc::new(invoke_handler),
 		}
 	}
 
 	/// Runs the middleware only for requests with a path that matches one of
-	/// these flat patterns. The list replaces any earlier list. Middleware
-	/// without this call runs for every path. An empty list selects no request.
+	/// these flat patterns. The list replaces any earlier pattern or subtree
+	/// filter. Middleware without this call runs for every path. An empty list
+	/// selects no request.
 	///
 	/// A pattern that ends with a splat matches the paths below its prefix and
 	/// not the prefix itself: `/admin/*` matches `/admin/users` and does not
-	/// match `/admin`. A guard for an area lists both patterns, such as
-	/// `["/admin", "/admin/*"]`.
+	/// match `/admin`. To guard an entire subtree including its root path, use
+	/// [`Self::set_subtrees`].
 	pub fn set_patterns<Pattern: Into<String>>(
 		mut self,
 		patterns: impl IntoIterator<Item = Pattern>,
 	) -> Self {
-		self.patterns = Some(patterns.into_iter().map(Into::into).collect());
+		self.patterns = Some(
+			patterns
+				.into_iter()
+				.map(|pattern| MiddlewarePatternFilter::Exact(pattern.into()))
+				.collect(),
+		);
+		self
+	}
+
+	/// Runs the middleware for every listed subtree prefix and all descendant
+	/// paths below it: `set_subtrees(["/admin"])` covers both `/admin` and
+	/// `/admin/*` (and `set_subtrees(["/"])` covers both `/` and `/*`).
+	///
+	/// The list replaces any earlier pattern or subtree filter. At startup,
+	/// each subtree must match at least one registered page or API endpoint
+	/// (either at its prefix or among its descendants) unless
+	/// [`Self::allow_unused`] is set.
+	pub fn set_subtrees<Prefix: Into<String>>(
+		mut self,
+		prefixes: impl IntoIterator<Item = Prefix>,
+	) -> Self {
+		self.patterns = Some(
+			prefixes
+				.into_iter()
+				.map(|prefix| MiddlewarePatternFilter::Subtree(prefix.into()))
+				.collect(),
+		);
+		self
+	}
+
+	/// Allows this middleware to remain registered even when its patterns,
+	/// subtrees, or methods match zero registered routes.
+	pub fn allow_unused(mut self) -> Self {
+		self.allow_unused = true;
 		self
 	}
 

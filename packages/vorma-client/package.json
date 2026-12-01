@@ -1,6 +1,6 @@
 {
 	"name": "@vorma/client",
-	"version": "0.86.0-pre.9",
+	"version": "0.86.0-pre.10",
 	"private": true,
 	"release": {
 		"family": "vorma",
@@ -30,6 +30,10 @@
 			"types": "./dist/index.d.ts",
 			"import": "./dist/index.js"
 		},
+		"./adapter": {
+			"types": "./dist/adapter/index.d.ts",
+			"import": "./dist/adapter/index.js"
+		},
 		"./preact": {
 			"types": "./dist/preact/index.d.ts",
 			"import": "./dist/preact/index.js"
@@ -37,10 +41,6 @@
 		"./react": {
 			"types": "./dist/react/index.d.ts",
 			"import": "./dist/react/index.js"
-		},
-		"./solid": {
-			"types": "./dist/solid/index.d.ts",
-			"import": "./dist/solid/index.js"
 		},
 		"./protocol": {
 			"types": "./dist/protocol/index.d.ts",
@@ -51,18 +51,16 @@
 		"primitives-ts": "workspace:*"
 	},
 	"peerDependencies": {
-		"@solidjs/web": ">=2.0.0-rc.18",
 		"@types/react": ">=18.0.0",
+		"effect": ">=4.0.0",
 		"preact": ">=11.0.0",
-		"react": ">=18.0.0",
-		"react-dom": ">=18.0.0",
-		"solid-js": ">=2.0.0-rc.18"
+		"react": ">=18.0.0"
 	},
 	"peerDependenciesMeta": {
-		"@solidjs/web": {
+		"@types/react": {
 			"optional": true
 		},
-		"@types/react": {
+		"effect": {
 			"optional": true
 		},
 		"preact": {
@@ -70,25 +68,17 @@
 		},
 		"react": {
 			"optional": true
-		},
-		"react-dom": {
-			"optional": true
-		},
-		"solid-js": {
-			"optional": true
 		}
 	},
 	"devDependencies": {
 		"@sjcx/repo-tooling": "workspace:*",
-		"@solidjs/compiler": "2.0.0-rc.18",
-		"@solidjs/web": "2.0.0-rc.18",
 		"@types/react": "^19.2.18",
 		"@types/react-dom": "^19.2.5",
+		"effect": "^4.0.0",
 		"preact": "11.1.0",
 		"react": "19.2.8",
 		"react-dom": "19.2.8",
 		"rolldown": "^1.2.6",
-		"solid-js": "2.0.0-rc.18",
 		"typescript": "^7.0.2"
 	},
 	"sideEffects": false

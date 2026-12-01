@@ -1,6 +1,6 @@
 [package]
 name = "vorma-path-wire"
-version = "0.86.0-pre.9"
+version = "0.86.0-pre.10"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"

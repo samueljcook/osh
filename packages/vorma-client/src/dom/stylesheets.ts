@@ -1,19 +1,19 @@
 import {
-	createResourceScope,
-	type ResourceScope,
-} from "primitives-ts/resource-scopes";
-import {
 	createErrorResult,
 	createSuccessResult,
 	type Result,
 } from "primitives-ts/results";
-import { createSharedResource } from "primitives-ts/shared-resources";
+import { createClientScope, createSharedHold } from "../engine/runtime.js";
 import { DOCUMENT_PROTOCOL } from "../protocol/constants.js";
 import {
 	transitionStylesheet,
 	type PreparationState,
 	type StylesheetEvent,
 } from "./stylesheet-state.js";
+
+type CleanupScope = {
+	readonly addCleanup: (cleanup: () => void) => () => void;
+};
 
 /*
 Managed stylesheets are the stylesheet bundles that Vorma adds to the document
@@ -137,7 +137,7 @@ export function listStylesheetBundles(
  */
 export function prepareStylesheets(
 	bundles: ReadonlyArray<string>,
-	scope: ResourceScope,
+	scope: CleanupScope,
 ): { readonly stylesheets: PageStylesheets; readonly ready: Promise<void> } {
 	const order = [...new Set(bundles)];
 	const stylesheets: Array<PageStylesheet> = [];
@@ -197,7 +197,7 @@ function acquireStylesheet(input: {
 	readonly order: ReadonlyArray<string>;
 	readonly index: number;
 	readonly path: string;
-	readonly scope: ResourceScope;
+	readonly scope: CleanupScope;
 }): StylesheetPreparation | undefined {
 	const { path } = input;
 	if (findLink({ attr: BUNDLE_ATTR, value: path }) !== null) {
@@ -231,14 +231,15 @@ function acquireStylesheet(input: {
 	link.href = path;
 	link.setAttribute(PRELOAD_ATTR, path);
 	const deferred = Promise.withResolvers<void>();
-	const listeners = createResourceScope({
+	const listeners = createClientScope({
 		onCleanupErrorFn: (cause) =>
 			console.error("A Vorma stylesheet cleanup failed.", cause),
 	});
-	const { sharedResource: sharedStylesheet, releaseCreatorHold } =
-		createSharedResource({
+	const { resource: sharedStylesheet, releaseCreatorHold } = createSharedHold(
+		{
 			disposeFn: () => updateStylesheet(preparation, "release"),
-		});
+		},
+	);
 	const preparation: StylesheetPreparation = {
 		path,
 		link,

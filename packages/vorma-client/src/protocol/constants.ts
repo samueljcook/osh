@@ -7,18 +7,17 @@ Vorma Build checks that the installed client uses the same release version.
 export const HTTP_PROTOCOL = {
 	queryKeys: {
 		viewPayload: "vorma-json",
-		deployment: "dpl",
 	},
 	requestHeaders: {
 		clientBuildId: "x-vorma-client-build-id",
-		clientAcceptsRedirect: "x-accepts-client-redirect",
-		vercelDeploymentId: "x-deployment-id",
+		clientAcceptsRedirect: "x-vorma-accepts-client-redirect",
 	},
 	responseHeaders: {
 		clientBuildId: "x-vorma-client-build-id",
+		contractVersion: "x-vorma-contract-version",
 		buildSkew: "x-vorma-build-skew",
-		clientRedirect: "x-client-redirect",
-		clientRedirectStatus: "x-client-redirect-status",
+		clientRedirect: "x-vorma-redirect",
+		clientRedirectStatus: "x-vorma-redirect-status",
 		/** Marks an endpoint success without a body, because the endpoint declares no output. */
 		noOutput: "x-vorma-no-output",
 	},

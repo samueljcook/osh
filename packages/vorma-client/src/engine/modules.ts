@@ -13,7 +13,7 @@ import {
 View modules load through native dynamic `import`. A view file's default
 export is one view or an array of views, and a position's pattern selects the
 member. Production modules are cached by the platform; development retains the
-namespaces that hot updates accepted.
+namespaces that hot updates accepted on each client instance.
 */
 
 type ModuleLoadError = {
@@ -24,16 +24,22 @@ type ModuleLoadError = {
 
 type ModuleNamespace = Readonly<Record<string, unknown>>;
 
-type ModuleMode =
+export type ModuleMode =
 	| { readonly kind: "production" }
 	| {
 			readonly kind: "development";
 			readonly modules: Map<string, ModuleNamespace>;
 	  };
-let mode: ModuleMode = { kind: "production" };
 
-async function importModule(url: string): Promise<ModuleNamespace> {
-	const current = mode;
+export type ModuleModeHost = {
+	moduleMode: ModuleMode;
+};
+
+async function importModule(
+	ctx: ModuleModeHost,
+	url: string,
+): Promise<ModuleNamespace> {
+	const current = ctx.moduleMode;
 	if (current.kind === "production") {
 		return (await import(/* @vite-ignore */ url)) as ModuleNamespace;
 	}
@@ -43,7 +49,7 @@ async function importModule(url: string): Promise<ModuleNamespace> {
 		return existing;
 	}
 	const module = (await import(/* @vite-ignore */ url)) as ModuleNamespace;
-	if (mode !== current) {
+	if (ctx.moduleMode !== current) {
 		return module;
 	}
 	if (!current.modules.has(key)) {
@@ -93,10 +99,13 @@ function selectView(input: {
 
 /** Loads a position's module and selects the view that has the position's pattern. */
 export async function loadView(input: {
+	readonly ctx: ModuleModeHost;
 	readonly url: string;
 	readonly pattern: string;
 }): Promise<Result<RendererNeutralViewDef, ModuleLoadError>> {
-	const imported = await callWithResultAsync(() => importModule(input.url));
+	const imported = await callWithResultAsync(() =>
+		importModule(input.ctx, input.url),
+	);
 	if (imported.kind === "error") {
 		return createErrorResult({
 			kind: "module-load-error",
@@ -117,8 +126,8 @@ export async function loadView(input: {
 		: view;
 }
 
-/** Retains accepted replacement namespaces for development and maps each replaced view to its replacement. */
-export function enableDevModules(): {
+/** Retains accepted replacement namespaces for development on `ctx` and maps each replaced view to its replacement. */
+export function enableDevModules(ctx: ModuleModeHost): {
 	readonly replaceModule: (input: {
 		readonly url: string;
 		readonly module: ModuleNamespace;
@@ -128,14 +137,13 @@ export function enableDevModules(): {
 	const modules = new Map<string, ModuleNamespace>();
 	const replacements = new Map<unknown, unknown>();
 	const installed: ModuleMode = { kind: "development", modules };
-	mode = installed;
+	ctx.moduleMode = installed;
 	return {
 		replaceModule(input) {
 			const url = new URL(input.url, window.location.href);
 			url.searchParams.delete("t");
 			const previous = modules.get(url.href);
 			modules.set(url.href, input.module);
-			/** Maps a value, and every earlier value that it replaced, to its replacement. */
 			function replace(change: {
 				readonly value: unknown;
 				readonly replacement: unknown;
@@ -152,10 +160,6 @@ export function enableDevModules(): {
 					replace({ value, replacement: input.module[name] });
 				}
 			}
-			// A position holds its selected view, which can be one member of an
-			// array. Only the replacement's view with the same pattern replaces
-			// it; a view has no replacement if the module does not export a
-			// valid view for its pattern.
 			const views = listViews(input.module["default"]);
 			for (const view of listViews(previous?.["default"])) {
 				const selected = selectView({ views, pattern: view.pattern });
@@ -168,8 +172,8 @@ export function enableDevModules(): {
 			return replacements;
 		},
 		close() {
-			if (mode === installed) {
-				mode = { kind: "production" };
+			if (ctx.moduleMode === installed) {
+				ctx.moduleMode = { kind: "production" };
 			}
 		},
 	};

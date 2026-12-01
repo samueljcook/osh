@@ -1,4 +1,4 @@
-/** Vite supplies the application mode and replaces it during browser builds. */
+/** `vorma-build` defines `import.meta.env.MODE` and replaces it during browser builds. */
 declare global {
 	interface ImportMetaEnv {
 		readonly MODE: string;

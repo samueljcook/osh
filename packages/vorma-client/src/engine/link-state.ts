@@ -96,34 +96,28 @@ export function selectLinkStateFacts(state: ClientState): LinkStateFacts {
 	return facts;
 }
 
-/**
- * The active and pending facts of an href under its rules. An href on another
- * origin, an href that does not parse, and rules that skip matching are
- * neither active nor pending. `targetPattern` is the target's pattern, which
- * an ancestor match requires among the committed page's patterns.
- */
-export function computeLinkState(input: {
+export function computeLinkStateWithCurrentPage(input: {
 	readonly href: string;
 	readonly targetPattern: string | undefined;
 	readonly facts: LinkStateFacts;
 	readonly rules: LinkStateRules | undefined;
-}): LinkState {
+}): { readonly state: LinkState; readonly isCurrentPage: boolean } {
 	const { facts, rules } = input;
 	if (rules?.skipMatching === true) {
-		return NO_MATCH;
+		return { state: NO_MATCH, isCurrentPage: false };
 	}
 	const parsed = callWithResult(() => parseHref(input.href));
 	if (
 		parsed.kind === "error" ||
 		parsed.value.url.origin !== window.location.origin
 	) {
-		return NO_MATCH;
+		return { state: NO_MATCH, isCurrentPage: false };
 	}
 	const appliedRules: LinkStateRules = rules ?? {};
 	const targetHref = parsed.value;
 	const committed = callWithResult(() => parseHref(facts.committedHref));
 	if (committed.kind === "error") {
-		return NO_MATCH;
+		return { state: NO_MATCH, isCurrentPage: false };
 	}
 	const pendingText = facts.pendingHref;
 	const pending =
@@ -131,7 +125,7 @@ export function computeLinkState(input: {
 			? undefined
 			: callWithResult(() => parseHref(pendingText));
 	const pendingHref = pending?.kind === "ok" ? pending.value : undefined;
-	return {
+	const state: LinkState = {
 		active: {
 			exact: checkExactMatch({
 				target: targetHref,
@@ -163,6 +157,27 @@ export function computeLinkState(input: {
 				}),
 		},
 	};
+	const isCurrentPage = checkExactMatch({
+		target: targetHref,
+		compared: committed.value,
+		rules: { ...appliedRules, includeSearch: true, includeHash: false },
+	});
+	return { state, isCurrentPage };
+}
+
+/**
+ * The active and pending facts of an href under its rules. An href on another
+ * origin, an href that does not parse, and rules that skip matching are
+ * neither active nor pending. `targetPattern` is the target's pattern, which
+ * an ancestor match requires among the committed page's patterns.
+ */
+export function computeLinkState(input: {
+	readonly href: string;
+	readonly targetPattern: string | undefined;
+	readonly facts: LinkStateFacts;
+	readonly rules: LinkStateRules | undefined;
+}): LinkState {
+	return computeLinkStateWithCurrentPage(input).state;
 }
 
 /**

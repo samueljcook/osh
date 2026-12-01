@@ -1,27 +1,41 @@
-import { type DebouncedFunction } from "primitives-ts/async-work/debounce";
-import type { ObservableValue } from "primitives-ts/observable-values";
-import { type ResourceScope } from "primitives-ts/resource-scopes";
 import type { HistoryPosition } from "../dom/history.js";
 import type { ScrollPosition } from "../dom/scroll.js";
 import type {
+	ApiEndpointCallResult,
 	ClientEvent,
 	ClientState,
 	CoreOptions,
 	NavResult,
 	NavSource,
 	RevalidationResult,
+	VormaClient,
 } from "../protocol/results.js";
+import type { DeploymentSkewConfig } from "../protocol/wire.js";
 import type { ClientLoaderRegistry } from "./client-loaders.js";
+import type { KeyedResourceRecord } from "./client-output-resources.js";
 import type { CoreState } from "./core-state.js";
+import type { ModuleMode } from "./modules.js";
 import type { PrefetchEntry } from "./prefetch.js";
 import type { Preparation, PreparedPage } from "./prepare.js";
+import type { ClientDeferred, ClientRuntime, ClientScope } from "./runtime.js";
+import type { SyncStore } from "./sync-store.js";
 
-/** What the core needs from a renderer. */
+/** What the core needs from a renderer adapter. */
 export type RendererBinding = {
 	/** Mounts the application's root with the renderer and returns the function that unmounts it. */
 	readonly mountRoot: (rootElement: HTMLElement) => () => void;
-	/** Runs `apply`, which updates the core's state, and returns after the renderer has updated the DOM for it. */
-	readonly flushSync: (apply: () => void) => void;
+	/**
+	 * Optional frame presentation bridge. Synchronous renderers can wrap
+	 * `apply`; asynchronous renderers (such as React, Preact, or Effect UI) can
+	 * omit it and call `markFrameCommitted(revision)` after presenting.
+	 */
+	readonly presentFrame?: (apply: () => void) => void;
+	/**
+	 * Declares whether the renderer notifies `markFrameCommitted(revision)`
+	 * asynchronously after `presentFrame` returns so departing output resources
+	 * remain open until unmount completes.
+	 */
+	readonly commitNotification?: "sync" | "async";
 };
 
 export type RendererOwnership =
@@ -33,7 +47,8 @@ export type RendererOwnership =
 
 export type BootMetadata = {
 	readonly clientBuildId: string;
-	readonly deploymentId: string | undefined;
+	readonly contractVersion: string | undefined;
+	readonly deployment: DeploymentSkewConfig | undefined;
 	readonly devMode: boolean;
 };
 
@@ -51,9 +66,9 @@ export type FreshnessDemand = {
 };
 
 /**
- * The candidate that executes a running attempt: a revalidation candidate that
- * reads the committed page, or the navigation in the slot, which settles the
- * attempt with its commit.
+ * What executes a running freshness attempt: the independent revalidation
+ * runner reading the committed page, or an active navigation settling the
+ * demand when its destination commits.
  */
 export type AttemptExecutor = "revalidation" | "navigation";
 
@@ -87,6 +102,7 @@ export type NavIntent = {
 	readonly scrollToTop: boolean | undefined;
 	readonly scrollToHash: boolean | undefined;
 	readonly skipWorkIndicator: boolean;
+	readonly forceServerPreparation?: boolean | undefined;
 };
 
 /**
@@ -117,10 +133,8 @@ export type ArrivedEntryLocation = EntryLocation & {
 };
 
 /**
- * What a candidate is. The role decides how the commit writes history, how a
- * document load writes history, the reason that hooks receive, the public
- * navigation source, and what a cancel or a failure does. A redirect gives a
- * navigation a new role value.
+ * Navigation roles owned by `navMachine`. Revalidation runs independently of
+ * `navMachine` and is not a navigation role.
  */
 export type CandidateRole =
 	/** A navigation that adds a history entry. */
@@ -149,9 +163,7 @@ export type CandidateRole =
 			readonly kind: "redirected-traversal";
 			readonly departed: EntryLocation;
 			readonly arrived: ArrivedEntryLocation;
-	  }
-	/** A read of the committed page for a revalidation demand; the commit takes the browser's entry. */
-	| { readonly kind: "revalidation" };
+	  };
 
 type CandidateCompletion =
 	| {
@@ -169,9 +181,9 @@ type PreparationOwnership =
 	| { readonly kind: "vacant" }
 	| { readonly kind: "owned"; readonly preparation: Preparation };
 
-/** One navigation or revalidation attempt in flight. At most one candidate occupies the slot. */
+/** One navigation attempt in flight. At most one navigation candidate occupies the slot. */
 export type Candidate = {
-	readonly scope: ResourceScope;
+	readonly scope: ClientScope;
 	/** A redirect replaces the role and the intent's href. */
 	role: CandidateRole;
 	intent: NavIntent;
@@ -181,10 +193,20 @@ export type Candidate = {
 	completion: CandidateCompletion;
 };
 
+/** An active revalidation run managed independently from `navMachine`. */
+export type ActiveRevalidation = {
+	readonly scope: ClientScope;
+	readonly generation: number;
+	readonly skipWorkIndicator: boolean;
+	readonly href: string;
+	readonly historyState: unknown;
+	cancelled: boolean;
+};
+
 /**
  * Explicit lifecycle of the navigation and history-return machine:
- * - `idle`: ready for a candidate or revalidation attempt.
- * - `running`: one candidate owns the navigation slot.
+ * - `idle`: ready for a navigation candidate.
+ * - `running`: one navigation candidate owns the slot.
  * - `returning-history`: `history.go(distance)` was initiated for a cancelled
  *   traversal and awaits the restoration `popstate` (`initiating` while
  *   `history.go` is on the call stack, `awaiting-popstate` once it returns).
@@ -206,28 +228,63 @@ export type RetainedOutputs = {
 	state:
 		| {
 				readonly kind: "retained";
-				readonly timer: ReturnType<typeof setTimeout>;
 				readonly releaseOutputs: () => void;
 		  }
 		| { readonly kind: "released" };
 };
 
+export type CachedQueryAnswer = {
+	readonly requestOptions: object;
+	readonly pattern: string;
+	readonly result: ApiEndpointCallResult;
+	readonly settledAt: number;
+	readonly generation: number;
+	readonly epoch: number;
+};
+
+export type PendingOutputRelease = {
+	readonly revision: number;
+	readonly release: () => void;
+};
+
 export type ClientCtx = {
+	/** The public instance-first client bound to this context. */
+	client: VormaClient | undefined;
 	readonly options: CoreOptions;
 	readonly renderer: RendererBinding;
+	/** Effect v4 structured concurrency runtime owned by this client. */
+	readonly runtime: ClientRuntime;
 	/** The application's lifetime. */
-	readonly scope: ResourceScope;
+	readonly scope: ClientScope;
 	/** Output resources outlive preparation and remain available during renderer teardown. */
-	readonly outputResourceScope: ResourceScope;
+	readonly outputResourceScope: ClientScope;
+	/** Long-lived keyed resources acquired via `ctx.retainResource`. */
+	readonly retainedResources: Map<string, KeyedResourceRecord>;
 	releaseFrameOutputs: () => void;
-	readonly state: ObservableValue<CoreState>;
-	readonly publicState: ObservableValue<ClientState | undefined>;
+	/** Outgoing frame outputs waiting for renderer post-commit notification before release. */
+	readonly pendingOutputReleases: Array<PendingOutputRelease>;
+	readonly state: SyncStore<CoreState>;
+	readonly publicState: SyncStore<ClientState | undefined>;
 	readonly eventListeners: Set<(event: ClientEvent) => void>;
 	/** Called whenever a navigation of any source starts so that URL synchronization can cancel a pending target. */
 	readonly navStartListeners: Set<(source: NavSource) => void>;
 	readonly loaders: ClientLoaderRegistry;
 	readonly retainedOutputs: Map<string, RetainedOutputs>;
 	readonly prefetchEntries: Map<string, PrefetchEntry>;
+	readonly queryCache: Map<string, CachedQueryAnswer>;
+	/** Per-client in-flight shared query fetches (eliminates module global). */
+	readonly sharedQueryFetches: Map<string, Set<unknown>>;
+	/** Per-client application promises included in the work indicator (eliminates module global). */
+	readonly applicationActivity: {
+		activeCount: number;
+		readonly listeners: Set<() => void>;
+	};
+	/** Per-client pointer modality (eliminates module global). */
+	pointerModality: "touch" | "other";
+	/** Per-client module cache mode for development updates (eliminates module global). */
+	moduleMode: ModuleMode;
+	/** Per-client deduplication of recorded revalidation results (eliminates module global). */
+	readonly recordedRevalidationResults: WeakSet<RevalidationResult>;
 	/**
 	 * The document's build metadata. Waiters receive true when boot reads it,
 	 * and false when boot fails before it reads it or the client is disposed
@@ -236,7 +293,7 @@ export type ClientCtx = {
 	bootMetadata:
 		| {
 				readonly kind: "unread";
-				readonly waiters: Array<(read: boolean) => void>;
+				readonly deferred: ClientDeferred<boolean>;
 		  }
 		| { readonly kind: "read"; readonly metadata: BootMetadata }
 		| { readonly kind: "unavailable" };
@@ -251,13 +308,8 @@ export type ClientCtx = {
 		| { readonly kind: "pending"; readonly revision: number }
 		| { readonly kind: "applied"; readonly revision: number };
 	navMachine: NavMachine;
+	activeRevalidation: ActiveRevalidation | undefined;
 	freshness: FreshnessFacts;
-	revalidationScheduling:
-		| { readonly kind: "uninitialized" }
-		| {
-				readonly kind: "ready";
-				readonly debounce: DebouncedFunction<[], void>;
-		  };
 	rendererOwnership: RendererOwnership;
 	/** The watched queries that are not stopped. */
 	readonly watchedQueries: Set<QueryRuntime>;
@@ -271,6 +323,8 @@ export type ClientCtx = {
 /** A watched query's runtime; defined by `watched-queries.ts`. */
 export type QueryRuntime = {
 	readonly id: string;
+	/** Returns the currently watched endpoint pattern, or undefined when disabled or stopped. */
+	readonly getPattern: () => string | undefined;
 	/** Fetches again for a demand and reports whether the query is expected to acknowledge. */
 	readonly fetchForDemand: () => boolean;
 	readonly stopWatching: () => void;

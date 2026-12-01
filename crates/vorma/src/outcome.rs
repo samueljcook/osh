@@ -19,9 +19,9 @@ use serde_json::value::RawValue;
 
 use crate::document::{DocumentParts, HeadRules, PreparedDocument};
 use crate::result::{
-	ApiEndpointRedirect, ApiEndpointResult, ApiEndpointTarget, Continue, Failure, FailureKind,
-	HeaderChange, NotModified, PageTarget, Redirect, RedirectStatus, RedirectTarget, Render,
-	Respond, ResponseMeta, ResponseMetaState, TerminalOutcome,
+	ApiEndpointRedirect, ApiEndpointResult, ApiEndpointTarget, Continue, ExtensionInserters,
+	Failure, FailureKind, HeaderChange, NotModified, PageTarget, Redirect, RedirectStatus,
+	RedirectTarget, Render, Respond, ResponseMeta, ResponseMetaState, TerminalOutcome,
 };
 
 /// The types that an endpoint's caller relies on. An endpoint redirect's
@@ -85,12 +85,13 @@ pub(crate) struct Redirection {
 }
 
 /// Response contributions from one handler, or from several merged in order.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Contribution {
 	pub(crate) status: Option<StatusCode>,
 	pub(crate) header_changes: Vec<HeaderChange>,
 	pub(crate) cookies: Vec<Cookie<'static>>,
 	pub(crate) document: PreparedDocument,
+	pub(crate) extension_inserters: ExtensionInserters,
 }
 
 impl Contribution {
@@ -107,6 +108,7 @@ impl Contribution {
 			self.cookies.push(cookie);
 		}
 		self.document.merge(later.document);
+		self.extension_inserters.extend(later.extension_inserters);
 	}
 }
 
@@ -152,6 +154,7 @@ fn to_contribution(meta: ResponseMeta, document: PreparedDocument) -> Result<Con
 			header_changes,
 			cookies,
 			document,
+			extension_inserters: ExtensionInserters::default(),
 		}),
 		ResponseMetaState::Invalid { problem } => Err(problem),
 	}
@@ -163,7 +166,7 @@ fn to_contribution(meta: ResponseMeta, document: PreparedDocument) -> Result<Con
 #[derive(Debug, Serialize)]
 pub(crate) enum PublicError {
 	/// The serialized form of the handler's declared error.
-	#[serde(rename = "declared_error")]
+	#[serde(rename = "declaredError")]
 	Declared(Box<RawValue>),
 	/// The serialized form of a task middleware's rejection.
 	#[serde(rename = "rejection")]
@@ -550,8 +553,20 @@ pub(crate) fn from_task_middleware_result<DeclaredError: Serialize>(
 	target: ResponseTarget<'_>,
 ) -> Outcome {
 	match result {
-		Ok(Continue { document, meta }) => {
-			continue_outcome::<()>(label, None, document, meta, target)
+		Ok(Continue {
+			document,
+			meta,
+			extension_inserters,
+		}) => {
+			let mut outcome = continue_outcome::<()>(label, None, document, meta, target);
+			if let Outcome::Continue {
+				ref mut contribution,
+				..
+			} = outcome
+			{
+				contribution.extension_inserters = extension_inserters;
+			}
+			outcome
 		}
 		Err(terminal) => terminal_outcome(
 			label,
@@ -578,9 +593,6 @@ fn from_failure<DeclaredError: Serialize>(
 		document,
 		meta,
 	} = failure;
-	if let FailureKind::Invalid(problem) = &kind {
-		return invalid_server_result_outcome(label, problem);
-	}
 	if let Err(problem) = check_failure_status(status) {
 		return invalid_server_result_outcome(
 			label,
@@ -632,7 +644,6 @@ fn from_failure<DeclaredError: Serialize>(
 				}
 			}
 		}
-		FailureKind::Invalid(_) => unreachable!("an invalid failure returned earlier"),
 		FailureKind::Undeclared(error) => {
 			tracing::error!(
 				handler = label.kind.span_name(),

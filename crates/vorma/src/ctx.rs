@@ -20,6 +20,7 @@ use crate::{declarations::ApiEndpointKind, href::PageHrefs};
 pub(crate) struct RequestFacts {
 	pub(crate) target_resolver: Arc<dyn ResolveTarget>,
 	pub(crate) request_parts: Arc<Parts>,
+	pub(crate) middleware_extensions: Arc<http::Extensions>,
 	pub(crate) latest_known_client_build_id: String,
 	pub(crate) static_public_assets: Arc<StaticPublicAssets>,
 	pub(crate) kind: RequestKind,
@@ -257,6 +258,14 @@ pub struct TaskMiddlewareCtx<State> {
 	pub request_match: RequestMatch,
 }
 
+impl<State> TaskMiddlewareCtx<State> {
+	/// Reads a typed request-scoped extension placed on the incoming request
+	/// by the host server or an outer Tower layer.
+	pub fn extension<Value: Send + Sync + 'static>(&self) -> Option<&Value> {
+		self.request_parts.extensions.get::<Value>()
+	}
+}
+
 /// What a view loader receives.
 pub struct ViewLoaderCtx<State, Params, Input> {
 	/// The state of the task runtime that the application gave to
@@ -279,6 +288,9 @@ pub struct ViewLoaderCtx<State, Params, Input> {
 	/// headers, and the extensions are as they arrived, and the host server
 	/// still sees the raw request.
 	pub request_parts: Arc<Parts>,
+	/// Typed request-scoped values attached by [`crate::TaskMiddleware`] via
+	/// [`Continue::set_extension`](crate::Continue::set_extension).
+	pub middleware_extensions: Arc<http::Extensions>,
 	/// The request's task context, which the request's task middleware and
 	/// handlers share.
 	pub task_ctx: TaskCtx<State>,
@@ -291,6 +303,17 @@ pub struct ViewLoaderCtx<State, Params, Input> {
 	pub csp_sources: Arc<CspSources>,
 	/// The build that this server uses for the response.
 	pub latest_known_client_build_id: String,
+}
+
+impl<State, Params, Input> ViewLoaderCtx<State, Params, Input> {
+	/// Reads a typed request-scoped extension contributed by task middleware
+	/// (`Continue::set_extension`), falling back to the incoming request's
+	/// extensions (`request_parts.extensions`).
+	pub fn extension<Value: Send + Sync + 'static>(&self) -> Option<&Value> {
+		self.middleware_extensions
+			.get::<Value>()
+			.or_else(|| self.request_parts.extensions.get::<Value>())
+	}
 }
 
 /// What an API endpoint receives.
@@ -307,6 +330,9 @@ pub struct ApiEndpointCtx<State, Params, Input> {
 	/// The request's method, URI, headers, and extensions. Vorma reads the
 	/// body itself.
 	pub request_parts: Arc<Parts>,
+	/// Typed request-scoped values attached by [`crate::TaskMiddleware`] via
+	/// [`Continue::set_extension`](crate::Continue::set_extension).
+	pub middleware_extensions: Arc<http::Extensions>,
 	/// The request's task context, which the request's task middleware and
 	/// handlers share.
 	pub task_ctx: TaskCtx<State>,
@@ -318,6 +344,17 @@ pub struct ApiEndpointCtx<State, Params, Input> {
 	pub latest_known_client_build_id: String,
 	/// The build that the request names, if any.
 	pub requested_client_build_id: Option<String>,
+}
+
+impl<State, Params, Input> ApiEndpointCtx<State, Params, Input> {
+	/// Reads a typed request-scoped extension contributed by task middleware
+	/// (`Continue::set_extension`), falling back to the incoming request's
+	/// extensions (`request_parts.extensions`).
+	pub fn extension<Value: Send + Sync + 'static>(&self) -> Option<&Value> {
+		self.middleware_extensions
+			.get::<Value>()
+			.or_else(|| self.request_parts.extensions.get::<Value>())
+	}
 }
 
 impl RequestFacts {
@@ -370,6 +407,7 @@ impl RequestFacts {
 			input: handler_facts.input,
 			pattern: handler_facts.pattern,
 			request_parts: Arc::clone(&self.request_parts),
+			middleware_extensions: Arc::clone(&self.middleware_extensions),
 			task_ctx: handler_facts.task_ctx,
 			static_public_assets: Arc::clone(&self.static_public_assets),
 			page_hrefs: self.to_page_hrefs(),
@@ -388,6 +426,7 @@ impl RequestFacts {
 			input: handler_facts.input,
 			pattern: handler_facts.pattern,
 			request_parts: Arc::clone(&self.request_parts),
+			middleware_extensions: Arc::clone(&self.middleware_extensions),
 			task_ctx: handler_facts.task_ctx,
 			static_public_assets: Arc::clone(&self.static_public_assets),
 			page_hrefs: self.to_page_hrefs(),

@@ -23,7 +23,7 @@ use tower_service::Service;
 use vorma_path_wire::{canonicalize_request_path, decode_path_segment};
 
 use crate::build_output::{
-	BuildOutput, BuildSnapshot, ClientBuildId, RuntimeMode, SkewProtection,
+	BuildOutput, BuildOutputError, BuildSnapshot, ClientBuildId, RuntimeMode,
 	UNNAMED_BUILD_QUERY_VALUE,
 };
 use crate::ctx::{
@@ -48,20 +48,24 @@ use crate::outcome::{
 };
 use crate::pattern::DecodedMatch;
 use crate::payload::{
-	CompiledPatternWire, DocumentInput, FailureWire, NavPayload, OrderedObject, PageFailureWire,
-	PageWire, RouteRecordWire, SsrPayload, prepare_assets, render_document, to_document_attrs_wire,
-	to_head_wire,
+	CompiledPatternWire, DeploymentSkewWire, DocumentInput, FailureWire, NavPayload, OrderedObject,
+	PageFailureWire, PageWire, RouteRecordWire, SsrPayload, create_destination_key, prepare_assets,
+	render_document, to_document_attrs_wire, to_head_wire,
 };
 use crate::plan::{
 	ApiEndpointInputPlan, ApiEndpointNode, ClassifiedRequest, CurrentPlan, Declarations, Plan,
 	ViewPosition,
 };
-use crate::search::{DEPLOYMENT_QUERY_KEY, DeploymentQueryKey, QueryIndex, VIEW_PAYLOAD_QUERY_KEY};
+use crate::search::{QueryIndex, VIEW_PAYLOAD_QUERY_KEY};
+use crate::skew_protection::SkewProtection;
 use crate::static_public_asset::{
 	FileRange, StaticPublicAssetAnswer, StaticPublicAssetBody, decide_static_public_asset_answer,
 	read_content_type,
 };
-use crate::{dev::READINESS_PATH, document::HeadRules};
+use crate::{
+	dev::{CRITICAL_CSS_PATH, READINESS_PATH},
+	document::HeadRules,
+};
 use primitives_rs::http::form_data::{FormContentType, FormContentTypeError};
 
 /// Vorma's application service, a Tower service. Mount it where the application
@@ -276,6 +280,10 @@ impl<State> RequestSession<'_, State> {
 		&self.plan.snapshot.metadata.client_build_id
 	}
 
+	fn contract_version_header(&self) -> &HeaderValue {
+		&self.plan.snapshot.contract_version_header
+	}
+
 	/// A navigation redirect is a client redirect when the request accepts
 	/// one; an endpoint redirect is always a 3xx response. A page request's
 	/// redirect has the view cache policy, and an endpoint request's redirect
@@ -286,6 +294,7 @@ impl<State> RequestSession<'_, State> {
 		contribution: &Contribution,
 	) -> Response<VormaBody> {
 		let client_build_id = self.client_build_id();
+		let contract_version = self.contract_version_header();
 		let form = match redirection.kind {
 			RedirectKind::ApiEndpoint => RedirectForm::ApiEndpoint,
 			RedirectKind::Nav if self.accepts_client_redirect => RedirectForm::NavFollowedByClient,
@@ -298,15 +307,31 @@ impl<State> RequestSession<'_, State> {
 		};
 		match self.facts.kind {
 			RequestKind::Page { .. } => finalize_or_report(
-				finalize_page_redirect(redirect, contribution, client_build_id),
+				finalize_page_redirect(redirect, contribution, client_build_id, contract_version),
 				client_build_id,
 			),
 			RequestKind::ApiEndpoint { .. } => finalize_api_endpoint_or_report(
-				finalize_api_endpoint_redirect(redirect, contribution, client_build_id),
+				finalize_api_endpoint_redirect(
+					redirect,
+					contribution,
+					client_build_id,
+					contract_version,
+				),
 				client_build_id,
+				contract_version,
 			),
 		}
 	}
+}
+
+/// Internal per-request cache passed from [`StaticPublicAssetsService`] to
+/// [`AppService`] via request extensions so development mode does not read
+/// `dist/dev/metadata.json` twice on one request.
+#[derive(Clone)]
+struct RequestBuildSnapshot {
+	build_ptr: usize,
+	read_sequence: u64,
+	result: Result<Arc<BuildSnapshot>, Arc<BuildOutputError>>,
 }
 
 impl<State: Send + Sync + 'static> AppServiceInner<State> {
@@ -315,7 +340,19 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 	/// read or planned, which the read or the planning has reported. The plan's
 	/// state changes before another read of the build starts, so the state
 	/// follows the latest read.
-	async fn read_plan(&self) -> Option<Arc<Plan<State>>> {
+	async fn read_plan(&self, cached: Option<RequestBuildSnapshot>) -> Option<Arc<Plan<State>>> {
+		if let Some(cached) = cached
+			&& cached.build_ptr == Arc::as_ptr(&self.build) as usize
+			&& cached.read_sequence == self.build.current_read_sequence()
+		{
+			return match cached.result {
+				Ok(snapshot) => self.plan.update(&self.declarations, snapshot).ok(),
+				Err(error) => {
+					self.plan.reject_build(error);
+					None
+				}
+			};
+		}
 		self.build
 			.read_snapshot_then(|snapshot| match snapshot {
 				Ok(snapshot) => self.plan.update(&self.declarations, snapshot).ok(),
@@ -348,21 +385,30 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		PhaseInvocation { future, label }
 	}
 
-	async fn handle<RequestBody>(&self, request: Request<RequestBody>) -> Handled<RequestBody>
+	async fn handle<RequestBody>(&self, mut request: Request<RequestBody>) -> Handled<RequestBody>
 	where
 		RequestBody: http_body::Body + Send + 'static,
 		RequestBody::Data: Send,
 		RequestBody::Error: Into<Box<dyn StdError + Send + Sync>>,
 	{
-		let Some(plan) = self.read_plan().await else {
+		let cached_snapshot = request.extensions_mut().remove::<RequestBuildSnapshot>();
+		let Some(plan) = self.read_plan(cached_snapshot).await else {
 			return Handled::Response(finalize_status(StatusCode::INTERNAL_SERVER_ERROR, None));
 		};
 		let (mut parts, body) = request.into_parts();
 		let snapshot: &BuildSnapshot = &plan.snapshot;
 		let client_build_id = &snapshot.metadata.client_build_id;
 		let is_dev = snapshot.metadata.runtime_mode == RuntimeMode::Dev;
-		if is_dev && parts.method == Method::GET && parts.uri.path() == READINESS_PATH {
-			return Handled::Response(finalize_readiness(client_build_id));
+		if is_dev && parts.method == Method::GET {
+			match parts.uri.path() {
+				READINESS_PATH => return Handled::Response(finalize_readiness(client_build_id)),
+				CRITICAL_CSS_PATH => {
+					return Handled::Response(crate::finalize::finalize_dev_critical_css(
+						&snapshot.metadata.critical_css,
+					));
+				}
+				_ => {}
+			}
 		}
 		let bad_request = || {
 			Handled::Response(finalize_status(
@@ -392,7 +438,8 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
 				.into_owned()
 				.collect();
-		let deployment_query_key = self.skew_protection.deployment_query_key();
+		let reserved_deployment_query_key = self.skew_protection.reserved_query_key();
+		let contract_version = &snapshot.contract_version_header;
 		let (kind, dispatch) = match classified {
 			ClassifiedRequest::View { positions } => {
 				let Ok(mode) = read_page_request_mode(&search_entries) else {
@@ -409,8 +456,9 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 					}
 					PageRequestMode::NavPayload(_) => PageResponse::NavPayload,
 				};
-				search_entries.retain(|(key, _)| !is_transport_param(key, deployment_query_key));
-				parts.uri = without_transport_params(&parts.uri, deployment_query_key);
+				search_entries
+					.retain(|(key, _)| !is_transport_param(key, reserved_deployment_query_key));
+				parts.uri = without_transport_params(&parts.uri, reserved_deployment_query_key);
 				let kind = RequestKind::Page {
 					matched: MatchedPage {
 						pattern_matches: positions
@@ -457,8 +505,10 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 							None,
 							&forbidden,
 							client_build_id,
+							contract_version,
 						),
 						client_build_id,
+						contract_version,
 					));
 				}
 				let Ok(requested_client_build_id) = read_requested_client_build_id(&parts.headers)
@@ -486,17 +536,18 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		let accepts_client_redirect = parts.headers.contains_key(ACCEPTS_CLIENT_REDIRECT_HEADER);
 		let target_resolver: Arc<dyn ResolveTarget> = Arc::new(PlanTargetResolver {
 			plan: Arc::clone(&plan),
-			deployment_query_key,
+			reserved_deployment_query_key: reserved_deployment_query_key.map(str::to_owned),
 		});
 		let request_path: Arc<str> = Arc::from(parts.uri.path());
 		let facts = Arc::new(RequestFacts {
 			target_resolver,
 			request_parts: Arc::new(parts),
+			middleware_extensions: Arc::new(http::Extensions::new()),
 			latest_known_client_build_id: client_build_id.as_str().to_owned(),
 			static_public_assets: Arc::clone(&snapshot.metadata.static_public_asset_urls),
 			kind,
 		});
-		let session = RequestSession {
+		let mut session = RequestSession {
 			plan: &plan,
 			facts,
 			task_ctx: self.tasks.task_ctx(),
@@ -517,7 +568,55 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				((), Some(invocation))
 			})
 			.collect();
-		let middleware = run_phase(middleware, Contribution::default()).await;
+		let mut middleware = run_phase(middleware, Contribution::default()).await;
+		if let PhaseResult::Completed {
+			ref mut contribution,
+			..
+		} = middleware
+			&& !contribution.extension_inserters.is_empty()
+		{
+			let inserters = std::mem::take(&mut contribution.extension_inserters);
+			let mut extensions = http::Extensions::new();
+			inserters.apply_to(&mut extensions);
+			let middleware_extensions = Arc::new(extensions);
+			let current = &*session.facts;
+			let kind = match &current.kind {
+				RequestKind::Page {
+					matched,
+					head_rules,
+					csp_sources,
+					mode,
+				} => RequestKind::Page {
+					matched: matched.clone(),
+					head_rules: Arc::clone(head_rules),
+					csp_sources: Arc::clone(csp_sources),
+					mode: match mode {
+						PageRequestMode::Document => PageRequestMode::Document,
+						PageRequestMode::NavPayload(RequestedBuild::Named(id)) => {
+							PageRequestMode::NavPayload(RequestedBuild::Named(id.clone()))
+						}
+						PageRequestMode::NavPayload(RequestedBuild::Unnamed) => {
+							PageRequestMode::NavPayload(RequestedBuild::Unnamed)
+						}
+					},
+				},
+				RequestKind::ApiEndpoint {
+					matched,
+					requested_client_build_id,
+				} => RequestKind::ApiEndpoint {
+					matched: matched.clone(),
+					requested_client_build_id: requested_client_build_id.clone(),
+				},
+			};
+			session.facts = Arc::new(RequestFacts {
+				target_resolver: Arc::clone(&current.target_resolver),
+				request_parts: Arc::clone(&current.request_parts),
+				middleware_extensions,
+				latest_known_client_build_id: current.latest_known_client_build_id.clone(),
+				static_public_assets: Arc::clone(&current.static_public_assets),
+				kind,
+			});
+		}
 		Handled::Response(match dispatch {
 			Dispatch::ApiEndpoint {
 				node,
@@ -560,6 +659,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 	{
 		let session = request.session;
 		let client_build_id = session.client_build_id();
+		let contract_version = session.contract_version_header();
 		let contribution = match request.middleware {
 			PhaseResult::Completed { contribution, .. } => contribution,
 			PhaseResult::Redirect {
@@ -577,8 +677,10 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 						failed.public_error.as_ref(),
 						&contribution,
 						client_build_id,
+						contract_version,
 					),
 					client_build_id,
+					contract_version,
 				);
 			}
 		};
@@ -652,16 +754,20 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				let committed = positions.into_iter().next();
 				match committed {
 					Some(Committed::NotModified { .. }) => {
-						finalize_not_modified(&contribution, client_build_id)
+						finalize_not_modified(&contribution, client_build_id, contract_version)
 					}
 					Some(Committed::Completed { output, .. }) => finalize_api_endpoint_success(
 						output.as_deref(),
 						&contribution,
 						client_build_id,
+						contract_version,
 					),
-					Some(Committed::NoHandler { .. }) | None => {
-						finalize_api_endpoint_success(None, &contribution, client_build_id)
-					}
+					Some(Committed::NoHandler { .. }) | None => finalize_api_endpoint_success(
+						None,
+						&contribution,
+						client_build_id,
+						contract_version,
+					),
 				}
 			}
 			PhaseResult::Redirect {
@@ -677,9 +783,10 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				failed.public_error.as_ref(),
 				&contribution,
 				client_build_id,
+				contract_version,
 			),
 		};
-		finalize_api_endpoint_or_report(response, client_build_id)
+		finalize_api_endpoint_or_report(response, client_build_id, contract_version)
 	}
 
 	async fn respond_view(
@@ -745,7 +852,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 					};
 					self.spawn_invocation(
 						session,
-						&*loader.declaration.invoke_handler_fn,
+						&*loader.server.invoke_handler_fn,
 						position.decoded_match.clone(),
 						input,
 						label,
@@ -786,6 +893,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		let session = input.session;
 		let metadata = &session.plan.snapshot.metadata;
 		let client_build_id = &metadata.client_build_id;
+		let contract_version = session.contract_version_header();
 		let mut routes = Vec::with_capacity(input.committed.len());
 		let mut views = Vec::with_capacity(input.committed.len());
 		for committed in &input.committed {
@@ -805,6 +913,12 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				views.push(module);
 			}
 			let registered = node.compiled_pattern.as_pattern().as_str();
+			let compiled_pattern = client_view_module
+				.filter(|module| module.has_client_loader)
+				.map(|_| CompiledPatternWire {
+					pattern: (registered != node.pattern).then_some(registered),
+					segments: node.compiled_pattern.as_pattern().segments(),
+				});
 			routes.push(RouteRecordWire {
 				pattern: &node.pattern,
 				params: OrderedObject(
@@ -816,15 +930,13 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 						.collect(),
 				),
 				splat_values: &position.decoded_match.splat_values,
-				compiled_pattern: CompiledPatternWire {
-					pattern: (registered != node.pattern).then_some(registered),
-					segments: node.compiled_pattern.as_pattern().segments(),
-				},
+				compiled_pattern,
 				search_shape: node.kind.loader().and_then(|loader| loader.search.as_ref()),
 				search_input: match &input.searches[index] {
 					Some(Ok(value)) => Some(value),
 					_ => None,
 				},
+				client_only_search_params: &node.client_only_search_params,
 				import_url: client_view_module.map(|module| module.import_url.as_str()),
 				loader_output: output,
 			});
@@ -853,7 +965,9 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				};
 				serde_json::to_string(&payload)
 					.map_err(crate::finalize::FinalizeError::Serialization)
-					.and_then(|json| finalize_json(json, contribution, client_build_id))
+					.and_then(|json| {
+						finalize_json(json, contribution, client_build_id, contract_version)
+					})
 			}
 			PageResponse::Document => {
 				let module_preload_urls: Vec<&str> =
@@ -861,12 +975,35 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 						.chain(page.routes.iter().filter_map(|route| route.import_url))
 						.chain(assets.document_dep_urls.iter().map(String::as_str))
 						.collect();
+				let destination_key = create_destination_key(
+					session
+						.facts
+						.request_parts
+						.uri
+						.path_and_query()
+						.map(PathAndQuery::as_str)
+						.unwrap_or("/"),
+				);
+				let deployment = match &self.skew_protection {
+					SkewProtection::Off => None,
+					SkewProtection::Enabled {
+						deployment_id,
+						query_param_name,
+						header_name,
+					} => Some(DeploymentSkewWire {
+						id: deployment_id.as_str(),
+						query_param: query_param_name.as_str(),
+						header: header_name.as_deref(),
+					}),
+				};
 				let payload = SsrPayload {
 					page,
 					client_build_id: client_build_id.as_str(),
+					contract_version: metadata.declarations_hash.as_str(),
+					destination_key: &destination_key,
 					document_attrs: to_document_attrs_wire(document),
 					is_dev: metadata.runtime_mode == RuntimeMode::Dev,
-					deployment_id: self.skew_protection.deployment_id(),
+					deployment,
 				};
 				serde_json::to_string(&payload)
 					.map_err(crate::finalize::FinalizeError::Serialization)
@@ -887,7 +1024,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 							entry_import_url: &metadata.client_entry.import_url,
 							payload_json: &payload_json,
 						});
-						finalize_html(html, contribution, client_build_id)
+						finalize_html(html, contribution, client_build_id, contract_version)
 					})
 			}
 		};
@@ -932,15 +1069,14 @@ fn read_requested_client_build_id(headers: &HeaderMap) -> Result<Option<String>,
 }
 
 /// Whether a query key belongs to the transport: `vorma-json` always, and
-/// `dpl` while Vercel skew protection is on.
-fn is_transport_param(key: &str, deployment_query_key: DeploymentQueryKey) -> bool {
-	key == VIEW_PAYLOAD_QUERY_KEY
-		|| (deployment_query_key == DeploymentQueryKey::Reserved && key == DEPLOYMENT_QUERY_KEY)
+/// any configured deployment skew-protection query key while skew protection is on.
+fn is_transport_param(key: &str, reserved_deployment_query_key: Option<&str>) -> bool {
+	key == VIEW_PAYLOAD_QUERY_KEY || reserved_deployment_query_key == Some(key)
 }
 
 /// The URI without the transport parameters, with the rest of the query kept
 /// as it arrived.
-fn without_transport_params(uri: &Uri, deployment_query_key: DeploymentQueryKey) -> Uri {
+fn without_transport_params(uri: &Uri, reserved_deployment_query_key: Option<&str>) -> Uri {
 	let Some(query) = uri.query() else {
 		return uri.clone();
 	};
@@ -948,7 +1084,7 @@ fn without_transport_params(uri: &Uri, deployment_query_key: DeploymentQueryKey)
 		.split('&')
 		.filter(|pair| {
 			let key = form_urlencoded::parse(pair.as_bytes()).next();
-			!key.is_some_and(|(key, _)| is_transport_param(&key, deployment_query_key))
+			!key.is_some_and(|(key, _)| is_transport_param(&key, reserved_deployment_query_key))
 		})
 		.collect();
 	let path = uri.path();
@@ -1070,8 +1206,15 @@ pub struct StaticPublicAssetsService<Inner> {
 }
 
 const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+const ROOT_FILE_CACHE_CONTROL: &str = "public, max-age=3600";
 const DEV_CACHE_CONTROL: &str = "no-cache";
 const RANGE_NOT_SATISFIABLE_CACHE_CONTROL: &str = "no-store";
+
+#[derive(Clone, Copy)]
+enum StaticAssetMatchKind {
+	ImmutableHashed,
+	RootFile,
+}
 
 impl<Inner, RequestBody, ResponseBody> Service<Request<RequestBody>>
 	for StaticPublicAssetsService<Inner>
@@ -1089,24 +1232,41 @@ where
 		self.inner.poll_ready(ctx)
 	}
 
-	fn call(&mut self, request: Request<RequestBody>) -> Self::Future {
+	fn call(&mut self, mut request: Request<RequestBody>) -> Self::Future {
 		// The ready clone serves this request; a fresh clone waits for the next.
 		let clone = self.inner.clone();
 		let mut inner = std::mem::replace(&mut self.inner, clone);
+		// Non-GET/HEAD requests never match static public assets; skip snapshot
+		// reads and avoid cloning method, path, or headers.
+		if !matches!(*request.method(), Method::GET | Method::HEAD) {
+			return async move {
+				inner
+					.call(request)
+					.await
+					.map(|response| response.map(Either::Right))
+			}
+			.boxed();
+		}
 		let build = Arc::clone(&self.build);
-		let asset_request = StaticPublicAssetRequest {
-			method: request.method().clone(),
-			path: request.uri().path().to_owned(),
-			headers: request.headers().clone(),
-		};
 		async move {
-			let snapshot = build.read_snapshot().await;
+			let (read_sequence, snapshot) = build.read_snapshot_with_sequence().await;
 			if let Ok(snapshot) = &snapshot
-				&& let Some(response) =
-					serve_static_public_asset(&build, snapshot, &asset_request).await
+				&& let Some(response) = serve_static_public_asset(
+					&build,
+					snapshot,
+					request.method(),
+					request.uri().path(),
+					request.headers(),
+				)
+				.await
 			{
 				return Ok(response.map(Either::Left));
 			}
+			request.extensions_mut().insert(RequestBuildSnapshot {
+				build_ptr: Arc::as_ptr(&build) as usize,
+				read_sequence,
+				result: snapshot,
+			});
 			inner
 				.call(request)
 				.await
@@ -1116,33 +1276,50 @@ where
 	}
 }
 
-/// The published file that a request path names: the path after the URL
-/// path prefix for static public assets, percent-decoded. `None` for a path
-/// that cannot be decoded or that names no published file.
+/// The published file that a request path names: either a hashed artifact under
+/// `static_public_assets_serve_url_path_prefix`, or a declared root file under `/`.
+/// `None` for any path that cannot be decoded or that names no published file.
 fn find_static_public_asset_file_name<'a>(
 	snapshot: &'a BuildSnapshot,
 	path: &str,
-) -> Option<&'a str> {
-	let encoded =
-		path.strip_prefix(&snapshot.metadata.static_public_assets_serve_url_path_prefix)?;
-	let file_name = encoded
+) -> Option<(&'a str, StaticAssetMatchKind)> {
+	if let Some(encoded) =
+		path.strip_prefix(&snapshot.metadata.static_public_assets_serve_url_path_prefix)
+		&& let Some(file_name) = decode_relative_asset_path(encoded)
+		&& let Some(found) = snapshot
+			.metadata
+			.static_public_asset_file_names
+			.get(&file_name)
+	{
+		return Some((found.as_str(), StaticAssetMatchKind::ImmutableHashed));
+	}
+	if !snapshot.metadata.root_public_file_names.is_empty()
+		&& let Some(encoded) = path.strip_prefix('/')
+		&& let Some(file_name) = decode_relative_asset_path(encoded)
+		&& let Some(found) = snapshot.metadata.root_public_file_names.get(&file_name)
+	{
+		let published = snapshot
+			.metadata
+			.static_public_asset_urls
+			.get(found)
+			.and_then(|url| {
+				url.strip_prefix(&snapshot.metadata.static_public_assets_serve_url_path_prefix)
+			})
+			.and_then(decode_relative_asset_path)
+			.and_then(|name| snapshot.metadata.static_public_asset_file_names.get(&name))
+			.unwrap_or(found);
+		return Some((published.as_str(), StaticAssetMatchKind::RootFile));
+	}
+	None
+}
+
+fn decode_relative_asset_path(encoded: &str) -> Option<String> {
+	encoded
 		.split('/')
 		.map(decode_path_segment)
 		.collect::<Result<Vec<_>, _>>()
-		.ok()?
-		.join("/");
-	snapshot
-		.metadata
-		.static_public_asset_file_names
-		.get(&file_name)
-		.map(String::as_str)
-}
-
-/// The parts of a request that the static public assets layer reads.
-struct StaticPublicAssetRequest {
-	method: Method,
-	path: String,
-	headers: HeaderMap,
+		.ok()
+		.map(|segments| segments.join("/"))
 }
 
 /// A `GET` or `HEAD` request for a published file.
@@ -1153,28 +1330,30 @@ struct StaticPublicAssetRequest {
 async fn serve_static_public_asset(
 	build: &BuildOutput,
 	snapshot: &BuildSnapshot,
-	request: &StaticPublicAssetRequest,
+	method: &Method,
+	path: &str,
+	headers: &HeaderMap,
 ) -> Option<Response<StaticPublicAssetBody>> {
-	let method = &request.method;
 	if method != Method::GET && method != Method::HEAD {
 		return None;
 	}
-	let file_name = find_static_public_asset_file_name(snapshot, &request.path)?;
-	let path = build.public_dir()?.join(file_name);
-	let answer = match answer_static_public_asset_request(&path, method, &request.headers).await {
+	let (file_name, match_kind) = find_static_public_asset_file_name(snapshot, path)?;
+	let file_path = build.public_dir()?.join(file_name);
+	let answer = match answer_static_public_asset_request(&file_path, method, headers).await {
 		Ok(answer) => answer,
 		Err(error) => {
-			tracing::error!(path = %path.display(), error = &error as &(dyn StdError + 'static), "Vorma could not read a static public asset");
+			tracing::error!(path = %file_path.display(), error = &error as &(dyn StdError + 'static), "Vorma could not read a static public asset");
 			return Some(create_status_response(StatusCode::INTERNAL_SERVER_ERROR).await);
 		}
 	};
 	let mut response = Response::new(answer.body);
 	*response.status_mut() = answer.status;
 	let headers = response.headers_mut();
-	let cache_control = match (answer.status, snapshot.metadata.runtime_mode) {
-		(StatusCode::RANGE_NOT_SATISFIABLE, _) => RANGE_NOT_SATISFIABLE_CACHE_CONTROL,
-		(_, RuntimeMode::Dev) => DEV_CACHE_CONTROL,
-		(_, RuntimeMode::Prod) => IMMUTABLE_CACHE_CONTROL,
+	let cache_control = match (answer.status, snapshot.metadata.runtime_mode, match_kind) {
+		(StatusCode::RANGE_NOT_SATISFIABLE, _, _) => RANGE_NOT_SATISFIABLE_CACHE_CONTROL,
+		(_, RuntimeMode::Dev, _) => DEV_CACHE_CONTROL,
+		(_, RuntimeMode::Prod, StaticAssetMatchKind::ImmutableHashed) => IMMUTABLE_CACHE_CONTROL,
+		(_, RuntimeMode::Prod, StaticAssetMatchKind::RootFile) => ROOT_FILE_CACHE_CONTROL,
 	};
 	headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
 	headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));

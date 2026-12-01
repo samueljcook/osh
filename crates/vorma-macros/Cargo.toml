@@ -1,6 +1,6 @@
 [package]
 name = "vorma-macros"
-version = "0.86.0-pre.9"
+version = "0.86.0-pre.10"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
@@ -13,14 +13,14 @@ include = ["/Cargo.toml", "/LICENSE", "/src/**/*.rs"]
 proc-macro = true
 
 [dependencies]
-primitives-rs = { path = "../primitives-rs", version = "0.0.1-pre.11", default-features = false, features = [
+primitives-rs = { path = "../primitives-rs", version = "0.0.1-pre.12", default-features = false, features = [
 	"path-matcher",
 ] }
-primitives-rs-macros-core = { path = "../primitives-rs-macros-core", version = "0.0.1-pre.11" }
+primitives-rs-macros-core = { path = "../primitives-rs-macros-core", version = "0.0.1-pre.12" }
 proc-macro2 = "1"
 quote = "1"
 syn = "2"
-vorma-path-wire = { path = "../vorma-path-wire", version = "0.86.0-pre.9" }
+vorma-path-wire = { path = "../vorma-path-wire", version = "0.86.0-pre.10" }
 
 [package.metadata.release]
 family = "vorma"

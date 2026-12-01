@@ -11,7 +11,7 @@ import {
 	type PrefetchEnd,
 } from "./prefetch-state.js";
 import { startPreparation, type Preparation } from "./prepare.js";
-import { retireOutputs } from "./retained-outputs.js";
+import { retainOutputs, retireOutputs } from "./retained-outputs.js";
 import { patchState } from "./state.js";
 import { readDestination } from "./targets.js";
 
@@ -19,8 +19,10 @@ import { readDestination } from "./targets.js";
 Prefetch preparations are shared by destination. Active handles own speculative
 work. Programmatic readiness retains a page until navigation takes it, a later
 unheld preparation replaces it, or freshness, invalidation, or refusal retires
-it. A caller's abort releases its retained ownership. Prefetch work does not
-contribute to the navigation work indicator.
+it. A caller's abort releases its retained ownership. Completed prefetches for
+views with `staleTimeMillis` are also retained in `retainedOutputs`, so hover-out
+does not discard them prematurely. Prefetch work does not contribute to the
+navigation work indicator.
 */
 
 export type PrefetchEntry = {
@@ -150,7 +152,23 @@ function openEntry(ctx: ClientCtx, url: URL, handle: object): PrefetchEntry {
 		settleObservers(state.observers, { kind: "ready" });
 	});
 	void preparation.outcome.then((outcome) => {
-		if (outcome.kind === "prepared" || entry.state.kind === "ended") {
+		if (entry.state.kind === "ended") {
+			return;
+		}
+		if (outcome.kind === "prepared") {
+			const leafStaleMillis =
+				outcome.entries.at(-1)?.view?.staleTimeMillis;
+			if (
+				outcome.error === undefined &&
+				leafStaleMillis !== undefined &&
+				ctx.state.getValue().lifecycle === "ready" &&
+				outcome.generation === ctx.generation
+			) {
+				retainOutputs(ctx, {
+					prepared: outcome,
+					ttlMillis: leafStaleMillis,
+				});
+			}
 			return;
 		}
 		endEntry(
@@ -198,6 +216,24 @@ function acquireEntry(ctx: ClientCtx, url: URL, handle: object): PrefetchEntry {
 	return entry;
 }
 
+function checkDestinationActiveOrCommitted(
+	ctx: ClientCtx,
+	destination: string,
+): boolean {
+	const frame = ctx.state.getValue().frame;
+	if (
+		frame !== undefined &&
+		destination === readDestination(new URL(frame.href))
+	) {
+		return true;
+	}
+	const candidate = getActiveCandidate(ctx);
+	return (
+		candidate !== undefined &&
+		destination === readDestination(new URL(candidate.intent.href))
+	);
+}
+
 /** Prepares a destination; abort also releases ownership after readiness. A client that is not ready prefetches nothing. */
 export function prefetchDestination(
 	ctx: ClientCtx,
@@ -208,13 +244,7 @@ export function prefetchDestination(
 		return Promise.resolve({ kind: "client-disposed" });
 	}
 	const destination = readDestination(input.url);
-	const candidate = getActiveCandidate(ctx);
-	if (
-		destination === readDestination(new URL(frame.href)) ||
-		(candidate !== undefined &&
-			candidate.role.kind !== "revalidation" &&
-			destination === readDestination(new URL(candidate.intent.href)))
-	) {
+	if (checkDestinationActiveOrCommitted(ctx, destination)) {
 		return Promise.resolve({ kind: "not-needed" });
 	}
 	if (input.signal?.aborted === true) {
@@ -316,14 +346,14 @@ export function prefetchDestination(
 
 /**
  * Holds speculative work until the returned function releases its ownership.
- * A client that is not ready, such as a client with a failed boot, holds nothing.
+ * Skips destinations that are already committed or actively being navigated to.
  */
 export function holdPrefetch(ctx: ClientCtx, url: URL): () => void {
 	const frame = ctx.state.getValue().frame;
 	if (
 		ctx.state.getValue().lifecycle !== "ready" ||
 		frame === undefined ||
-		readDestination(url) === readDestination(new URL(frame.href))
+		checkDestinationActiveOrCommitted(ctx, readDestination(url))
 	) {
 		return () => undefined;
 	}

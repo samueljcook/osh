@@ -1,36 +1,13 @@
-import { createDebouncedFunction } from "primitives-ts/async-work/debounce";
 import { callWithResult } from "primitives-ts/results";
-import type { PageTarget } from "../protocol/generated-types.js";
 import type { RawTarget } from "../protocol/generated-types.js";
+import type { UrlSync, UrlSyncOptions } from "../protocol/results.js";
 import type { ClientCtx } from "./ctx.js";
-import { requireCtx } from "./current.js";
 import { reportFailure } from "./events.js";
 import { startNav } from "./nav.js";
-import { resolveTargetHref } from "./targets.js";
+import { MAX_TIMER_MILLIS } from "./runtime.js";
+import { resolveClientTargetHref } from "./targets.js";
 
-/** How a synchronization navigates to each target. */
-export type UrlSyncOptions = {
-	/** A target waits this long before it navigates; a newer target replaces it. Positive delays must be finite and at most 2,147,483,647 milliseconds. Omitted or nonpositive delays navigate immediately. */
-	readonly debounceMillis?: number;
-	/** Replaces the history entry; true when omitted. */
-	readonly replace?: boolean;
-	/**
-	 * Scrolls to the top after each synchronized navigation when true. When
-	 * omitted, the page keeps its scroll position, unlike `navigate`, because a
-	 * synchronized URL follows the state of a page that the user stays on.
-	 */
-	readonly scrollToTop?: boolean;
-	/** Scrolls to a target's hash when true. When omitted, the page keeps its scroll position. */
-	readonly scrollToHash?: boolean;
-	/** Keeps the synchronized navigations out of the work indicator when true; they count when omitted. */
-	readonly skipWorkIndicator?: boolean;
-};
-
-export type UrlSync = {
-	/** A new target replaces the pending one. A target equal to the committed or pending href starts nothing. */
-	readonly setTarget: (target: PageTarget) => void;
-	readonly stop: () => void;
-};
+export type { UrlSync, UrlSyncOptions };
 
 function checkEquivalentHref(ctx: ClientCtx, href: string): boolean {
 	const state = ctx.state.getValue();
@@ -38,21 +15,26 @@ function checkEquivalentHref(ctx: ClientCtx, href: string): boolean {
 }
 
 /**
- * Keeps the URL in step with the application's state. A navigation of any other
- * source, including Back and Forward, cancels the pending target, and a page
- * change never makes the last target apply again, so synchronization cannot
- * undo a navigation that the user started.
+ * Keeps the URL in step with application state on `ctx`. Any navigation from
+ * another source, including Back and Forward, cancels the pending target, and a
+ * page change never re-applies an older synchronized target.
  */
-export function createUrlSync(options: UrlSyncOptions = {}): UrlSync {
-	const ctx = requireCtx();
-	const debouncedNavigation =
-		options.debounceMillis !== undefined && !(options.debounceMillis <= 0)
-			? createDebouncedFunction({
-					delayMillis: options.debounceMillis,
-					operationFn: navigateTo,
-				})
-			: undefined;
+export function createUrlSyncOnCtx(
+	ctx: ClientCtx,
+	options: UrlSyncOptions = {},
+): UrlSync {
+	const hasPositiveDebounce =
+		options.debounceMillis !== undefined && !(options.debounceMillis <= 0);
+	const invalidDebounce =
+		hasPositiveDebounce &&
+		(!Number.isFinite(options.debounceMillis) ||
+			(options.debounceMillis ?? 0) > MAX_TIMER_MILLIS);
 	const scope = ctx.scope.createChild();
+	const timer =
+		hasPositiveDebounce && !invalidDebounce
+			? ctx.runtime.createTimerHandle(scope.effectScope)
+			: undefined;
+
 	type SyncState =
 		| { readonly kind: "idle" }
 		| { readonly kind: "pending"; readonly href: string }
@@ -61,9 +43,7 @@ export function createUrlSync(options: UrlSyncOptions = {}): UrlSync {
 	let state: SyncState = { kind: "idle" };
 
 	function cancelPending(): void {
-		if (debouncedNavigation?.kind === "ok") {
-			debouncedNavigation.value.cancelPendingCalls(undefined);
-		}
+		timer?.cancel();
 		if (state.kind === "pending") {
 			state = { kind: "idle" };
 		}
@@ -123,7 +103,7 @@ export function createUrlSync(options: UrlSyncOptions = {}): UrlSync {
 			if (scope.signal.aborted) {
 				return;
 			}
-			const resolved = resolveTargetHref(target as RawTarget);
+			const resolved = resolveClientTargetHref(ctx, target as RawTarget);
 			if (resolved.kind === "error") {
 				reportFailure(ctx, "nav", new Error(resolved.error));
 				return;
@@ -144,11 +124,11 @@ export function createUrlSync(options: UrlSyncOptions = {}): UrlSync {
 				return;
 			}
 			cancelPending();
-			if (debouncedNavigation === undefined) {
+			if (!hasPositiveDebounce) {
 				navigateTo(href);
 				return;
 			}
-			if (debouncedNavigation.kind === "error") {
+			if (invalidDebounce || timer === undefined) {
 				reportFailure(
 					ctx,
 					"nav",
@@ -159,9 +139,9 @@ export function createUrlSync(options: UrlSyncOptions = {}): UrlSync {
 				return;
 			}
 			state = { kind: "pending", href };
-			void debouncedNavigation.value(href).then((result) => {
-				if (result.kind === "error" && result.error.kind === "failed") {
-					reportFailure(ctx, "nav", result.error.cause);
+			timer.schedule(options.debounceMillis ?? 0, () => {
+				if (state.kind === "pending" && state.href === href) {
+					navigateTo(href);
 				}
 			});
 		},

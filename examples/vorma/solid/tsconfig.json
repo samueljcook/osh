@@ -1,7 +1,0 @@
-{
-	"extends": "../tsconfig.json",
-	"compilerOptions": {
-		"skipLibCheck": true
-	},
-	"include": ["vorma.config.ts", "vite.config.ts"]
-}

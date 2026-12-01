@@ -1,16 +1,20 @@
 import { getErrorMsg } from "primitives-ts/error-msgs";
+import { resolveRedirectUrl } from "primitives-ts/http/redirects";
 import { callWithResult, callWithResultAsync } from "primitives-ts/results";
 import { readDocumentHead } from "../dom/head.js";
 import {
+	loadDocument,
 	readBrowserHistoryEntry,
 	recallScroll,
 	rememberScroll,
+	type BrowserHistoryEntry,
 } from "../dom/history.js";
 import { readScrollPosition, type ScrollTarget } from "../dom/scroll.js";
 import { readDocumentStylesheets } from "../dom/stylesheets.js";
 import { DOCUMENT_PROTOCOL } from "../protocol/constants.js";
 import type { BootResult } from "../protocol/results.js";
 import { readBootstrapPayload } from "../protocol/wire.js";
+import { computeBlake3Key } from "./blake3-key.js";
 import { recordBootMetadata } from "./boot-metadata.js";
 import { commitFrame } from "./commit.js";
 import type { ClientCtx } from "./ctx.js";
@@ -18,12 +22,18 @@ import { reportFailure } from "./events.js";
 import { attachPointerModalityTracking } from "./link-intent.js";
 import { handlePopstate } from "./nav.js";
 import { toBootPageError } from "./page-error.js";
-import { prepareBootPage, type PreparedPage } from "./prepare.js";
+import {
+	prepareBootPage,
+	startPreparation,
+	type PreparedPage,
+} from "./prepare.js";
 import { mountRenderer } from "./renderer-ownership.js";
+import { retainOutputs } from "./retained-outputs.js";
 import {
 	attachRevalidationTriggers,
 	checkRevalidationOptions,
 } from "./revalidation.js";
+import { readDestination } from "./targets.js";
 import type {} from "./vite-env.d.ts";
 import { startWorkIndicator } from "./work-indicator.js";
 
@@ -35,6 +45,20 @@ component HTML, so the client renders every view's component itself and never hy
 */
 
 const ELEMENT_IDS = DOCUMENT_PROTOCOL.elementIds;
+const MAX_BOOT_TRAVERSAL_RETRIES = 5;
+
+function checkBootstrapDestinationMatches(input: {
+	readonly bootstrapDestinationKey: string | undefined;
+	readonly url: URL;
+}): boolean {
+	if (input.bootstrapDestinationKey === undefined) {
+		return true;
+	}
+	return (
+		computeBlake3Key(readDestination(input.url)) ===
+		input.bootstrapDestinationKey
+	);
+}
 
 /** The first page's scroll: the entry's remembered position, else its hash. */
 function selectFirstScroll(
@@ -91,7 +115,7 @@ export async function bootClient(
 			stylesheets: [],
 			readSequence: ++ctx.lastSequence,
 			generation: ctx.generation,
-			preparedAt: Date.now(),
+			preparedAt: ctx.runtime.currentTimeMillis(),
 			historyState: undefined,
 			records: [],
 			serverFailure: undefined,
@@ -158,10 +182,11 @@ export async function bootClient(
 	}
 	recordBootMetadata(ctx, {
 		clientBuildId: payload.value.clientBuildId,
-		deploymentId: payload.value.deploymentId,
+		contractVersion: payload.value.contractVersion,
+		deployment: payload.value.deployment,
 		devMode: payload.value.devMode,
 	});
-	// Vorma's production Vite mode excludes development controls regardless of NODE_ENV.
+	// `vorma-build` production builds set `import.meta.env.MODE` to `"production"` so that development controls are excluded regardless of `NODE_ENV`.
 	if (import.meta.env.MODE !== "production" && payload.value.devMode) {
 		const dev = await callWithResultAsync(() => import("./dev.js"));
 		if (dev.kind === "error") {
@@ -174,33 +199,150 @@ export async function bootClient(
 	if (head.kind === "error") {
 		return failBoot(head.error, head.error.msg);
 	}
-	const bootScope = ctx.scope.createChild();
-	const prepared = await prepareBootPage(ctx, {
-		records: payload.value.routes,
-		serverFailure: payload.value.failure,
-		url,
-		historyState: entry?.userState,
-		head: head.value,
-		documentAttrs: payload.value.documentAttrs,
-		stylesheets: readDocumentStylesheets(),
-		scope: bootScope,
-	});
-	if (ctx.state.getValue().lifecycle === "disposed") {
+	const initialStylesheets = readDocumentStylesheets();
+	const bootstrapDestinationKey = payload.value.destinationKey;
+
+	function readCurrentEntry(): BrowserHistoryEntry | undefined {
+		const current = readBrowserHistoryEntry();
+		if (current.kind === "error") {
+			reportFailure(ctx, "boot", current.error);
+			return undefined;
+		}
+		return current.value;
+	}
+
+	let prepared: PreparedPage | undefined;
+	let preparedScope:
+		| ReturnType<ClientCtx["scope"]["createChild"]>
+		| undefined;
+	let documentUpdate: "skip" | "apply" = "skip";
+	let committedUrl = url;
+	let committedEntry = entry;
+
+	for (let attempt = 0; attempt <= MAX_BOOT_TRAVERSAL_RETRIES; attempt += 1) {
+		const targetUrl = new URL(window.location.href);
+		const targetEntry = readCurrentEntry();
+		const canUseBootstrapPayload =
+			attempt === 0 &&
+			checkBootstrapDestinationMatches({
+				bootstrapDestinationKey,
+				url: targetUrl,
+			});
+		let candidateScope: ReturnType<ClientCtx["scope"]["createChild"]>;
+		let outcome: Awaited<ReturnType<typeof startPreparation>["outcome"]>;
+		let candidateDocumentUpdate: "skip" | "apply";
+
+		if (canUseBootstrapPayload) {
+			candidateScope = ctx.scope.createChild();
+			candidateDocumentUpdate = "skip";
+			outcome = await prepareBootPage(ctx, {
+				records: payload.value.routes,
+				serverFailure: payload.value.failure,
+				url: targetUrl,
+				historyState: targetEntry?.userState,
+				head: head.value,
+				documentAttrs: payload.value.documentAttrs,
+				stylesheets: initialStylesheets,
+				scope: candidateScope,
+			});
+		} else {
+			const preparation = startPreparation(ctx, {
+				url: targetUrl,
+				requestKind: "nav",
+				historyState: targetEntry?.userState,
+				mayPrestartLoaders: false,
+			});
+			candidateScope = preparation.scope;
+			candidateDocumentUpdate = "apply";
+			outcome = await preparation.outcome;
+		}
+
+		if (ctx.state.getValue().lifecycle === "disposed") {
+			candidateScope.dispose();
+			return {
+				kind: "failure",
+				msg: "The client was disposed during boot.",
+				cause: new Error("The client was disposed during boot."),
+			};
+		}
+		if (outcome.kind === "redirect") {
+			candidateScope.dispose();
+			const redirected = resolveRedirectUrl({
+				location: outcome.location,
+				requestUrl: outcome.baseUrl,
+			});
+			const loaded =
+				redirected.kind === "ok"
+					? loadDocument({
+							kind: "replace",
+							href: redirected.value.href,
+						})
+					: loadDocument({ kind: "reload" });
+			hooks.teardownFn({ unmount: false });
+			return {
+				kind: "failure",
+				msg: "The page redirected during boot.",
+				cause:
+					loaded.kind === "error"
+						? loaded.error
+						: new Error("The page redirected during boot."),
+			};
+		}
+		if (outcome.kind === "build-skew" || outcome.kind === "document") {
+			candidateScope.dispose();
+			const loaded = loadDocument({ kind: "reload" });
+			hooks.teardownFn({ unmount: false });
+			return {
+				kind: "failure",
+				msg: "The document reloaded during boot.",
+				cause:
+					loaded.kind === "error"
+						? loaded.error
+						: new Error("The document reloaded during boot."),
+			};
+		}
+		if (outcome.kind !== "prepared") {
+			candidateScope.dispose();
+			const cause = outcome.kind === "failure" ? outcome.cause : outcome;
+			return failBoot(
+				cause,
+				getErrorMsg(cause) ?? "The first page could not be prepared.",
+			);
+		}
+		// A same-document history traversal during async boot preparation changes
+		// window.location.href before popstate listeners attach. Re-prepare the
+		// arrived destination instead of committing stale route data under it.
+		const latestUrl = new URL(window.location.href);
+		if (readDestination(latestUrl) !== readDestination(targetUrl)) {
+			candidateScope.dispose();
+			continue;
+		}
+		prepared = outcome;
+		preparedScope = candidateScope;
+		documentUpdate = candidateDocumentUpdate;
+		committedUrl = latestUrl;
+		committedEntry = readCurrentEntry();
+		break;
+	}
+
+	if (prepared === undefined || preparedScope === undefined) {
+		const loaded = loadDocument({ kind: "reload" });
+		hooks.teardownFn({ unmount: false });
 		return {
 			kind: "failure",
-			msg: "The client was disposed during boot.",
-			cause: new Error("The client was disposed during boot."),
+			msg: "The browser URL changed repeatedly during boot.",
+			cause:
+				loaded.kind === "error"
+					? loaded.error
+					: new Error(
+							"The browser URL changed repeatedly during boot.",
+						),
 		};
 	}
-	if (prepared.kind !== "prepared") {
-		const cause = prepared.kind === "failure" ? prepared.cause : prepared;
-		return failBoot(
-			cause,
-			getErrorMsg(cause) ?? "The first page could not be prepared.",
-		);
-	}
+
 	const revalidationOptions = checkRevalidationOptions(ctx);
 	if (revalidationOptions.kind === "error") {
+		preparedScope.dispose();
 		return failBoot(
 			revalidationOptions.error,
 			revalidationOptions.error.message,
@@ -208,6 +350,7 @@ export async function bootClient(
 	}
 	const indicator = startWorkIndicator(ctx);
 	if (indicator.kind === "error") {
+		preparedScope.dispose();
 		return failBoot(
 			indicator.error,
 			`The work indicator's ${indicator.error.delay} delay must be between 0 and 2,147,483,647 milliseconds.`,
@@ -216,15 +359,17 @@ export async function bootClient(
 	ctx.scope.addCleanup(indicator.value);
 	const committed = commitFrame(ctx, {
 		prepared,
-		href: url.href,
-		historyState: entry?.userState,
+		href: committedUrl.href,
+		historyState: committedEntry?.userState,
 		reason: "boot",
-		documentUpdate: "skip",
+		documentUpdate,
+		previousDocumentAttrs: payload.value.documentAttrs,
 		historyEntry: { kind: "boot" },
-		scrollIntent: selectFirstScroll(entry?.entryKey, url),
+		scrollIntent: selectFirstScroll(committedEntry?.entryKey, committedUrl),
 		stateFields: { lifecycle: "ready" },
 	});
 	if (committed.kind === "error") {
+		preparedScope.dispose();
 		return failBoot(
 			committed.error.cause,
 			"The first page could not be committed.",
@@ -232,12 +377,27 @@ export async function bootClient(
 	}
 	const mounted = mountRenderer(ctx, root);
 	if (mounted.kind === "error") {
+		preparedScope.dispose();
 		return failBoot(
 			mounted.error,
 			"The renderer could not mount the application.",
 		);
 	}
-	bootScope.dispose();
+	const bootLeafStaleMillis =
+		committed.value.entries.at(-1)?.view?.staleTimeMillis;
+	if (
+		committed.value.error === undefined &&
+		bootLeafStaleMillis !== undefined &&
+		ctx.state.getValue().lifecycle === "ready" &&
+		ctx.state.getValue().frame === committed.value &&
+		prepared.generation === ctx.generation
+	) {
+		retainOutputs(ctx, {
+			prepared,
+			ttlMillis: bootLeafStaleMillis,
+		});
+	}
+	preparedScope.dispose();
 	attachBrowserListeners(ctx);
 	void callWithResultAsync(() => import("./learned-matching.js")).then(
 		(matching) => {
@@ -267,7 +427,7 @@ function attachBrowserListeners(ctx: ClientCtx): void {
 	history.scrollRestoration = "manual";
 	window.addEventListener("popstate", handleBrowserPopstate);
 	window.addEventListener("pagehide", rememberCommittedScroll);
-	const detachModality = attachPointerModalityTracking();
+	const detachModality = attachPointerModalityTracking(ctx);
 	const detachTriggers = attachRevalidationTriggers(ctx);
 	ctx.scope.addCleanup(() => {
 		window.removeEventListener("popstate", handleBrowserPopstate);

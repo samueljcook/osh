@@ -17,7 +17,7 @@ export function getBootMetadata(ctx: ClientCtx): BootMetadata {
 	return state.metadata;
 }
 
-/** Records the metadata that boot read and resolves the waiters with true. */
+/** Records the metadata that boot read and resolves the Effect Deferred with true. */
 export function recordBootMetadata(
 	ctx: ClientCtx,
 	metadata: BootMetadata,
@@ -27,21 +27,17 @@ export function recordBootMetadata(
 		return;
 	}
 	ctx.bootMetadata = { kind: "read", metadata };
-	for (const waiter of state.waiters.splice(0)) {
-		waiter(true);
-	}
+	state.deferred.succeed(true);
 }
 
-/** Records that the metadata will not be read, because boot failed first or the client was disposed, and resolves the waiters with false. */
+/** Records that the metadata will not be read, because boot failed first or the client was disposed, and resolves the Deferred with false. */
 export function closeBootMetadata(ctx: ClientCtx): void {
 	const state = ctx.bootMetadata;
 	if (state.kind !== "unread") {
 		return;
 	}
 	ctx.bootMetadata = { kind: "unavailable" };
-	for (const waiter of state.waiters.splice(0)) {
-		waiter(false);
-	}
+	state.deferred.succeed(false);
 }
 
 /** Resolves true once boot has read the metadata, and false when it never will. */
@@ -50,7 +46,5 @@ export function awaitBootMetadata(ctx: ClientCtx): Promise<boolean> {
 	if (state.kind !== "unread") {
 		return Promise.resolve(state.kind === "read");
 	}
-	return new Promise((resolve) => {
-		state.waiters.push(resolve);
-	});
+	return state.deferred.promise;
 }

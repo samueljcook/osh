@@ -49,7 +49,12 @@ import {
 	satisfyDemand,
 	transferAttempt,
 } from "./freshness.js";
-import { previewPage, runPageCommit } from "./page-commit.js";
+import {
+	checkHasBeforeLeaveHooks,
+	previewPage,
+	runBeforeLeaveHooks,
+	runPageCommit,
+} from "./page-commit.js";
 import {
 	retirePreparationsAndOutputs,
 	takePrefetchForNav,
@@ -62,7 +67,12 @@ import {
 	type PreparedPage,
 } from "./prepare.js";
 import { findRetainedOutputs, retainOutputs } from "./retained-outputs.js";
-import { applyFreshness, maybeStartAttempt } from "./revalidation.js";
+import {
+	applyFreshness,
+	cancelActiveRevalidation,
+	maybeStartAttempt,
+	restartActiveRevalidation,
+} from "./revalidation.js";
 import { patchState, updateState } from "./state.js";
 import {
 	checkJavascriptUrl,
@@ -71,12 +81,10 @@ import {
 } from "./targets.js";
 
 /*
-Navigation and revalidation share one machine: at most one candidate occupies
-the slot, a new candidate replaces the occupant before the occupant is closed,
-and only the candidate that occupies the slot can commit. A commit checks the
-slot, the lifecycle, and the generation in one synchronous section, so nothing
-can interleave between the check and the commit. A candidate's role says what it
-is; a redirect gives a navigation a new role.
+Navigation machine: at most one navigation candidate occupies the slot, a new
+candidate replaces the occupant before the occupant is closed, and only the
+candidate that occupies the slot can commit. Revalidation runs independently in
+`revalidation.ts` and does not occupy the navigation slot.
 */
 
 const REDIRECT_LIMIT = 20;
@@ -85,17 +93,8 @@ const REDIRECT_LIMIT = 20;
 export type NavInput = NavIntent & {
 	readonly replace: boolean;
 	readonly source: "navigate" | "redirect";
-	/**
-	 * `shared` lets the navigation join a pending navigation with the same
-	 * intent or take the read of a pending navigation to the same destination.
-	 * `own` makes it read its destination itself, as a mutation's redirect that
-	 * owes a revalidation must because a pending read can predate the
-	 * mutation.
-	 */
 	readonly read: "shared" | "own";
 };
-
-type NavRole = Exclude<CandidateRole, { readonly kind: "revalidation" }>;
 
 type CandidateEnd =
 	| { readonly kind: "committed"; readonly frame: Frame }
@@ -106,8 +105,6 @@ type CandidateEnd =
 			readonly href: string;
 			readonly buildSkew: boolean;
 	  }
-	/** A revalidation read redirected, so a navigation took over. */
-	| { readonly kind: "redirected" }
 	| {
 			readonly kind: "failure";
 			readonly stage: "request" | "modules" | "commit" | "document";
@@ -116,8 +113,7 @@ type CandidateEnd =
 
 // Roles
 
-/** The public navigation source of a role; a revalidation has none. */
-function selectNavSource(role: CandidateRole): NavSource | undefined {
+function selectNavSource(role: CandidateRole): NavSource {
 	switch (role.kind) {
 		case "push":
 		case "replace":
@@ -126,14 +122,12 @@ function selectNavSource(role: CandidateRole): NavSource | undefined {
 			return "popstate";
 		case "redirected-traversal":
 			return "redirect";
-		case "revalidation":
-			return undefined;
 	}
 }
 
 function selectCommitReason(
 	role: CandidateRole,
-): BeforePageCommitCtx["reason"] {
+): Exclude<BeforePageCommitCtx["reason"], "revalidation"> {
 	switch (role.kind) {
 		case "push":
 		case "replace":
@@ -141,8 +135,6 @@ function selectCommitReason(
 		case "traversal":
 		case "redirected-traversal":
 			return "popstate";
-		case "revalidation":
-			return "revalidation";
 	}
 }
 
@@ -155,19 +147,11 @@ function selectHistoryEntryWrite(role: CandidateRole): HistoryEntryWrite {
 		case "redirected-traversal":
 			return { kind: "write", placement: "replace" };
 		case "traversal":
-		case "revalidation":
 			return { kind: "adopt" };
 	}
 }
 
-/**
- * The role that a redirect gives a navigation. A redirect chain writes its
- * final URL once and keeps the requested history mode, also when the chain
- * ends at the committed destination, as a browser's document navigation adds
- * an entry for a URL that redirects to the current URL. A traversal's redirect
- * replaces the entry that the browser arrived at.
- */
-function selectRedirectedRole(role: NavRole): NavRole {
+function selectRedirectedRole(role: CandidateRole): CandidateRole {
 	switch (role.kind) {
 		case "push":
 			return { kind: "push", source: "redirect" };
@@ -206,7 +190,6 @@ function createCandidate(
 		completion: { kind: "pending", observers: input.observers },
 	};
 	candidate.scope.addCleanup(() => {
-		// Disposes any preparation that this candidate still owns.
 		takePreparation(candidate)?.scope.dispose();
 	});
 	return candidate;
@@ -222,9 +205,6 @@ function deriveNavSlice(input: {
 		return undefined;
 	}
 	const source = selectNavSource(machine.candidate.role);
-	if (source === undefined) {
-		return undefined;
-	}
 	const href = machine.candidate.intent.href;
 	const skipWorkIndicator = machine.candidate.intent.skipWorkIndicator;
 	if (
@@ -239,8 +219,9 @@ function deriveNavSlice(input: {
 }
 
 /**
- * Puts a candidate in the slot, replaces the occupant, and starts it. A
- * running attempt passes to the candidate that takes the slot.
+ * Puts a navigation candidate in the slot, replaces any prior navigation
+ * candidate, cancels any active revalidation, and transfers any running
+ * freshness attempt to the navigation.
  */
 function activateCandidate(ctx: ClientCtx, candidate: Candidate): void {
 	const previous = getActiveCandidate(ctx);
@@ -252,10 +233,8 @@ function activateCandidate(ctx: ClientCtx, candidate: Candidate): void {
 		endCandidate(candidate, { kind: "client-disposed" });
 		return;
 	}
-	ctx.freshness = transferAttempt(
-		ctx.freshness,
-		candidate.role.kind === "revalidation" ? "revalidation" : "navigation",
-	);
+	cancelActiveRevalidation(ctx);
+	ctx.freshness = transferAttempt(ctx.freshness, "navigation");
 	updateState(ctx, (state) => {
 		const nextNav = deriveNavSlice({
 			machine: ctx.navMachine,
@@ -308,18 +287,17 @@ function settleObservers(
 	}
 }
 
-/**
- * Closes the occupant of the slot when nothing replaces it, as a commit that
- * needs no read does. A running attempt returns to its demand, and the caller
- * starts the next attempt once the browser shows the page that it must read.
- */
+/** Closes the occupant of the navigation slot when nothing replaces it. */
 function vacateSlot(ctx: ClientCtx): void {
 	const occupant = getActiveCandidate(ctx);
 	ctx.navMachine = transitionNav(ctx.navMachine, { kind: "vacate" });
 	if (occupant === undefined) {
 		return;
 	}
-	ctx.freshness = abandonAttempt(ctx.freshness).facts;
+	const attempt = getFreshnessAttempt(ctx.freshness);
+	if (attempt.phase === "running" && attempt.executor === "navigation") {
+		ctx.freshness = abandonAttempt(ctx.freshness).facts;
+	}
 	updateState(ctx, (state) => {
 		const nextNav = deriveNavSlice({
 			machine: ctx.navMachine,
@@ -352,11 +330,56 @@ function checkSameDestination(input: {
 }
 
 /**
- * How a candidate with the role loads `href` as a document. A traversal
- * reloads because the browser is already on its entry. A replace, a
- * redirected traversal, and a revalidation's redirect replace the current
- * entry, and a push adds an entry.
+ * Checks whether two same-pathname URLs differ exclusively in query parameters
+ * that the committed frame explicitly declared as client-only.
  */
+function checkOnlyClientOnlySearchChanged(input: {
+	readonly currentUrl: URL;
+	readonly nextUrl: URL;
+	readonly clientOnlyKeys: ReadonlySet<string>;
+}): boolean {
+	if (
+		input.clientOnlyKeys.size === 0 ||
+		input.currentUrl.pathname !== input.nextUrl.pathname
+	) {
+		return false;
+	}
+	const allKeys = new Set<string>([
+		...input.currentUrl.searchParams.keys(),
+		...input.nextUrl.searchParams.keys(),
+	]);
+	for (const key of allKeys) {
+		const leftValues = input.currentUrl.searchParams.getAll(key);
+		const rightValues = input.nextUrl.searchParams.getAll(key);
+		const sameValues =
+			leftValues.length === rightValues.length &&
+			leftValues.every((value, index) => value === rightValues[index]);
+		if (!sameValues && !input.clientOnlyKeys.has(key)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function checkLocalNavigationEligible(input: {
+	readonly frame: Frame;
+	readonly url: URL;
+	readonly forceServerPreparation: boolean | undefined;
+}): boolean {
+	if (input.forceServerPreparation === true) {
+		return false;
+	}
+	const currentUrl = new URL(input.frame.href);
+	return (
+		checkSameDestination({ left: input.url, right: currentUrl }) ||
+		checkOnlyClientOnlySearchChanged({
+			currentUrl,
+			nextUrl: input.url,
+			clientOnlyKeys: input.frame.clientOnlySearchParams,
+		})
+	);
+}
+
 function selectDocumentLoad(input: {
 	readonly role: CandidateRole;
 	readonly href: string;
@@ -366,7 +389,6 @@ function selectDocumentLoad(input: {
 			return { kind: "push", href: input.href };
 		case "replace":
 		case "redirected-traversal":
-		case "revalidation":
 			return { kind: "replace", href: input.href };
 		case "traversal":
 			return { kind: "reload" };
@@ -396,11 +418,10 @@ function decideScrollIntent(input: {
 // Navigating
 
 /**
- * Starts or joins a navigation and resolves with its result. A navigation
- * that `navigate` or URL synchronization starts to the committed destination
- * changes only the hash or the history state, so it commits without a read. A
- * redirect to the committed destination reads it because the redirect can
- * follow a change of the data that the page shows.
+ * Starts or joins a navigation and resolves with its result. A navigation to
+ * the committed destination (or one that changes only explicitly declared
+ * client-only query parameters, unless `forceServerPreparation` is true)
+ * commits synchronously without a server round trip.
  */
 export function startNav(ctx: ClientCtx, input: NavInput): Promise<NavResult> {
 	const lifecycle = ctx.state.getValue().lifecycle;
@@ -429,21 +450,13 @@ export function startNav(ctx: ClientCtx, input: NavInput): Promise<NavResult> {
 		});
 	}
 	if (!checkNavigableOrigin(url)) {
-		// A navigation of any destination cancels a pending URL synchronization
-		// target, even one that loads another document: the page can stay.
 		notifyNavStart(ctx, input.source);
-		// The latest navigation intent wins: a pending navigation must not
-		// commit and write history while the document leaves.
-		if (getActiveCandidate(ctx)?.role.kind !== "revalidation") {
-			vacateSlot(ctx);
-		}
+		vacateSlot(ctx);
 		const left = loadDocument(
 			input.replace
 				? { kind: "replace", href: url.href }
 				: { kind: "push", href: url.href },
 		);
-		// The document can stay, for example for a download, so an outstanding
-		// demand continues.
 		maybeStartAttempt(ctx);
 		return Promise.resolve(
 			left.kind === "ok"
@@ -467,21 +480,26 @@ export function startNav(ctx: ClientCtx, input: NavInput): Promise<NavResult> {
 		scrollToTop: input.scrollToTop,
 		scrollToHash: input.scrollToHash,
 		skipWorkIndicator: input.skipWorkIndicator,
+		forceServerPreparation: input.forceServerPreparation,
 	};
-	const role: NavRole = input.replace
+	const role: CandidateRole = input.replace
 		? { kind: "replace", source: input.source }
 		: { kind: "push", source: input.source };
 	const active = getActiveCandidate(ctx);
 	if (
 		input.source === "navigate" &&
-		checkSameDestination({ left: url, right: new URL(frame.href) })
+		checkLocalNavigationEligible({
+			frame,
+			url,
+			forceServerPreparation: input.forceServerPreparation,
+		})
 	) {
 		return Promise.resolve(
 			commitToCommittedDestination(ctx, {
 				url,
 				intent,
 				role,
-				leaveRunning: active?.role.kind === "revalidation",
+				cancelRevalidation: false,
 			}),
 		);
 	}
@@ -501,12 +519,9 @@ export function startNav(ctx: ClientCtx, input: NavInput): Promise<NavResult> {
 		});
 	}
 	return new Promise((resolve) => {
-		// A changed intent owns its hooks and commit. It can take the page read
-		// for the same destination without keeping the previous intent alive.
 		const taken =
 			input.read === "shared" &&
 			active !== undefined &&
-			active.role.kind !== "revalidation" &&
 			checkSameDestination({
 				left: url,
 				right: new URL(active.intent.href),
@@ -541,6 +556,7 @@ function checkSameIntent(input: {
 		left.scrollToTop === right.scrollToTop &&
 		left.scrollToHash === right.scrollToHash &&
 		left.skipWorkIndicator === right.skipWorkIndicator &&
+		left.forceServerPreparation === right.forceServerPreparation &&
 		compareValuesForStructuralEquality({
 			left: left.historyState,
 			right: right.historyState,
@@ -548,18 +564,6 @@ function checkSameIntent(input: {
 	);
 }
 
-/**
- * A navigation to the committed destination that changes only the hash or
- * the history state needs no read. It is unchanged when nothing differs, where
- * history states are compared by their contents; otherwise it commits locally,
- * without hooks, for the new hash or history state. The latest navigation
- * intent wins: a pending navigation in the slot ends as superseded so that
- * the page stays where this navigation puts it. A running revalidation stays
- * in the slot when a navigation that the user started commits because the
- * page that it reads is the committed destination. A history traversal always
- * replaces the occupant. An attempt that the replaced occupant carried starts
- * again after the commit so that it reads the entry that the commit wrote.
- */
 function commitToCommittedDestination(
 	ctx: ClientCtx,
 	input: {
@@ -569,7 +573,7 @@ function commitToCommittedDestination(
 			CandidateRole,
 			{ readonly kind: "push" | "replace" | "traversal" }
 		>;
-		readonly leaveRunning: boolean;
+		readonly cancelRevalidation: boolean;
 	},
 ): NavResult {
 	const frame = ctx.state.getValue().frame;
@@ -582,16 +586,19 @@ function commitToCommittedDestination(
 		position.kind === "ok" &&
 		position.value.entryKey !== undefined &&
 		position.value.entryKey === frame.entryKey;
+	const currentUrl = new URL(frame.href);
 	const isUnchanged =
 		role.kind === "push" &&
 		sameEntry &&
-		new URL(frame.href).hash === url.hash &&
+		currentUrl.search === url.search &&
+		currentUrl.hash === url.hash &&
 		compareValuesForStructuralEquality({
 			left: frame.historyState,
 			right: intent.historyState,
 		});
-	if (!input.leaveRunning) {
-		vacateSlot(ctx);
+	vacateSlot(ctx);
+	if (input.cancelRevalidation) {
+		cancelActiveRevalidation(ctx, { abandonRunningAttempt: true });
 	}
 	if (isUnchanged) {
 		const scrollIntent = decideScrollIntent({
@@ -625,7 +632,7 @@ function commitToCommittedDestination(
 			isNewDestination: false,
 		}),
 		stateFields: {
-			...(input.leaveRunning ? {} : { nav: undefined }),
+			nav: undefined,
 			lastNavResult: { kind: "committed", href: intent.href },
 		},
 	});
@@ -641,7 +648,7 @@ function commitToCommittedDestination(
 	return { kind: "committed", href: committed.value.href };
 }
 
-function toPreparedPage(ctx: ClientCtx, frame: Frame): PreparedPage {
+export function toPreparedPage(ctx: ClientCtx, frame: Frame): PreparedPage {
 	return {
 		kind: "prepared",
 		destination: readDestination(new URL(frame.href)),
@@ -654,8 +661,8 @@ function toPreparedPage(ctx: ClientCtx, frame: Frame): PreparedPage {
 		generation: ctx.generation,
 		preparedAt: frame.preparedAt,
 		historyState: frame.historyState,
-		records: [],
-		serverFailure: undefined,
+		records: frame.records,
+		serverFailure: frame.serverFailure,
 	};
 }
 
@@ -665,7 +672,6 @@ function recordNavResult(ctx: ClientCtx, result: NavResult): void {
 
 // Popstate
 
-/** Checks whether a restoration `popstate` arrived back at the departed history entry. */
 function checkReturnedToDepartedEntry(input: {
 	readonly departed: DepartedEntryLocation;
 	readonly arrived: BrowserHistoryEntry;
@@ -727,9 +733,6 @@ export function handlePopstate(ctx: ClientCtx): void {
 		arrived.entryKey === frame.entryKey &&
 		arrived.href === frame.href
 	) {
-		// The browser returned to the committed entry. A traversal in flight
-		// has nothing left to show, and an attempt that waited for the browser
-		// to return can read the committed page.
 		const occupant = getActiveCandidate(ctx);
 		if (
 			occupant?.role.kind === "traversal" ||
@@ -741,9 +744,6 @@ export function handlePopstate(ctx: ClientCtx): void {
 		return;
 	}
 	notifyNavStart(ctx, "popstate");
-	// A history traversal replaces whatever was in flight. Entries that other
-	// code wrote with the committed entry's state share its key, and the scroll
-	// position of an entry that the traversal keeps is not the departed one.
 	if (frame.entryKey !== undefined && frame.entryKey !== arrived.entryKey) {
 		rememberScroll(frame.entryKey, readScrollPosition());
 	}
@@ -772,12 +772,18 @@ export function handlePopstate(ctx: ClientCtx): void {
 				? undefined
 				: recallScroll(arrived.entryKey),
 	} as const;
-	if (checkSameDestination({ left: url, right: new URL(frame.href) })) {
+	if (
+		checkLocalNavigationEligible({
+			frame,
+			url,
+			forceServerPreparation: false,
+		})
+	) {
 		commitToCommittedDestination(ctx, {
 			url,
 			intent,
 			role,
-			leaveRunning: false,
+			cancelRevalidation: true,
 		});
 		return;
 	}
@@ -792,56 +798,13 @@ export function handlePopstate(ctx: ClientCtx): void {
 	);
 }
 
-// Revalidation candidates
-
-/**
- * Starts the read that satisfies an outstanding demand. It reads the browser's
- * current URL and history state; when the browser refuses that read, the
- * attempt fails.
- */
-export function startRevalidationCandidate(
-	ctx: ClientCtx,
-	input: { readonly skipWorkIndicator: boolean },
-): void {
-	if (ctx.navMachine.kind === "disposed") {
-		return;
-	}
-	const position = readBrowserHistoryEntry();
-	if (position.kind === "error") {
-		applyFreshness(
-			ctx,
-			failAttempt(ctx.freshness, {
-				kind: "failure",
-				reason: "page",
-				cause: position.error,
-			}),
-		);
-		return;
-	}
-	activateCandidate(
-		ctx,
-		createCandidate(ctx, {
-			role: { kind: "revalidation" },
-			intent: {
-				href: position.value.href,
-				historyState: position.value.userState,
-				scrollToTop: undefined,
-				scrollToHash: undefined,
-				skipWorkIndicator: input.skipWorkIndicator,
-			},
-			observers: [],
-			preparation: undefined,
-		}),
-	);
-}
-
 /**
  * Restarts the pending navigation with its role, intent, and callers so that
  * a new read replaces its current read.
  */
 export function restartPendingNav(ctx: ClientCtx): void {
 	const pending = getActiveCandidate(ctx);
-	if (pending === undefined || pending.role.kind === "revalidation") {
+	if (pending === undefined) {
 		return;
 	}
 	const restarted = createCandidate(ctx, {
@@ -857,28 +820,22 @@ export function restartPendingNav(ctx: ClientCtx): void {
 }
 
 /**
- * Restarts the candidate in the slot with a new read so that its commit uses
- * the modules that a development update replaced. A navigation keeps its
- * callers, and a revalidation's attempt starts again with a new revalidation
- * read.
+ * Restarts an active navigation or revalidation so that its commit uses the
+ * modules that a development update replaced.
  */
 export function restartActiveCandidate(ctx: ClientCtx): void {
-	const occupant = getActiveCandidate(ctx);
-	if (occupant === undefined) {
+	if (getActiveCandidate(ctx) !== undefined) {
+		restartPendingNav(ctx);
 		return;
 	}
-	if (occupant.role.kind === "revalidation") {
-		vacateSlot(ctx);
-		maybeStartAttempt(ctx);
-		return;
-	}
-	restartPendingNav(ctx);
+	restartActiveRevalidation(ctx);
 }
 
-/** Closes the active candidate when the client is disposed; its callers receive `client-disposed`. */
+/** Closes the active navigation candidate when the client is disposed. */
 export function closeActiveCandidate(ctx: ClientCtx): void {
 	const occupant = getActiveCandidate(ctx);
 	ctx.navMachine = transitionNav(ctx.navMachine, { kind: "dispose" });
+	cancelActiveRevalidation(ctx);
 	if (occupant === undefined) {
 		return;
 	}
@@ -918,48 +875,52 @@ async function obtainPreparationOutcome(
 		return candidate.preparation.preparation.outcome;
 	}
 	takePreparation(candidate)?.scope.dispose();
-	if (candidate.role.kind !== "revalidation") {
-		const retained = findRetainedOutputs(ctx, destination);
-		const taken = takePrefetchForNav(ctx, destination);
-		if (
-			retained !== undefined &&
-			compareValuesForStructuralEquality({
-				left: retained.historyState,
-				right: candidate.intent.historyState,
-			}) &&
-			(taken === undefined ||
-				retained.readSequence > taken.preparation.startSequence)
-		) {
-			candidate.scope.addCleanup(retainClientOutputs(retained.entries));
-			taken?.preparation.scope.dispose();
-			// The retained page's stylesheets are prepared again so that a
-			// stylesheet that failed to load is requested again and waited for,
-			// as a new preparation does; an applied stylesheet is ready at once.
-			const stylesheets = prepareStylesheets(
-				listStylesheetBundles(retained.stylesheets),
-				candidate.scope,
-			);
-			await stylesheets.ready;
-			if (candidate.scope.signal.aborted) {
-				return { kind: "aborted" };
-			}
-			return { ...retained, stylesheets: stylesheets.stylesheets };
+	const retained = findRetainedOutputs(ctx, destination);
+	const taken = takePrefetchForNav(ctx, destination);
+	const historyStateMatches =
+		retained !== undefined &&
+		compareValuesForStructuralEquality({
+			left: retained.historyState,
+			right: candidate.intent.historyState,
+		});
+	const canReuseRetainedWithRerun =
+		retained !== undefined &&
+		(historyStateMatches ||
+			retained.records.length > 0 ||
+			!retained.entries.some(
+				(entry) => entry.view?.clientLoader !== undefined,
+			));
+	if (
+		retained !== undefined &&
+		canReuseRetainedWithRerun &&
+		(taken === undefined ||
+			retained.readSequence > taken.preparation.startSequence)
+	) {
+		candidate.scope.addCleanup(retainClientOutputs(retained.entries));
+		taken?.preparation.scope.dispose();
+		const stylesheets = prepareStylesheets(
+			listStylesheetBundles(retained.stylesheets),
+			candidate.scope,
+		);
+		await stylesheets.ready;
+		if (candidate.scope.signal.aborted) {
+			return { kind: "aborted" };
 		}
-		if (taken !== undefined) {
-			candidate.preparation = {
-				kind: "owned",
-				preparation: taken.preparation,
-			};
-			if (candidate.scope.signal.aborted) {
-				takePreparation(candidate)?.scope.dispose();
-			}
-			return taken.preparation.outcome;
+		return { ...retained, stylesheets: stylesheets.stylesheets };
+	}
+	if (taken !== undefined) {
+		candidate.preparation = {
+			kind: "owned",
+			preparation: taken.preparation,
+		};
+		if (candidate.scope.signal.aborted) {
+			takePreparation(candidate)?.scope.dispose();
 		}
+		return taken.preparation.outcome;
 	}
 	const preparation = startPreparation(ctx, {
 		url,
-		requestKind:
-			candidate.role.kind === "revalidation" ? "revalidation" : "nav",
+		requestKind: "nav",
 		historyState: candidate.intent.historyState,
 		mayPrestartLoaders: true,
 	});
@@ -970,7 +931,6 @@ async function obtainPreparationOutcome(
 	return preparation.outcome;
 }
 
-/** The end of a candidate that loads `href` as a document with the history write that its role needs. */
 function leaveDocumentForCandidate(input: {
 	readonly role: CandidateRole;
 	readonly href: string;
@@ -988,6 +948,29 @@ async function runCandidate(
 	ctx: ClientCtx,
 	candidate: Candidate,
 ): Promise<CandidateEnd> {
+	// Pre-flight `beforeLeave` guards run before any server fetch starts.
+	// Skip awaiting when no guard is registered so preparation starts synchronously.
+	if (checkHasBeforeLeaveHooks(ctx)) {
+		const leaveDecision = await runBeforeLeaveHooks(ctx, {
+			scope: candidate.scope,
+			reason: selectCommitReason(candidate.role),
+			destinationHref: candidate.intent.href,
+		});
+		if (leaveDecision.kind === "cancelled") {
+			return { kind: "cancelled" };
+		}
+		if (leaveDecision.kind === "superseded") {
+			return { kind: "superseded" };
+		}
+		if (leaveDecision.kind === "failure") {
+			return {
+				kind: "failure",
+				stage: "commit",
+				cause: leaveDecision.cause,
+			};
+		}
+	}
+
 	let redirects = 0;
 	for (;;) {
 		const url = new URL(candidate.intent.href);
@@ -1005,8 +988,6 @@ async function runCandidate(
 				(entry) => entry.view?.clientLoader !== undefined,
 			)
 		) {
-			// Output that was computed for another history state is computed again
-			// over the same server answer.
 			outcome = await rerunClientLoaders(ctx, {
 				prepared: outcome,
 				url,
@@ -1029,15 +1010,6 @@ async function runCandidate(
 					cause: outcome.cause,
 				};
 			case "document":
-				if (candidate.role.kind === "revalidation") {
-					return {
-						kind: "failure",
-						stage: "request",
-						cause: new Error(
-							"The page request answered with a response that is not Vorma's.",
-						),
-					};
-				}
 				return leaveDocumentForCandidate({
 					role: candidate.role,
 					href: url.href,
@@ -1046,16 +1018,6 @@ async function runCandidate(
 			case "build-skew":
 				reportBuildSkew(ctx, outcome.skew);
 				retirePreparationsAndOutputs(ctx);
-				// A navigation loads the destination as a document from the
-				// server's current build; a revalidation fails with
-				// "build-skew" and leaves the page in place.
-				if (candidate.role.kind === "revalidation") {
-					return {
-						kind: "document-nav",
-						href: url.href,
-						buildSkew: true,
-					};
-				}
 				return leaveDocumentForCandidate({
 					role: candidate.role,
 					href: url.href,
@@ -1092,36 +1054,11 @@ async function runCandidate(
 				}
 				const role = candidate.role;
 				if (!checkNavigableOrigin(target.value)) {
-					// The document load writes history as the redirected
-					// navigation would.
 					return leaveDocumentForCandidate({
-						role:
-							role.kind === "revalidation"
-								? role
-								: selectRedirectedRole(role),
+						role: selectRedirectedRole(role),
 						href: target.value.href,
 						buildSkew: false,
 					});
-				}
-				if (role.kind === "revalidation") {
-					// The redirect starts a navigation, which replaces this attempt.
-					// The demand ends first because the navigation reads its own
-					// destination and its commit must not satisfy the demand.
-					applyFreshness(
-						ctx,
-						retireDemand(ctx.freshness, { kind: "cancelled" }),
-					);
-					void startNav(ctx, {
-						href: target.value.href,
-						replace: true,
-						historyState: undefined,
-						scrollToTop: undefined,
-						scrollToHash: undefined,
-						skipWorkIndicator: candidate.intent.skipWorkIndicator,
-						source: "redirect",
-						read: "shared",
-					});
-					return { kind: "redirected" };
 				}
 				redirects += 1;
 				if (redirects > REDIRECT_LIMIT) {
@@ -1133,8 +1070,6 @@ async function runCandidate(
 						),
 					};
 				}
-				// A redirect to any destination, including the committed one, is
-				// read like any other destination.
 				takePreparation(candidate)?.scope.dispose();
 				candidate.role = selectRedirectedRole(role);
 				candidate.intent = {
@@ -1163,7 +1098,7 @@ async function acceptPrepared(
 	const reason = selectCommitReason(candidate.role);
 	const url = new URL(candidate.intent.href);
 	const decision = await runPageCommit(ctx, {
-		candidate,
+		scope: candidate.scope,
 		prepared,
 		reason,
 		next: previewPage({
@@ -1191,7 +1126,6 @@ async function acceptPrepared(
 					readDestination(new URL(position.value.href)) !==
 						readDestination(url)
 				) {
-					// The browser left the destination while the page was prepared.
 					return undefined;
 				}
 			} else if (frame?.entryKey !== undefined) {
@@ -1203,8 +1137,6 @@ async function acceptPrepared(
 			const committed = commitFrame(ctx, {
 				prepared,
 				beforePublishFn: () => {
-					// A subscriber can start a successor while the frame publishes,
-					// so the navigation machine returns to idle before publication.
 					if (getActiveCandidate(ctx) === candidate) {
 						ctx.navMachine = transitionNav(ctx.navMachine, {
 							kind: "vacate",
@@ -1216,28 +1148,22 @@ async function acceptPrepared(
 				reason,
 				documentUpdate: "apply",
 				historyEntry,
-				scrollIntent:
-					role.kind === "revalidation"
-						? undefined
-						: decideScrollIntent({
-								intent: candidate.intent,
-								url,
-								restoreScroll:
-									role.kind === "traversal"
-										? role.restoreScroll
-										: undefined,
-								isNewDestination,
-							}),
-				stateFields:
-					role.kind === "revalidation"
-						? { nav: undefined }
-						: {
-								nav: undefined,
-								lastNavResult: {
-									kind: "committed",
-									href: candidate.intent.href,
-								},
-							},
+				scrollIntent: decideScrollIntent({
+					intent: candidate.intent,
+					url,
+					restoreScroll:
+						role.kind === "traversal"
+							? role.restoreScroll
+							: undefined,
+					isNewDestination,
+				}),
+				stateFields: {
+					nav: undefined,
+					lastNavResult: {
+						kind: "committed",
+						href: candidate.intent.href,
+					},
+				},
 			});
 			if (committed.kind === "ok") {
 				acceptCandidate(candidate, {
@@ -1272,7 +1198,6 @@ function toNavResult(end: CandidateEnd): NavResult {
 		case "committed":
 			return { kind: "committed", href: end.frame.href };
 		case "superseded":
-		case "redirected":
 			return { kind: "superseded" };
 		case "cancelled":
 			return { kind: "cancelled" };
@@ -1290,7 +1215,6 @@ type ReturnInitiation =
 	| { readonly kind: "replaced-frame"; readonly frame: Frame }
 	| { readonly kind: "failed"; readonly cause: unknown };
 
-/** Settles a candidate that ended: state, callers, history, and freshness. */
 function finishCandidate(
 	ctx: ClientCtx,
 	candidate: Candidate,
@@ -1298,7 +1222,6 @@ function finishCandidate(
 ): void {
 	const completion = candidate.completion;
 	if (completion.kind === "ended") {
-		// A successor replaced it, or the client closed it, and settled its callers.
 		return;
 	}
 	const result =
@@ -1308,12 +1231,8 @@ function finishCandidate(
 	const role = candidate.role;
 	const isTraversal =
 		role.kind === "traversal" || role.kind === "redirected-traversal";
-	// A commit records its result with its frame, and leaving the document
-	// is not a result that the page records. Recording a superseded result
-	// could overwrite a successor's synchronous navigation result.
 	const shouldRecordResult =
-		role.kind !== "revalidation" &&
-		(end.kind === "cancelled" || end.kind === "failure");
+		end.kind === "cancelled" || end.kind === "failure";
 	const wasActive = getActiveCandidate(ctx) === candidate;
 	let returnOutcome: ReturnInitiation = { kind: "not-applicable" };
 	if (wasActive) {
@@ -1379,13 +1298,7 @@ function finishCandidate(
 	if (returnOutcome.kind === "failed") {
 		reloadDocument(ctx, returnOutcome.cause);
 	}
-	if (
-		end.kind === "failure" &&
-		role.kind !== "revalidation" &&
-		!isTraversal &&
-		end.stage !== "document"
-	) {
-		// A failure that reloads the document is reported once, by the reload.
+	if (end.kind === "failure" && !isTraversal && end.stage !== "document") {
 		reportFailure(ctx, "nav", end.cause);
 	}
 	settleFreshness(ctx, { candidate, end });
@@ -1396,12 +1309,6 @@ function finishCandidate(
 	maybeStartAttempt(ctx);
 }
 
-/**
- * The number of entries from the arrived entry back to the departed entry.
- * The Navigation API's indexes give it where the browser has that API, also
- * for entries that Vorma did not write; otherwise the entries' positions give
- * it when both are in one epoch. It is undefined when neither gives it.
- */
 function measureReturnDistance(
 	role: Extract<
 		CandidateRole,
@@ -1427,10 +1334,6 @@ function measureReturnDistance(
 	return undefined;
 }
 
-/**
- * Checks whether the browser remains on the history entry where a traversal
- * arrived.
- */
 function checkBrowserAtArrivedEntry(arrived: ArrivedEntryLocation): boolean {
 	const current = readBrowserHistoryEntry();
 	if (current.kind !== "ok" || current.value.entryKey !== arrived.entryKey) {
@@ -1446,16 +1349,6 @@ function checkBrowserAtArrivedEntry(arrived: ArrivedEntryLocation): boolean {
 	return current.value.href === arrived.href;
 }
 
-/**
- * Returns the browser to the entry that a cancelled traversal left so that
- * the page that the hook kept stays with its own URL. With a known distance
- * while the browser remains on the arrived entry, the browser moves back, and
- * the move completes with a `popstate`. Otherwise, the client replaces the
- * current entry with the retained page and starts a new history epoch.
- * Forward entries remain available, but the client cannot recover the original
- * position without a measurable distance from the arrived entry. A browser
- * that refuses the move or the write reloads the document.
- */
 function initiateReturnToDepartedEntry(
 	ctx: ClientCtx,
 	role: Extract<
@@ -1539,7 +1432,6 @@ function settleFreshness(
 			);
 			const leaf = end.frame.entries.at(-1)?.view?.staleTimeMillis;
 			if (
-				candidate.role.kind !== "revalidation" &&
 				ctx.state.getValue().lifecycle === "ready" &&
 				ctx.state.getValue().frame === end.frame &&
 				candidate.generation === ctx.generation &&
@@ -1553,72 +1445,36 @@ function settleFreshness(
 			return;
 		}
 		case "superseded":
-			// No candidate carries the attempt when the slot is empty.
-			if (getActiveCandidate(ctx) === undefined) {
+			if (
+				getActiveCandidate(ctx) === undefined &&
+				ctx.activeRevalidation === undefined
+			) {
 				applyFreshness(ctx, abandonAttempt(facts));
 			}
 			return;
-		case "redirected":
+		case "document-nav":
 			applyFreshness(ctx, retireDemand(facts, { kind: "cancelled" }));
 			return;
-		case "document-nav":
-			// Leaving the document ends the demand: no read follows. A refused
-			// build fails a revalidation, which leaves the page in place.
-			applyFreshness(
-				ctx,
-				candidate.role.kind === "revalidation" && end.buildSkew
-					? failAttempt(facts, {
-							kind: "failure",
-							reason: "build-skew",
-							cause: new Error("The server refused this build."),
-						})
-					: retireDemand(facts, { kind: "cancelled" }),
-			);
-			return;
 		case "cancelled":
-			if (
-				candidate.role.kind === "revalidation" &&
-				attempt.phase === "running" &&
-				attempt.executor === "revalidation"
-			) {
-				applyFreshness(ctx, failAttempt(facts, { kind: "cancelled" }));
-			}
-			return;
 		case "failure":
-			if (
-				candidate.role.kind === "revalidation" &&
-				attempt.phase === "running" &&
-				attempt.executor === "revalidation"
-			) {
-				applyFreshness(
-					ctx,
-					failAttempt(facts, {
-						kind: "failure",
-						reason: "page",
-						cause: end.cause,
-					}),
-				);
-			}
 			return;
 	}
 }
 
 /**
- * Advances the generation: the late results of older reads are discarded and
- * the reusable data is retired. A revalidation read of the old generation
- * closes and returns its attempt to the demand, which the caller's next
- * registration starts; a pending navigation restarts through
- * `restartPendingNav`, after the demand that the invalidation registers.
+ * Advances the generation: late results of older reads are discarded, reusable
+ * page and query caches are retired, and any running revalidation is cancelled
+ * so the caller's demand starts a fresh read.
  */
 export function advanceGeneration(ctx: ClientCtx): void {
 	ctx.generation += 1;
+	ctx.queryCache.clear();
+	ctx.sharedQueryFetches.clear();
 	retirePreparationsAndOutputs(ctx);
 	for (const run of Array.from(ctx.endpointRuns)) {
 		if (run.endsWithGeneration) {
 			run.interrupt("generation-retired");
 		}
 	}
-	if (getActiveCandidate(ctx)?.role.kind === "revalidation") {
-		vacateSlot(ctx);
-	}
+	cancelActiveRevalidation(ctx, { abandonRunningAttempt: true });
 }

@@ -51,8 +51,8 @@ export function buildHref(input: {
 	readonly splatValues?: ReadonlyArray<string> | undefined;
 	readonly search: HrefSearch;
 	readonly hash?: string | undefined;
-	/** Whether Vercel skew protection is on, which makes `dpl` a reserved search name. */
-	readonly skewProtectionEnabled: boolean;
+	/** Optional query parameter name reserved by deployment skew protection. */
+	readonly reservedDeploymentQueryParam?: string | undefined;
 }): Result<string, HrefError> {
 	const encodedPattern = encodeRoutePattern(input.pattern);
 	if (encodedPattern.kind === "error") {
@@ -136,7 +136,10 @@ export function buildHref(input: {
 		segments.length === 0
 			? "/"
 			: `/${segments.join("/")}${trailingSlash ? "/" : ""}`;
-	const query = toQueryString(input.search, input.skewProtectionEnabled);
+	const query = toQueryString(
+		input.search,
+		input.reservedDeploymentQueryParam,
+	);
 	if (query.kind === "error") {
 		return query;
 	}
@@ -157,16 +160,15 @@ function toHash(hash: string | undefined): string {
 
 /**
  * The top-level search names that an application cannot use: Vorma's
- * `vorma-json`, and Vercel's `dpl` while skew protection is on.
+ * `vorma-json`, and the configured deployment query key while deployment skew
+ * protection is enabled.
  */
 function listReservedSearchNames(
-	skewProtectionEnabled: boolean,
+	reservedDeploymentQueryParam: string | undefined,
 ): ReadonlyArray<string> {
-	return skewProtectionEnabled
-		? [
-				HTTP_PROTOCOL.queryKeys.viewPayload,
-				HTTP_PROTOCOL.queryKeys.deployment,
-			]
+	return reservedDeploymentQueryParam !== undefined &&
+		reservedDeploymentQueryParam !== HTTP_PROTOCOL.queryKeys.viewPayload
+		? [HTTP_PROTOCOL.queryKeys.viewPayload, reservedDeploymentQueryParam]
 		: [HTTP_PROTOCOL.queryKeys.viewPayload];
 }
 
@@ -179,21 +181,21 @@ function listReservedSearchNames(
  */
 function toQueryString(
 	search: HrefSearch,
-	skewProtectionEnabled: boolean,
+	reservedDeploymentQueryParam: string | undefined,
 ): Result<string, HrefError> {
 	const query = serializeQuery(search);
 	if (query.kind === "error") {
 		return query;
 	}
-	const reservedNames = listReservedSearchNames(skewProtectionEnabled);
+	const reservedNames = listReservedSearchNames(reservedDeploymentQueryParam);
 	const reserved = reservedNames.find((name) =>
 		new URLSearchParams(query.value).has(name),
 	);
 	if (reserved !== undefined) {
 		return failHref(
 			`the search parameter ${JSON.stringify(reserved)} is reserved${
-				reserved === HTTP_PROTOCOL.queryKeys.deployment
-					? " by Vercel skew protection"
+				reserved === reservedDeploymentQueryParam
+					? " by deployment skew protection"
 					: " for Vorma's wire protocol"
 			}; the reserved names are ${reservedNames.map((name) => JSON.stringify(name)).join(" and ")}`,
 		);

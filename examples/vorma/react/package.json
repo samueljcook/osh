@@ -3,19 +3,17 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "vorma dev vorma.config.ts",
-		"build": "vorma build vorma.config.ts && tsc -p tsconfig.json && tsc -p client/tsconfig.json"
+		"gen": "cargo run --manifest-path ../build/Cargo.toml -- react gen",
+		"dev": "cargo run --manifest-path ../build/Cargo.toml -- react dev",
+		"build": "cargo run --manifest-path ../build/Cargo.toml -- react build && tsc -p client/tsconfig.json"
 	},
 	"devDependencies": {
-		"@types/node": "^26.4.0",
 		"@types/react": "^19.2.18",
 		"@types/react-dom": "^19.2.5",
-		"@vitejs/plugin-react": "^6.1.1",
-		"@vorma/client": "0.86.0-pre.9",
+		"@vorma/client": "0.86.0-pre.10",
+		"effect": "^4.0.0",
 		"react": "19.2.8",
 		"react-dom": "19.2.8",
-		"typescript": "^7.0.2",
-		"vite": "^8.3.5",
-		"vorma": "0.86.0-pre.9"
+		"typescript": "^7.0.2"
 	}
 }

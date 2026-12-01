@@ -1,12 +1,12 @@
 [package]
 name = "vorma"
-version = "0.86.0-pre.9"
+version = "0.86.0-pre.10"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/samueljcook/osh"
-description = "Rust HTTP and browser framework for typed views, endpoints, generated TypeScript contracts, and Vite-built clients."
-keywords = ["fullstack", "framework", "web", "vite"]
+description = "Rust HTTP and browser framework for typed views, endpoints, generated TypeScript contracts, and Rolldown-built clients."
+keywords = ["fullstack", "framework", "web", "rolldown"]
 categories = ["web-programming::http-server", "web-programming"]
 publish = false
 include = ["/Cargo.toml", "/LICENSE", "/src/**/*.rs"]
@@ -22,7 +22,7 @@ futures-util = { version = "0.3", default-features = false, features = [
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
-primitives-rs = { path = "../primitives-rs", version = "0.0.1-pre.11", default-features = false, features = [
+primitives-rs = { path = "../primitives-rs", version = "0.0.1-pre.12", default-features = false, features = [
 	"cookie-headers",
 	"cross-origin-protection",
 	"csp",
@@ -48,8 +48,8 @@ tokio = { version = "1", default-features = false, features = [
 tower-layer = "0.3"
 tower-service = "0.3"
 tracing = "0.1"
-vorma-macros = { path = "../vorma-macros", version = "0.86.0-pre.9" }
-vorma-path-wire = { path = "../vorma-path-wire", version = "0.86.0-pre.9" }
+vorma-macros = { path = "../vorma-macros", version = "0.86.0-pre.10" }
+vorma-path-wire = { path = "../vorma-path-wire", version = "0.86.0-pre.10" }
 
 [package.metadata.release]
 family = "vorma"

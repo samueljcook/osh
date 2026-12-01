@@ -7,6 +7,8 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
+
 use primitives_rs::path_matcher::{
 	FlatPatternLanguage, FlatPatternOptions, NestedPatternLanguage, NestedPatternOptions, Pattern,
 	Segment,
@@ -14,14 +16,31 @@ use primitives_rs::path_matcher::{
 use proc_macro2::Span;
 use quote::quote;
 use syn::parse::{Parse, ParseStream};
-use syn::{Attribute, Ident, LitStr, Token, Visibility, parse_macro_input};
+use syn::punctuated::Punctuated;
+use syn::{Attribute, Ident, LitStr, Token, Type, Visibility, braced, parse_macro_input};
 use vorma_path_wire::{DYNAMIC_PARAM_PREFIX, INDEX_SEGMENT, SPLAT_SEGMENT};
+
+struct TypedParamField {
+	name: Ident,
+	ty: Type,
+}
+
+impl Parse for TypedParamField {
+	fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+		let name: Ident = input.parse()?;
+		input.parse::<Token![:]>()?;
+		let ty: Type = input.parse()?;
+		Ok(Self { name, ty })
+	}
+}
 
 struct PatternDeclaration {
 	attrs: Vec<Attribute>,
 	visibility: Visibility,
 	name: Ident,
 	pattern: LitStr,
+	typed_params: Vec<TypedParamField>,
+	search_type: Option<Type>,
 }
 
 impl Parse for PatternDeclaration {
@@ -32,6 +51,27 @@ impl Parse for PatternDeclaration {
 		let name = input.parse()?;
 		input.parse::<Token![=]>()?;
 		let pattern = input.parse()?;
+		let mut typed_params = Vec::new();
+		if input.peek(syn::token::Brace) {
+			let content;
+			braced!(content in input);
+			let fields: Punctuated<TypedParamField, Token![,]> =
+				content.parse_terminated(TypedParamField::parse, Token![,])?;
+			typed_params = fields.into_iter().collect();
+		}
+		let mut search_type = None;
+		if input.peek(Token![,]) {
+			input.parse::<Token![,]>()?;
+			let keyword: Ident = input.parse()?;
+			if keyword != "search" {
+				return Err(syn::Error::new(
+					keyword.span(),
+					"expected `search = <Type>` after `,`",
+				));
+			}
+			input.parse::<Token![=]>()?;
+			search_type = Some(input.parse()?);
+		}
 		if input.peek(Token![;]) {
 			input.parse::<Token![;]>()?;
 		}
@@ -40,6 +80,8 @@ impl Parse for PatternDeclaration {
 			visibility,
 			name,
 			pattern,
+			typed_params,
+			search_type,
 		})
 	}
 }
@@ -147,7 +189,15 @@ fn expand(
 		visibility,
 		name,
 		pattern,
+		typed_params,
+		search_type,
 	} = declaration;
+	if matches!(kind, PatternKind::ApiEndpoint) && search_type.is_some() {
+		return Err(syn::Error::new(
+			name.span(),
+			"`search = <Type>` is supported on `view_pattern!` declarations only",
+		));
+	}
 	let span = pattern.span();
 	let compiled =
 		compile(&pattern.value(), kind).map_err(|message| syn::Error::new(span, message))?;
@@ -164,6 +214,59 @@ fn expand(
 			Segment::Static { .. } | Segment::Index => {}
 		}
 	}
+	let mut typed_map: BTreeMap<String, Type> = BTreeMap::new();
+	for typed_field in typed_params {
+		let raw_name = typed_field.name.to_string();
+		let normalized = raw_name.strip_prefix("r#").unwrap_or(&raw_name).to_owned();
+		if !param_names.contains(&normalized) {
+			return Err(syn::Error::new(
+				typed_field.name.span(),
+				format!(
+					"typed parameter `{normalized}` is not declared in pattern `{}`",
+					pattern.value()
+				),
+			));
+		}
+		if typed_map
+			.insert(normalized.clone(), typed_field.ty)
+			.is_some()
+		{
+			return Err(syn::Error::new(
+				typed_field.name.span(),
+				format!("typed parameter `{normalized}` is declared more than once"),
+			));
+		}
+	}
+
+	let mut field_defs = Vec::with_capacity(param_names.len());
+	let mut take_fields = Vec::with_capacity(param_names.len());
+	let mut into_pairs = Vec::with_capacity(param_names.len());
+	for (param_name, field_ident) in param_names.iter().zip(param_fields.iter()) {
+		if let Some(ty) = typed_map.get(param_name) {
+			field_defs.push(quote! {
+				#[doc = ::core::concat!("The decoded and parsed `", #param_name, "` parameter.")]
+				pub #field_ident: #ty,
+			});
+			take_fields.push(quote! {
+				#field_ident: decoded_match.take_parsed_param::<#ty>(#param_name)?,
+			});
+			into_pairs.push(quote! {
+				(::std::string::String::from(#param_name), ::std::string::ToString::to_string(&self.#field_ident)),
+			});
+		} else {
+			field_defs.push(quote! {
+				#[doc = ::core::concat!("The decoded `", #param_name, "` parameter. It can contain `/`, so it is not safe to use as a file path without checking.")]
+				pub #field_ident: ::std::string::String,
+			});
+			take_fields.push(quote! {
+				#field_ident: decoded_match.take_param(#param_name)?,
+			});
+			into_pairs.push(quote! {
+				(::std::string::String::from(#param_name), self.#field_ident),
+			});
+		}
+	}
+
 	let (params_trait, pattern_description) = match kind {
 		PatternKind::View => (quote!(::vorma::ViewPatternParams), "view pattern"),
 		PatternKind::ApiEndpoint => (quote!(::vorma::ApiPatternParams), "API pattern"),
@@ -183,11 +286,18 @@ fn expand(
 	let into_decoded_match = quote! {
 		fn into_decoded_match(self) -> ::vorma::__private::DecodedMatch {
 			::vorma::__private::DecodedMatch::new(
-				::std::vec![#((::std::string::String::from(#param_names), self.#param_fields),)*],
+				::std::vec![#(#into_pairs)*],
 				#give_splat,
 			)
 		}
 	};
+	let search_impl = search_type.map(|search_ty| {
+		quote! {
+			impl ::vorma::ViewPatternSearch for #name {
+				type Search = #search_ty;
+			}
+		}
+	});
 	Ok(quote! {
 		#[derive(
 			::core::clone::Clone,
@@ -199,10 +309,7 @@ fn expand(
 		#[doc = ::core::concat!("The params of the ", #pattern_description, " `", #pattern, "`.")]
 		#(#attrs)*
 		#visibility struct #name {
-			#(
-				#[doc = ::core::concat!("The decoded `", #param_names, "` parameter. It can contain `/`, so it is not safe to use as a file path without checking.")]
-				pub #param_fields: ::std::string::String,
-			)*
+			#(#field_defs)*
 			#splat_field
 		}
 
@@ -216,16 +323,18 @@ fn expand(
 
 			fn from_decoded_match(
 				mut decoded_match: ::vorma::__private::DecodedMatch,
-			) -> ::std::result::Result<Self, ::vorma::MissingParamError> {
+			) -> ::std::result::Result<Self, ::vorma::ParamDecodeError> {
 				let _ = &mut decoded_match;
 				::std::result::Result::Ok(Self {
-					#(#param_fields: decoded_match.take_param(#param_names)?,)*
+					#(#take_fields)*
 					#take_splat
 				})
 			}
 
 			#into_decoded_match
 		}
+
+		#search_impl
 	})
 }
 

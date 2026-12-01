@@ -2,16 +2,19 @@ import type { RedirectStatus } from "./constants.js";
 import type {
 	AnyApiEndpointCall,
 	AnyPatternMatch,
-	QueryApiEndpointCall,
 	ApiEndpointDeclaredErrorOf,
 	ApiEndpointOutputOf,
+	MutationApiEndpointCall,
+	NavTarget,
+	PageTarget,
+	QueryApiEndpointCall,
+	RejectUndeclaredOptions,
 } from "./generated-types.js";
-import type { CancelPageCommit } from "./views.js";
+import type { BeforeLeaveFn, CancelPageCommit } from "./views.js";
 
 /*
-The public result, state, event, and option types. Once a client has been
-created, asynchronous commands resolve to values with a `kind`. Calling a
-command without a client violates the application lifecycle.
+The public result, state, event, and option types for an instance-first Vorma
+client. Asynchronous commands resolve to values with a `kind`.
 */
 
 declare const API_ENDPOINT_CALL_ID: unique symbol;
@@ -327,13 +330,86 @@ export type RevalidateOnWindowFocusOptions = {
 	 * A window focus revalidates a page that was prepared at least this long
 	 * ago. Must be finite and zero or more; boot fails otherwise.
 	 */
-	readonly staleTimeMillis: number;
+	readonly focusRevalidateStaleMillis: number;
 	readonly skipWorkIndicator?: boolean;
+};
+
+/** Options of a navigation. */
+export type NavOptions = {
+	/** Replaces the history entry instead of adding one. */
+	readonly replace?: boolean;
+	/** A URL hash still scrolls to its target when false. */
+	readonly scrollToTop?: boolean;
+	/** False disables hash scrolling independently of scrolling to the top. */
+	readonly scrollToHash?: boolean;
+	/** Must be structured-cloneable. */
+	readonly historyState?: unknown;
+	readonly skipWorkIndicator?: boolean;
+	/** Forces a server round trip even when only explicitly declared client-only query parameters changed. */
+	readonly forceServerPreparation?: boolean;
+};
+
+/** The committed state and prior committed state delivered to a state listener. */
+export type ClientStateChange = {
+	readonly state: ClientState;
+	readonly previousState: ClientState | undefined;
+};
+
+/** How a synchronization navigates to each target. */
+export type UrlSyncOptions = {
+	/** A target waits this long before it navigates; a newer target replaces it. Positive delays must be finite and at most 2,147,483,647 milliseconds. Omitted or nonpositive delays navigate immediately. */
+	readonly debounceMillis?: number;
+	/** Replaces the history entry; true when omitted. */
+	readonly replace?: boolean;
+	/**
+	 * Scrolls to the top after each synchronized navigation when true. When
+	 * omitted, the page keeps its scroll position, unlike `navigate`, because a
+	 * synchronized URL follows the state of a page that the user stays on.
+	 */
+	readonly scrollToTop?: boolean;
+	/** Scrolls to a target's hash when true. When omitted, the page keeps its scroll position. */
+	readonly scrollToHash?: boolean;
+	/** Keeps the synchronized navigations out of the work indicator when true; they count when omitted. */
+	readonly skipWorkIndicator?: boolean;
+};
+
+export type UrlSync = {
+	/** A new target replaces the pending one. A target equal to the committed or pending href starts nothing. */
+	readonly setTarget: (target: PageTarget) => void;
+	readonly stop: () => void;
+};
+
+/** Options for `watchQuery` and `useQuery` post-settlement caching. */
+export type WatchQueryOptions = {
+	/**
+	 * Retains a settled query answer for this many milliseconds so that later
+	 * watchers for the same query reuse it immediately; expired entries serve
+	 * stale data while revalidating in the background unless
+	 * `staleWhileRevalidate` is `false`. Applications that change session or
+	 * viewer identity in `prepareRequestFn` must call `invalidateClientData()`
+	 * so that cached answers from the previous identity are retired.
+	 */
+	readonly staleTimeMillis?: number;
+	/** Defaults to true. Set to false to wait for fresh data when a cached answer expires. */
+	readonly staleWhileRevalidate?: boolean;
+};
+
+/** Options for scoped `invalidateClientData`. */
+export type InvalidateClientDataOptions = {
+	/** Evicts retained pages matching any of these path+search destinations. */
+	readonly destinations?: ReadonlyArray<string>;
+	/** Evicts retained pages with a matched route chain that includes any of these patterns. */
+	readonly patterns?: ReadonlyArray<string>;
+	/** Evicts cached query answers matching any of these API endpoint patterns. */
+	readonly endpoints?: ReadonlyArray<string>;
+	/** Skips revalidating the current page and active queries after evicting retained data. */
+	readonly skipRevalidate?: boolean;
 };
 
 /** The options that do not involve a renderer's components. */
 export type CoreOptions = {
 	readonly prepareRequestFn?: PrepareRequestFn;
+	readonly beforeLeaveFn?: BeforeLeaveFn;
 	readonly commitPageFn?: CommitPageFn;
 	readonly workIndicator?: WorkIndicatorOptions;
 	readonly revalidateOnWindowFocus?: RevalidateOnWindowFocusOptions;
@@ -347,10 +423,59 @@ export type BootResult =
 			readonly cause: unknown;
 	  };
 
-/** The value that `createVormaClient` returns: it starts and stops the document's client. */
+/** An instance-first Vorma browser client. */
 export type VormaClient = {
 	readonly boot: () => Promise<BootResult>;
 	readonly dispose: () => void;
+	/** The client's committed state, or undefined before the first page commits. */
+	readonly getState: () => ClientState | undefined;
+	/** Calls the listener after each state change. */
+	readonly subscribe: (
+		listener: (change: ClientStateChange) => void,
+	) => () => void;
+	/** Calls the listener for each settled endpoint call and each reported failure. */
+	readonly subscribeEvents: (
+		listener: (event: ClientEvent) => void,
+	) => () => void;
+	/** Navigates to an application page target or raw href. */
+	readonly navigate: (target: NavTarget & NavOptions) => Promise<NavResult>;
+	/** Prepares a destination ahead of navigation. */
+	readonly prefetch: (
+		target: NavTarget & { readonly signal?: AbortSignal },
+	) => Promise<PrefetchResult>;
+	/** Encodes a navigation target into an href using this client's deployment skew-protection configuration. */
+	readonly toHref: (
+		target: NavTarget,
+	) =>
+		| { readonly kind: "href"; readonly href: string }
+		| { readonly kind: "invalid-target"; readonly msg: string };
+	/** Calls a declared API endpoint. */
+	readonly callApiEndpoint: <const Call extends AnyApiEndpointCall>(
+		call: Call & RejectUndeclaredOptions<Call>,
+	) => Promise<
+		Call extends MutationApiEndpointCall
+			? MutationResult<Call>
+			: ApiEndpointCallResult<Call>
+	>;
+	/** Watches a query endpoint until stopped. */
+	readonly watchQuery: (
+		call: QueryApiEndpointCall | undefined,
+		options?: WatchQueryOptions,
+	) => WatchedQuery;
+	/** Reads the current page and watched queries again and resolves when fresh data commits. */
+	readonly revalidate: (options?: {
+		readonly skipWorkIndicator?: boolean;
+	}) => Promise<RevalidationResult>;
+	/** Retires cached page and query data globally or by scope, and revalidates unless skipped. */
+	readonly invalidateClientData: (
+		options?: InvalidateClientDataOptions,
+	) => Promise<RevalidationResult>;
+	/** Synchronizes the browser URL with application state targets. */
+	readonly createUrlSync: (options?: UrlSyncOptions) => UrlSync;
+	/** Includes an application promise in this client's work indicator until settlement and returns the same promise. */
+	readonly includeInWorkIndicator: <Value>(
+		promise: Promise<Value>,
+	) => Promise<Value>;
 };
 
 /** The state of a watched query. */
@@ -367,6 +492,8 @@ export type WatchedQuery = {
 	) => () => void;
 	/** A new call replaces the current one; `undefined` stops fetching until a call is set. */
 	readonly setCall: (call: QueryApiEndpointCall | undefined) => void;
+	/** Updates caching options for future reads without discarding the current result. */
+	readonly setOptions: (options: WatchQueryOptions | undefined) => void;
 	readonly refetch: () => void;
 	/** Vorma stops fetching, and revalidation stops waiting for this query. */
 	readonly stop: () => void;

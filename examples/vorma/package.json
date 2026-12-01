@@ -3,9 +3,8 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"build": "pnpm --dir react run build && pnpm --dir preact run build && pnpm --dir solid run build",
+		"build": "pnpm --dir react run build && pnpm --dir preact run build",
 		"dev:react": "pnpm --dir react run dev",
-		"dev:preact": "pnpm --dir preact run dev",
-		"dev:solid": "pnpm --dir solid run dev"
+		"dev:preact": "pnpm --dir preact run dev"
 	}
 }

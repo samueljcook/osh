@@ -4,12 +4,14 @@ import { getFreshnessDemand } from "./freshness.js";
 import type { PreparedPage } from "./prepare.js";
 
 const MAX_TIMER_MILLIS = 2_147_483_647;
+const MAX_RETAINED_OUTPUTS = 64;
 
 /*
-Page outputs that a view's `staleTimeMillis` retains by destination. A visit
-inside the window commits them without a request or a client loader run, and
-keeps the time of the read. A demand, an invalidation, a build refusal, and a
-development update retire them early.
+Page outputs that a view's `staleTimeMillis` retains by destination, bounded by
+an LRU cap (`MAX_RETAINED_OUTPUTS`). A visit inside the window commits them
+without a server request (re-running client loaders only when `historyState`
+changed), and keeps the time of the read. Expiry timers run in Effect's
+`FiberMap` (`ctx.runtime`) and cancel cleanly on eviction or disposal.
 */
 
 /** The next expiry check fits the browser timer range even for a longer retention window. */
@@ -41,7 +43,7 @@ export function retainOutputs(
 	function readWindow() {
 		return readRetentionWindow({
 			expiresAt,
-			now: Date.now(),
+			now: ctx.runtime.currentTimeMillis(),
 			readGeneration: prepared.generation,
 			generation: ctx.generation,
 		});
@@ -50,11 +52,15 @@ export function retainOutputs(
 	if (initial.kind === "stale") {
 		if (previous !== undefined) {
 			ctx.retainedOutputs.delete(prepared.destination);
+			ctx.runtime.cancelRetentionExpiry(prepared.destination);
 			releaseRetainedOutputs(previous);
 		}
 		return;
 	}
 	if (previous?.prepared.readSequence === prepared.readSequence) {
+		// Touch for LRU recency.
+		ctx.retainedOutputs.delete(prepared.destination);
+		ctx.retainedOutputs.set(prepared.destination, previous);
 		return;
 	}
 	const releaseOutputs = retainClientOutputs(prepared.entries);
@@ -63,31 +69,50 @@ export function retainOutputs(
 		expiresAt,
 		state: {
 			kind: "retained",
-			timer: setTimeout(expireRetainedOutputs, initial.delayMillis),
 			releaseOutputs,
 		},
 	};
+	ctx.retainedOutputs.delete(prepared.destination);
 	ctx.retainedOutputs.set(prepared.destination, retained);
 	if (previous !== undefined) {
 		releaseRetainedOutputs(previous);
 	}
+	evictLeastRecentlyUsed(ctx);
 
-	function expireRetainedOutputs(): void {
-		if (
-			retained.state.kind === "released" ||
-			ctx.retainedOutputs.get(prepared.destination) !== retained
-		) {
-			return;
+	function scheduleNext(delayMillis: number): void {
+		ctx.runtime.scheduleRetentionExpiry({
+			key: prepared.destination,
+			delayMillis,
+			onExpire: () => {
+				if (
+					retained.state.kind === "released" ||
+					ctx.retainedOutputs.get(prepared.destination) !== retained
+				) {
+					return;
+				}
+				const next = readWindow();
+				if (next.kind === "fresh") {
+					scheduleNext(next.delayMillis);
+					return;
+				}
+				ctx.retainedOutputs.delete(prepared.destination);
+				releaseRetainedOutputs(retained);
+			},
+		});
+	}
+
+	scheduleNext(initial.delayMillis);
+}
+
+function evictLeastRecentlyUsed(ctx: ClientCtx): void {
+	while (ctx.retainedOutputs.size > MAX_RETAINED_OUTPUTS) {
+		const oldest = ctx.retainedOutputs.entries().next();
+		if (oldest.done) {
+			break;
 		}
-		const next = readWindow();
-		if (next.kind === "fresh") {
-			retained.state = {
-				...retained.state,
-				timer: setTimeout(expireRetainedOutputs, next.delayMillis),
-			};
-			return;
-		}
-		ctx.retainedOutputs.delete(prepared.destination);
+		const [destination, retained] = oldest.value;
+		ctx.retainedOutputs.delete(destination);
+		ctx.runtime.cancelRetentionExpiry(destination);
 		releaseRetainedOutputs(retained);
 	}
 }
@@ -104,21 +129,58 @@ export function findRetainedOutputs(
 	if (
 		readRetentionWindow({
 			expiresAt: retained.expiresAt,
-			now: Date.now(),
+			now: ctx.runtime.currentTimeMillis(),
 			generation: ctx.generation,
 			readGeneration: retained.prepared.generation,
 		}).kind === "stale"
 	) {
 		ctx.retainedOutputs.delete(destination);
+		ctx.runtime.cancelRetentionExpiry(destination);
 		releaseRetainedOutputs(retained);
 		return undefined;
 	}
+	// Refresh LRU position.
+	ctx.retainedOutputs.delete(destination);
+	ctx.retainedOutputs.set(destination, retained);
 	return retained.prepared;
+}
+
+/** Evicts retained pages matching scoped destinations or route patterns. */
+export function evictRetainedOutputs(
+	ctx: ClientCtx,
+	scope: {
+		readonly destinations?: ReadonlyArray<string>;
+		readonly patterns?: ReadonlyArray<string>;
+	},
+): void {
+	const destinationSet =
+		scope.destinations === undefined
+			? undefined
+			: new Set(scope.destinations);
+	const patternSet =
+		scope.patterns === undefined ? undefined : new Set(scope.patterns);
+	for (const [destination, retained] of Array.from(
+		ctx.retainedOutputs.entries(),
+	)) {
+		const matchesDestination =
+			destinationSet !== undefined && destinationSet.has(destination);
+		const matchesPattern =
+			patternSet !== undefined &&
+			retained.prepared.entries.some((entry) =>
+				patternSet.has(entry.pattern),
+			);
+		if (matchesDestination || matchesPattern) {
+			ctx.retainedOutputs.delete(destination);
+			ctx.runtime.cancelRetentionExpiry(destination);
+			releaseRetainedOutputs(retained);
+		}
+	}
 }
 
 export function retireOutputs(ctx: ClientCtx): void {
 	const retired = [...ctx.retainedOutputs.values()];
 	ctx.retainedOutputs.clear();
+	ctx.runtime.clearRetentionExpiries();
 	for (const retained of retired) {
 		releaseRetainedOutputs(retained);
 	}
@@ -130,6 +192,5 @@ function releaseRetainedOutputs(retained: RetainedOutputs): void {
 		return;
 	}
 	retained.state = { kind: "released" };
-	clearTimeout(state.timer);
 	state.releaseOutputs();
 }

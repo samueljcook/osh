@@ -1,72 +1,14 @@
-//! One application-owned server shared by the React, Preact, and Solid examples.
-//! Run a renderer's `dev` script from its directory. After its `build` script finishes,
-//! run `PORT=8080 cargo run --manifest-path ../server/Cargo.toml` from that same directory.
+//! Application-owned server binary shared by the React and Preact examples.
 
-use std::path::PathBuf;
+use std::path::Path;
 
 use axum::handler::HandlerWithoutStateExt;
 use axum::middleware;
 use axum::response::Response;
 use axum::routing::get;
-use http::{HeaderValue, Method, StatusCode, header};
-use serde::Serialize;
+use http::{HeaderValue, StatusCode, header};
 use vorma::memoized_tasks::TaskRuntime;
-use vorma::{
-	ApiEndpoint, ApiEndpointCtx, ApiEndpointKind, ApiEndpointResult, App, Continue, CspSources,
-	HeadEl, NoDeclaredError, Render, RequestMatch, RequestRejected, Respond, TaskMiddleware,
-	TaskMiddlewareCtx, TerminalOutcome, TsGen, ViewLoader, ViewLoaderCtx,
-};
-
-vorma::view_pattern!(struct RootParams = "/");
-vorma::view_pattern!(struct HomeParams = "/_index");
-vorma::view_pattern!(struct AboutParams = "/about");
-vorma::api_pattern!(struct PingParams = "/api/ping");
-
-#[derive(Serialize, TsGen)]
-struct RootOutput {
-	title: String,
-}
-
-#[derive(Serialize, TsGen)]
-struct PingOutput {
-	status: String,
-}
-
-fn format_csp_directive(name: &str, values: &[String]) -> String {
-	if values.is_empty() {
-		format!("{name} 'none'")
-	} else {
-		format!("{name} {}", values.join(" "))
-	}
-}
-
-fn format_page_csp(sources: &CspSources) -> String {
-	[
-		"default-src 'none'".to_owned(),
-		format_csp_directive("script-src", &sources.script_src),
-		format_csp_directive("style-src", &sources.style_src),
-		format_csp_directive("connect-src", &sources.connect_src),
-		format_csp_directive("img-src", &sources.img_src),
-		format_csp_directive("font-src", &sources.font_src),
-		format_csp_directive("worker-src", &sources.worker_src),
-		"base-uri 'none'".to_owned(),
-		"frame-ancestors 'none'".to_owned(),
-		"form-action 'self'".to_owned(),
-	]
-	.join("; ")
-}
-
-async fn apply_page_csp(
-	ctx: TaskMiddlewareCtx<()>,
-) -> Result<Continue, TerminalOutcome<RequestRejected>> {
-	if matches!(ctx.request_match, RequestMatch::Page(_)) {
-		return Ok(Continue::new().set_header(
-			header::CONTENT_SECURITY_POLICY,
-			format_page_csp(&ctx.csp_sources),
-		));
-	}
-	Ok(Continue::new())
-}
+use vorma_renderer_example::declare_app;
 
 async fn add_security_headers(mut response: Response) -> Response {
 	let headers = response.headers_mut();
@@ -84,70 +26,22 @@ async fn add_security_headers(mut response: Response) -> Response {
 	response
 }
 
-async fn load_root(
-	ctx: ViewLoaderCtx<(), RootParams, ()>,
-) -> Result<Render<RootOutput>, TerminalOutcome<NoDeclaredError>> {
-	let mut render = Render::new(RootOutput {
-		title: "Vorma renderer example".to_owned(),
-	})
-	.set_html_attr("lang", "en")
-	.add_head_el(HeadEl::new("title").add_child("Vorma renderer example"));
-	if let Some(favicon_url) = ctx.static_public_assets.get("favicon.svg") {
-		render = render.add_head_el(
-			HeadEl::new("link")
-				.set_attr("rel", "icon")
-				.set_attr("type", "image/svg+xml")
-				.set_attr("href", favicon_url),
-		);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+	let args: Vec<String> = std::env::args().skip(1).collect();
+	if let [flag, path] = args.as_slice()
+		&& flag == "--export-contract"
+	{
+		declare_app().export_contract_to_file(Path::new(path))?;
+		return Ok(());
 	}
-	Ok(render)
+	tokio::runtime::Builder::new_multi_thread()
+		.enable_all()
+		.build()?
+		.block_on(serve())
 }
 
-async fn load_home(
-	_ctx: ViewLoaderCtx<(), HomeParams, ()>,
-) -> Result<Render<String>, TerminalOutcome<NoDeclaredError>> {
-	Ok(Render::new(
-		"The Rust loader supplied this message.".to_owned(),
-	))
-}
-
-async fn load_about(
-	_ctx: ViewLoaderCtx<(), AboutParams, ()>,
-) -> Result<Render<()>, TerminalOutcome<NoDeclaredError>> {
-	Ok(Render::new(()))
-}
-
-async fn handle_ping(
-	_ctx: ApiEndpointCtx<(), PingParams, ()>,
-) -> Result<ApiEndpointResult<PingOutput>, TerminalOutcome<NoDeclaredError>> {
-	Ok(Respond::new(PingOutput {
-		status: "ok".to_owned(),
-	})
-	.into())
-}
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-	let app = App {
-		// Each renderer configures its own dist directory relative to its working directory.
-		dist_dir: PathBuf::from("dist"),
-		max_request_body_size: 64 * 1024,
-		task_middlewares: vec![TaskMiddleware::new(apply_page_csp)],
-		api_endpoints: vec![ApiEndpoint::new(
-			ApiEndpointKind::Query,
-			Method::GET,
-			handle_ping,
-		)],
-		head_dedupe_rules: vec![],
-		trusted_origins: vec![],
-		view_loaders: vec![
-			ViewLoader::new(load_root),
-			ViewLoader::new(load_home),
-			ViewLoader::new(load_about),
-		],
-	}
-	.load()
-	.await?;
+async fn serve() -> Result<(), Box<dyn std::error::Error>> {
+	let app = declare_app().load().await?;
 	let service = app.service(TaskRuntime::new(()));
 	let router = axum::Router::new()
 		.route("/healthz", get(|| async { "ok" }))

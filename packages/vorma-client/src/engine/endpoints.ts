@@ -1,9 +1,7 @@
-import { awaitWithAbort } from "primitives-ts/async-work/cancellation";
 import { getErrorMsg } from "primitives-ts/error-msgs";
 import { fetchWithResult } from "primitives-ts/http/fetch";
 import { createFormData, type FormFields } from "primitives-ts/http/form-data";
 import { resolveRedirectUrl } from "primitives-ts/http/redirects";
-import { type ResourceScope } from "primitives-ts/resource-scopes";
 import {
 	callWithResult,
 	createErrorResult,
@@ -37,6 +35,7 @@ import { publishEvent } from "./events.js";
 import { startNav, type NavInput } from "./nav.js";
 import { retirePreparationsAndOutputs } from "./prefetch.js";
 import { registerRevalidationDemand } from "./revalidation.js";
+import { awaitWithAbort, type ClientScope } from "./runtime.js";
 import { updateState } from "./state.js";
 import { checkNavigableOrigin } from "./targets.js";
 
@@ -152,7 +151,7 @@ export function buildEndpointRequest(
 		params: call.params,
 		splatValues: call.splatValues,
 		search,
-		skewProtectionEnabled: metadata.deploymentId !== undefined,
+		reservedDeploymentQueryParam: metadata.deployment?.queryParam,
 	});
 	if (href.kind === "error") {
 		return createErrorResult(href.error.msg);
@@ -175,8 +174,8 @@ export function buildEndpointRequest(
 	headers.set("accept", "application/json");
 	headers.set(REQUEST_HEADERS.clientBuildId, metadata.clientBuildId);
 	headers.set(REQUEST_HEADERS.clientAcceptsRedirect, "1");
-	if (metadata.deploymentId !== undefined) {
-		headers.set(REQUEST_HEADERS.vercelDeploymentId, metadata.deploymentId);
+	if (metadata.deployment?.header !== undefined) {
+		headers.set(metadata.deployment.header, metadata.deployment.id);
 	}
 	if (jsonBody && !headers.has("content-type")) {
 		headers.set("content-type", "application/json");
@@ -515,7 +514,7 @@ async function classifyResponse(
 		readonly callId: ApiEndpointCallId;
 		readonly requestHref: string;
 		readonly sentRequestUrl: string;
-		readonly scope: ResourceScope;
+		readonly scope: ClientScope;
 		readonly getInterruptedResultFn: () =>
 			| ApiEndpointCallResult
 			| undefined;

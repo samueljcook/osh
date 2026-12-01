@@ -1,40 +1,50 @@
-import { createDebouncedFunction } from "primitives-ts/async-work/debounce";
+import * as Effect from "effect/Effect";
 import { subscribeToWindowFocus } from "primitives-ts/browser/focus";
 import { subscribeToDocumentVisibility } from "primitives-ts/browser/visibility";
+import { resolveRedirectUrl } from "primitives-ts/http/redirects";
 import {
 	createErrorResult,
 	createSuccessResult,
 	type Result,
 } from "primitives-ts/results";
+import { loadDocument, readBrowserHistoryEntry } from "../dom/history.js";
 import type { RevalidationResult } from "../protocol/results.js";
+import { reportBuildSkew } from "./build-skew.js";
 import { checkNavIdle, getActiveCandidate } from "./candidate-slot.js";
-import type { ClientCtx, Waiter } from "./ctx.js";
+import { commitFrame } from "./commit.js";
+import type { ActiveRevalidation, ClientCtx, Waiter } from "./ctx.js";
+import { reloadDocument } from "./document-reload.js";
 import { reportFailure } from "./events.js";
 import {
+	abandonAttempt,
 	checkStartableAttempt,
 	deriveRevalidationSlice,
+	expectQueries,
+	failAttempt,
 	getFreshnessAttempt,
 	getFreshnessDemand,
-	expectQueries,
 	registerDemand,
+	retireDemand,
+	satisfyDemand,
 	startAttempt,
 	type FreshnessTransition,
 } from "./freshness.js";
-import { startRevalidationCandidate } from "./nav.js";
+import { startNav } from "./nav.js";
+import { previewPage, runPageCommit } from "./page-commit.js";
 import { retirePreparationsAndOutputs } from "./prefetch.js";
+import { startPreparation } from "./prepare.js";
+import { retainOutputs } from "./retained-outputs.js";
 import { updateState } from "./state.js";
+import { checkNavigableOrigin, readDestination } from "./targets.js";
 
 /*
-Revalidation: demands for fresh data and the attempts that satisfy them.
-Manual and focus demands start 8 ms after the last request, so that demands in
-one turn share one read; a mutation's demand starts at once. Vorma never
-retries on its own: a failed attempt keeps its demand, and the next trigger
-reads again.
+Revalidation: demands for fresh data and the independent Effect fiber that
+satisfies them outside `navMachine`. Manual and focus demands debounce by 8 ms
+via `ctx.runtime` (`FiberHandle` + `Effect.sleep`) so demands in one turn share
+one read; a mutation's demand starts immediately.
 */
 
 const REQUEST_DEBOUNCE_MILLIS = 8;
-
-const recordedResults = new WeakSet<RevalidationResult>();
 
 /** Writes the public revalidation state from the freshness facts. */
 function syncRevalidationState(ctx: ClientCtx): void {
@@ -79,9 +89,40 @@ export function applyFreshness(
 }
 
 export function cancelScheduledRevalidation(ctx: ClientCtx): void {
-	if (ctx.revalidationScheduling.kind === "ready") {
-		ctx.revalidationScheduling.debounce.cancelPendingCalls(undefined);
+	ctx.runtime.cancelRevalidationDebounce();
+}
+
+/** Cancels any running revalidation fiber without touching `navMachine`. */
+export function cancelActiveRevalidation(
+	ctx: ClientCtx,
+	options?: { readonly abandonRunningAttempt?: boolean },
+): void {
+	const active = ctx.activeRevalidation;
+	if (active === undefined) {
+		return;
 	}
+	ctx.activeRevalidation = undefined;
+	ctx.runtime.cancelRevalidationFiber();
+	active.cancelled = true;
+	active.scope.dispose();
+	if (options?.abandonRunningAttempt === true) {
+		const attempt = getFreshnessAttempt(ctx.freshness);
+		if (
+			attempt.phase === "running" &&
+			attempt.executor === "revalidation"
+		) {
+			applyFreshness(ctx, abandonAttempt(ctx.freshness));
+		}
+	}
+}
+
+/** Restarts an active revalidation (for example after a development module update). */
+export function restartActiveRevalidation(ctx: ClientCtx): void {
+	if (ctx.activeRevalidation === undefined) {
+		return;
+	}
+	cancelActiveRevalidation(ctx, { abandonRunningAttempt: true });
+	maybeStartAttempt(ctx);
 }
 
 /**
@@ -95,16 +136,14 @@ export function registerRevalidationDemand(
 		readonly immediate: boolean;
 		readonly skipWorkIndicator: boolean;
 		readonly waiter: Waiter | undefined;
-		/**
-		 * The sequence after which a page read satisfies the demand. A demand
-		 * registers a new sequence when this is absent. A mutation's redirect
-		 * passes the sequence from before its own navigation read, so that the
-		 * redirect's read satisfies the demand.
-		 */
 		readonly afterSequence?: number;
+		readonly preserveRetainedOutputs?: boolean;
 	},
 ): void {
-	if (ctx.state.getValue().lifecycle === "ready") {
+	if (
+		ctx.state.getValue().lifecycle === "ready" &&
+		input.preserveRetainedOutputs !== true
+	) {
 		retirePreparationsAndOutputs(ctx);
 	}
 	if (ctx.state.getValue().lifecycle !== "ready") {
@@ -112,9 +151,8 @@ export function registerRevalidationDemand(
 		return;
 	}
 	function waiter(result: RevalidationResult): void {
-		// Every waiter of a batch receives the same result object.
-		if (!recordedResults.has(result)) {
-			recordedResults.add(result);
+		if (!ctx.recordedRevalidationResults.has(result)) {
+			ctx.recordedRevalidationResults.add(result);
 			recordLastResult(ctx, result);
 			if (result.kind === "failure") {
 				reportFailure(ctx, "revalidation", result.cause);
@@ -146,22 +184,8 @@ export function registerRevalidationDemand(
 		startAttemptNow(ctx);
 		return;
 	}
-	if (ctx.revalidationScheduling.kind === "uninitialized") {
-		const created = createDebouncedFunction({
-			delayMillis: REQUEST_DEBOUNCE_MILLIS,
-			operationFn: () => startAttemptNow(ctx),
-		});
-		if (created.kind === "error") {
-			throw new Error(
-				"The fixed revalidation delay must fit the supported timer range.",
-			);
-		}
-		ctx.revalidationScheduling = { kind: "ready", debounce: created.value };
-	}
-	void ctx.revalidationScheduling.debounce().then((result) => {
-		if (result.kind === "error" && result.error.kind === "failed") {
-			reportFailure(ctx, "revalidation", result.error.cause);
-		}
+	ctx.runtime.scheduleRevalidationDebounce(REQUEST_DEBOUNCE_MILLIS, () => {
+		startAttemptNow(ctx);
 	});
 	syncRevalidationState(ctx);
 }
@@ -169,8 +193,7 @@ export function registerRevalidationDemand(
 /** Starts the attempt for the outstanding demand when nothing else blocks it. */
 function startAttemptNow(ctx: ClientCtx): void {
 	if (
-		(ctx.revalidationScheduling.kind === "ready" &&
-			ctx.revalidationScheduling.debounce.checkPendingCalls()) ||
+		ctx.runtime.checkRevalidationDebouncePending() ||
 		ctx.state.getValue().lifecycle !== "ready" ||
 		ctx.state.getValue().frame === undefined ||
 		ctx.navMachine.kind === "returning-history" ||
@@ -183,12 +206,10 @@ function startAttemptNow(ctx: ClientCtx): void {
 	if (demand === null) {
 		return;
 	}
-	const active = getActiveCandidate(ctx);
+	const activeNav = getActiveCandidate(ctx);
 	ctx.freshness = startAttempt(
 		ctx.freshness,
-		active === undefined || active.role.kind === "revalidation"
-			? "revalidation"
-			: "navigation",
+		activeNav === undefined ? "revalidation" : "navigation",
 	);
 	syncRevalidationState(ctx);
 	// A subscriber can start a navigation or dispose the client during publication.
@@ -198,9 +219,342 @@ function startAttemptNow(ctx: ClientCtx): void {
 	) {
 		return;
 	}
-	startRevalidationCandidate(ctx, {
+	startIndependentRevalidation(ctx, {
 		skipWorkIndicator: demand.skipWorkIndicator,
 	});
+}
+
+function startIndependentRevalidation(
+	ctx: ClientCtx,
+	input: { readonly skipWorkIndicator: boolean },
+): void {
+	if (ctx.navMachine.kind === "disposed") {
+		return;
+	}
+	const position = readBrowserHistoryEntry();
+	if (position.kind === "error") {
+		applyFreshness(
+			ctx,
+			failAttempt(ctx.freshness, {
+				kind: "failure",
+				reason: "page",
+				cause: position.error,
+			}),
+		);
+		return;
+	}
+	cancelActiveRevalidation(ctx);
+	const scope = ctx.scope.createChild();
+	const run: ActiveRevalidation = {
+		scope,
+		generation: ctx.generation,
+		skipWorkIndicator: input.skipWorkIndicator,
+		href: position.value.href,
+		historyState: position.value.userState,
+		cancelled: false,
+	};
+	ctx.activeRevalidation = run;
+	ctx.runtime.runRevalidationFiber(
+		Effect.promise(() => executeRevalidationRun(ctx, run)).pipe(
+			Effect.onInterrupt(() => {
+				return Effect.sync(() => {
+					run.cancelled = true;
+					run.scope.dispose();
+					if (ctx.activeRevalidation === run) {
+						ctx.activeRevalidation = undefined;
+					}
+				});
+			}),
+		),
+	);
+}
+
+async function executeRevalidationRun(
+	ctx: ClientCtx,
+	run: ActiveRevalidation,
+): Promise<void> {
+	function checkStillActive(): boolean {
+		return (
+			!run.cancelled &&
+			!run.scope.signal.aborted &&
+			ctx.activeRevalidation === run
+		);
+	}
+
+	const url = new URL(run.href);
+	const preparation = startPreparation(ctx, {
+		url,
+		requestKind: "revalidation",
+		historyState: run.historyState,
+		mayPrestartLoaders: true,
+	});
+	run.scope.addCleanup(() => preparation.scope.dispose());
+
+	const outcome = await preparation.outcome;
+	if (!checkStillActive()) {
+		return;
+	}
+
+	function finish(): void {
+		if (ctx.activeRevalidation === run) {
+			ctx.activeRevalidation = undefined;
+		}
+		run.scope.dispose();
+	}
+
+	function failRevalidation(
+		result: Extract<
+			RevalidationResult,
+			{ readonly kind: "failure" | "cancelled" }
+		>,
+	): void {
+		finish();
+		const attempt = getFreshnessAttempt(ctx.freshness);
+		if (
+			attempt.phase === "running" &&
+			attempt.executor === "revalidation"
+		) {
+			applyFreshness(ctx, failAttempt(ctx.freshness, result));
+		}
+	}
+
+	switch (outcome.kind) {
+		case "aborted":
+			finish();
+			if (
+				getFreshnessAttempt(ctx.freshness).phase === "running" &&
+				ctx.activeRevalidation === undefined &&
+				checkNavIdle(ctx)
+			) {
+				applyFreshness(ctx, abandonAttempt(ctx.freshness));
+			}
+			return;
+		case "failure":
+			failRevalidation({
+				kind: "failure",
+				reason: "page",
+				cause: outcome.cause,
+			});
+			return;
+		case "document":
+			failRevalidation({
+				kind: "failure",
+				reason: "page",
+				cause: new Error(
+					"The page request answered with a response that is not Vorma's.",
+				),
+			});
+			return;
+		case "build-skew":
+			reportBuildSkew(ctx, outcome.skew);
+			retirePreparationsAndOutputs(ctx);
+			failRevalidation({
+				kind: "failure",
+				reason: "build-skew",
+				cause: new Error("The server refused this build."),
+			});
+			return;
+		case "redirect": {
+			const requestUrl = new URL(outcome.baseUrl.href);
+			const fragmentStart = url.href.indexOf("#");
+			if (fragmentStart !== -1) {
+				requestUrl.hash = url.href.slice(fragmentStart);
+			}
+			const target = resolveRedirectUrl({
+				location: outcome.location,
+				requestUrl,
+			});
+			if (target.kind === "error") {
+				failRevalidation({
+					kind: "failure",
+					reason: "page",
+					cause: target.error.cause,
+				});
+				return;
+			}
+			if (
+				target.value.protocol !== "http:" &&
+				target.value.protocol !== "https:"
+			) {
+				failRevalidation({
+					kind: "failure",
+					reason: "page",
+					cause: new Error(
+						`A redirect named a non-HTTP target: ${target.value.href}`,
+					),
+				});
+				return;
+			}
+			finish();
+			if (!checkNavigableOrigin(target.value)) {
+				const loaded = loadDocument({
+					kind: "replace",
+					href: target.value.href,
+				});
+				if (loaded.kind === "error") {
+					applyFreshness(
+						ctx,
+						failAttempt(ctx.freshness, {
+							kind: "failure",
+							reason: "page",
+							cause: loaded.error,
+						}),
+					);
+				} else {
+					applyFreshness(
+						ctx,
+						retireDemand(ctx.freshness, { kind: "cancelled" }),
+					);
+				}
+				return;
+			}
+			applyFreshness(
+				ctx,
+				retireDemand(ctx.freshness, { kind: "cancelled" }),
+			);
+			void startNav(ctx, {
+				href: target.value.href,
+				replace: true,
+				historyState: undefined,
+				scrollToTop: undefined,
+				scrollToHash: undefined,
+				skipWorkIndicator: run.skipWorkIndicator,
+				source: "redirect",
+				read: "shared",
+			});
+			return;
+		}
+		case "prepared": {
+			let committedTransition: FreshnessTransition | undefined;
+			const decision = await runPageCommit(ctx, {
+				scope: run.scope,
+				prepared: outcome,
+				reason: "revalidation",
+				next: previewPage({
+					prepared: outcome,
+					href: run.href,
+					historyState: run.historyState,
+					reason: "revalidation",
+				}),
+				commitNowFn: () => {
+					if (
+						!checkStillActive() ||
+						!checkNavIdle(ctx) ||
+						ctx.state.getValue().lifecycle !== "ready" ||
+						outcome.generation !== ctx.generation
+					) {
+						return undefined;
+					}
+					const position = readBrowserHistoryEntry();
+					if (
+						position.kind === "ok" &&
+						readDestination(new URL(position.value.href)) !==
+							readDestination(url)
+					) {
+						return undefined;
+					}
+					return commitFrame(ctx, {
+						prepared: outcome,
+						beforePublishFn: () => {
+							if (ctx.activeRevalidation === run) {
+								ctx.activeRevalidation = undefined;
+							}
+							if (outcome.error === undefined) {
+								committedTransition = satisfyDemand(
+									ctx.freshness,
+									{ sequence: outcome.readSequence },
+								);
+								ctx.freshness = committedTransition.facts;
+							} else if (
+								getFreshnessAttempt(ctx.freshness).phase ===
+								"running"
+							) {
+								committedTransition = failAttempt(
+									ctx.freshness,
+									{
+										kind: "failure",
+										reason: "page",
+										cause: outcome.error.error,
+									},
+								);
+								ctx.freshness = committedTransition.facts;
+							}
+							return {
+								revalidation: deriveRevalidationSlice({
+									facts: ctx.freshness,
+									current: ctx.state.getValue().revalidation,
+								}),
+							};
+						},
+						href: run.href,
+						historyState: run.historyState,
+						reason: "revalidation",
+						documentUpdate: "apply",
+						historyEntry: { kind: "adopt" },
+						scrollIntent: undefined,
+						stateFields: {},
+					});
+				},
+			});
+			if (decision.kind === "committed") {
+				finish();
+				const committedFrame = decision.frame;
+				if (committedTransition !== undefined) {
+					for (const completion of committedTransition.completions) {
+						completion();
+					}
+					if (committedTransition.shouldStartAttempt) {
+						startAttemptNow(ctx);
+					}
+				}
+				if (committedFrame.error !== undefined) {
+					return;
+				}
+				const leafStaleMillis =
+					committedFrame.entries.at(-1)?.view?.staleTimeMillis;
+				if (
+					leafStaleMillis !== undefined &&
+					ctx.state.getValue().lifecycle === "ready" &&
+					ctx.state.getValue().frame === committedFrame &&
+					run.generation === ctx.generation
+				) {
+					retainOutputs(ctx, {
+						prepared: outcome,
+						ttlMillis: leafStaleMillis,
+					});
+				}
+				return;
+			}
+			if (run.cancelled) {
+				finish();
+				return;
+			}
+			switch (decision.kind) {
+				case "cancelled":
+					failRevalidation({ kind: "cancelled" });
+					return;
+				case "superseded":
+					finish();
+					if (
+						checkNavIdle(ctx) &&
+						ctx.activeRevalidation === undefined
+					) {
+						applyFreshness(ctx, abandonAttempt(ctx.freshness));
+					}
+					return;
+				case "failure":
+					if (decision.stage === "document") {
+						reloadDocument(ctx, decision.cause);
+					}
+					failRevalidation({
+						kind: "failure",
+						reason: "page",
+						cause: decision.cause,
+					});
+					return;
+			}
+		}
+	}
 }
 
 /** Starts an attempt for an outstanding demand unless history restoration or disposal blocks it. */
@@ -210,22 +564,28 @@ export function maybeStartAttempt(ctx: ClientCtx): void {
 	}
 }
 
+function readFocusStaleMillis(
+	options: NonNullable<ClientCtx["options"]["revalidateOnWindowFocus"]>,
+): number {
+	return options.focusRevalidateStaleMillis;
+}
+
 /**
  * Checks the window-focus option before boot attaches it: its stale time must
  * be a finite number of milliseconds that is zero or more.
  */
 export function checkRevalidationOptions(ctx: ClientCtx): Result<void, Error> {
 	const options = ctx.options.revalidateOnWindowFocus;
-	if (
-		options === undefined ||
-		(Number.isFinite(options.staleTimeMillis) &&
-			options.staleTimeMillis >= 0)
-	) {
+	if (options === undefined) {
+		return createSuccessResult(undefined);
+	}
+	const staleMillis = readFocusStaleMillis(options);
+	if (Number.isFinite(staleMillis) && staleMillis >= 0) {
 		return createSuccessResult(undefined);
 	}
 	return createErrorResult(
 		new Error(
-			`revalidateOnWindowFocus.staleTimeMillis must be a finite number of milliseconds that is zero or more, not ${String(options.staleTimeMillis)}.`,
+			`revalidateOnWindowFocus.focusRevalidateStaleMillis must be a finite number of milliseconds that is zero or more, not ${String(staleMillis)}.`,
 		),
 	);
 }
@@ -236,6 +596,7 @@ export function attachRevalidationTriggers(ctx: ClientCtx): () => void {
 	if (options === undefined) {
 		return () => undefined;
 	}
+	const staleMillis = readFocusStaleMillis(options);
 	function handleFocus(): void {
 		const frame = ctx.state.getValue().frame;
 		if (
@@ -243,13 +604,11 @@ export function attachRevalidationTriggers(ctx: ClientCtx): () => void {
 			ctx.state.getValue().lifecycle !== "ready" ||
 			!checkNavIdle(ctx) ||
 			getFreshnessAttempt(ctx.freshness).phase === "running" ||
-			// A mutation in flight may still change the page, whether or not it
-			// revalidates afterward.
 			ctx.state
 				.getValue()
 				.apiEndpointCalls.some((call) => call.kind === "mutation") ||
 			options === undefined ||
-			Date.now() - frame.preparedAt < options.staleTimeMillis
+			ctx.runtime.currentTimeMillis() - frame.preparedAt < staleMillis
 		) {
 			return;
 		}

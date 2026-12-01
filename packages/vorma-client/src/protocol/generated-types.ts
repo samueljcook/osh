@@ -7,13 +7,13 @@ fields `views`, `apiEndpoints`, and `assets`; no application file imports it.
 Before the first build the interface is empty: patterns accept any string and
 outputs are `any`. A client project type-checks in that state only as far as
 `any` allows: under `noImplicitAny`, a callback over an output of type `any`
-has parameters without a type, and under `noUncheckedIndexedAccess`,
-`staticPublicAssets[name]` is `string | undefined`. A project with those
-options runs the build before its typecheck.
+has parameters without a type. Static public assets are imported as `@public/*`
+ESM modules declared in the generated ambient declaration file. A project with
+strict options runs the build before its typecheck.
 
 `views` maps a pattern to `{ input; output; search; clientLoader: { success };
-errors; childPatterns }`. `apiEndpoints` maps `"METHOD /pattern"` to
-`{ kind; input; output; errors }`. `assets` is the union of static public asset names.
+error; childPatterns }`. `apiEndpoints` maps `"METHOD /pattern"` to
+`{ kind; input; output; error }`. `assets` is the union of static public asset names.
 */
 
 type DynamicParamPrefix = (typeof PATTERN_PROTOCOL)["dynamicParamPrefix"];
@@ -29,7 +29,7 @@ type UntypedView = {
 	readonly output: any;
 	readonly search: any;
 	readonly clientLoader: { readonly success: any };
-	readonly errors: Readonly<Record<string, any>>;
+	readonly error: any;
 	readonly childPatterns: string;
 };
 
@@ -37,7 +37,7 @@ type UntypedApiEndpoint = {
 	readonly kind: "query" | "mutation";
 	readonly input: any;
 	readonly output: any;
-	readonly errors: Readonly<Record<string, any>>;
+	readonly error: any;
 };
 
 export type ViewContracts = VormaGeneratedTypes extends {
@@ -169,9 +169,9 @@ export type ViewServerLoaderPattern = {
 /** The declared errors of the server loaders of one or more pages. */
 export type ViewDeclaredErrorOf<Pattern extends ViewPattern> = {
 	[Each in Pattern]: ViewContracts[Each] extends {
-		readonly errors: infer Errors;
+		readonly error: infer DeclaredError;
 	}
-		? Errors[keyof Errors]
+		? DeclaredError
 		: never;
 }[Pattern];
 
@@ -368,6 +368,6 @@ export type ApiEndpointOutputOf<
 export type ApiEndpointDeclaredErrorOf<
 	Call extends { method: string; pattern: string },
 > =
-	ContractOf<Call> extends { readonly errors: infer Errors }
-		? Errors[keyof Errors]
+	ContractOf<Call> extends { readonly error: infer DeclaredError }
+		? DeclaredError
 		: any;

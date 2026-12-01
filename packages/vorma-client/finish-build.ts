@@ -1,5 +1,4 @@
 import { isAbsolute } from "node:path";
-import { transform } from "@solidjs/compiler";
 import { build } from "rolldown";
 import manifest from "./package.json" with { type: "json" };
 
@@ -16,23 +15,6 @@ await build({
 	platform: "neutral",
 	external: (id) => !id.startsWith(".") && !isAbsolute(id),
 	transform: { jsx: "react-jsx" },
-	plugins: [
-		{
-			name: "solid-jsx",
-			transform: {
-				filter: { id: /[\\/]src[\\/]solid[\\/].*\.tsx$/ },
-				handler(code, id) {
-					const output = transform(code, {
-						filename: id,
-						generate: "dom",
-						hydratable: false,
-						dev: false,
-					});
-					return { code: output.code, map: output.map ?? null };
-				},
-			},
-		},
-	],
 	output: {
 		dir: "dist",
 		format: "esm",

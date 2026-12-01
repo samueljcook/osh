@@ -13,6 +13,10 @@ use super::{TypeDef, TypeIdentity, TypePhase, TypeRef, TypeRegistry};
 pub enum PhaseNaming {
 	/// Merge compatible phases under their shared name and reject divergent shapes.
 	Shared,
+	/// Merge compatible phases of the same Rust type under one name, and
+	/// disambiguate unrelated Rust types that share a simple name using their
+	/// shortest distinguishing module-path prefix.
+	SharedDisambiguated,
 	/// Keep each phase exact and append the supplied suffix to each phase's name.
 	Separate {
 		/// Suffix for deserialize definitions, such as `Input`.
@@ -113,28 +117,32 @@ impl TypeModule {
 			.collect();
 		let mut names = BTreeMap::new();
 		let mut groups = BTreeMap::<String, Vec<TypeDef>>::new();
-		for def in originals.values() {
-			let name = match (&phase_naming, split_phase_key(def.key())) {
-				(
-					PhaseNaming::Separate {
-						input_suffix,
-						output_suffix,
-					},
-					Some((_, phase)),
-				) => {
-					format!(
-						"{}{}",
-						def.name(),
-						match phase {
-							TypePhase::Serialize => output_suffix,
-							TypePhase::Deserialize => input_suffix,
-						}
-					)
-				}
-				_ => def.name().to_owned(),
-			};
-			names.insert(def.key().to_owned(), name.clone());
-			groups.entry(name).or_default().push(def.clone());
+		if phase_naming == PhaseNaming::SharedDisambiguated {
+			assign_disambiguated_names(&originals, &mut names, &mut groups);
+		} else {
+			for def in originals.values() {
+				let name = match (&phase_naming, split_phase_key(def.key())) {
+					(
+						PhaseNaming::Separate {
+							input_suffix,
+							output_suffix,
+						},
+						Some((_, phase)),
+					) => {
+						format!(
+							"{}{}",
+							def.name(),
+							match phase {
+								TypePhase::Serialize => output_suffix,
+								TypePhase::Deserialize => input_suffix,
+							}
+						)
+					}
+					_ => def.name().to_owned(),
+				};
+				names.insert(def.key().to_owned(), name.clone());
+				groups.entry(name).or_default().push(def.clone());
+			}
 		}
 		let mut module = Self {
 			definitions: Vec::new(),
@@ -161,7 +169,10 @@ impl TypeModule {
 			let mut defs = defs.into_iter();
 			let first = defs.next().expect("each group contains a definition");
 			let def = defs.try_fold(first, |merged, other| {
-				if phase_naming != PhaseNaming::Shared {
+				if !matches!(
+					phase_naming,
+					PhaseNaming::Shared | PhaseNaming::SharedDisambiguated
+				) {
 					return Err(ModuleError::SharedName {
 						name: name.clone(),
 						keys: original_keys.clone(),
@@ -312,4 +323,128 @@ fn rename_references(
 		)),
 		_ => None,
 	})
+}
+
+fn assign_disambiguated_names(
+	originals: &BTreeMap<String, TypeDef>,
+	names: &mut BTreeMap<String, String>,
+	groups: &mut BTreeMap<String, Vec<TypeDef>>,
+) {
+	let mut by_export_name: BTreeMap<String, BTreeMap<String, Vec<TypeDef>>> = BTreeMap::new();
+	for def in originals.values() {
+		let base_key = split_phase_key(def.key())
+			.map_or(def.key(), |(base, _)| base)
+			.to_owned();
+		by_export_name
+			.entry(def.name().to_owned())
+			.or_default()
+			.entry(base_key)
+			.or_default()
+			.push(def.clone());
+	}
+
+	let mut reserved = BTreeSet::new();
+	for (export_name, by_base) in &by_export_name {
+		if by_base.len() == 1 {
+			reserved.insert(export_name.clone());
+		}
+	}
+
+	for (export_name, by_base) in by_export_name {
+		if by_base.len() == 1 {
+			for defs in by_base.into_values() {
+				for def in defs {
+					names.insert(def.key().to_owned(), export_name.clone());
+					groups.entry(export_name.clone()).or_default().push(def);
+				}
+			}
+			continue;
+		}
+
+		let entries: Vec<(String, Vec<TypeDef>, Vec<String>)> = by_base
+			.into_iter()
+			.map(|(base_key, defs)| {
+				let module_segments = extract_module_segments(&base_key);
+				(base_key, defs, module_segments)
+			})
+			.collect();
+		let max_depth = entries
+			.iter()
+			.map(|(_, _, segs)| segs.len())
+			.max()
+			.unwrap_or(0);
+
+		let mut chosen_depth = max_depth;
+		for depth in 1..=max_depth {
+			let mut seen = BTreeSet::new();
+			let mut unique = true;
+			for (_, _, segs) in &entries {
+				let candidate = format_disambiguated_name(segs, depth, &export_name);
+				if reserved.contains(&candidate) || !seen.insert(candidate) {
+					unique = false;
+					break;
+				}
+			}
+			if unique {
+				chosen_depth = depth;
+				break;
+			}
+		}
+
+		for (_, defs, segs) in entries {
+			let base_candidate = format_disambiguated_name(&segs, chosen_depth, &export_name);
+			let mut assigned = base_candidate.clone();
+			let mut suffix = 2usize;
+			while !reserved.insert(assigned.clone()) {
+				assigned = format!("{base_candidate}_{suffix}");
+				suffix += 1;
+			}
+			for def in defs {
+				names.insert(def.key().to_owned(), assigned.clone());
+				groups.entry(assigned.clone()).or_default().push(def);
+			}
+		}
+	}
+}
+
+fn extract_module_segments(base_key: &str) -> Vec<String> {
+	let parts: Vec<&str> = base_key.split("::").collect();
+	if parts.len() <= 1 {
+		return Vec::new();
+	}
+	parts[..parts.len() - 1]
+		.iter()
+		.map(|segment| to_pascal_identifier_part(segment))
+		.filter(|segment| !segment.is_empty())
+		.collect()
+}
+
+fn format_disambiguated_name(segments: &[String], depth: usize, export_name: &str) -> String {
+	if segments.is_empty() || depth == 0 {
+		return export_name.to_owned();
+	}
+	let start = segments.len().saturating_sub(depth);
+	let prefix = segments[start..].join("_");
+	format!("{prefix}_{export_name}")
+}
+
+fn to_pascal_identifier_part(segment: &str) -> String {
+	let mut out = String::new();
+	let mut capitalize_next = true;
+	for ch in segment.chars() {
+		if ch.is_ascii_alphanumeric() {
+			if capitalize_next {
+				out.push(ch.to_ascii_uppercase());
+				capitalize_next = false;
+			} else {
+				out.push(ch);
+			}
+		} else {
+			capitalize_next = true;
+		}
+	}
+	if out.starts_with(|ch: char| ch.is_ascii_digit()) {
+		out.insert(0, '_');
+	}
+	out
 }

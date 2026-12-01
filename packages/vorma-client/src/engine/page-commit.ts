@@ -1,21 +1,22 @@
-import { awaitWithAbort } from "primitives-ts/async-work/cancellation";
 import { callWithResultAsync, type Result } from "primitives-ts/results";
 import type { CommitReason, PageState } from "../protocol/results.js";
 import {
 	CancelPageCommit,
+	type BeforeLeaveFn,
 	type BeforePageCommitCtx,
 	type RendererNeutralViewDef,
 } from "../protocol/views.js";
 import type { CommitFailure } from "./commit.js";
 import type { Frame } from "./core-state.js";
-import type { Candidate, ClientCtx } from "./ctx.js";
+import type { ClientCtx } from "./ctx.js";
 import type { PreparedPage } from "./prepare.js";
+import { awaitWithAbort, type ClientScope } from "./runtime.js";
 
 /*
-The step between a prepared page and its commit. Every view in the current page
-or the next page runs its `beforePageCommit` hook once, concurrently. Then the
-application's `commitPageFn`, if any, decides how the commit happens or
-declines it. A deliberate cancel is not a failure.
+Pre-flight `beforeLeave` guards run before any server fetch starts so unsaved
+form confirmations and cancellation guards do not waste network requests.
+Post-prepare `beforePageCommit` hooks and `commitPageFn` run concurrently after
+preparation completes and decide how the swap commits.
 */
 
 type PageCommitDecision =
@@ -27,6 +28,12 @@ type PageCommitDecision =
 			readonly stage: "commit" | "document";
 			readonly cause: unknown;
 	  };
+
+export type BeforeLeaveDecision =
+	| { readonly kind: "proceed" }
+	| { readonly kind: "cancelled" }
+	| { readonly kind: "superseded" }
+	| { readonly kind: "failure"; readonly cause: unknown };
 
 /** The page that a commit would produce, for hooks and `commitPageFn`. */
 export function previewPage(input: {
@@ -42,6 +49,117 @@ export function previewPage(input: {
 		error: input.prepared.error?.error,
 		commitReason: input.reason,
 	};
+}
+
+/** Synchronously checks whether any pre-flight `beforeLeave` guards are active on the committed page. */
+export function checkHasBeforeLeaveHooks(ctx: ClientCtx): boolean {
+	if (ctx.publicState.getValue()?.page === undefined) {
+		return false;
+	}
+	const frame = ctx.state.getValue().frame;
+	if (frame === undefined) {
+		return false;
+	}
+	if (ctx.options.beforeLeaveFn !== undefined) {
+		return true;
+	}
+	return frame.entries.some((entry) => entry.view?.beforeLeave !== undefined);
+}
+
+/**
+ * Runs application `beforeLeaveFn` and every currently committed view's
+ * `beforeLeave` hook concurrently before preparation sends a network request.
+ */
+export async function runBeforeLeaveHooks(
+	ctx: ClientCtx,
+	input: {
+		readonly scope: ClientScope;
+		readonly reason: "nav" | "popstate";
+		readonly destinationHref: string;
+	},
+): Promise<BeforeLeaveDecision> {
+	const currentPage = ctx.publicState.getValue()?.page;
+	const frame = ctx.state.getValue().frame;
+	if (currentPage === undefined || frame === undefined) {
+		return { kind: "proceed" };
+	}
+	const guards: Array<BeforeLeaveFn> = [];
+	if (ctx.options.beforeLeaveFn !== undefined) {
+		guards.push(ctx.options.beforeLeaveFn);
+	}
+	for (const entry of frame.entries) {
+		if (entry.view?.beforeLeave !== undefined) {
+			guards.push(entry.view.beforeLeave);
+		}
+	}
+	if (guards.length === 0) {
+		return { kind: "proceed" };
+	}
+	const guardScope = input.scope.createChild();
+	const runAll = new Promise<HookDecision>((resolve) => {
+		let state:
+			| { readonly kind: "running"; readonly remaining: number }
+			| { readonly kind: "decided" } = {
+			kind: "running",
+			remaining: guards.length,
+		};
+		function decide(decision: HookDecision): void {
+			if (state.kind === "decided") {
+				return;
+			}
+			state = { kind: "decided" };
+			if (decision.kind !== "proceed") {
+				guardScope.dispose();
+			}
+			resolve(decision);
+		}
+		for (const guard of guards) {
+			void callWithResultAsync(() => {
+				return guard({
+					reason: input.reason,
+					current: currentPage,
+					destinationHref: input.destinationHref,
+					signal: guardScope.signal,
+				});
+			}).then((result) => {
+				if (state.kind === "decided") {
+					return;
+				}
+				if (result.kind === "error") {
+					decide({ kind: "failure", cause: result.error });
+					return;
+				}
+				if (result.value === CancelPageCommit) {
+					decide({ kind: "cancel" });
+					return;
+				}
+				state = { kind: "running", remaining: state.remaining - 1 };
+				if (state.remaining === 0) {
+					decide({ kind: "proceed" });
+				}
+			});
+		}
+	});
+	const waiting = await awaitWithAbort({
+		signal: input.scope.signal,
+		operationFn: () => runAll,
+	});
+	guardScope.dispose();
+	if (input.scope.signal.aborted) {
+		return { kind: "superseded" };
+	}
+	if (waiting.kind === "error") {
+		return waiting.error.kind === "aborted"
+			? { kind: "superseded" }
+			: { kind: "failure", cause: waiting.error.cause };
+	}
+	if (waiting.value.kind === "cancel") {
+		return { kind: "cancelled" };
+	}
+	if (waiting.value.kind === "failure") {
+		return { kind: "failure", cause: waiting.value.cause };
+	}
+	return { kind: "proceed" };
 }
 
 type HookTarget = {
@@ -86,7 +204,7 @@ type HookDecision =
 function runHooks(
 	ctx: ClientCtx,
 	input: {
-		readonly candidate: Candidate;
+		readonly scope: ClientScope;
 		readonly prepared: PreparedPage;
 		readonly reason: BeforePageCommitCtx["reason"];
 		readonly current: PageState;
@@ -97,7 +215,7 @@ function runHooks(
 	if (targets.length === 0) {
 		return Promise.resolve({ kind: "proceed" });
 	}
-	const hookScope = input.candidate.scope.createChild();
+	const hookScope = input.scope.createChild();
 	return new Promise((resolve) => {
 		let state:
 			| { readonly kind: "running"; readonly remaining: number }
@@ -149,27 +267,27 @@ function runHooks(
 
 /**
  * Runs the hooks and `commitPageFn`, then commits. `commitNowFn` is the
- * synchronous commit section: it returns undefined when the candidate has been
+ * synchronous commit section: it returns undefined when the operation has been
  * superseded and then does nothing.
  */
 export async function runPageCommit(
 	ctx: ClientCtx,
 	input: {
-		readonly candidate: Candidate;
+		readonly scope: ClientScope;
 		readonly prepared: PreparedPage;
 		readonly reason: BeforePageCommitCtx["reason"];
 		readonly next: PageState;
 		readonly commitNowFn: () => Result<Frame, CommitFailure> | undefined;
 	},
 ): Promise<PageCommitDecision> {
-	const { candidate } = input;
+	const { scope } = input;
 	const currentPage = ctx.publicState.getValue()?.page;
 	if (currentPage !== undefined) {
 		const waiting = await awaitWithAbort({
-			signal: candidate.scope.signal,
+			signal: scope.signal,
 			operationFn: () => {
 				return runHooks(ctx, {
-					candidate,
+					scope,
 					prepared: input.prepared,
 					reason: input.reason,
 					current: currentPage,
@@ -177,7 +295,7 @@ export async function runPageCommit(
 				});
 			},
 		});
-		if (candidate.scope.signal.aborted) {
+		if (scope.signal.aborted) {
 			return { kind: "superseded" };
 		}
 		if (waiting.kind === "error") {
@@ -218,7 +336,7 @@ export async function runPageCommit(
 	let state: CommitState = { kind: "waiting" };
 	const committed = Promise.withResolvers<void>();
 	function commit(): void {
-		if (state.kind !== "waiting" || candidate.scope.signal.aborted) {
+		if (state.kind !== "waiting" || scope.signal.aborted) {
 			return;
 		}
 		state = { kind: "committing" };
@@ -238,17 +356,16 @@ export async function runPageCommit(
 			current: currentPage,
 			next: input.next,
 			commit,
-			signal: candidate.scope.signal,
+			signal: scope.signal,
 		});
 	});
 	// The operation is committed as soon as `commit()` has run, whatever the
 	// returned promise does afterward, such as waiting for an animation to end.
 	const settled = await awaitWithAbort({
-		signal: candidate.scope.signal,
+		signal: scope.signal,
 		operationFn: () =>
 			Promise.race([running, committed.promise.then(() => undefined)]),
 	});
-	// The accessor reads mutations that an application callback can make while awaiting.
 	function getDecision(): PageCommitDecision | undefined {
 		return state.kind === "decided" ? state.decision : undefined;
 	}
@@ -256,7 +373,7 @@ export async function runPageCommit(
 	if (decision !== undefined) {
 		return decision;
 	}
-	if (candidate.scope.signal.aborted) {
+	if (scope.signal.aborted) {
 		return finish({ kind: "superseded" });
 	}
 	if (settled.kind === "error") {

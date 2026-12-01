@@ -154,6 +154,13 @@ impl LoopbackHttpProbe {
 	}
 	/// Sends one GET request and reads response headers, with a 16 KiB parser buffer.
 	pub async fn probe(&self) -> io::Result<bool> {
+		self.probe_with(|status, _| status.is_success()).await
+	}
+	/// Sends a GET request and checks the complete response status and headers.
+	pub async fn probe_with(
+		&self,
+		accept: impl FnOnce(http::StatusCode, &http::HeaderMap) -> bool,
+	) -> io::Result<bool> {
 		let stream = match tokio::net::TcpStream::connect(self.address).await {
 			Ok(stream) => stream,
 			Err(_) => return Ok(false),
@@ -182,6 +189,6 @@ impl LoopbackHttpProbe {
 			response = &mut response => response,
 			_ = connection => response.await,
 		};
-		Ok(response.is_ok_and(|response| response.status().is_success()))
+		Ok(response.is_ok_and(|response| accept(response.status(), response.headers())))
 	}
 }

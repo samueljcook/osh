@@ -6,6 +6,7 @@ import {
 } from "primitives-ts/results";
 import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
 import { applyDocumentAttrs } from "../dom/document-attrs.js";
+import { moveFocusAfterScroll } from "../dom/focus.js";
 import { applyHead } from "../dom/head.js";
 import {
 	readBrowserHistoryEntry,
@@ -14,13 +15,15 @@ import {
 	type HistoryStateError,
 } from "../dom/history.js";
 import { createRandomId } from "../dom/random-id.js";
-import type { ScrollTarget } from "../dom/scroll.js";
+import { applyScroll, type ScrollTarget } from "../dom/scroll.js";
 import { applyStylesheets } from "../dom/stylesheets.js";
 import type { AnyPatternMatch } from "../protocol/generated-types.js";
 import type { CommitReason } from "../protocol/results.js";
+import type { DocumentAttrs } from "../protocol/wire.js";
 import { retainClientOutputs } from "./client-output-resources.js";
 import type { CoreSlices, Frame, RouteEntry } from "./core-state.js";
 import type { ClientCtx } from "./ctx.js";
+import { reportFailure } from "./events.js";
 import type { PreparedPage } from "./prepare.js";
 import { updateState } from "./state.js";
 
@@ -48,14 +51,16 @@ type CommitInput = {
 	readonly reason: CommitReason;
 	/** `skip` leaves the document alone: the server already rendered its head, attributes, and stylesheets. */
 	readonly documentUpdate: "apply" | "skip";
+	/** Attributes already present on the document when applying a replacement frame before any prior frame committed. */
+	readonly previousDocumentAttrs?: DocumentAttrs;
 	readonly historyEntry: HistoryEntryWrite;
 	readonly scrollIntent: ScrollTarget | undefined;
 	/** Fields that change in the same update that sets the frame. */
 	readonly stateFields: Partial<CoreSlices> & {
 		readonly lifecycle?: "ready" | "boot-failed";
 	};
-	/** Finalizes operation ownership before synchronous frame and state subscribers run. */
-	readonly beforePublishFn?: () => void;
+	/** Finalizes operation ownership before synchronous frame and state subscribers run, optionally supplying additional state fields for the atomic publication. */
+	readonly beforePublishFn?: () => Partial<CoreSlices> | void;
 };
 
 /** Keeps the previous value at a position while it equals the next value. */
@@ -177,12 +182,66 @@ function writeHistoryEntry(input: {
 		: read;
 }
 
+/** Releases queued outgoing client output resources whose replacement frame has committed. */
+function drainPendingOutputReleases(
+	ctx: ClientCtx,
+	upToRevision: number,
+): void {
+	while (ctx.pendingOutputReleases.length > 0) {
+		const next = ctx.pendingOutputReleases[0];
+		if (next === undefined || next.revision > upToRevision) {
+			break;
+		}
+		ctx.pendingOutputReleases.shift();
+		next.release();
+	}
+}
+
+/** Releases all queued outgoing client output resources during client teardown after unmount. */
+export function releaseAllPendingOutputs(ctx: ClientCtx): void {
+	const pending = ctx.pendingOutputReleases.splice(0);
+	for (const entry of pending) {
+		entry.release();
+	}
+}
+
+/**
+ * Applies scroll and focus for `revision` once after the renderer has mounted
+ * or updated the frame, and releases outgoing output resources from prior
+ * frames now that departing views have unmounted.
+ */
+export function markFrameCommitted(ctx: ClientCtx, revision: number): void {
+	drainPendingOutputReleases(ctx, revision);
+	const frame = ctx.state.getValue().frame;
+	const scroll = ctx.scrollApplication;
+	if (
+		frame === undefined ||
+		frame.revision !== revision ||
+		frame.scrollIntent === undefined ||
+		scroll.kind !== "pending" ||
+		scroll.revision !== revision
+	) {
+		return;
+	}
+	ctx.scrollApplication = { kind: "applied", revision };
+	const applied = applyScroll(frame.scrollIntent);
+	if (applied.kind === "error") {
+		reportFailure(ctx, "nav", applied.error);
+		return;
+	}
+	if (frame.commitReason === "nav" || frame.commitReason === "popstate") {
+		const focused = moveFocusAfterScroll(applied.value);
+		if (focused.kind === "error") {
+			reportFailure(ctx, "nav", focused.error);
+		}
+	}
+}
+
 /**
  * The one synchronous commit: write history, apply the head, document
- * attributes, and stylesheets, set the frame and let the renderer update, and
- * publish the state. A failure to apply the document leaves no committed
- * frame; a failure of the renderer leaves the committed frame, because the
- * browser has moved to it. Either way, the caller reloads the document.
+ * attributes, and stylesheets, set the frame and let the renderer present it,
+ * and publish the state. Sync renderers release outgoing outputs before return;
+ * async renderers retain them until `markFrameCommitted(revision)` or unmount.
  */
 export function commitFrame(
 	ctx: ClientCtx,
@@ -201,7 +260,10 @@ export function commitFrame(
 			return createErrorResult({ stage: "document", cause: head.error });
 		}
 		const attrs = applyDocumentAttrs({
-			previous: previous?.documentAttrs ?? prepared.documentAttrs,
+			previous:
+				previous?.documentAttrs ??
+				input.previousDocumentAttrs ??
+				prepared.documentAttrs,
 			next: prepared.documentAttrs,
 		});
 		if (attrs.kind === "error") {
@@ -220,12 +282,18 @@ export function commitFrame(
 			});
 		}
 	}
-	const entries = prepared.entries.map((entry, index) => {
+	const entries = prepared.entries.map((routeEntry, index) => {
 		const earlier = previous?.entries[index];
 		return earlier === undefined
-			? entry
-			: reuseEntry({ previous: earlier, next: entry });
+			? routeEntry
+			: reuseEntry({ previous: earlier, next: routeEntry });
 	});
+	const clientOnlySearchParams = new Set<string>();
+	for (const record of prepared.records) {
+		for (const key of record.clientOnlySearchParams) {
+			clientOnlySearchParams.add(key);
+		}
+	}
 	const takesBrowserEntry =
 		input.historyEntry.kind === "adopt" ||
 		input.historyEntry.kind === "boot";
@@ -244,14 +312,14 @@ export function commitFrame(
 		commitReason: input.reason,
 		preparedAt: prepared.preparedAt,
 		readSequence: prepared.readSequence,
+		records: prepared.records,
+		serverFailure: prepared.serverFailure,
+		clientOnlySearchParams,
 		scrollIntent: input.scrollIntent,
 	};
 	type PublicationState =
 		| { readonly kind: "pending"; readonly releaseNextOutputs: () => void }
-		| {
-				readonly kind: "applied";
-				readonly releasePreviousOutputs: () => void;
-		  }
+		| { readonly kind: "applied" }
 		| { readonly kind: "finished" };
 	let publication: PublicationState = {
 		kind: "pending",
@@ -262,16 +330,18 @@ export function commitFrame(
 			return;
 		}
 		const pending = publication;
-		publication = {
-			kind: "applied",
-			releasePreviousOutputs: ctx.releaseFrameOutputs,
-		};
+		publication = { kind: "applied" };
+		const releasePreviousOutputs = ctx.releaseFrameOutputs;
 		ctx.releaseFrameOutputs = pending.releaseNextOutputs;
+		ctx.pendingOutputReleases.push({
+			revision: frame.revision,
+			release: releasePreviousOutputs,
+		});
 		ctx.scrollApplication =
 			frame.scrollIntent === undefined
 				? { kind: "unavailable" }
 				: { kind: "pending", revision: frame.revision };
-		input.beforePublishFn?.();
+		const extraFields = input.beforePublishFn?.();
 		updateState(ctx, (state) => {
 			const lifecycle = input.stateFields.lifecycle ?? state.lifecycle;
 			if (lifecycle === "pre-boot" || lifecycle === "booting") {
@@ -279,17 +349,29 @@ export function commitFrame(
 					"A boot commit must select its ready or failed lifecycle.",
 				);
 			}
-			return { ...state, ...input.stateFields, lifecycle, frame };
+			return {
+				...state,
+				...input.stateFields,
+				...extraFields,
+				lifecycle,
+				frame,
+			};
 		});
 	}
 	function finishPublication(): void {
-		const previous = publication;
+		const current = publication;
 		publication = { kind: "finished" };
-		if (previous.kind === "applied") {
-			previous.releasePreviousOutputs();
+		if (
+			current.kind === "applied" &&
+			ctx.renderer.commitNotification !== "async"
+		) {
+			drainPendingOutputReleases(ctx, frame.revision);
 		}
 	}
-	const flushed = callWithResult(() => ctx.renderer.flushSync(applyFrame));
+	const present = ctx.renderer.presentFrame;
+	const flushed = callWithResult(() =>
+		present === undefined ? applyFrame() : present(applyFrame),
+	);
 	// History and document application precede renderer execution, so this frame
 	// must become authoritative even when the renderer fails before calling apply.
 	const applied = callWithResult(applyFrame);

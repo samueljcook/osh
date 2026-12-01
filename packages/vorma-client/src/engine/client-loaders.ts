@@ -1,9 +1,8 @@
-import { awaitWithAbort } from "primitives-ts/async-work/cancellation";
 import type { CompiledNestedPattern } from "primitives-ts/path-matcher";
-import { type ResourceScope } from "primitives-ts/resource-scopes";
 import { callWithResult } from "primitives-ts/results";
+import { PATTERN_PROTOCOL } from "../protocol/constants.js";
 import { canonicalizeRequestPath } from "../protocol/path.js";
-import type { PatternMatchSummary } from "../protocol/results.js";
+import type { PatternMatchSummary, VormaClient } from "../protocol/results.js";
 import { parseSearch, type SearchShape } from "../protocol/search.js";
 import type {
 	ClientLoaderCtx,
@@ -13,11 +12,13 @@ import type { RouteRecord } from "../protocol/wire.js";
 import {
 	createClientOutputResources,
 	type ClientOutputResources,
+	type KeyedResourceRecord,
 } from "./client-output-resources.js";
 import type {
 	createLearnedMatcher,
 	LearnedMatcher,
 } from "./learned-matching.js";
+import { awaitWithAbort, type ClientScope } from "./runtime.js";
 
 /*
 Client loaders can start before server confirmation for a recently confirmed
@@ -36,14 +37,17 @@ type LearnedMatching = {
 /** What a record taught the registry about one pattern; one entry per pattern for the document's life. */
 type PatternFacts = {
 	readonly pattern: string;
-	readonly compiled: CompiledNestedPattern;
+	readonly positionIndex: number;
+	readonly compiled: CompiledNestedPattern | undefined;
 	/** Every segment is static or the index; a static match is the branch that the server's tree also takes. */
 	readonly isStatic: boolean;
 	readonly searchShape: SearchShape | undefined;
+	readonly staticAncestors: ReadonlyArray<PatternFacts>;
 	view: RendererNeutralViewDef | undefined;
 };
 
 type ProvenMatch = {
+	readonly positionIndex: number;
 	readonly pattern: string;
 	readonly params: Readonly<Record<string, string>>;
 	readonly splatValues: ReadonlyArray<string>;
@@ -51,9 +55,28 @@ type ProvenMatch = {
 };
 
 type EligibleMatch = {
+	readonly positionIndex: number;
 	readonly match: PatternMatchSummary;
 	readonly view: RendererNeutralViewDef | undefined;
 };
+
+function checkPatternStatic(record: RouteRecord): boolean {
+	if (record.compiledPattern !== undefined) {
+		return record.compiledPattern.segments.every((segment) => {
+			return segment.kind === "static" || segment.kind === "index";
+		});
+	}
+	return (
+		Object.keys(record.params).length === 0 &&
+		record.splatValues.length === 0 &&
+		!record.pattern.split("/").some((segment) => {
+			return (
+				segment.startsWith(PATTERN_PROTOCOL.dynamicParamPrefix) ||
+				segment === PATTERN_PROTOCOL.splatSegment
+			);
+		})
+	);
+}
 
 export type ClientLoaderRegistry = {
 	readonly replaceViews: (
@@ -109,14 +132,13 @@ export function createClientLoaderRegistry(
 			return null;
 		}
 		if (matching.kind === "dirty") {
-			const created = matching.implementation.createLearnedMatcher(
-				[...facts.values()].map((own) => {
-					return {
-						pattern: own.compiled,
-						value: own,
-					};
-				}),
-			);
+			const compiledEntries = [...facts.values()].flatMap((own) => {
+				return own.compiled === undefined
+					? []
+					: [{ pattern: own.compiled, value: own }];
+			});
+			const created =
+				matching.implementation.createLearnedMatcher(compiledEntries);
 			if (created.kind === "error") {
 				matching = {
 					kind: "unmatchable",
@@ -141,6 +163,7 @@ export function createClientLoaderRegistry(
 		}
 		return chain.map((match) => {
 			return {
+				positionIndex: match.value.positionIndex,
 				pattern: match.value.pattern,
 				params: match.params,
 				splatValues: match.splatValues,
@@ -153,7 +176,27 @@ export function createClientLoaderRegistry(
 		chain: ReadonlyArray<ProvenMatch>,
 	): ReadonlyArray<ProvenMatch> {
 		const end = chain.findIndex((match) => !match.facts.isStatic);
-		return end === -1 ? chain : chain.slice(0, end);
+		const prefix = end === -1 ? chain : chain.slice(0, end);
+		const deepest = prefix.at(-1);
+		if (deepest === undefined) {
+			return [];
+		}
+		const byPosition = new Map<number, ProvenMatch>();
+		for (const ancestor of deepest.facts.staticAncestors) {
+			byPosition.set(ancestor.positionIndex, {
+				positionIndex: ancestor.positionIndex,
+				pattern: ancestor.pattern,
+				params: {},
+				splatValues: [],
+				facts: ancestor,
+			});
+		}
+		for (const match of prefix) {
+			byPosition.set(match.positionIndex, match);
+		}
+		return [...byPosition.values()].sort(
+			(left, right) => left.positionIndex - right.positionIndex,
+		);
 	}
 
 	/** The chain that the registry can prove for `path`: the confirmed chain while the learned patterns agree with it, else the static prefix of a learned match. */
@@ -161,11 +204,16 @@ export function createClientLoaderRegistry(
 		const learned = matchLearned(path);
 		const confirmed = confirmedPaths.get(path);
 		if (confirmed !== undefined) {
+			const confirmedCompiled = confirmed.filter(
+				(match) => match.facts.compiled !== undefined,
+			);
 			const agrees =
 				learned === null ||
-				(learned.length === confirmed.length &&
+				(learned.length === confirmedCompiled.length &&
 					learned.every((match, index) => {
-						return confirmed[index]?.pattern === match.pattern;
+						return (
+							confirmedCompiled[index]?.pattern === match.pattern
+						);
 					}));
 			if (agrees) {
 				confirmedPaths.delete(path);
@@ -219,27 +267,42 @@ export function createClientLoaderRegistry(
 		},
 		recordConfirmedChain: ({ url, positions }) => {
 			const proven: Array<ProvenMatch> = [];
-			for (const { record, view } of positions) {
+			const ancestorsSoFar: Array<PatternFacts> = [];
+			for (const [
+				positionIndex,
+				{ record, view },
+			] of positions.entries()) {
+				const isStatic = checkPatternStatic(record);
 				let own = facts.get(record.pattern);
 				if (own === undefined) {
 					own = {
 						pattern: record.pattern,
+						positionIndex,
 						compiled: record.compiledPattern,
-						isStatic: record.compiledPattern.segments.every(
-							(segment) => {
-								return (
-									segment.kind === "static" ||
-									segment.kind === "index"
-								);
-							},
-						),
+						isStatic,
 						searchShape: record.searchShape,
+						staticAncestors: isStatic ? ancestorsSoFar.slice() : [],
 						view,
+					};
+					facts.set(record.pattern, own);
+					if (record.compiledPattern !== undefined) {
+						invalidateMatcher();
+					}
+				} else if (
+					own.compiled === undefined &&
+					record.compiledPattern !== undefined
+				) {
+					own = {
+						...own,
+						compiled: record.compiledPattern,
+						view: own.view ?? view,
 					};
 					facts.set(record.pattern, own);
 					invalidateMatcher();
 				}
+				ancestorsSoFar.push(own);
 				proven.push({
+					positionIndex,
 					pattern: record.pattern,
 					params: record.params,
 					splatValues: record.splatValues,
@@ -282,6 +345,7 @@ export function createClientLoaderRegistry(
 					input = parsed.value;
 				}
 				eligible.push({
+					positionIndex: match.positionIndex,
 					match: {
 						pattern: match.pattern,
 						params: match.params,
@@ -328,7 +392,7 @@ type LoaderOutcome =
 export type RunningLoader = {
 	readonly positionIndex: number;
 	readonly pattern: string;
-	readonly scope: ResourceScope;
+	readonly scope: ClientScope;
 	readonly outcome: Promise<LoaderOutcome>;
 	readonly outputResources: ClientOutputResources;
 };
@@ -339,6 +403,7 @@ export type RunningLoader = {
  * signal and makes its outcome `no-result`.
  */
 export function startClientLoader(input: {
+	readonly client: VormaClient;
 	readonly view: RendererNeutralViewDef;
 	readonly positionIndex: number;
 	readonly href: string;
@@ -346,11 +411,13 @@ export function startClientLoader(input: {
 	readonly match: PatternMatchSummary;
 	readonly known: ReadonlyArray<PatternMatchSummary>;
 	readonly confirmation: Confirmation;
-	readonly parentScope: ResourceScope;
-	readonly outputParentScope: ResourceScope;
+	readonly parentScope: ClientScope;
+	readonly outputParentScope: ClientScope;
+	readonly retainedResources: Map<string, KeyedResourceRecord>;
 }): RunningLoader {
 	const { match, positionIndex } = input;
 	const context = {
+		client: input.client,
 		href: input.href,
 		historyState: input.historyState,
 		pattern: match.pattern,
@@ -381,7 +448,7 @@ export function startClientLoader(input: {
 					: undefined;
 			});
 		},
-	} as Omit<ClientLoaderCtx, "signal" | "outputScope">;
+	} as Omit<ClientLoaderCtx, "signal" | "outputScope" | "retainResource">;
 	return invokeClientLoader({ ...input, context });
 }
 
@@ -389,14 +456,19 @@ export function startClientLoader(input: {
 export function invokeClientLoader(input: {
 	readonly view: RendererNeutralViewDef;
 	readonly positionIndex: number;
-	readonly context: Omit<ClientLoaderCtx, "signal" | "outputScope">;
-	readonly parentScope: ResourceScope;
-	readonly outputParentScope: ResourceScope;
+	readonly context: Omit<
+		ClientLoaderCtx,
+		"signal" | "outputScope" | "retainResource"
+	>;
+	readonly parentScope: ClientScope;
+	readonly outputParentScope: ClientScope;
+	readonly retainedResources: Map<string, KeyedResourceRecord>;
 }): RunningLoader {
 	const scope = input.parentScope.createChild();
 	const outputResources = createClientOutputResources({
 		preparationScope: scope,
 		documentScope: input.outputParentScope,
+		retainedResources: input.retainedResources,
 	});
 	const clientLoaderCtx: ClientLoaderCtx = {
 		...input.context,
@@ -404,6 +476,7 @@ export function invokeClientLoader(input: {
 		get outputScope() {
 			return outputResources.outputScope;
 		},
+		retainResource: outputResources.retainResource,
 	};
 	const { clientLoader } = input.view;
 	// A loader that was cancelled and ignores its signal never delays the page.

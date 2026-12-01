@@ -1,19 +1,21 @@
-import type { ResourceScope } from "primitives-ts/resource-scopes";
-import type { SharedResource } from "primitives-ts/shared-resources";
+import type { ClientScope, SharedResourceHandle } from "../engine/runtime.js";
 
 export type PreparationState =
 	| {
 			readonly kind: "loading";
 			/** The stylesheet that the preparations hold. */
-			readonly sharedStylesheet: SharedResource;
+			readonly sharedStylesheet: SharedResourceHandle;
 			/** The style preload that gives the stylesheet's request its priority. */
 			readonly priorityPreload: HTMLLinkElement;
 			/** Holds the stylesheet link's `load` and `error` listeners. */
-			readonly listeners: ResourceScope;
+			readonly listeners: ClientScope;
 			readonly resolve: () => void;
 	  }
 	/** The stylesheet loaded, and it does not apply. */
-	| { readonly kind: "loaded"; readonly sharedStylesheet: SharedResource }
+	| {
+			readonly kind: "loaded";
+			readonly sharedStylesheet: SharedResourceHandle;
+	  }
 	/** The stylesheet failed to load, and its link left the document. */
 	| { readonly kind: "failed" }
 	| { readonly kind: "applied" }

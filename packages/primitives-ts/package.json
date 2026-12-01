@@ -1,6 +1,6 @@
 {
 	"name": "primitives-ts",
-	"version": "0.0.1-pre.11",
+	"version": "0.0.1-pre.12",
 	"private": true,
 	"release": {
 		"family": "primitives",

@@ -1,34 +1,64 @@
 import {
-	createActivityIndicator,
-	createActivityTracker,
-	type ActivityIndicatorConfigError,
-	type ActivitySource,
-} from "primitives-ts/async-work/activity-indicator";
-import { createSuccessResult, type Result } from "primitives-ts/results";
+	callWithResult,
+	createErrorResult,
+	createSuccessResult,
+	type Result,
+} from "primitives-ts/results";
 import type { CoreState } from "./core-state.js";
 import type { ClientCtx } from "./ctx.js";
 import { reportFailure } from "./events.js";
+import { MAX_TIMER_MILLIS } from "./runtime.js";
 import { patchState } from "./state.js";
 
-// Application work can begin before a client exists and outlive that client.
-const applicationActivity = createActivityTracker({
-	onListenerErrorFn: (cause) => {
-		console.error("A Vorma application-activity listener failed.", cause);
-	},
-});
+/*
+Per-client work indicator built on an explicit four-state lifecycle machine and
+one Effect `FiberHandle` timer (`ctx.runtime`). Application promises tracked via
+`includeInWorkIndicatorOnCtx` live on `ctx.applicationActivity` with zero
+module-level mutable state.
+*/
 
-/** Includes the promise's work until settlement and returns the same promise. */
-export function includeInWorkIndicator<Value>(
+export type WorkIndicatorConfigError = {
+	readonly kind: "invalid-delay";
+	readonly delay: "show" | "hide";
+	readonly delayMillis: number;
+};
+
+function notifyApplicationActivity(ctx: ClientCtx): void {
+	for (const listener of Array.from(ctx.applicationActivity.listeners)) {
+		const called = callWithResult(listener);
+		if (called.kind === "error") {
+			reportFailure(ctx, "listener", called.error);
+		}
+	}
+}
+
+/** Includes the promise's work in `ctx`'s work indicator until settlement and returns the same promise. */
+export function includeInWorkIndicatorOnCtx<Value>(
+	ctx: ClientCtx,
 	promise: Promise<Value>,
 ): Promise<Value> {
-	return applicationActivity.trackPromise(promise);
+	ctx.applicationActivity.activeCount += 1;
+	notifyApplicationActivity(ctx);
+	let settled = false;
+	function markSettled(): void {
+		if (settled) {
+			return;
+		}
+		settled = true;
+		ctx.applicationActivity.activeCount = Math.max(
+			0,
+			ctx.applicationActivity.activeCount - 1,
+		);
+		notifyApplicationActivity(ctx);
+	}
+	void promise.then(markSettled, markSettled);
+	return promise;
 }
 
 /**
- * Whether the work in the state counts toward the indicator: navigations,
- * revalidations, and endpoint calls that do not skip it. Prefetches never
- * count, because a prefetch is speculative background work that the user did
- * not ask to wait for.
+ * Whether any tracked work on `ctx` counts toward the indicator: application
+ * promises, navigations, revalidations, and endpoint calls that do not skip it.
+ * Prefetches never count.
  */
 function checkIncludedWork(ctx: ClientCtx, state: CoreState): boolean {
 	const options = ctx.options.workIndicator;
@@ -36,6 +66,7 @@ function checkIncludedWork(ctx: ClientCtx, state: CoreState): boolean {
 		return false;
 	}
 	return (
+		ctx.applicationActivity.activeCount > 0 ||
 		(options.skipNavs !== true &&
 			state.nav !== undefined &&
 			!state.nav.skipWorkIndicator) ||
@@ -51,42 +82,111 @@ function checkIncludedWork(ctx: ClientCtx, state: CoreState): boolean {
 /** Starts the indicator for a client and returns its cleanup operation. */
 export function startWorkIndicator(
 	ctx: ClientCtx,
-): Result<() => void, ActivityIndicatorConfigError> {
+): Result<() => void, WorkIndicatorConfigError> {
 	const options = ctx.options.workIndicator;
 	if (options === undefined) {
 		return createSuccessResult(() => undefined);
 	}
-	function reportListenerError(cause: unknown): void {
-		reportFailure(ctx, "listener", cause);
-	}
-	const frameworkActivity: ActivitySource = {
-		getActiveCount: () =>
-			checkIncludedWork(ctx, ctx.state.getValue()) ? 1 : 0,
-		subscribe: (listener) => {
-			return ctx.state.subscribe(({ value, previousValue }) => {
-				listener({
-					value: checkIncludedWork(ctx, value) ? 1 : 0,
-					previousValue: checkIncludedWork(ctx, previousValue)
-						? 1
-						: 0,
-				});
+	const { startDelayMillis, stopDelayMillis } = options;
+	for (const delay of ["show", "hide"] as const) {
+		const delayMillis =
+			delay === "show" ? startDelayMillis : stopDelayMillis;
+		if (
+			!Number.isFinite(delayMillis) ||
+			delayMillis < 0 ||
+			delayMillis > MAX_TIMER_MILLIS
+		) {
+			return createErrorResult({
+				kind: "invalid-delay",
+				delay,
+				delayMillis,
 			});
-		},
-	};
-	const created = createActivityIndicator({
-		sources: [applicationActivity, frameworkActivity],
-		showDelayMillis: options.startDelayMillis,
-		hideDelayMillis: options.stopDelayMillis,
-		onListenerErrorFn: reportListenerError,
-	});
-	if (created.kind === "error") {
-		return created;
-	}
-	const indicator = created.value;
-	indicator.subscribe(({ value }) => {
-		if (ctx.state.getValue().workIndicatorVisible !== value.isVisible) {
-			patchState(ctx, { workIndicatorVisible: value.isVisible });
 		}
+	}
+
+	type VisibilityState =
+		| { readonly kind: "hidden" }
+		| { readonly kind: "showing-delayed"; readonly token: number }
+		| { readonly kind: "visible" }
+		| { readonly kind: "hiding-delayed"; readonly token: number }
+		| { readonly kind: "disposed" };
+
+	const timer = ctx.runtime.createTimerHandle();
+	let visibility: VisibilityState = { kind: "hidden" };
+	let nextToken = 0;
+
+	function publishVisibility(visible: boolean): void {
+		if (ctx.state.getValue().workIndicatorVisible !== visible) {
+			patchState(ctx, { workIndicatorVisible: visible });
+		}
+	}
+
+	function scheduleTransition(target: "visible" | "hidden"): void {
+		nextToken += 1;
+		const token = nextToken;
+		visibility =
+			target === "visible"
+				? { kind: "showing-delayed", token }
+				: { kind: "hiding-delayed", token };
+		const delayMillis =
+			target === "visible" ? startDelayMillis : stopDelayMillis;
+		timer.schedule(delayMillis, () => {
+			if (
+				visibility.kind === "disposed" ||
+				(visibility.kind !== "showing-delayed" &&
+					visibility.kind !== "hiding-delayed") ||
+				visibility.token !== token
+			) {
+				return;
+			}
+			const active = checkIncludedWork(ctx, ctx.state.getValue());
+			visibility = active ? { kind: "visible" } : { kind: "hidden" };
+			publishVisibility(active);
+		});
+	}
+
+	function reconcile(): void {
+		if (visibility.kind === "disposed") {
+			return;
+		}
+		const active = checkIncludedWork(ctx, ctx.state.getValue());
+		switch (visibility.kind) {
+			case "hidden":
+				if (active) {
+					scheduleTransition("visible");
+				}
+				break;
+			case "showing-delayed":
+				if (!active) {
+					timer.cancel();
+					visibility = { kind: "hidden" };
+				}
+				break;
+			case "visible":
+				if (!active) {
+					scheduleTransition("hidden");
+				}
+				break;
+			case "hiding-delayed":
+				if (active) {
+					timer.cancel();
+					visibility = { kind: "visible" };
+				}
+				break;
+		}
+	}
+
+	const unsubscribeState = ctx.state.subscribe(reconcile);
+	ctx.applicationActivity.listeners.add(reconcile);
+	reconcile();
+
+	return createSuccessResult(() => {
+		if (visibility.kind === "disposed") {
+			return;
+		}
+		visibility = { kind: "disposed" };
+		timer.cancel();
+		unsubscribeState();
+		ctx.applicationActivity.listeners.delete(reconcile);
 	});
-	return createSuccessResult(indicator.dispose);
 }

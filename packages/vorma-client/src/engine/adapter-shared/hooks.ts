@@ -1,51 +1,48 @@
-import {
-	callApiEndpoint,
-	createUrlSync,
-	toHref,
-	watchQuery,
-	type ApiEndpointCallResult,
-	type MutationApiEndpointCall,
-	type MutationResult,
-	type NavTarget,
-	type PageTarget,
-	type QueryApiEndpointCall,
-	type ViewPattern,
-	type UrlSyncOptions,
-	type WatchedQuery,
-	type WatchedQueryState,
+import type { VormaAdapterHost } from "../adapter-api.js";
+import type {
+	ApiEndpointCallResult,
+	MutationApiEndpointCall,
+	MutationResult,
+	NavTarget,
+	PageTarget,
+	QueryApiEndpointCall,
+	UrlSync,
+	UrlSyncOptions,
+	ViewPattern,
+	VormaClient,
+	WatchedQuery,
+	WatchedQueryState,
+	WatchQueryOptions,
 } from "../public-client.js";
 import { pickDefinedFields } from "./defined-fields.js";
 import {
 	createMutationState,
 	readMutationResult,
-	startMutation,
 	settleMutation,
+	startMutation,
 	type MutationState,
 } from "./mutation-state.js";
 
 // Queries
 
-/** The part of a watched query that a hook adapter reads: a snapshot, a subscription, and the commands. */
 type QueryHolder = {
 	readonly subscribe: (onChange: () => void) => () => void;
 	readonly getSnapshot: () => WatchedQueryState;
 	readonly setCall: (call: QueryApiEndpointCall | undefined) => void;
+	readonly setOptions: (options: WatchQueryOptions | undefined) => void;
 	readonly refetch: () => void;
 };
 
-/**
- * Starts watching when a hook adapter subscribes and stops when it unsubscribes, so a
- * remount (as in StrictMode) starts a new watch instead of reviving a stopped
- * one. A hook subscribes at most once at a time. Before the subscription, the
- * snapshot says that a call is fetching.
- */
 export function createQueryHolder(
+	client: VormaClient,
 	initialCall: QueryApiEndpointCall | undefined,
+	initialOptions?: WatchQueryOptions,
 ): QueryHolder {
 	type Subscription =
 		| { readonly kind: "unsubscribed" }
 		| { readonly kind: "subscribed"; readonly watcher: WatchedQuery };
 	let call = initialCall;
+	let watchOptions = initialOptions;
 	let subscription: Subscription = { kind: "unsubscribed" };
 	let snapshot: WatchedQueryState = {
 		result: undefined,
@@ -61,7 +58,7 @@ export function createQueryHolder(
 	}
 	return {
 		subscribe: (onChange) => {
-			const watcher = watchQuery(call);
+			const watcher = client.watchQuery(call, watchOptions);
 			subscription = { kind: "subscribed", watcher };
 			adopt(watcher.getState());
 			const stopListening = watcher.subscribe((state) => {
@@ -81,6 +78,12 @@ export function createQueryHolder(
 				subscription.watcher.setCall(next);
 			}
 		},
+		setOptions: (nextOptions) => {
+			watchOptions = nextOptions;
+			if (subscription.kind === "subscribed") {
+				subscription.watcher.setOptions(nextOptions);
+			}
+		},
 		refetch: () => {
 			if (subscription.kind === "subscribed") {
 				subscription.watcher.refetch();
@@ -95,7 +98,6 @@ type DistributiveOmit<Value, Key extends PropertyKey> = Value extends unknown
 	? Omit<Value, Key>
 	: never;
 
-/** The options that a mutation hook takes: the endpoint and the settings that all of its calls share. */
 export type UseMutationOptions = DistributiveOmit<
 	MutationApiEndpointCall,
 	| "kind"
@@ -121,7 +123,6 @@ export type MutationCallOf<
 			}
 		>;
 
-/** What `mutate` takes: the parts of the call that the hook's options do not fix. */
 type MutateArgs<Options extends { method: string; pattern: string }> =
 	DistributiveOmit<
 		MutationCallOf<Options>,
@@ -147,7 +148,6 @@ export type UseUrlSyncOptions<Pattern extends ViewPattern> =
 			readonly enabled?: boolean;
 		};
 
-/** `UseUrlSyncOptions` with the fields of every target variant, as the implementation reads them. */
 export type RuntimeUrlSyncOptions = UrlSyncOptions & {
 	readonly enabled?: boolean | undefined;
 	readonly pattern?: string | undefined;
@@ -178,9 +178,10 @@ export type HookRuntime = {
 		subscribe: (listener: () => void) => () => void,
 		getSnapshot: () => T,
 	) => T;
+	readonly useHost: () => VormaAdapterHost;
 };
 
-/** Binds Vorma's hook behavior to a renderer's subscription and cleanup APIs. */
+/** Binds Vorma's instance-first hook behavior to a renderer's subscription and cleanup APIs. */
 export function createAdapterHooks(runtime: HookRuntime) {
 	const {
 		useCallback,
@@ -189,28 +190,39 @@ export function createAdapterHooks(runtime: HookRuntime) {
 		useRef,
 		useState,
 		useSyncExternalStore,
+		useHost,
 	} = runtime;
-	/**
-	 * Watches a query endpoint: it fetches when the component mounts, again when
-	 * the call changes, and again on every revalidation. `result` is the most
-	 * recent settled result and stays while a newer request is in flight. A
-	 * `undefined` call fetches nothing. The adapters' `useQuery` documentation
-	 * states how calls compare.
-	 */
+
 	function useQuery<const Call extends QueryApiEndpointCall>(
 		call: Call | undefined,
+		options?: WatchQueryOptions,
 	): {
 		readonly result: ApiEndpointCallResult<Call> | undefined;
 		readonly isFetching: boolean;
 		readonly refetch: () => void;
 	} {
-		const [holder] = useState(() => createQueryHolder(call));
+		const { client } = useHost();
+		const [holderEntry, setHolderEntry] = useState(() => {
+			return {
+				client,
+				holder: createQueryHolder(client, call, options),
+			};
+		});
+		let holder = holderEntry.holder;
+		if (holderEntry.client !== client) {
+			const next = {
+				client,
+				holder: createQueryHolder(client, call, options),
+			};
+			setHolderEntry(next);
+			holder = next.holder;
+		}
 		const state = useSyncExternalStore(
 			holder.subscribe,
 			holder.getSnapshot,
 		);
-		// An unchanged call starts nothing, so this runs after every render.
 		useEffect(() => {
+			holder.setOptions(options);
 			holder.setCall(call);
 		});
 		return {
@@ -220,12 +232,6 @@ export function createAdapterHooks(runtime: HookRuntime) {
 		};
 	}
 
-	/**
-	 * A mutation endpoint with state. `mutate` sends a call as `callApiEndpoint`
-	 * would and resolves with the same result. `result` follows the most recently
-	 * started call, and `isPending` is true while any call from this hook is in
-	 * flight.
-	 */
 	function useMutation<const Options extends UseMutationOptions>(
 		options: Options,
 	): {
@@ -235,6 +241,7 @@ export function createAdapterHooks(runtime: HookRuntime) {
 		readonly result: MutationResult<MutationCallOf<Options>> | undefined;
 		readonly isPending: boolean;
 	} {
+		const { client } = useHost();
 		const [state, setState] = useState<MutationState>(createMutationState);
 		const latestOptions = useRef(options);
 		useLayoutEffect(() => {
@@ -246,7 +253,7 @@ export function createAdapterHooks(runtime: HookRuntime) {
 			): Promise<MutationResult<MutationCallOf<Options>>> => {
 				const call = {};
 				setState((previous) => startMutation(previous, call));
-				const result = (await callApiEndpoint({
+				const result = (await client.callApiEndpoint({
 					...latestOptions.current,
 					...args,
 					kind: "mutation",
@@ -258,7 +265,7 @@ export function createAdapterHooks(runtime: HookRuntime) {
 				);
 				return result;
 			},
-			[],
+			[client],
 		);
 		return {
 			mutate: mutate as (
@@ -273,12 +280,14 @@ export function createAdapterHooks(runtime: HookRuntime) {
 
 	/**
 	 * Keeps the browser URL in step with a target while the component is mounted.
-	 * A navigation that anything else starts, including Back and Forward, cancels
-	 * the pending target, and the synchronization never undoes it.
+	 * Retains one `UrlSync` instance across target changes (without recreating
+	 * its scope and debouncer on every keystroke) while recreating it only when
+	 * `enabled` transitions or sync options change alongside a new target.
 	 */
 	function useUrlSync<const Pattern extends ViewPattern>(
 		options: UseUrlSyncOptions<Pattern>,
 	): void {
+		const { client } = useHost();
 		const {
 			enabled,
 			debounceMillis,
@@ -288,15 +297,18 @@ export function createAdapterHooks(runtime: HookRuntime) {
 			skipWorkIndicator,
 			...target
 		} = options as RuntimeUrlSyncOptions;
-		const resolved = toHref(target as NavTarget);
-		// A target that resolves to the same href needs no new synchronization.
+		const resolved = client.toHref(target as NavTarget);
 		const targetIdentity =
 			resolved.kind === "href"
 				? `href\0${resolved.href}`
 				: `invalid\0${resolved.msg}`;
-		// A change of an option alone starts no new synchronization, because that
-		// would navigate again to a target that the application already left. The
-		// next synchronization reads the options of the render that started it.
+		const optionsKey = JSON.stringify([
+			debounceMillis,
+			replace,
+			scrollToTop,
+			scrollToHash,
+			skipWorkIndicator,
+		]);
 		const latest = useRef({
 			target,
 			syncOptions: pickDefinedFields({
@@ -306,6 +318,7 @@ export function createAdapterHooks(runtime: HookRuntime) {
 				scrollToHash,
 				skipWorkIndicator,
 			}),
+			optionsKey,
 		});
 		useLayoutEffect(() => {
 			latest.current = {
@@ -317,16 +330,50 @@ export function createAdapterHooks(runtime: HookRuntime) {
 					scrollToHash,
 					skipWorkIndicator,
 				}),
+				optionsKey,
 			};
 		});
+		const activeSync = useRef<
+			{ readonly sync: UrlSync; readonly optionsKey: string } | undefined
+		>(undefined);
+		useEffect(() => {
+			if (enabled === false) {
+				activeSync.current?.sync.stop();
+				activeSync.current = undefined;
+				return;
+			}
+			const existing = activeSync.current;
+			if (existing === undefined) {
+				const sync = client.createUrlSync(latest.current.syncOptions);
+				activeSync.current = {
+					sync,
+					optionsKey: latest.current.optionsKey,
+				};
+			}
+			return () => {
+				activeSync.current?.sync.stop();
+				activeSync.current = undefined;
+			};
+		}, [client, enabled]);
 		useEffect(() => {
 			if (enabled === false) {
 				return;
 			}
-			const synchronization = createUrlSync(latest.current.syncOptions);
-			synchronization.setTarget(latest.current.target as PageTarget);
-			return () => synchronization.stop();
-		}, [enabled, targetIdentity]);
+			let next = activeSync.current;
+			if (
+				next === undefined ||
+				next.optionsKey !== latest.current.optionsKey
+			) {
+				next?.sync.stop();
+				const sync = client.createUrlSync(latest.current.syncOptions);
+				next = {
+					sync,
+					optionsKey: latest.current.optionsKey,
+				};
+				activeSync.current = next;
+			}
+			next.sync.setTarget(latest.current.target as PageTarget);
+		}, [client, enabled, targetIdentity]);
 	}
 
 	return { useQuery, useMutation, useUrlSync };

@@ -1,10 +1,13 @@
-import { type ResourceScope } from "primitives-ts/resource-scopes";
 import {
-	createSharedResource,
-	type SharedResource,
-} from "primitives-ts/shared-resources";
+	createSharedHold,
+	type SharedResourceHandle,
+} from "../engine/runtime.js";
 import { DOCUMENT_PROTOCOL } from "../protocol/constants.js";
 import type { StaticPublicAssetPreload } from "../protocol/wire.js";
+
+type CleanupScope = {
+	readonly addCleanup: (cleanup: () => void) => () => void;
+};
 
 /**
  * The shared preload of each preload link that the client added, which the
@@ -13,7 +16,7 @@ import type { StaticPublicAssetPreload } from "../protocol/wire.js";
  * through its link in the head, so nothing reaches a shared preload after its
  * link is removed.
  */
-const sharedPreloads = new WeakMap<HTMLLinkElement, SharedResource>();
+const sharedPreloads = new WeakMap<HTMLLinkElement, SharedResourceHandle>();
 const STATIC_PUBLIC_ASSET_ATTR = DOCUMENT_PROTOCOL.attrs.staticPublicAsset;
 
 /**
@@ -23,7 +26,7 @@ const STATIC_PUBLIC_ASSET_ATTR = DOCUMENT_PROTOCOL.attrs.staticPublicAsset;
  */
 export function preloadStaticPublicAssets(
 	preloads: ReadonlyArray<StaticPublicAssetPreload>,
-	scope: ResourceScope,
+	scope: CleanupScope,
 ): void {
 	for (const { url, destination } of preloads) {
 		const existing = [
@@ -51,8 +54,8 @@ export function preloadStaticPublicAssets(
 		}
 		link.href = url;
 		link.setAttribute(STATIC_PUBLIC_ASSET_ATTR, url);
-		const { sharedResource: sharedPreload, releaseCreatorHold } =
-			createSharedResource({
+		const { resource: sharedPreload, releaseCreatorHold } =
+			createSharedHold({
 				disposeFn: () => link.remove(),
 			});
 		sharedPreloads.set(link, sharedPreload);

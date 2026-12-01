@@ -22,10 +22,11 @@ use vorma_path_wire::{
 
 use crate::build_output::{BuildOutputError, BuildSnapshot, ClientModule};
 use crate::declarations::{
-	ApiEndpoint, ApiEndpointInputKind, ApiEndpointKind, FormInputLimits, TaskMiddleware, ViewLoader,
+	ApiEndpoint, ApiEndpointInputKind, ApiEndpointKind, FormInputLimits, MiddlewarePatternFilter,
+	ServerViewLoader, TaskMiddleware, ViewLoader, ViewLoaderKind,
 };
 use crate::pattern::DecodedMatch;
-use crate::search::{DEPLOYMENT_QUERY_KEY, SearchShape};
+use crate::search::{SearchShape, VIEW_PAYLOAD_QUERY_KEY};
 
 fn create_nested_language() -> NestedPatternLanguage {
 	NestedPatternLanguage::new(NestedPatternOptions {
@@ -76,11 +77,17 @@ pub(crate) struct Declarations<State> {
 }
 
 impl<State> Declarations<State> {
-	/// The problems of the search shapes that declare a top-level field
-	/// named `dpl`, which Vercel skew protection reserves while it is on.
-	pub(crate) fn find_skew_protection_search_problems(&self) -> Vec<String> {
+	/// The problems of the search shapes or client-only query params that declare
+	/// the query parameter key reserved by deployment skew protection.
+	pub(crate) fn find_skew_protection_search_problems(
+		&self,
+		reserved_query_key: &str,
+	) -> Vec<String> {
 		let view_loaders = self.view_loaders.iter().filter_map(|declaration| {
-			let search = (declaration.derive_search_shape_fn)().ok()??;
+			let ViewLoaderKind::ServerLoader(server) = &declaration.kind else {
+				return None;
+			};
+			let search = (server.derive_search_shape_fn)().ok()??;
 			Some((declaration.describe(), search))
 		});
 		let api_endpoints = self.api_endpoints.iter().filter_map(|declaration| {
@@ -91,21 +98,35 @@ impl<State> Declarations<State> {
 				.flatten()?;
 			Some((declaration.describe(), search))
 		});
-		view_loaders
+		let mut problems: Vec<String> = view_loaders
 			.chain(api_endpoints)
-			.filter(|(_, search)| search.has_top_level_field(DEPLOYMENT_QUERY_KEY))
+			.filter(|(_, search)| search.has_top_level_field(reserved_query_key))
 			.map(|(location, _)| {
 				format!(
-					"{location}: its search input declares the field {DEPLOYMENT_QUERY_KEY:?}, which Vercel skew protection reserves"
+					"{location}: its search input declares the field {reserved_query_key:?}, which deployment skew protection reserves"
 				)
 			})
-			.collect()
+			.collect();
+		for declaration in &self.view_loaders {
+			if declaration
+				.client_only_search_params
+				.iter()
+				.any(|key| key == reserved_query_key)
+			{
+				problems.push(format!(
+					"{}: its client_only_search_params declares {reserved_query_key:?}, which deployment skew protection reserves",
+					declaration.describe()
+				));
+			}
+		}
+		problems
 	}
 }
 
-/// A view loader with its search shape.
+/// A view loader with its server handler metadata and search shape.
 pub(crate) struct ViewLoaderNode<State> {
 	pub(crate) declaration: ViewLoader<State>,
+	pub(crate) server: ServerViewLoader<State>,
 	pub(crate) search: Option<SearchShape>,
 }
 
@@ -121,6 +142,8 @@ pub(crate) struct ViewNode<State> {
 	/// The loaders at and above this position with search fields that compose
 	/// into its input, outermost first.
 	pub(crate) search_owners: Vec<Arc<ViewLoaderNode<State>>>,
+	/// Explicit client-only query parameter keys declared on this view position.
+	pub(crate) client_only_search_params: Vec<String>,
 }
 
 /// What defines a view position.
@@ -294,6 +317,17 @@ impl<State: Send + Sync + 'static> CurrentPlan<State> {
 		}
 	}
 
+	/// Returns the most recent valid plan without failing on a rejected
+	/// development build. In production the loaded plan is immutable.
+	pub(crate) fn read_latest_valid_plan(&self) -> Arc<Plan<State>> {
+		Arc::clone(
+			self.state
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner)
+				.plan(),
+		)
+	}
+
 	/// The plan of the latest build that a request read, or the reason that
 	/// Vorma rejects that build.
 	pub(crate) fn read_serving_plan(&self) -> Result<Arc<Plan<State>>, UnavailableBuildError> {
@@ -417,28 +451,38 @@ impl<State> Plan<State> {
 		let mut problems = Vec::new();
 
 		let mut loaders: Vec<(NestedPattern, Arc<ViewLoaderNode<State>>)> = Vec::new();
+		let mut client_only_views: Vec<(NestedPattern, &ViewLoader<State>)> = Vec::new();
 		for declaration in &declarations.view_loaders {
 			let registered = compile_nested_pattern(&nested, declaration.pattern);
-			let search = (declaration.derive_search_shape_fn)();
-			match (registered, search) {
-				(Ok(registered), Ok(search)) => loaders.push((
-					registered,
-					Arc::new(ViewLoaderNode {
-						declaration: declaration.clone(),
-						search,
-					}),
-				)),
-				(registered, search) => {
-					if let Err(error) = registered {
-						problems.push(format!("{}: {error}", declaration.describe()));
-					}
-					if let Err(error) = search {
-						problems.push(format!(
-							"{}: its search input {error}",
-							declaration.describe()
-						));
+			match &declaration.kind {
+				ViewLoaderKind::ServerLoader(server) => {
+					let search = (server.derive_search_shape_fn)();
+					match (registered, search) {
+						(Ok(registered), Ok(search)) => loaders.push((
+							registered,
+							Arc::new(ViewLoaderNode {
+								declaration: declaration.clone(),
+								server: server.clone(),
+								search,
+							}),
+						)),
+						(registered, search) => {
+							if let Err(error) = registered {
+								problems.push(format!("{}: {error}", declaration.describe()));
+							}
+							if let Err(error) = search {
+								problems.push(format!(
+									"{}: its search input {error}",
+									declaration.describe()
+								));
+							}
+						}
 					}
 				}
+				ViewLoaderKind::ClientOnly => match registered {
+					Ok(registered) => client_only_views.push((registered, declaration)),
+					Err(error) => problems.push(format!("{}: {error}", declaration.describe())),
+				},
 			}
 		}
 
@@ -517,27 +561,89 @@ impl<State> Plan<State> {
 			}
 		}
 
+		struct MiddlewareFilterCheck<'a, State> {
+			declaration: &'a TaskMiddleware<State>,
+			authored: &'a str,
+			is_subtree: bool,
+			compiled: Vec<FlatPattern>,
+		}
+
 		let mut middleware = Vec::new();
-		let mut middleware_patterns: Vec<(&TaskMiddleware<State>, &str, FlatPattern)> = Vec::new();
+		let mut middleware_patterns: Vec<MiddlewareFilterCheck<'_, State>> = Vec::new();
 		for declaration in &declarations.task_middlewares {
 			let paths = match &declaration.patterns {
 				None => Some(MiddlewarePaths::Every),
-				Some(patterns) => {
-					let mut registered = Vec::new();
-					for pattern in patterns {
-						match compile_flat_pattern(&flat, pattern) {
-							Ok(compiled) => {
-								middleware_patterns.push((
-									declaration,
-									pattern.as_str(),
-									compiled.clone(),
-								));
-								registered.push((pattern.as_str(), compiled));
+				Some(filters) => {
+					let mut registered: Vec<(String, FlatPattern)> = Vec::new();
+					for filter in filters {
+						match filter {
+							MiddlewarePatternFilter::Exact(pattern) => {
+								match compile_flat_pattern(&flat, pattern) {
+									Ok(compiled) => {
+										middleware_patterns.push(MiddlewareFilterCheck {
+											declaration,
+											authored: pattern.as_str(),
+											is_subtree: false,
+											compiled: vec![compiled.clone()],
+										});
+										registered.push((pattern.clone(), compiled));
+									}
+									Err(error) => problems.push(format!(
+										"{}, pattern {pattern:?}: {error}",
+										declaration.describe()
+									)),
+								}
 							}
-							Err(error) => problems.push(format!(
-								"{}, pattern {pattern:?}: {error}",
-								declaration.describe()
-							)),
+							MiddlewarePatternFilter::Subtree(prefix) => {
+								if prefix.ends_with("/*") {
+									problems.push(format!(
+										"{}, subtree {prefix:?}: pass the subtree prefix without a trailing `/*` (set_subtrees already covers both the prefix and its descendants)",
+										declaration.describe()
+									));
+									continue;
+								}
+								let normalized = if prefix.len() > 1 && prefix.ends_with('/') {
+									prefix.trim_end_matches('/')
+								} else {
+									prefix.as_str()
+								};
+								let descendant = if normalized == "/" {
+									"/*".to_owned()
+								} else {
+									format!("{normalized}/*")
+								};
+								match (
+									compile_flat_pattern(&flat, normalized),
+									compile_flat_pattern(&flat, &descendant),
+								) {
+									(Ok(root_compiled), Ok(descendant_compiled)) => {
+										middleware_patterns.push(MiddlewareFilterCheck {
+											declaration,
+											authored: prefix.as_str(),
+											is_subtree: true,
+											compiled: vec![
+												root_compiled.clone(),
+												descendant_compiled.clone(),
+											],
+										});
+										registered.push((normalized.to_owned(), root_compiled));
+										registered.push((descendant, descendant_compiled));
+									}
+									(root_result, descendant_result) => {
+										if let Err(error) = root_result {
+											problems.push(format!(
+												"{}, subtree {prefix:?}: {error}",
+												declaration.describe()
+											));
+										} else if let Err(error) = descendant_result {
+											problems.push(format!(
+												"{}, subtree {prefix:?}: {error}",
+												declaration.describe()
+											));
+										}
+									}
+								}
+							}
 						}
 					}
 					let matcher = FlatMatcher::new(
@@ -580,24 +686,33 @@ impl<State> Plan<State> {
 				}
 			}
 			if let Some(paths) = paths {
+				let label = declaration
+					.patterns
+					.as_deref()
+					.unwrap_or_default()
+					.iter()
+					.map(MiddlewarePatternFilter::label)
+					.collect::<Vec<_>>()
+					.join(" ");
 				middleware.push(MiddlewareNode {
-					pattern: Arc::from(
-						declaration
-							.patterns
-							.as_deref()
-							.unwrap_or_default()
-							.join(" "),
-					),
+					pattern: Arc::from(label),
 					declaration: declaration.clone(),
 					paths,
 				});
 			}
 		}
 
-		check_duplicate_loaders(&loaders, &mut problems);
+		check_duplicate_loaders(&loaders, &client_only_views, &mut problems);
 
-		let view_nodes = build_view_nodes(loaders, &snapshot, &nested, &mut problems);
+		let view_nodes = build_view_nodes(
+			loaders,
+			&client_only_views,
+			&snapshot,
+			&nested,
+			&mut problems,
+		);
 		check_map_search_owners(&view_nodes, &mut problems);
+		check_client_only_search_params(&view_nodes, &mut problems);
 		let view_registrations: Vec<_> = view_nodes
 			.iter()
 			.map(|node| (node.pattern.as_str(), node.compiled_pattern.as_pattern()))
@@ -629,6 +744,9 @@ impl<State> Plan<State> {
 			})
 			.collect();
 		for declaration in &declarations.task_middlewares {
+			if declaration.allow_unused {
+				continue;
+			}
 			if selecting_nothing
 				.iter()
 				.any(|selected| std::ptr::eq(*selected, declaration))
@@ -653,19 +771,35 @@ impl<State> Plan<State> {
 				selecting_nothing.push(declaration);
 			}
 		}
-		for (declaration, authored, filter) in &middleware_patterns {
+		for check in &middleware_patterns {
+			let declaration = check.declaration;
+			if declaration.allow_unused {
+				continue;
+			}
 			// Middleware with methods that select no target is reported once above.
 			if selecting_nothing
 				.iter()
-				.any(|reported| std::ptr::eq(*reported, *declaration))
+				.any(|reported| std::ptr::eq(*reported, declaration))
 			{
 				continue;
 			}
-			if !is_filter_applicable(declaration, filter.as_pattern(), &view_nodes, &endpoints) {
-				problems.push(format!(
-					"{}, pattern {authored:?}: no page and no API endpoint that this middleware's methods select matches any path of this pattern, so the middleware never runs for it",
-					declaration.describe()
-				));
+			let matches_any = check.compiled.iter().any(|filter| {
+				is_filter_applicable(declaration, filter.as_pattern(), &view_nodes, &endpoints)
+			});
+			if !matches_any {
+				if check.is_subtree {
+					problems.push(format!(
+						"{}, subtree {:?}: no page and no API endpoint that this middleware's methods select matches any path in this subtree, so the middleware never runs for it",
+						declaration.describe(),
+						check.authored
+					));
+				} else {
+					problems.push(format!(
+						"{}, pattern {:?}: no page and no API endpoint that this middleware's methods select matches any path of this pattern, so the middleware never runs for it",
+						declaration.describe(),
+						check.authored
+					));
+				}
 			}
 		}
 		let mut registrations_by_method: Vec<(Method, Vec<(FlatPattern, usize)>)> = Vec::new();
@@ -923,6 +1057,7 @@ fn decode_match(
 /// loaders by registered pattern before Vorma builds the matcher.
 fn check_duplicate_loaders<State>(
 	loaders: &[(NestedPattern, Arc<ViewLoaderNode<State>>)],
+	client_only_views: &[(NestedPattern, &ViewLoader<State>)],
 	problems: &mut Vec<String>,
 ) {
 	let mut seen = std::collections::HashSet::new();
@@ -934,20 +1069,42 @@ fn check_duplicate_loaders<State>(
 			));
 		}
 	}
+	for (registered, declaration) in client_only_views {
+		if !seen.insert(registered.as_pattern().as_str()) {
+			problems.push(format!(
+				"{}: another view declaration has the same pattern",
+				declaration.describe()
+			));
+		}
+	}
 }
 
 /// View positions from the loaders and the build's client views, keyed by
 /// registered pattern in first-registration order, with each position's
 /// search owners. A client view joins the loader with its registered
 /// pattern. Two client views with one registered pattern are a problem.
+fn normalize_client_only_search_params(params: &[String]) -> Vec<String> {
+	let mut normalized = params.to_vec();
+	normalized.sort();
+	normalized.dedup();
+	normalized
+}
+
 fn build_view_nodes<State>(
 	loaders: Vec<(NestedPattern, Arc<ViewLoaderNode<State>>)>,
+	client_only_views: &[(NestedPattern, &ViewLoader<State>)],
 	snapshot: &BuildSnapshot,
 	nested: &NestedPatternLanguage,
 	problems: &mut Vec<String>,
 ) -> Vec<ViewNode<State>> {
 	let mut nodes: Vec<ViewNode<State>> = Vec::new();
 	let mut by_registered: HashMap<String, usize> = HashMap::new();
+	let mut client_only_params_by_registered: HashMap<&str, &[String]> = HashMap::new();
+	for (registered, declaration) in client_only_views {
+		client_only_params_by_registered
+			.entry(registered.as_pattern().as_str())
+			.or_insert(declaration.client_only_search_params.as_slice());
+	}
 	for (registered, loader) in loaders {
 		// `check_duplicate_loaders` reports a second loader of a pattern. The
 		// first loader makes the pattern's position.
@@ -955,11 +1112,14 @@ fn build_view_nodes<State>(
 			continue;
 		}
 		by_registered.insert(registered.as_pattern().as_str().to_owned(), nodes.len());
+		let client_only_search_params =
+			normalize_client_only_search_params(&loader.declaration.client_only_search_params);
 		nodes.push(ViewNode {
 			pattern: loader.declaration.pattern.to_owned(),
 			compiled_pattern: registered,
 			kind: ViewKind::Loader(loader),
 			search_owners: Vec::new(),
+			client_only_search_params,
 		});
 	}
 	for (pattern, module) in &snapshot.metadata.client_views {
@@ -971,12 +1131,18 @@ fn build_view_nodes<State>(
 			}
 		};
 		let Some(&index) = by_registered.get(registered.as_pattern().as_str()) else {
-			by_registered.insert(registered.as_pattern().as_str().to_owned(), nodes.len());
+			let registered_key = registered.as_pattern().as_str().to_owned();
+			let client_only_search_params = client_only_params_by_registered
+				.get(registered_key.as_str())
+				.map(|params| normalize_client_only_search_params(params))
+				.unwrap_or_default();
+			by_registered.insert(registered_key, nodes.len());
 			nodes.push(ViewNode {
 				pattern: pattern.clone(),
 				compiled_pattern: registered,
 				kind: ViewKind::ClientView(module.clone()),
 				search_owners: Vec::new(),
+				client_only_search_params,
 			});
 			continue;
 		};
@@ -1000,6 +1166,81 @@ fn build_view_nodes<State>(
 	}
 	link_search_owners(&mut nodes);
 	nodes
+}
+
+/// Validates explicitly declared `client_only_search_params` across every route
+/// chain. Declared keys must be non-empty, must not name Vorma's reserved
+/// transport key (`vorma-json`), and must not collide with any server loader
+/// search parameter (or wildcard map search owner) on any page containing that
+/// view.
+fn check_client_only_search_params<State>(nodes: &[ViewNode<State>], problems: &mut Vec<String>) {
+	let mut branches: HashMap<&[Segment], (&str, &[String])> = HashMap::new();
+	for node in nodes {
+		for key in &node.client_only_search_params {
+			if key.is_empty() {
+				problems.push(format!(
+					"view {:?}: client_only_search_params cannot contain an empty parameter name",
+					node.pattern
+				));
+			} else if key == VIEW_PAYLOAD_QUERY_KEY {
+				problems.push(format!(
+					"view {:?}: client_only_search_params cannot declare {VIEW_PAYLOAD_QUERY_KEY:?}, which Vorma reserves",
+					node.pattern
+				));
+			}
+		}
+		let segments = node.compiled_pattern.as_pattern().segments();
+		if !node.client_only_search_params.is_empty()
+			&& !matches!(segments.last(), Some(Segment::Index | Segment::Splat))
+		{
+			branches.insert(
+				segments,
+				(node.pattern.as_str(), &node.client_only_search_params),
+			);
+		}
+	}
+	let mut reported = std::collections::HashSet::new();
+	for node in nodes {
+		let segments = node.compiled_pattern.as_pattern().segments();
+		let terminal = matches!(segments.last(), Some(Segment::Index | Segment::Splat));
+		let depth = segments.len() - usize::from(terminal);
+		let mut effective: Vec<(&str, &str)> = Vec::new();
+		for end in 0..=depth {
+			if let Some(&(owner_pattern, keys)) = branches.get(&segments[..end]) {
+				for key in keys {
+					effective.push((owner_pattern, key.as_str()));
+				}
+			}
+		}
+		if terminal {
+			for key in &node.client_only_search_params {
+				effective.push((node.pattern.as_str(), key.as_str()));
+			}
+		}
+		for (owner_pattern, key) in effective {
+			if key.is_empty() || key == VIEW_PAYLOAD_QUERY_KEY {
+				continue;
+			}
+			for search_owner in &node.search_owners {
+				let collides = match &search_owner.search {
+					Some(SearchShape::Record { .. }) => true,
+					Some(search) => search.has_top_level_field(key),
+					None => false,
+				};
+				if collides
+					&& reported.insert((
+						owner_pattern.to_owned(),
+						key.to_owned(),
+						search_owner.declaration.pattern.to_owned(),
+					)) {
+					problems.push(format!(
+						"view {owner_pattern:?}: client_only_search_params declares {key:?}, which collides with the server search input of view loader {:?} on page {:?}",
+						search_owner.declaration.pattern, node.pattern
+					));
+				}
+			}
+		}
+	}
 }
 
 /// Reports each view loader with a map as its search input that shares a page

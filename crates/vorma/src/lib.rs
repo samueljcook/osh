@@ -21,8 +21,9 @@
 //! [`ApiEndpointResult`] for an API endpoint (from [`Respond`],
 //! [`ApiEndpointRedirect`], or [`NotModified`], with `.into()`), and [`Continue`]
 //! for task middleware. A [`Redirect`] or a [`Failure`] ends a handler through
-//! `Err`, and `?` converts either of them, and any standard error, into a
-//! [`TerminalOutcome`].
+//! `Err`, and `?` converts either of them into a [`TerminalOutcome`].
+//! Unexpected internal errors convert explicitly via [`TerminalOutcome::internal`]
+//! or [`Failure::from_undeclared`].
 
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
@@ -31,6 +32,7 @@
 mod app;
 mod build_output;
 mod contract;
+mod csp;
 mod ctx;
 mod declarations;
 mod dev;
@@ -47,12 +49,12 @@ mod plan;
 mod result;
 mod search;
 mod service;
+mod skew_protection;
 mod static_public_asset;
 
-pub use app::{App, LoadedApp, StartupError, StartupErrorKind};
-pub use build_output::{
-	CspSources, SkewProtection, StaticPublicAssets, TestBuild, VercelDeploymentId,
-};
+pub use app::{App, AppBuilder, LoadedApp, StartupError, StartupErrorKind};
+pub use build_output::{CspSources, StaticPublicAssets, TestBuild};
+pub use csp::CspPolicy;
 pub use ctx::{
 	ApiEndpointCtx, MatchedApiEndpoint, MatchedPage, PatternMatch, RequestMatch, TaskMiddlewareCtx,
 	ViewLoaderCtx,
@@ -61,13 +63,15 @@ pub use declarations::{
 	ApiEndpoint, ApiEndpointInput, ApiEndpointKind, FormInputLimits, TaskMiddleware, UploadDir,
 	ViewLoader,
 };
-pub use dev::{is_build, is_dev};
+pub use dev::is_dev;
 pub use document::{
 	AttrMatch, AttrValue, HeadChild, HeadDedupeRule, HeadEl, HeadItem, HeadReplacement,
 };
 pub use form::{FormInput, UploadedFile};
 pub use href::{HrefError, PageHrefs};
-pub use pattern::{ApiPatternParams, MissingParamError, ViewPatternParams};
+pub use pattern::{
+	ApiPatternParams, MissingParamError, ParamDecodeError, ViewPatternParams, ViewPatternSearch,
+};
 pub use plan::UnavailableBuildError;
 pub use primitives_rs::async_work::memoized_tasks;
 pub use primitives_rs::http::cross_origin_protection::{TrustedOrigin, TrustedOriginError};
@@ -77,6 +81,7 @@ pub use result::{
 	RedirectTarget, Render, RequestRejected, Respond, TerminalOutcome,
 };
 pub use service::{AppService, NotFound, StaticPublicAssetsLayer, StaticPublicAssetsService};
+pub use skew_protection::{DeploymentId, SkewProtection, vercel};
 pub use static_public_asset::StaticPublicAssetBody;
 pub use tsgen::TsGen;
 pub use vorma_macros::{api_pattern, view_pattern};

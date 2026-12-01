@@ -1,63 +1,95 @@
-/*
-The interface between the core and a renderer adapter. It is not a public entry
-of the package: the adapters live in this package and import it by relative
-path. Nothing here names a renderer, so a new adapter needs no change to the
-core.
-*/
-
-import { moveFocusAfterScroll } from "../dom/focus.js";
-import { applyScroll } from "../dom/scroll.js";
+import type * as Clock from "effect/Clock";
+import type { CoreOptions, VormaClient } from "../protocol/results.js";
+import {
+	brandRendererNeutralView,
+	checkRendererNeutralView,
+} from "../protocol/views.js";
+import { createClientCtx, createClientFromCtx } from "./client.js";
+import { markFrameCommitted as commitRenderedFrame } from "./commit.js";
 import type { Frame, FrameError, RouteEntry } from "./core-state.js";
-import { requireCtx } from "./current.js";
+import type { ClientCtx, RendererBinding } from "./ctx.js";
 import { reportFailure } from "./events.js";
+import { createLinkIntent, type LinkIntent } from "./link-intent.js";
+import {
+	computeLinkState,
+	computeLinkStateWithCurrentPage,
+	selectLinkStateFacts,
+	type LinkStateFacts,
+} from "./link-state.js";
 import { toBrowserPageError } from "./page-error.js";
 import { updateState } from "./state.js";
+import { checkNavigableHref, resolveTargetHref } from "./targets.js";
 
 export { createClientCore } from "./client.js";
 export type { RendererBinding } from "./ctx.js";
 export type { Frame, FrameError, RouteEntry };
 export { toBrowserPageError };
-export { createLinkIntent, type LinkIntent } from "./link-intent.js";
+export { createLinkIntent, type LinkIntent };
 export {
 	computeLinkState,
+	computeLinkStateWithCurrentPage,
 	selectLinkStateFacts,
 	type LinkStateFacts,
-} from "./link-state.js";
-export { checkNavigableHref, resolveTargetHref } from "./targets.js";
-export {
-	brandRendererNeutralView,
-	checkRendererNeutralView,
-} from "../protocol/views.js";
+};
+export { checkNavigableHref, resolveTargetHref };
+export { brandRendererNeutralView, checkRendererNeutralView };
 
-/** The committed frame, which a renderer turns into its own reactive form. */
-export function getRenderFrame(): Frame | undefined {
-	return requireCtx().state.getValue().frame;
-}
+/** Instance-first bridge passed by `@vorma/client` to a renderer adapter. */
+export type VormaAdapterHost = {
+	/** The instance-first Vorma client owned by this adapter host. */
+	readonly client: VormaClient;
+	readonly getFrame: () => Frame | undefined;
+	readonly subscribeToFrame: (
+		listener: (frame: Frame | undefined) => void,
+	) => () => void;
+	/**
+	 * Signals that the renderer has committed `revision` to the screen and
+	 * unmounted departing views. Releases outgoing client output resources and
+	 * applies scroll and focus for `revision`.
+	 */
+	readonly markFrameCommitted: (revision: number) => void;
+	readonly reportRenderFailure: (input: {
+		readonly revision: number;
+		readonly positionIndex: number;
+		readonly pattern: string | undefined;
+		readonly cause: unknown;
+	}) => void;
+	readonly reportLinkFailure: (cause: unknown) => void;
+	readonly createLinkIntent: (input: {
+		readonly getHref: () => string | undefined;
+	}) => LinkIntent;
+};
 
-/** Calls the listener whenever a new frame commits, or the frame's error changes. */
-export function subscribeToRenderFrame(
-	listener: (frame: Frame | undefined) => void,
-): () => void {
-	return requireCtx().state.subscribe(
-		({ value: state, previousValue: previous }) => {
-			if (state.frame !== previous.frame) {
-				listener(state.frame);
-			}
-		},
-	);
-}
+/** Public browser adapter contract for React, Preact, and custom renderers. */
+export type RendererAdapter = {
+	/** Mounts the adapter's root view into `rootElement` using `host` and returns the unmount function. */
+	readonly mountRoot: (input: {
+		readonly rootElement: HTMLElement;
+		readonly host: VormaAdapterHost;
+	}) => () => void;
+	/**
+	 * Optional synchronous or asynchronous frame presentation bridge.
+	 * Asynchronous renderers (such as React, Preact, or Effect UI) omit
+	 * `presentFrame` and call `host.markFrameCommitted(revision)` after presenting.
+	 */
+	readonly presentFrame?: (apply: () => void) => void;
+	/**
+	 * Declares whether the renderer calls `host.markFrameCommitted(revision)`
+	 * asynchronously after `presentFrame` returns so departing output resources
+	 * remain held until departing views unmount.
+	 */
+	readonly commitNotification?: "sync" | "async";
+};
 
-/**
- * Records that a position of the frame failed to render. The failure becomes
- * the frame's error when no earlier position already failed.
- */
-export function reportRenderFailure(input: {
-	readonly revision: number;
-	readonly positionIndex: number;
-	readonly pattern: string | undefined;
-	readonly cause: unknown;
-}): void {
-	const ctx = requireCtx();
+function reportRenderFailureOnCtx(
+	ctx: ClientCtx,
+	input: {
+		readonly revision: number;
+		readonly positionIndex: number;
+		readonly pattern: string | undefined;
+		readonly cause: unknown;
+	},
+): void {
 	reportFailure(ctx, "render", input.cause);
 	updateState(ctx, (state) => {
 		const frame = state.frame;
@@ -87,42 +119,59 @@ export function reportRenderFailure(input: {
 	});
 }
 
-/** Reports a link with a target that cannot be encoded. */
-export function reportLinkFailure(cause: unknown): void {
-	reportFailure(requireCtx(), "link", cause);
+/** Creates an instance-first `VormaAdapterHost` bound directly to `ctx` and `client`. */
+export function createAdapterHost(
+	ctx: ClientCtx,
+	client: VormaClient,
+): VormaAdapterHost {
+	return {
+		client,
+		getFrame: () => ctx.state.getValue().frame,
+		subscribeToFrame: (listener) => {
+			return ctx.state.subscribe(
+				({ value: state, previousValue: previous }) => {
+					if (state.frame !== previous.frame) {
+						listener(state.frame);
+					}
+				},
+			);
+		},
+		markFrameCommitted: (revision) => commitRenderedFrame(ctx, revision),
+		reportRenderFailure: (input) => reportRenderFailureOnCtx(ctx, input),
+		reportLinkFailure: (cause) => reportFailure(ctx, "link", cause),
+		createLinkIntent: ({ getHref }) => createLinkIntent({ ctx, getHref }),
+	};
 }
 
-/**
- * Applies the frame's scroll intent once, after the renderer has rendered the
- * destination depth. A later call for the same frame does nothing. For a frame
- * that a navigation or a history traversal committed, focus then follows the
- * scroll that the intent performed, as a browser's document navigation sets
- * it (`moveFocusAfterScroll`); a frame without a scroll intent, a scroll that
- * did not happen, and a frame of boot keep focus where it is.
- */
-export function consumeScrollIntent(revision: number): void {
-	const ctx = requireCtx();
-	const frame = ctx.state.getValue().frame;
-	const scroll = ctx.scrollApplication;
-	if (
-		frame === undefined ||
-		frame.revision !== revision ||
-		frame.scrollIntent === undefined ||
-		scroll.kind !== "pending" ||
-		scroll.revision !== revision
-	) {
-		return;
-	}
-	ctx.scrollApplication = { kind: "applied", revision };
-	const applied = applyScroll(frame.scrollIntent);
-	if (applied.kind === "error") {
-		reportFailure(ctx, "nav", applied.error);
-		return;
-	}
-	if (frame.commitReason === "nav" || frame.commitReason === "popstate") {
-		const focused = moveFocusAfterScroll(applied.value);
-		if (focused.kind === "error") {
-			reportFailure(ctx, "nav", focused.error);
-		}
-	}
+/** Creates an instance-first Vorma client backed by a public `RendererAdapter`. */
+export function createClientWithAdapter(input: {
+	readonly options: CoreOptions;
+	readonly adapter: RendererAdapter;
+	readonly clock?: Clock.Clock;
+}): VormaClient {
+	let host: VormaAdapterHost | undefined;
+	const renderer: RendererBinding = {
+		mountRoot: (rootElement) => {
+			if (host === undefined) {
+				throw new Error(
+					"Adapter host was not initialized before mount.",
+				);
+			}
+			return input.adapter.mountRoot({ rootElement, host });
+		},
+		...(input.adapter.presentFrame === undefined
+			? {}
+			: { presentFrame: input.adapter.presentFrame }),
+		...(input.adapter.commitNotification === undefined
+			? {}
+			: { commitNotification: input.adapter.commitNotification }),
+	};
+	const ctx = createClientCtx({
+		options: input.options,
+		renderer,
+		...(input.clock === undefined ? {} : { clock: input.clock }),
+	});
+	const client = createClientFromCtx(ctx);
+	host = createAdapterHost(ctx, client);
+	return client;
 }

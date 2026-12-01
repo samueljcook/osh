@@ -17,9 +17,6 @@
 		},
 		{
 			"path": "./tsconfig.preact.json"
-		},
-		{
-			"path": "./tsconfig.solid.json"
 		}
 	]
 }

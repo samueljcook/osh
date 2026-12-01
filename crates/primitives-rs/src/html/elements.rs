@@ -122,6 +122,44 @@ impl El {
 		self.children.push(child.into());
 		self
 	}
+
+	/// Creates a `<title>` element containing `text`.
+	pub fn title(text: impl Into<String>) -> Self {
+		Self::new("title").add_child(text.into())
+	}
+
+	/// Creates `<meta charset="utf-8">`.
+	pub fn meta_charset_utf8() -> Self {
+		Self::new("meta").set_attr("charset", "utf-8")
+	}
+
+	/// Creates `<meta name="…" content="…">`.
+	pub fn meta_name(name: impl Into<String>, content: impl Into<AttrValue>) -> Self {
+		Self::new("meta")
+			.set_attr("name", name.into())
+			.set_attr("content", content)
+	}
+
+	/// Creates `<meta property="…" content="…">`.
+	pub fn meta_property(property: impl Into<String>, content: impl Into<AttrValue>) -> Self {
+		Self::new("meta")
+			.set_attr("property", property.into())
+			.set_attr("content", content)
+	}
+
+	/// Creates `<link rel="canonical" href="…">`.
+	pub fn link_canonical(href: impl Into<AttrValue>) -> Self {
+		Self::new("link")
+			.set_attr("rel", "canonical")
+			.set_attr("href", href)
+	}
+
+	/// Creates `<script type="application/ld+json">` with JSON-escaped content.
+	pub fn json_ld(value: serde_json::Value) -> Self {
+		Self::new("script")
+			.set_attr("type", "application/ld+json")
+			.add_child(Child::Json(value))
+	}
 }
 
 /// A child of an HTML element: text, an element, the JSON content of a script

@@ -1,5 +1,3 @@
-import { awaitWithAbort } from "primitives-ts/async-work/cancellation";
-import { type ResourceScope } from "primitives-ts/resource-scopes";
 import { createSuccessResult } from "primitives-ts/results";
 import { preloadModules } from "../dom/module-preload.js";
 import { preloadStaticPublicAssets } from "../dom/static-public-assets.js";
@@ -30,6 +28,7 @@ import { reportFailure } from "./events.js";
 import { loadView } from "./modules.js";
 import { toBrowserPageError, toServerPageError } from "./page-error.js";
 import { readPage } from "./read-page.js";
+import { awaitWithAbort, type ClientScope } from "./runtime.js";
 import { readDestination } from "./targets.js";
 
 /*
@@ -88,7 +87,7 @@ export type PreparationOutcome =
 /** A preparation in flight, with the scope that holds its work. */
 export type Preparation = {
 	readonly destination: string;
-	readonly scope: ResourceScope;
+	readonly scope: ClientScope;
 	readonly startSequence: number;
 	readonly outcome: Promise<PreparationOutcome>;
 	/** Resolves true when the page, its modules, and its client loader starts exist, and false if the preparation ends without them. */
@@ -134,7 +133,7 @@ export function startPreparation(
 async function preparePage(
 	ctx: ClientCtx,
 	input: PrepareInput & {
-		readonly scope: ResourceScope;
+		readonly scope: ClientScope;
 		readonly markReady: (ready: boolean) => void;
 	},
 ): Promise<PreparationOutcome> {
@@ -152,13 +151,14 @@ async function preparePage(
 	if (input.mayPrestartLoaders) {
 		const eligible = ctx.loaders.findEligibleMatches(url);
 		const known = eligible.map((entry) => entry.match);
-		for (const [index, entry] of eligible.entries()) {
+		for (const entry of eligible) {
 			if (entry.view?.clientLoader !== undefined) {
 				prestarted.set(
-					index,
+					entry.positionIndex,
 					startClientLoader({
+						client: ctx.client!,
 						view: entry.view,
-						positionIndex: index,
+						positionIndex: entry.positionIndex,
 						href: url.href,
 						historyState: input.historyState,
 						match: entry.match,
@@ -166,6 +166,7 @@ async function preparePage(
 						confirmation,
 						parentScope: scope,
 						outputParentScope: ctx.outputResourceScope,
+						retainedResources: ctx.retainedResources,
 					}),
 				);
 			}
@@ -222,7 +223,7 @@ async function preparePage(
 		stylesheets: stylesheets.stylesheets,
 		readSequence,
 		generation,
-		preparedAt: Date.now(),
+		preparedAt: ctx.runtime.currentTimeMillis(),
 		historyState: input.historyState,
 		records: payload.routes,
 		serverFailure: payload.failure,
@@ -252,7 +253,7 @@ type CompletedPages =
 async function completePages(
 	ctx: ClientCtx,
 	input: {
-		readonly scope: ResourceScope;
+		readonly scope: ClientScope;
 		readonly url: URL;
 		readonly historyState: unknown;
 		readonly records: ReadonlyArray<RouteRecord>;
@@ -318,6 +319,7 @@ async function completePages(
 		trackLoader(
 			index,
 			startClientLoader({
+				client: ctx.client!,
 				view,
 				positionIndex: index,
 				href: input.url.href,
@@ -327,6 +329,7 @@ async function completePages(
 				confirmation: input.confirmation,
 				parentScope: scope,
 				outputParentScope: ctx.outputResourceScope,
+				retainedResources: ctx.retainedResources,
 			}),
 		);
 	}
@@ -341,6 +344,7 @@ async function completePages(
 							: record.moduleUrl === null
 								? createSuccessResult(undefined)
 								: await loadView({
+										ctx,
 										url: record.moduleUrl,
 										pattern: record.pattern,
 									});
@@ -472,7 +476,7 @@ export async function rerunClientLoaders(
 		readonly prepared: PreparedPage;
 		readonly url: URL;
 		readonly historyState: unknown;
-		readonly scope: ResourceScope;
+		readonly scope: ClientScope;
 	},
 ): Promise<PreparationOutcome> {
 	const completed = await completePages(ctx, {
@@ -508,7 +512,7 @@ export async function prepareBootPage(
 		readonly head: HeadSections;
 		readonly documentAttrs: DocumentAttrs;
 		readonly stylesheets: PageStylesheets;
-		readonly scope: ResourceScope;
+		readonly scope: ClientScope;
 	},
 ): Promise<PreparationOutcome> {
 	const readSequence = ++ctx.lastSequence;
@@ -536,7 +540,7 @@ export async function prepareBootPage(
 		stylesheets: input.stylesheets,
 		readSequence,
 		generation: ctx.generation,
-		preparedAt: Date.now(),
+		preparedAt: ctx.runtime.currentTimeMillis(),
 		historyState: input.historyState,
 		records: input.records,
 		serverFailure: input.serverFailure,

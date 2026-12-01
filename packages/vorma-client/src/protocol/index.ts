@@ -1,6 +1,6 @@
 /**
- * Vorma Build and the browser client share the protocol vocabulary and route
- * encoding in this entry. Both packages must use the same release version.
+ * Shared Vorma wire protocol vocabulary and route pattern encoding. This entry
+ * does not depend on `effect` or a DOM environment.
  */
 
 export {

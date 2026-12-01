@@ -11,6 +11,7 @@ use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use http::HeaderValue;
 use primitives_rs::html::escaping::escape_style_text_content;
@@ -22,7 +23,7 @@ use primitives_rs::serialization::json::{JsonError, JsonLimits, deserialize_slic
 use serde::{Deserialize, Deserializer};
 use tokio::sync::Mutex;
 
-use crate::search::DeploymentQueryKey;
+use crate::skew_protection::{SkewProtection, is_visible_ascii};
 
 /// The format of `metadata.json`. The server refuses a file of another
 /// format. The `vorma` package writes the same number as `formatVersion`, in
@@ -54,6 +55,10 @@ pub(crate) struct ClientModule {
 	/// preloads the images and fonts among them.
 	#[serde(default)]
 	pub(crate) referenced_static_public_asset_urls: Vec<String>,
+	/// Whether the client view module defines a `clientLoader`. Only views with
+	/// a client loader emit `compiledPattern` on the wire.
+	#[serde(default)]
+	pub(crate) has_client_loader: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -104,11 +109,6 @@ impl ClientBuildId {
 	}
 }
 
-/// Whether `text` is one or more visible ASCII characters, `!` through `~`.
-fn is_visible_ascii(text: &str) -> bool {
-	!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_graphic())
-}
-
 impl<'de> Deserialize<'de> for ClientBuildId {
 	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
 		Self::parse(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
@@ -119,6 +119,8 @@ impl<'de> Deserialize<'de> for ClientBuildId {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BuildMetadata {
+	#[serde(default)]
+	pub(crate) format_version: Option<u32>,
 	pub(crate) client_build_id: ClientBuildId,
 	/// The hash of the declarations that the build read from the server
 	/// binary.
@@ -128,23 +130,25 @@ pub(crate) struct BuildMetadata {
 	/// directory's `public` directory, such as `/` or `/static/`.
 	pub(crate) static_public_assets_serve_url_path_prefix: String,
 	/// The names of the files in the build directory's `public` directory
-	/// that the static public assets layer serves, each with the immutable
-	/// cache policy in production. The layer serves no other file of the
-	/// directory.
+	/// that the static public assets layer serves under
+	/// `static_public_assets_serve_url_path_prefix`, each with the immutable
+	/// cache policy in production.
 	pub(crate) static_public_asset_file_names: HashSet<String>,
+	/// Optional unhashed root files in the build directory's `public` directory
+	/// (such as `favicon.ico` or `robots.txt`) served at `/<name>` with a
+	/// non-immutable cache policy in production.
+	#[serde(default)]
+	pub(crate) root_public_file_names: HashSet<String>,
 	/// Each static public asset's source key and its published URL path.
 	pub(crate) static_public_asset_urls: Arc<StaticPublicAssets>,
 	/// The critical CSS. [`BuildSnapshot::new`] escapes it for a `<style>`
 	/// element.
 	pub(crate) critical_css: String,
-	/// The development HTML that Vite's plugins add to the head; absent from
-	/// production metadata.
+	/// Development HTML injected into `<head>`; absent from production metadata.
 	pub(crate) dev_head_html: Option<String>,
-	/// The development HTML that Vite's plugins add to the start of the body;
-	/// absent from production metadata.
+	/// Development HTML injected at the start of `<body>`; absent from production metadata.
 	pub(crate) dev_body_prepend_html: Option<String>,
-	/// The development HTML that Vite's plugins add to the end of the body;
-	/// absent from production metadata.
+	/// Development HTML injected at the end of `<body>`; absent from production metadata.
 	pub(crate) dev_body_html: Option<String>,
 	/// What the Content-Security-Policy needs from `vorma dev`; absent from
 	/// production metadata.
@@ -158,19 +162,18 @@ pub(crate) struct BuildMetadata {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DevCsp {
-	/// The origin from which pages load browser modules, styles, images, and
-	/// fonts, such as `http://127.0.0.1:5173`.
-	pub(crate) module_server_origin: String,
-	/// The origin of the module server's WebSocket, such as
-	/// `ws://127.0.0.1:5173`.
-	pub(crate) web_socket_origin: String,
-	/// The value of Vite's `html.cspNonce`, which `vorma dev` chooses unless the
-	/// application sets it.
+	/// Optional separate origin serving development modules, styles, images, and fonts.
+	#[serde(default)]
+	pub(crate) module_server_origin: Option<String>,
+	/// Origin of the loopback development live-update event stream (`connect-src`).
+	#[serde(alias = "webSocketOrigin")]
+	pub(crate) events_origin: String,
+	/// Optional CSP nonce used by development inline tags.
 	pub(crate) nonce: Option<String>,
 }
 
 /// Each static public asset's published URL by its source file name.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
 pub struct StaticPublicAssets(HashMap<String, String>);
 
@@ -227,59 +230,6 @@ pub struct TestBuild {
 	pub skew_protection: SkewProtection,
 }
 
-/// Whether Vercel's skew protection is on. [`App::load`](crate::App::load)
-/// reads it from the environment variables `VERCEL_SKEW_PROTECTION_ENABLED`
-/// and `VERCEL_DEPLOYMENT_ID`, and a [`TestBuild`] states it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SkewProtection {
-	/// Skew protection is off.
-	Off,
-	/// Skew protection is on for the Vercel deployment with this ID.
-	Vercel {
-		/// The deployment ID, as `VERCEL_DEPLOYMENT_ID` holds it.
-		deployment_id: VercelDeploymentId,
-	},
-}
-
-impl SkewProtection {
-	/// The deployment ID while skew protection is on.
-	pub(crate) fn deployment_id(&self) -> Option<&str> {
-		match self {
-			Self::Off => None,
-			Self::Vercel { deployment_id } => Some(deployment_id.as_str()),
-		}
-	}
-
-	/// Whether the query key `dpl` belongs to skew protection.
-	pub(crate) fn deployment_query_key(&self) -> DeploymentQueryKey {
-		match self {
-			Self::Off => DeploymentQueryKey::Ordinary,
-			Self::Vercel { .. } => DeploymentQueryKey::Reserved,
-		}
-	}
-}
-
-/// The ID of a Vercel deployment: one or more visible ASCII characters, `!`
-/// through `~`, so it has no whitespace. The browser client sends it in the
-/// `dpl` query parameter and the `x-deployment-id` header, which carries these
-/// characters unchanged.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VercelDeploymentId(String);
-
-impl VercelDeploymentId {
-	/// The deployment ID, or `None` for text that is not one or more visible
-	/// ASCII characters.
-	pub fn new(deployment_id: impl Into<String>) -> Option<Self> {
-		let deployment_id = deployment_id.into();
-		is_visible_ascii(&deployment_id).then_some(Self(deployment_id))
-	}
-
-	/// The deployment ID's text.
-	pub fn as_str(&self) -> &str {
-		&self.0
-	}
-}
-
 impl TestBuild {
 	/// The metadata of the stand-in build with this client build ID, built
 	/// for the declarations with this hash.
@@ -289,11 +239,13 @@ impl TestBuild {
 		declarations_hash: String,
 	) -> BuildMetadata {
 		BuildMetadata {
+			format_version: Some(BUILD_METADATA_FORMAT_VERSION),
 			client_build_id,
 			declarations_hash,
 			runtime_mode: RuntimeMode::Prod,
-			static_public_assets_serve_url_path_prefix: "/".to_owned(),
+			static_public_assets_serve_url_path_prefix: "/_vorma/".to_owned(),
 			static_public_asset_file_names: HashSet::new(),
+			root_public_file_names: HashSet::new(),
 			static_public_asset_urls: Arc::new(self.static_public_assets),
 			critical_css: String::new(),
 			dev_head_html: None,
@@ -301,10 +253,11 @@ impl TestBuild {
 			dev_body_html: None,
 			dev_csp: None,
 			client_entry: ClientModule {
-				import_url: "/vorma-test-build-client-entry.js".to_owned(),
+				import_url: "/_vorma/vorma-test-build-client-entry.js".to_owned(),
 				dep_urls: Vec::new(),
 				css_bundle_urls: Vec::new(),
 				referenced_static_public_asset_urls: Vec::new(),
+				has_client_loader: false,
 			},
 			client_views: BTreeMap::new(),
 		}
@@ -335,16 +288,12 @@ impl TestBuild {
 ///   asset URLs.
 /// - `worker_src` is empty.
 ///
-/// Under `vorma dev`, the lists also contain the module server's origin in
-/// `script_src`, `style_src`, `img_src`, and `font_src`; the module server's
-/// WebSocket origin in `connect_src`; `blob:` in `worker_src`, for Vite's
-/// reconnect worker; the hashes of the development head's inline content; and
-/// the nonce of Vite's `html.cspNonce` in `script_src` and `style_src`.
-/// `vorma dev` chooses a random nonce for each session and sets it as
-/// `html.cspNonce` on its Vite server, so a strict `style-src` admits the live
-/// critical CSS update with no Vite setting. An `html.cspNonce` in the
-/// application's Vite configuration replaces it. Production lists contain no
-/// nonce.
+/// Under `vorma dev`, the lists also contain the loopback development event
+/// stream origin (`eventsOrigin`) in `connect_src`, any optional external
+/// module server origin in `script_src`, `style_src`, `img_src`, and
+/// `font_src`, the hashes of the development head and body inline content, and
+/// any configured development CSP nonce in `script_src` and `style_src`.
+/// Production lists contain no nonce.
 ///
 /// An endpoint call has no inline content, so the middleware context of an
 /// endpoint call has empty lists.
@@ -371,6 +320,8 @@ pub(crate) struct BuildSnapshot {
 	pub(crate) metadata: BuildMetadata,
 	/// The sources that a page response needs for Vorma's own content.
 	pub(crate) page_csp_sources: Arc<CspSources>,
+	/// Header value for `x-vorma-contract-version` (derived from `declarations_hash`).
+	pub(crate) contract_version_header: HeaderValue,
 }
 
 /// The quoted hash source of the content of an inline `<style>` or `<script>`
@@ -391,8 +342,11 @@ impl BuildSnapshot {
 	/// CR LF pair and each other CR become LF, and each NUL becomes U+FFFD.
 	pub(crate) fn new(mut metadata: BuildMetadata) -> Self {
 		metadata.critical_css = escape_style_text_content(&metadata.critical_css);
+		let contract_version_header = HeaderValue::from_str(&metadata.declarations_hash)
+			.unwrap_or_else(|_| HeaderValue::from_static("unknown"));
 		Self {
 			page_csp_sources: Arc::new(read_csp_sources(&metadata)),
+			contract_version_header,
 			metadata,
 		}
 	}
@@ -420,7 +374,7 @@ fn read_csp_sources(metadata: &BuildMetadata) -> CspSources {
 	.flatten()
 	{
 		// The hashes of the inline script and style contents of the
-		// development HTML that Vite and Vorma generate.
+		// development HTML that `vorma-build` and Vorma generate.
 		let inline = csp_sha256_inline_hash_sources(html);
 		sources.script_src.extend(
 			inline
@@ -436,17 +390,21 @@ fn read_csp_sources(metadata: &BuildMetadata) -> CspSources {
 		);
 	}
 	if let Some(dev_csp) = &metadata.dev_csp {
-		let origin = &dev_csp.module_server_origin;
-		for list in [
-			&mut sources.script_src,
-			&mut sources.style_src,
-			&mut sources.img_src,
-			&mut sources.font_src,
-		] {
-			list.push(origin.clone());
+		if let Some(origin) = dev_csp.module_server_origin.as_deref()
+			&& !origin.is_empty()
+		{
+			for list in [
+				&mut sources.script_src,
+				&mut sources.style_src,
+				&mut sources.img_src,
+				&mut sources.font_src,
+			] {
+				list.push(origin.to_owned());
+			}
 		}
-		sources.connect_src.push(dev_csp.web_socket_origin.clone());
-		sources.worker_src.push("blob:".to_owned());
+		if !dev_csp.events_origin.is_empty() {
+			sources.connect_src.push(dev_csp.events_origin.clone());
+		}
 		if let Some(nonce) = &dev_csp.nonce {
 			let source = format!("'nonce-{nonce}'");
 			sources.script_src.push(source.clone());
@@ -569,6 +527,7 @@ enum BuildSource {
 		metadata_path: PathBuf,
 		public_dir: PathBuf,
 		current: Mutex<DevBuild>,
+		read_sequence: AtomicU64,
 	},
 	InMemory {
 		snapshot: Arc<BuildSnapshot>,
@@ -640,6 +599,7 @@ impl BuildOutput {
 						snapshot: Arc::clone(&snapshot),
 					}),
 				}),
+				read_sequence: AtomicU64::new(0),
 			},
 		};
 		Ok((Self { source }, snapshot))
@@ -663,37 +623,58 @@ impl BuildOutput {
 		}
 	}
 
-	/// The current build. In development, this rereads the metadata file and
-	/// makes a new snapshot when its text changed.
-	///
-	/// A failure is reported to the log. Metadata text that is not valid is
-	/// reported once, and later reads of the same text return the same error
-	/// without parsing it again. A file that cannot be read is reported at
-	/// every read.
-	pub(crate) async fn read_snapshot(&self) -> Result<Arc<BuildSnapshot>, Arc<BuildOutputError>> {
-		self.read_snapshot_then(|snapshot| snapshot).await
+	/// Returns the monotonic read sequence for development builds, or `0` for
+	/// immutable production and in-memory builds.
+	pub(crate) fn current_read_sequence(&self) -> u64 {
+		match &self.source {
+			BuildSource::Prod { .. } | BuildSource::InMemory { .. } => 0,
+			BuildSource::Dev { read_sequence, .. } => read_sequence.load(Ordering::Acquire),
+		}
 	}
 
-	/// Reads the current build as [`Self::read_snapshot`] does and passes the
-	/// result to `decide` before another read of the development build can
-	/// start, so that the decisions about development builds follow the order
-	/// of their reads.
+	/// Reads the current build together with the monotonic read sequence
+	/// assigned to this read.
+	pub(crate) async fn read_snapshot_with_sequence(
+		&self,
+	) -> (u64, Result<Arc<BuildSnapshot>, Arc<BuildOutputError>>) {
+		let (metadata_path, state, read_sequence) = match &self.source {
+			BuildSource::Prod { snapshot, .. } | BuildSource::InMemory { snapshot } => {
+				return (0, Ok(Arc::clone(snapshot)));
+			}
+			BuildSource::Dev {
+				metadata_path,
+				current,
+				read_sequence,
+				..
+			} => (metadata_path, current, read_sequence),
+		};
+		let mut state = state.lock().await;
+		let snapshot = read_dev_snapshot(metadata_path, &mut state).await;
+		let sequence = read_sequence.fetch_add(1, Ordering::AcqRel) + 1;
+		(sequence, snapshot)
+	}
+
+	/// Reads the current build and passes the result to `decide` before another
+	/// read of the development build can start, so that the decisions about
+	/// development builds follow the order of their reads.
 	pub(crate) async fn read_snapshot_then<Decision>(
 		&self,
 		decide: impl FnOnce(Result<Arc<BuildSnapshot>, Arc<BuildOutputError>>) -> Decision,
 	) -> Decision {
-		let (metadata_path, state) = match &self.source {
+		let (metadata_path, state, read_sequence) = match &self.source {
 			BuildSource::Prod { snapshot, .. } | BuildSource::InMemory { snapshot } => {
 				return decide(Ok(Arc::clone(snapshot)));
 			}
 			BuildSource::Dev {
 				metadata_path,
 				current,
+				read_sequence,
 				..
-			} => (metadata_path, current),
+			} => (metadata_path, current, read_sequence),
 		};
 		let mut state = state.lock().await;
 		let snapshot = read_dev_snapshot(metadata_path, &mut state).await;
+		read_sequence.fetch_add(1, Ordering::AcqRel);
 		decide(snapshot)
 	}
 }
@@ -813,34 +794,43 @@ fn parse_metadata(path: &Path, bytes: &[u8]) -> Result<BuildMetadata, BuildOutpu
 		message: format!("{} is not Vorma build metadata", path.display()),
 		source: Some(Box::new(error)),
 	};
-	let format: MetadataFormat =
-		deserialize_slice(bytes, BUILD_METADATA_JSON_LIMITS).map_err(not_metadata)?;
-	if format.format_version != Some(BUILD_METADATA_FORMAT_VERSION) {
-		let found = format
-			.format_version
-			.map_or_else(|| "none".to_owned(), |version| version.to_string());
-		return Err(BuildOutputError {
+	let version_mismatch = |found: Option<u32>| {
+		let found = found.map_or_else(|| "none".to_owned(), |version| version.to_string());
+		BuildOutputError {
 			message: format!(
 				"{} has build metadata format version {found}, but this version of the vorma crate reads format version {BUILD_METADATA_FORMAT_VERSION}. Rebuild with matching versions of the vorma package and the vorma crate.",
 				path.display()
 			),
 			source: None,
-		});
-	}
-	let metadata: BuildMetadata =
-		deserialize_slice(bytes, BUILD_METADATA_JSON_LIMITS).map_err(|error| {
-			// A client build ID that cannot be a header value is named in the
-			// message.
-			match deserialize_slice::<MetadataClientBuildId>(bytes, BUILD_METADATA_JSON_LIMITS)
-				.map(|metadata| ClientBuildId::parse(metadata.client_build_id))
+		}
+	};
+	// Fast path: deserialize the complete metadata in a single JSON pass.
+	let metadata: BuildMetadata = match deserialize_slice(bytes, BUILD_METADATA_JSON_LIMITS) {
+		Ok(metadata) => metadata,
+		Err(error) => {
+			if let Ok(format) =
+				deserialize_slice::<MetadataFormat>(bytes, BUILD_METADATA_JSON_LIMITS)
+				&& format.format_version != Some(BUILD_METADATA_FORMAT_VERSION)
 			{
-				Ok(Err(problem)) => BuildOutputError {
-					message: format!("{} is invalid: {problem}", path.display()),
-					source: None,
-				},
-				Ok(Ok(_)) | Err(_) => not_metadata(error),
+				return Err(version_mismatch(format.format_version));
 			}
-		})?;
+			// A client build ID that cannot be a header value is named in the message.
+			return Err(
+				match deserialize_slice::<MetadataClientBuildId>(bytes, BUILD_METADATA_JSON_LIMITS)
+					.map(|metadata| ClientBuildId::parse(metadata.client_build_id))
+				{
+					Ok(Err(problem)) => BuildOutputError {
+						message: format!("{} is invalid: {problem}", path.display()),
+						source: None,
+					},
+					Ok(Ok(_)) | Err(_) => not_metadata(error),
+				},
+			);
+		}
+	};
+	if metadata.format_version != Some(BUILD_METADATA_FORMAT_VERSION) {
+		return Err(version_mismatch(metadata.format_version));
+	}
 	if let Some(nonce) = metadata
 		.dev_csp
 		.as_ref()
@@ -860,6 +850,17 @@ fn parse_metadata(path: &Path, bytes: &[u8]) -> Result<BuildMetadata, BuildOutpu
 			return Err(BuildOutputError {
 				message: format!(
 					"{} is invalid: staticPublicAssetFileNames contains an invalid relative path {file_name:?}",
+					path.display()
+				),
+				source: None,
+			});
+		}
+	}
+	for file_name in &metadata.root_public_file_names {
+		if !check_static_public_asset_file_name(file_name) {
+			return Err(BuildOutputError {
+				message: format!(
+					"{} is invalid: rootPublicFileNames contains an invalid relative path {file_name:?}",
 					path.display()
 				),
 				source: None,

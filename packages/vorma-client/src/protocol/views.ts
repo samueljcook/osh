@@ -1,17 +1,19 @@
-import type { ResourceScope } from "primitives-ts/resource-scopes";
 import type {
-	ViewClientOutputOf,
-	ViewInputOf,
 	OrUndefined,
 	PatternMatch,
+	ViewChildDeclaredErrorOf,
+	ViewClientOutputOf,
+	ViewInputOf,
+	ViewPattern,
 	ViewServerLoaderPattern,
 	ViewServerOutputOf,
-	ViewPattern,
 } from "./generated-types.js";
 import type {
 	CommitReason,
+	PageError,
 	PageState,
 	PatternMatchSummary,
+	VormaClient,
 } from "./results.js";
 
 /**
@@ -53,7 +55,15 @@ export type CancelPageCommit = typeof CancelPageCommit;
  * of the loader's interest in that service rather than unconditional disposal
  * of the service. References retained outside Vorma do not extend this scope.
  */
-export type ClientOutputScope = Pick<ResourceScope, "signal" | "addCleanup">;
+export type ClientOutputScope = {
+	readonly signal: AbortSignal;
+	readonly addCleanup: <ReturnValue>(
+		cleanup: (() => ReturnValue) &
+			(Extract<ReturnValue, PromiseLike<unknown>> extends never
+				? unknown
+				: never),
+	) => () => void;
+};
 
 /**
  * What a client loader receives. A client loader can start before the server
@@ -62,6 +72,8 @@ export type ClientOutputScope = Pick<ResourceScope, "signal" | "addCleanup">;
  * outcome of such a loader is discarded.
  */
 export type ClientLoaderCtx<Pattern extends ViewPattern = ViewPattern> = {
+	/** The instance-first Vorma client running this loader. */
+	readonly client: VormaClient;
 	readonly href: string;
 	readonly historyState: unknown;
 	readonly pattern: Pattern;
@@ -85,7 +97,34 @@ export type ClientLoaderCtx<Pattern extends ViewPattern = ViewPattern> = {
 	readonly signal: AbortSignal;
 	/** Owns resources that remain necessary while Vorma retains this loader's output. */
 	readonly outputScope: ClientOutputScope;
+	/**
+	 * Acquires or reuses a long-lived keyed resource (such as a layout-level
+	 * workspace subscription). While any committed frame or retained cache entry
+	 * holds `key`, subsequent loader runs receive the existing value without
+	 * invoking `acquire` again. When the final hold releases, Vorma disposes the
+	 * resource's scope after departing views unmount.
+	 */
+	readonly retainResource: <Value>(input: {
+		readonly key: string;
+		readonly acquire: (scope: ClientOutputScope) => Value;
+	}) => Value;
 };
+
+export type BeforeLeaveCtx = {
+	readonly reason: "nav" | "popstate";
+	readonly current: PageState;
+	readonly destinationHref: string;
+	readonly signal: AbortSignal;
+};
+
+/**
+ * Pre-flight guard invoked before server preparation starts for a navigation
+ * or history traversal. Returning `CancelPageCommit` cancels the navigation
+ * without sending a network request.
+ */
+export type BeforeLeaveFn = (
+	ctx: BeforeLeaveCtx,
+) => void | CancelPageCommit | Promise<void | CancelPageCommit>;
 
 export type BeforePageCommitCtx = {
 	readonly reason: Exclude<CommitReason, "boot" | "hmr">;
@@ -111,6 +150,64 @@ export type BeforePageCommitFn = (
 const VIEW_MARKER: unique symbol = Symbol("@vorma/client/View");
 
 /**
+ * Single generic view definition shared by first-party and custom renderer
+ * adapters. `Component` is the component type of the application's renderer.
+ *
+ * @vormaViewDef The build identifies view definitions through this declaration.
+ */
+export type ViewDef<
+	Pattern extends ViewPattern = ViewPattern,
+	ClientOutput = unknown,
+	Component = unknown,
+> = {
+	readonly pattern: Pattern;
+	/** Absent for a pass-through view, which renders only its `Outlet`. */
+	readonly component?: Component;
+	readonly childErrorComponent?: Component;
+	readonly clientLoader?: (ctx: never) => Promise<ClientOutput>;
+	readonly beforeLeave?: BeforeLeaveFn;
+	readonly beforePageCommit?: BeforePageCommitFn;
+	/**
+	 * Retains a successful navigation result for this many milliseconds after
+	 * its commit when this view is the destination leaf, so that a navigation
+	 * to the same destination within that time reuses it.
+	 */
+	readonly staleTimeMillis?: number;
+	/**
+	 * True runs the view's client loader again, over the page's existing
+	 * server output, when a development update replaces the view's module.
+	 */
+	readonly rerunClientLoaderOnHmr?: boolean;
+};
+
+/** Options accepted by a renderer adapter's `createView`. */
+export type ViewOptions<
+	Pattern extends ViewPattern = ViewPattern,
+	ErrorComponent = unknown,
+> = {
+	readonly pattern: Pattern;
+	/** Renders in place of a failed immediate child, inside this view's `Outlet`. */
+	readonly childErrorComponent?: ErrorComponent;
+	readonly beforeLeave?: BeforeLeaveFn;
+	readonly beforePageCommit?: BeforePageCommitFn;
+	readonly staleTimeMillis?: number;
+	readonly rerunClientLoaderOnHmr?: boolean;
+};
+
+/** What a view's component receives for `Pattern` and its own `ClientOutput`. */
+export type ViewProps<Pattern extends ViewPattern, ClientOutput, Outlet> = Omit<
+	RendererNeutralViewProps<Pattern, Outlet>,
+	"clientOutput"
+> & {
+	readonly clientOutput: ClientOutput;
+};
+
+/** Helper type for an error component receiving a view's child declared errors. */
+export type ChildErrorProps<Pattern extends ViewPattern> = {
+	readonly error: PageError<ViewChildDeclaredErrorOf<Pattern>>;
+};
+
+/**
  * A view as the core reads it. `Component` is the component type of the
  * application's renderer, which the core never inspects. A definition without
  * a component is a pass-through view.
@@ -121,6 +218,7 @@ export type RendererNeutralViewDef<Component = unknown> = {
 	readonly component?: Component;
 	readonly childErrorComponent?: Component;
 	readonly clientLoader?: (ctx: ClientLoaderCtx) => Promise<unknown>;
+	readonly beforeLeave?: BeforeLeaveFn;
 	readonly beforePageCommit?: BeforePageCommitFn;
 	readonly staleTimeMillis?: number;
 	readonly rerunClientLoaderOnHmr?: boolean;

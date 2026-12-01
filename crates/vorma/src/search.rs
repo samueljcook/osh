@@ -60,21 +60,6 @@ const ESCAPED_SCALAR_PREFIX: &str = "~s";
 /// The query key through which the browser asks for a page's navigation
 /// payload and names the build that it holds.
 pub const VIEW_PAYLOAD_QUERY_KEY: &str = "vorma-json";
-/// The query key through which Vercel's skew protection names a deployment.
-/// It is reserved only while skew protection is on.
-pub const DEPLOYMENT_QUERY_KEY: &str = "dpl";
-
-/// Whether [`DEPLOYMENT_QUERY_KEY`] belongs to Vercel's skew protection in
-/// the process.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeploymentQueryKey {
-	/// Skew protection is on: Vercel reads the key to choose the deployment
-	/// that serves a request, and the server removes the key from a page's
-	/// query. A target's search input cannot use it.
-	Reserved,
-	/// Skew protection is off, and the key is an ordinary search name.
-	Ordinary,
-}
 
 /// The URL description of a search value: the part of the client's search
 /// shape that a serde input type can declare.
@@ -356,8 +341,8 @@ fn unsupported_error(path: &str, reason: impl Into<String>) -> SearchShapeError 
 /// `Option` cannot hold an `Option` or a `Vec` of `Option` values because a
 /// query spells every null the same way and so cannot round-trip them. A
 /// top-level field cannot be named [`VIEW_PAYLOAD_QUERY_KEY`]. A field named
-/// [`DEPLOYMENT_QUERY_KEY`] is allowed here; loading the app rejects it while
-/// Vercel skew protection is on.
+/// after a configured deployment skew-protection query key is allowed here;
+/// loading the app rejects it while skew protection reserves that key.
 pub fn derive_search_shape<T: TsGen>() -> Result<SearchShape, SearchShapeError> {
 	let mut registry = TypeRegistry::default();
 	T::collect_type_defs_for(TypePhase::Deserialize, &mut registry)

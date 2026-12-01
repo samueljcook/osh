@@ -1,6 +1,4 @@
-import { awaitWithAbort } from "primitives-ts/async-work/cancellation";
 import { fetchWithResult } from "primitives-ts/http/fetch";
-import { type ResourceScope } from "primitives-ts/resource-scopes";
 import { callWithResult } from "primitives-ts/results";
 import { HTTP_PROTOCOL, type RedirectStatus } from "../protocol/constants.js";
 import type { BuildSkew, RequestKind } from "../protocol/results.js";
@@ -11,6 +9,7 @@ import {
 } from "../protocol/wire.js";
 import { getBootMetadata } from "./boot-metadata.js";
 import type { BootMetadata, ClientCtx } from "./ctx.js";
+import { awaitWithAbort, type ClientScope } from "./runtime.js";
 
 export type PageRead =
 	| { readonly kind: "payload"; readonly payload: NavPayload }
@@ -63,15 +62,14 @@ function removeQueryPairs(input: {
 }
 
 /**
- * The keys that Vorma's transport adds to a page address. The deployment key
- * is Vercel's, and it is Vorma's only while skew protection is on, which is
- * when the client holds a deployment ID.
+ * The keys that Vorma's transport adds to a page address: `vorma-json`, plus
+ * the configured deployment query key while deployment skew protection is on.
  */
 function listTransportKeys(metadata: BootMetadata): ReadonlySet<string> {
 	return new Set(
-		metadata.deploymentId === undefined
+		metadata.deployment === undefined
 			? [QUERY_KEYS.viewPayload]
-			: [QUERY_KEYS.viewPayload, QUERY_KEYS.deployment],
+			: [QUERY_KEYS.viewPayload, metadata.deployment.queryParam],
 	);
 }
 
@@ -91,7 +89,8 @@ function stripTransportKeys(input: {
 /**
  * The page request's URL: the destination without its hash, with the build ID
  * key appended, and, for a revalidation while skew protection is on, the
- * deployment key. A key of the same name in the destination is removed first.
+ * configured deployment key. A key of the same name in the destination is
+ * removed first.
  */
 function buildPageRequestUrl(input: {
 	readonly url: URL;
@@ -105,8 +104,13 @@ function buildPageRequestUrl(input: {
 	const transportPairs: ReadonlyArray<readonly [string, string]> = [
 		[QUERY_KEYS.viewPayload, metadata.clientBuildId],
 		...(input.requestKind === "revalidation" &&
-		metadata.deploymentId !== undefined
-			? [[QUERY_KEYS.deployment, metadata.deploymentId] as const]
+		metadata.deployment !== undefined
+			? [
+					[
+						metadata.deployment.queryParam,
+						metadata.deployment.id,
+					] as const,
+				]
 			: []),
 	];
 	const kept = removeQueryPairs({
@@ -138,7 +142,7 @@ export async function readPage(
 			RequestKind,
 			"nav" | "prefetch" | "revalidation"
 		>;
-		readonly scope: ResourceScope;
+		readonly scope: ClientScope;
 	},
 ): Promise<PageRead> {
 	const metadata = getBootMetadata(ctx);

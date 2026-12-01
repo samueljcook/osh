@@ -10,7 +10,12 @@ import type {
 	PageError,
 } from "../protocol/results.js";
 import type { RendererNeutralViewDef } from "../protocol/views.js";
-import type { DocumentAttrs, HeadSections } from "../protocol/wire.js";
+import type {
+	DocumentAttrs,
+	HeadSections,
+	PageServerFailure,
+	RouteRecord,
+} from "../protocol/wire.js";
 import type { ClientOutputResources } from "./client-output-resources.js";
 
 export type Lifecycle =
@@ -72,11 +77,16 @@ export type Frame = {
 	readonly preparedAt: number;
 	/** The sequence of the read that produced the frame. */
 	readonly readSequence: number;
+	/** Route records from the server answer, retained so client loaders can re-run on historyState changes without refetching. */
+	readonly records: ReadonlyArray<RouteRecord>;
+	readonly serverFailure: PageServerFailure | undefined;
+	/** Explicitly declared client-only search parameter keys active on this frame. */
+	readonly clientOnlySearchParams: ReadonlySet<string>;
 	/**
 	 * The scroll that the renderer applies once, when the destination exists in
 	 * the DOM; `ClientCtx.scrollApplication` records whether it was applied.
 	 * For a frame that a navigation committed, the renderer resets focus with
-	 * it (`consumeScrollIntent`).
+	 * it (`markFrameCommitted`).
 	 */
 	readonly scrollIntent: ScrollTarget | undefined;
 };

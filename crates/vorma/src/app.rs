@@ -2,25 +2,23 @@
 
 use std::error::Error as StdError;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use primitives_rs::async_work::memoized_tasks::TaskRuntime;
 use primitives_rs::http::cross_origin_protection::{CrossOriginProtection, TrustedOrigin};
 
 use crate::build_output::{
-	BuildOutput, BuildSnapshot, ClientBuildId, RuntimeMode, SkewProtection, StaticPublicAssets,
-	TestBuild,
+	BuildOutput, BuildSnapshot, ClientBuildId, RuntimeMode, StaticPublicAssets, TestBuild,
 };
-use crate::contract::{
-	ContractError, DeclarationDescription, describe, write_contract_if_requested,
-};
+use crate::contract::{ContractError, DeclarationDescription, describe, write_contract_file};
 use crate::declarations::{ApiEndpoint, TaskMiddleware, ViewLoader};
-use crate::dev::{CHECK_BUILD_DIR_ENV_VAR, is_dev, read_vercel_skew_protection};
+use crate::dev::is_dev;
 use crate::document::{HeadDedupeRule, HeadRules};
 use crate::href::{CurrentPlanTargetResolver, PageHrefs};
 use crate::plan::{CurrentPlan, Declarations, Plan, PlanError, UnavailableBuildError};
 use crate::service::{AppService, AppServiceInner, StaticPublicAssetsLayer};
+use crate::skew_protection::SkewProtection;
 
 /// The environment variable in which `vorma dev` names the dist directory,
 /// which only `vorma.config.ts` knows, for the server that it starts.
@@ -87,6 +85,135 @@ pub struct App<State> {
 	/// [`ApiEndpoint::allow_cross_origin`]. Non-browser requests that omit both
 	/// `Sec-Fetch-Site` and `Origin` are allowed.
 	pub trusted_origins: Vec<TrustedOrigin>,
+	/// Optional deployment skew-protection configuration (defaults to
+	/// [`SkewProtection::Off`]). For Vercel deployments, pass
+	/// `vorma::vercel::from_env()?` explicitly.
+	pub skew_protection: SkewProtection,
+}
+
+/// Default maximum request body size (1 MiB) for [`AppBuilder`].
+const DEFAULT_MAX_REQUEST_BODY_SIZE: usize = 1024 * 1024;
+
+/// Fluent builder for [`App`] with sensible defaults (`max_request_body_size = 1 MiB`,
+/// empty head deduplication rules, empty cross-origin trust list, and
+/// [`SkewProtection::Off`]).
+#[must_use]
+pub struct AppBuilder<State> {
+	dist_dir: PathBuf,
+	task_middlewares: Vec<TaskMiddleware<State>>,
+	view_loaders: Vec<ViewLoader<State>>,
+	api_endpoints: Vec<ApiEndpoint<State>>,
+	head_dedupe_rules: Vec<HeadDedupeRule>,
+	max_request_body_size: usize,
+	trusted_origins: Vec<TrustedOrigin>,
+	skew_protection: SkewProtection,
+}
+
+impl<State> App<State> {
+	/// Starts building an [`App`] targeting `dist_dir` with sensible defaults.
+	pub fn builder(dist_dir: impl Into<PathBuf>) -> AppBuilder<State> {
+		AppBuilder {
+			dist_dir: dist_dir.into(),
+			task_middlewares: Vec::new(),
+			view_loaders: Vec::new(),
+			api_endpoints: Vec::new(),
+			head_dedupe_rules: Vec::new(),
+			max_request_body_size: DEFAULT_MAX_REQUEST_BODY_SIZE,
+			trusted_origins: Vec::new(),
+			skew_protection: SkewProtection::Off,
+		}
+	}
+}
+
+impl<State> AppBuilder<State> {
+	/// Registers one [`ViewLoader`].
+	pub fn view(mut self, loader: ViewLoader<State>) -> Self {
+		self.view_loaders.push(loader);
+		self
+	}
+
+	/// Registers multiple [`ViewLoader`]s.
+	pub fn views(mut self, loaders: impl IntoIterator<Item = ViewLoader<State>>) -> Self {
+		self.view_loaders.extend(loaders);
+		self
+	}
+
+	/// Registers one [`ApiEndpoint`].
+	pub fn endpoint(mut self, endpoint: ApiEndpoint<State>) -> Self {
+		self.api_endpoints.push(endpoint);
+		self
+	}
+
+	/// Registers multiple [`ApiEndpoint`]s.
+	pub fn endpoints(mut self, endpoints: impl IntoIterator<Item = ApiEndpoint<State>>) -> Self {
+		self.api_endpoints.extend(endpoints);
+		self
+	}
+
+	/// Registers one [`TaskMiddleware`] in commit order.
+	pub fn middleware(mut self, middleware: TaskMiddleware<State>) -> Self {
+		self.task_middlewares.push(middleware);
+		self
+	}
+
+	/// Registers multiple [`TaskMiddleware`]s in commit order.
+	pub fn middlewares(
+		mut self,
+		middlewares: impl IntoIterator<Item = TaskMiddleware<State>>,
+	) -> Self {
+		self.task_middlewares.extend(middlewares);
+		self
+	}
+
+	/// Registers one additional [`HeadDedupeRule`].
+	pub fn head_dedupe_rule(mut self, rule: HeadDedupeRule) -> Self {
+		self.head_dedupe_rules.push(rule);
+		self
+	}
+
+	/// Registers multiple additional [`HeadDedupeRule`]s.
+	pub fn head_dedupe_rules(mut self, rules: impl IntoIterator<Item = HeadDedupeRule>) -> Self {
+		self.head_dedupe_rules.extend(rules);
+		self
+	}
+
+	/// Sets [`App::max_request_body_size`].
+	pub fn max_request_body_size(mut self, bytes: usize) -> Self {
+		self.max_request_body_size = bytes;
+		self
+	}
+
+	/// Adds one cross-origin [`TrustedOrigin`] allowed to call mutation endpoints.
+	pub fn trusted_origin(mut self, origin: TrustedOrigin) -> Self {
+		self.trusted_origins.push(origin);
+		self
+	}
+
+	/// Adds multiple cross-origin [`TrustedOrigin`]s allowed to call mutation endpoints.
+	pub fn trusted_origins(mut self, origins: impl IntoIterator<Item = TrustedOrigin>) -> Self {
+		self.trusted_origins.extend(origins);
+		self
+	}
+
+	/// Sets deployment skew protection (for example `vorma::vercel::from_env()?`).
+	pub fn skew_protection(mut self, skew_protection: SkewProtection) -> Self {
+		self.skew_protection = skew_protection;
+		self
+	}
+
+	/// Finishes constructing the [`App`].
+	pub fn build(self) -> App<State> {
+		App {
+			dist_dir: self.dist_dir,
+			task_middlewares: self.task_middlewares,
+			view_loaders: self.view_loaders,
+			api_endpoints: self.api_endpoints,
+			head_dedupe_rules: self.head_dedupe_rules,
+			max_request_body_size: self.max_request_body_size,
+			trusted_origins: self.trusted_origins,
+			skew_protection: self.skew_protection,
+		}
+	}
 }
 
 /// The app cannot load: `dist_dir` is empty, `vorma dev` did not name
@@ -197,7 +324,7 @@ impl<State: Send + Sync + 'static> App<State> {
 
 	/// Computes the BLAKE3 hash of the app's client-visible declarations.
 	///
-	/// `vorma build` writes this hash into the build directory's metadata file,
+	/// `vorma-build` writes this hash into the build directory's metadata file,
 	/// and [`App::load`] verifies that the build directory matches this hash.
 	pub fn declarations_hash(&self) -> Result<String, StartupError> {
 		describe(&self.clone_declarations())
@@ -205,13 +332,39 @@ impl<State: Send + Sync + 'static> App<State> {
 			.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
 	}
 
-	/// The build directory to read: the staged one that `vorma build` names in
-	/// a check run, `dev` in the dist directory that `vorma dev` names in
-	/// development, and `prod` in `dist_dir` otherwise.
+	/// Serializes the app's declaration contract JSON synchronously without
+	/// loading build output or ending the process.
+	///
+	/// Applications that link their route declarations directly into a
+	/// `vorma-build` Rust entrypoint can pass this JSON directly to the build.
+	pub fn export_contract_json(&self) -> Result<String, StartupError> {
+		describe(&self.clone_declarations())
+			.map(|description| description.contract_json)
+			.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
+	}
+
+	/// Atomically writes the app's declaration contract JSON to `path` without
+	/// loading build output or ending the process.
+	pub fn export_contract_to_file(&self, path: &Path) -> Result<(), StartupError> {
+		let contract_json = self.export_contract_json()?;
+		write_contract_file(path, &contract_json)
+			.map_err(|message| StartupError::from_message(StartupErrorKind::Config, message))
+	}
+
+	/// Verifies a staged build directory against this app's declarations and
+	/// request plan without starting a server or ending the process.
+	pub async fn verify_build_dir(self, build_dir: &Path) -> Result<(), StartupError> {
+		let declarations = self.clone_declarations();
+		let description = describe(&declarations);
+		let _ = self
+			.load_from_explicit_build_dir(build_dir, declarations, description, false)
+			.await?;
+		Ok(())
+	}
+
+	/// The build directory to read: `dev` in the dist directory that `vorma dev`
+	/// names in development, and `prod` in `dist_dir` otherwise.
 	fn build_dir_to_read(&self) -> Result<PathBuf, StartupError> {
-		if let Some(staged) = std::env::var_os(CHECK_BUILD_DIR_ENV_VAR) {
-			return Ok(PathBuf::from(staged));
-		}
 		if is_dev() {
 			return match std::env::var_os(DEV_DIST_DIR_ENV_VAR) {
 				Some(value) if !value.is_empty() => {
@@ -239,103 +392,84 @@ impl<State: Send + Sync + 'static> App<State> {
 	/// service and the static public assets layer. In production, the build
 	/// never changes; in development, Vorma reads the build's metadata again
 	/// for each request, and a request uses the build that it read from
-	/// start to finish. It checks the
-	/// declarations against each other, against the client views of the build
-	/// directory's build, and against the declarations that the build directory
-	/// was built for, and it reports every problem. A build directory built for
-	/// other declarations does not load, in production and in development:
-	/// run `vorma build` with `build.serverStartCmd` running this binary, and
-	/// deploy the build directory that it writes together with the binary.
-	/// A process runs only a build of its own mode: a development build loads
-	/// only in a process that `vorma dev` started ([`crate::is_dev`]), and a
-	/// production build loads only in a process that `vorma dev` did not
-	/// start.
+	/// start to finish. It checks the declarations against each other, against
+	/// the client views of the build directory's build, and against the
+	/// declarations that the build directory was built for, and it reports
+	/// every problem.
 	///
-	/// Call this on the first line of `main`, before the application reads
-	/// secrets, connects to databases, or starts any other setup. When the
-	/// `vorma` build runs the server binary to read its declarations, this
-	/// writes them for the build and ends the process before it reads the build
-	/// directory, so the build runs only the code that precedes this call.
-	/// After the build writes the build directory, it runs the binary once more
-	/// in a check run: this loads the build's build directory, ends the process
-	/// with status 0 when it loads, and otherwise prints the problems on
-	/// standard error and ends the process with status 1. Code that has to run
-	/// before this call can use [`crate::is_build`] to tell a build's run of
-	/// the binary from a run of the server. The declarations must not depend on
-	/// [`crate::is_build`] because a build's declarations must match the
-	/// server's.
+	/// Unlike earlier versions, `App::load` never calls `std::process::exit`:
+	/// use [`App::export_contract_json`] or [`App::verify_build_dir`] directly
+	/// in a Cargo build entrypoint.
 	pub async fn load(self) -> Result<LoadedApp<State>, StartupError> {
 		let declarations = self.clone_declarations();
 		let description = describe(&declarations);
-		write_contract_if_requested(&description);
-		let loaded = self.load_build_dir(declarations, description).await;
-		if std::env::var_os(CHECK_BUILD_DIR_ENV_VAR).is_some() {
-			match loaded {
-				Ok(_) => std::process::exit(0),
-				Err(error) => {
-					// The `Debug` output has the message and each cause.
-					eprintln!("{error:?}");
-					std::process::exit(1);
+		let build_dir = match self.build_dir_to_read() {
+			Ok(dir) => dir,
+			Err(config_err) => {
+				if let Err(desc_err) = description {
+					return Err(report_description_error(desc_err, &declarations, None));
 				}
+				return Err(config_err);
 			}
-		}
-		loaded
+		};
+		self.load_from_explicit_build_dir(&build_dir, declarations, description, true)
+			.await
 	}
 
-	async fn load_build_dir(
+	async fn load_from_explicit_build_dir(
 		self,
+		build_dir: &Path,
 		declarations: Declarations<State>,
 		description: Result<DeclarationDescription, ContractError>,
+		enforce_runtime_mode: bool,
 	) -> Result<LoadedApp<State>, StartupError> {
 		let description = match description {
 			Ok(description) => description,
 			Err(error) => {
 				let snapshot = async {
-					let (_, snapshot) = BuildOutput::load(&self.build_dir_to_read().ok()?)
-						.await
-						.ok()?;
+					let (_, snapshot) = BuildOutput::load(build_dir).await.ok()?;
 					Some(snapshot)
 				}
 				.await;
 				return Err(report_description_error(error, &declarations, snapshot));
 			}
 		};
-		let build_dir = self.build_dir_to_read()?;
-		let (build, snapshot) = BuildOutput::load(&build_dir)
+		let (build, snapshot) = BuildOutput::load(build_dir)
 			.await
 			.map_err(|error| StartupError::from_error(StartupErrorKind::BuildOutput, error))?;
-		match (snapshot.metadata.runtime_mode, is_dev()) {
-			(RuntimeMode::Dev, false) => {
-				return Err(StartupError::from_message(
-					StartupErrorKind::BuildOutput,
-					format!(
-						"the build directory {} holds a development build, but `vorma dev` did not start this process, so it runs production builds only. Run `vorma build`, which writes the production build to `prod` in the dist directory.",
-						build_dir.display()
-					),
-				));
+		if enforce_runtime_mode {
+			match (snapshot.metadata.runtime_mode, is_dev()) {
+				(RuntimeMode::Dev, false) => {
+					return Err(StartupError::from_message(
+						StartupErrorKind::BuildOutput,
+						format!(
+							"the build directory {} holds a development build, but `vorma dev` did not start this process, so it runs production builds only. Run `vorma build`, which writes the production build to `prod` in the dist directory.",
+							build_dir.display()
+						),
+					));
+				}
+				(RuntimeMode::Prod, true) => {
+					return Err(StartupError::from_message(
+						StartupErrorKind::BuildOutput,
+						format!(
+							"the build directory {} holds a production build, but `vorma dev` started this process, so it runs development builds only. `vorma dev` writes the development build to `dev` in the dist directory that it names.",
+							build_dir.display()
+						),
+					));
+				}
+				(RuntimeMode::Dev, true) | (RuntimeMode::Prod, false) => {}
 			}
-			(RuntimeMode::Prod, true) => {
-				return Err(StartupError::from_message(
-					StartupErrorKind::BuildOutput,
-					format!(
-						"the build directory {} holds a production build, but `vorma dev` started this process, so it runs development builds only. `vorma dev` writes the development build to `dev` in the dist directory that it names.",
-						build_dir.display()
-					),
-				));
-			}
-			(RuntimeMode::Dev, true) | (RuntimeMode::Prod, false) => {}
 		}
 		if snapshot.metadata.declarations_hash != description.declarations_hash {
 			return Err(StartupError::from_message(
 				StartupErrorKind::DeclarationsMismatch,
 				format!(
-					"the build directory {} was built for other declarations than this binary has. Run `vorma build` with `build.serverStartCmd` running this binary, and deploy the build directory that it writes together with the binary.",
+					"the build directory {} was built for other declarations than this binary has. Rebuild with `vorma-build` against these declarations, and deploy the resulting build directory together with the binary.",
 					build_dir.display()
 				),
 			));
 		}
-		let skew_protection = read_vercel_skew_protection()
-			.map_err(|message| StartupError::from_message(StartupErrorKind::Config, message))?;
+		let skew_protection = self.skew_protection.clone();
 		self.finish_load(declarations, build, snapshot, skew_protection)
 	}
 
@@ -399,10 +533,11 @@ impl<State: Send + Sync + 'static> App<State> {
 		snapshot: Arc<BuildSnapshot>,
 		skew_protection: SkewProtection,
 	) -> Result<LoadedApp<State>, StartupError> {
+		let contract_version = snapshot.metadata.declarations_hash.clone();
 		let plan = Plan::compile(&declarations, snapshot);
-		let skew_protection_problems = match skew_protection {
-			SkewProtection::Off => Vec::new(),
-			SkewProtection::Vercel { .. } => declarations.find_skew_protection_search_problems(),
+		let skew_protection_problems = match skew_protection.reserved_query_key() {
+			None => Vec::new(),
+			Some(reserved_key) => declarations.find_skew_protection_search_problems(reserved_key),
 		};
 		let plan = match (plan, skew_protection_problems.is_empty()) {
 			(Ok(plan), true) => plan,
@@ -419,6 +554,7 @@ impl<State: Send + Sync + 'static> App<State> {
 			.map_err(|error| StartupError::from_error(StartupErrorKind::Config, error))?;
 		Ok(LoadedApp {
 			declarations: Arc::new(declarations),
+			contract_version,
 			head_rules: Arc::new(HeadRules::new(&self.head_dedupe_rules)),
 			build: Arc::new(build),
 			plan: Arc::new(CurrentPlan::new(Arc::new(plan))),
@@ -467,6 +603,7 @@ fn report_description_error<State: Send + Sync + 'static>(
 /// static public assets layer that the application mounts.
 pub struct LoadedApp<State> {
 	declarations: Arc<Declarations<State>>,
+	contract_version: String,
 	head_rules: Arc<HeadRules>,
 	build: Arc<BuildOutput>,
 	plan: Arc<CurrentPlan<State>>,
@@ -476,6 +613,12 @@ pub struct LoadedApp<State> {
 }
 
 impl<State: Send + Sync + 'static> LoadedApp<State> {
+	/// Returns the wire-contract version (the BLAKE3 hash of the server's
+	/// client-visible declarations), independent of browser asset rebuilds.
+	pub fn contract_version(&self) -> &str {
+		&self.contract_version
+	}
+
 	/// Makes the service that the application mounts. The service's state is
 	/// the state of `task_runtime`, and the service creates each request's
 	/// task context from `task_runtime`.
@@ -508,16 +651,27 @@ impl<State: Send + Sync + 'static> LoadedApp<State> {
 	pub fn page_hrefs(&self) -> PageHrefs {
 		PageHrefs::new(Arc::new(CurrentPlanTargetResolver {
 			plan: Arc::clone(&self.plan),
-			deployment_query_key: self.skew_protection.deployment_query_key(),
+			reserved_deployment_query_key: self
+				.skew_protection
+				.reserved_query_key()
+				.map(str::to_owned),
 		}))
 	}
 
-	/// Returns the asset URL map for the build that the application service most
-	/// recently planned, or the initial build before the first request. This method
-	/// performs no I/O. In development, call it again after a rebuild to obtain the
-	/// latest planned map. A previously returned map keeps its original URLs.
-	/// If the service rejected the latest build, this method returns its error.
-	pub fn static_public_assets(&self) -> Result<Arc<StaticPublicAssets>, UnavailableBuildError> {
+	/// Returns the asset URL map for the loaded build without returning a
+	/// development-only error. In production this map is immutable; in
+	/// development it returns the most recent valid planned map.
+	pub fn static_public_assets(&self) -> Arc<StaticPublicAssets> {
+		let plan = self.plan.read_latest_valid_plan();
+		Arc::clone(&plan.snapshot.metadata.static_public_asset_urls)
+	}
+
+	/// Returns the asset URL map for the latest build that the service
+	/// inspected, or [`UnavailableBuildError`] in development if the service
+	/// rejected the latest development build.
+	pub fn try_static_public_assets(
+		&self,
+	) -> Result<Arc<StaticPublicAssets>, UnavailableBuildError> {
 		let plan = self.plan.read_serving_plan()?;
 		Ok(Arc::clone(&plan.snapshot.metadata.static_public_asset_urls))
 	}

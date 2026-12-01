@@ -15,6 +15,11 @@ type NamedIdentifier =
 	| ESTree.TSThisParameter
 	| ESTree.PrivateIdentifier;
 
+type ObjectExpressionProperty = Extract<
+	ESTree.ObjectExpression["properties"][number],
+	{ readonly type: "Property" }
+>;
+
 function testForFunctionValue(node: ESTree.Expression | null): boolean {
 	return (
 		node?.type === "ArrowFunctionExpression" ||
@@ -113,7 +118,7 @@ export const rule = defineRule({
 			}
 		}
 
-		function checkObjectProperty(node: ESTree.ObjectProperty) {
+		function checkObjectProperty(node: ObjectExpressionProperty) {
 			if (
 				node.kind === "init" &&
 				(node.method || testForFunctionValue(node.value))

@@ -1,4 +1,4 @@
-import { type ResourceScope } from "primitives-ts/resource-scopes";
+import * as Effect from "effect/Effect";
 import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
 import { DEV_CONTROLS_PROTOCOL } from "../protocol/constants.js";
 import type { AnyPatternMatch } from "../protocol/generated-types.js";
@@ -17,15 +17,12 @@ import { restartActiveCandidate } from "./nav.js";
 import { retirePreparationsAndOutputs } from "./prefetch.js";
 import type { PreparedPage } from "./prepare.js";
 import { registerRevalidationDemand } from "./revalidation.js";
+import type { ClientScope } from "./runtime.js";
 
 /*
 Development controls: `vorma dev` reaches the client through
-`window.__vorma_dev`. A view update replaces the view in the committed page
-without a request and runs the loaders of views that opt in. A candidate that
-is in flight when an update arrives restarts with a new read, so that its
-commit uses the replaced modules. An update never overwrites a newer update or
-a navigation: a commit that completes while an update's loaders run receives
-the update afterward.
+`window.__vorma_dev`. View updates run inside `ctx.runtime`'s Effect
+`FiberHandle` so a newer update supersedes an older one cleanly.
 */
 
 type DevControls = {
@@ -58,7 +55,7 @@ function rerunLoader(
 		readonly frame: Frame;
 		readonly entry: RouteEntry;
 		readonly view: RendererNeutralViewDef;
-		readonly scope: ResourceScope;
+		readonly scope: ClientScope;
 	},
 ): RunningLoader | undefined {
 	const { frame, entry, view } = input;
@@ -68,6 +65,7 @@ function rerunLoader(
 	}
 	const known = frame.entries.map(toMatchSummary);
 	const clientLoaderCtx = {
+		client: ctx.client!,
 		href: frame.href,
 		historyState: frame.historyState,
 		...toMatchSummary(entry),
@@ -80,27 +78,27 @@ function rerunLoader(
 			});
 			return Promise.resolve(other?.serverOutput);
 		},
-	} as Omit<ClientLoaderCtx, "signal" | "outputScope">;
+	} as Omit<ClientLoaderCtx, "signal" | "outputScope" | "retainResource">;
 	return invokeClientLoader({
 		view,
 		positionIndex: frame.entries.indexOf(entry),
 		context: clientLoaderCtx,
 		parentScope: input.scope,
 		outputParentScope: ctx.outputResourceScope,
+		retainedResources: ctx.retainedResources,
 	});
 }
 
 /** Installs the controls and returns nothing; the application's scope removes them. */
 export function installDevUpdates(ctx: ClientCtx): void {
-	const modules = enableDevModules();
+	const modules = enableDevModules(ctx);
 	type UpdateState =
 		| { readonly kind: "idle" }
-		| { readonly kind: "running"; readonly scope: ResourceScope }
+		| { readonly kind: "running"; readonly scope: ClientScope }
 		| { readonly kind: "closed" };
 	let state: UpdateState = { kind: "idle" };
 	const controls: DevControls = {
 		revalidateFn: async () => {
-			// The demand's waiter reports a failed revalidation.
 			await new Promise<RevalidationResult>((resolve) => {
 				registerRevalidationDemand(ctx, {
 					immediate: false,
@@ -142,14 +140,24 @@ export function installDevUpdates(ctx: ClientCtx): void {
 				}
 				scope.dispose();
 			}
-			void applyUpdate(ctx, {
-				replacements,
-				scope,
-				checkCurrentUpdateFn: () => state === running,
-			}).then(finish, (cause: unknown) => {
-				reportFailure(ctx, "hmr", cause);
-				finish();
-			});
+			ctx.runtime.runDevUpdateFiber(
+				Effect.promise(() => {
+					return applyUpdate(ctx, {
+						replacements,
+						scope,
+						checkCurrentUpdateFn: () => state === running,
+					}).then(finish, (cause: unknown) => {
+						reportFailure(ctx, "hmr", cause);
+						finish();
+					});
+				}).pipe(
+					Effect.onInterrupt(() => {
+						return Effect.sync(() => {
+							finish();
+						});
+					}),
+				),
+			);
 		},
 	};
 	(window as DevWindow)[DEV_CONTROLS_WINDOW_PROPERTY] = controls;
@@ -170,7 +178,7 @@ async function applyUpdate(
 	ctx: ClientCtx,
 	input: {
 		readonly replacements: ReadonlyMap<unknown, unknown>;
-		readonly scope: ResourceScope;
+		readonly scope: ClientScope;
 		readonly checkCurrentUpdateFn: () => boolean;
 	},
 ): Promise<void> {
@@ -197,7 +205,6 @@ async function applyUpdate(
 	) {
 		return;
 	}
-	// The loaders that opted in run over the frame that the update found.
 	const reruns = new Map<
 		RouteEntry,
 		{ readonly value: unknown; readonly loader: RunningLoader }
@@ -223,7 +230,6 @@ async function applyUpdate(
 	if (scope.signal.aborted || !input.checkCurrentUpdateFn()) {
 		return;
 	}
-	// A commit can complete while the loaders run; the update applies to it.
 	const latest = ctx.state.getValue().frame;
 	if (latest === undefined || ctx.state.getValue().lifecycle !== "ready") {
 		return;
@@ -263,7 +269,6 @@ async function applyUpdate(
 		};
 	});
 	if (entries.every((entry, index) => entry === latest.entries[index])) {
-		// A navigation committed a page that the update does not touch.
 		return;
 	}
 	const prepared: PreparedPage = {
@@ -278,8 +283,8 @@ async function applyUpdate(
 		generation: ctx.generation,
 		preparedAt: latest.preparedAt,
 		historyState: latest.historyState,
-		records: [],
-		serverFailure: undefined,
+		records: latest.records,
+		serverFailure: latest.serverFailure,
 	};
 	const committed = commitFrame(ctx, {
 		prepared,

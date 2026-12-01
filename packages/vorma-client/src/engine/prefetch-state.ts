@@ -1,6 +1,6 @@
-import type { ResourceScope } from "primitives-ts/resource-scopes";
 import type { PrefetchResult } from "../protocol/results.js";
 import type { Preparation } from "./prepare.js";
+import type { ClientScope } from "./runtime.js";
 
 export type Observer = { readonly resolve: (result: PrefetchResult) => void };
 export type PrefetchEnd = Extract<
@@ -8,7 +8,7 @@ export type PrefetchEnd = Extract<
 	{ readonly kind: "failed" | "superseded" | "taken-by-nav" }
 >;
 type EntryOwners = {
-	readonly scope: ResourceScope;
+	readonly scope: ClientScope;
 	readonly handles: Set<object>;
 	readonly observers: Set<Observer>;
 };

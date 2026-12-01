@@ -17,7 +17,6 @@
 //! header and cookie readers of an invalid value return an
 //! [`InvalidResultError`].
 
-use std::any::{TypeId, type_name};
 use std::error::Error as StdError;
 use std::fmt;
 
@@ -31,7 +30,7 @@ use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 
 use crate::document::{AttrValue, DocumentParts, HeadEl, HeadItem};
-use crate::pattern::{ApiPatternParams, ViewPatternParams};
+use crate::pattern::{ApiPatternParams, ViewPatternParams, ViewPatternSearch};
 
 /// One header change. Changes apply in call order, after the changes of
 /// earlier results.
@@ -451,19 +450,70 @@ impl<Output> Respond<Output> {
 status_method!(Respond<Output>, Output);
 response_meta_methods!(Respond<Output>, Output);
 
+type ExtensionInserter = Box<dyn FnOnce(&mut http::Extensions) + Send + Sync>;
+
+/// Ordered list of typed extension insertions contributed by task middleware.
+#[derive(Default)]
+pub(crate) struct ExtensionInserters {
+	inserters: Vec<ExtensionInserter>,
+}
+
+impl ExtensionInserters {
+	pub(crate) fn push<Value: Clone + Send + Sync + 'static>(&mut self, value: Value) {
+		self.inserters.push(Box::new(move |extensions| {
+			extensions.insert(value);
+		}));
+	}
+
+	pub(crate) fn extend(&mut self, later: Self) {
+		self.inserters.extend(later.inserters);
+	}
+
+	pub(crate) fn is_empty(&self) -> bool {
+		self.inserters.is_empty()
+	}
+
+	pub(crate) fn apply_to(self, extensions: &mut http::Extensions) {
+		for inserter in self.inserters {
+			inserter(extensions);
+		}
+	}
+}
+
+impl fmt::Debug for ExtensionInserters {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter
+			.debug_struct("ExtensionInserters")
+			.field("count", &self.inserters.len())
+			.finish()
+	}
+}
+
 /// Task middleware's successful result: the request continues with these
-/// contributions. Document contributions apply to page responses.
+/// contributions. Document contributions apply to page responses. Typed values
+/// attached with [`Self::set_extension`] travel to downstream view loaders and
+/// API endpoints in middleware declaration order.
 #[derive(Debug, Default)]
 #[must_use]
 pub struct Continue {
 	pub(crate) document: DocumentParts,
 	pub(crate) meta: ResponseMeta,
+	pub(crate) extension_inserters: ExtensionInserters,
 }
 
 impl Continue {
 	/// Lets the request continue without contributions.
 	pub fn new() -> Self {
 		Self::default()
+	}
+
+	/// Attaches a typed request-scoped value for downstream view loaders and
+	/// API endpoints to read via `ctx.extension::<Value>()`. When multiple
+	/// middleware handlers attach the same type, the later middleware in
+	/// declaration order replaces the earlier value.
+	pub fn set_extension<Value: Clone + Send + Sync + 'static>(mut self, value: Value) -> Self {
+		self.extension_inserters.push(value);
+		self
 	}
 }
 
@@ -526,6 +576,13 @@ impl PageTarget {
 			input: None,
 			hash: None,
 		}
+	}
+
+	/// Targets a page with compile-time checked search input matching
+	/// [`ViewPatternSearch::Search`]. The href resolver still checks that every
+	/// serialized query entry round-trips cleanly through the matched loaders.
+	pub fn with_search<Params: ViewPatternSearch>(params: Params, search: &Params::Search) -> Self {
+		Self::new(params).set_input(search)
 	}
 
 	/// Sets the search input. Each loader at or above the pattern that
@@ -793,7 +850,7 @@ pub struct RequestRejected {
 impl Serialize for RequestRejected {
 	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
 		let mut state = serializer.serialize_struct("RequestRejected", 1)?;
-		state.serialize_field("client_msg", &self.client_msg)?;
+		state.serialize_field("clientMsg", &self.client_msg)?;
 		state.end()
 	}
 }
@@ -815,7 +872,7 @@ impl TsGen for RequestRejected {
 				export_name: "RequestRejected",
 			},
 			TypeRef::Object(vec![FieldDef::new(
-				"client_msg",
+				"clientMsg",
 				TypeRef::String,
 				FieldPresence::Required,
 			)]),
@@ -830,16 +887,16 @@ impl TsGen for RequestRejected {
 ///
 /// [`Failure::from_declared`] sends the declared error's serialized form to
 /// the browser; it is an outcome that the application chose, so Vorma logs it
-/// at the debug level. [`Failure::from_undeclared`] has no public payload;
-/// Vorma logs it at the error level with its cause chain.
+/// at the debug level. [`Failure::from_undeclared`] and [`Failure::internal`]
+/// have no public payload; Vorma logs them at the error level with their cause
+/// chain.
 ///
-/// `?` converts a failure into a [`TerminalOutcome`], and it converts any error
-/// that implements [`std::error::Error`], `Send`, and `Sync` into an undeclared
-/// failure with status 500. A boxed error or an `anyhow::Error` does not
-/// implement [`std::error::Error`], so it needs [`Failure::from_undeclared`].
-/// `?` on a value of the handler's declared error type is an invalid server
-/// result because it would hide the error from the browser: Vorma reports it
-/// and answers 500. Use [`Failure::from_declared`] for a declared error.
+/// `?` converts a [`Failure`] or [`Redirect`] into a [`TerminalOutcome`].
+/// Arbitrary standard errors do not convert implicitly into [`TerminalOutcome`]
+/// so that `?` on a `DeclaredError` fails at compile time instead of turning a
+/// declared error into an HTTP 500 at runtime. Use [`Failure::from_declared`]
+/// for declared errors and [`Failure::from_undeclared`] or
+/// [`TerminalOutcome::internal`] for unexpected internal errors.
 ///
 /// # Document contributions
 ///
@@ -865,8 +922,6 @@ pub struct Failure<DeclaredError> {
 pub(crate) enum FailureKind<DeclaredError> {
 	Declared(DeclaredError),
 	Undeclared(Box<dyn StdError + Send + Sync>),
-	/// The failure stands for an invalid server result, with the problem.
-	Invalid(String),
 }
 
 impl<DeclaredError> Failure<DeclaredError> {
@@ -895,6 +950,11 @@ impl<DeclaredError> Failure<DeclaredError> {
 	) -> Self {
 		Self::new(FailureKind::Undeclared(error.into()), status)
 	}
+
+	/// An undeclared internal server error (HTTP 500) with no public payload.
+	pub fn internal(error: impl Into<Box<dyn StdError + Send + Sync>>) -> Self {
+		Self::from_undeclared(error, StatusCode::INTERNAL_SERVER_ERROR)
+	}
 }
 
 impl<DeclaredError> Failure<DeclaredError> {
@@ -908,16 +968,16 @@ impl<DeclaredError> Failure<DeclaredError> {
 	pub fn declared_error(&self) -> Option<&DeclaredError> {
 		match &self.kind {
 			FailureKind::Declared(error) => Some(error),
-			FailureKind::Undeclared(_) | FailureKind::Invalid(_) => None,
+			FailureKind::Undeclared(_) => None,
 		}
 	}
 
-	/// The error of a failure that [`Failure::from_undeclared`] or `?` made,
-	/// or `None` for any other failure.
+	/// The error of a failure that [`Failure::from_undeclared`] or
+	/// [`Failure::internal`] made, or `None` for any other failure.
 	pub fn undeclared_error(&self) -> Option<&(dyn StdError + Send + Sync + 'static)> {
 		match &self.kind {
 			FailureKind::Undeclared(error) => Some(error.as_ref()),
-			FailureKind::Declared(_) | FailureKind::Invalid(_) => None,
+			FailureKind::Declared(_) => None,
 		}
 	}
 }
@@ -930,7 +990,6 @@ impl<DeclaredError> fmt::Debug for Failure<DeclaredError> {
 		let kind = match &self.kind {
 			FailureKind::Declared(_) => "declared",
 			FailureKind::Undeclared(_) => "undeclared",
-			FailureKind::Invalid(_) => "invalid",
 		};
 		formatter
 			.debug_struct("Failure")
@@ -946,11 +1005,10 @@ impl<DeclaredError> fmt::Debug for Failure<DeclaredError> {
 /// so a helper that is generic over `DeclaredError` can redirect or fail in any
 /// handler.
 ///
-/// `?` converts a [`Redirect`], a [`Failure`], or any error that implements
-/// [`std::error::Error`], `Send`, and `Sync`; the error becomes an undeclared
-/// failure with status 500. `?` on a value of the declared error type is an
-/// invalid server result; see [`Failure`]. A helper that uses `?` on standard
-/// errors names the bound `DeclaredError: 'static`.
+/// `?` converts a [`Redirect`] or a [`Failure`] into a [`TerminalOutcome`].
+/// Arbitrary standard errors must be converted explicitly with
+/// [`TerminalOutcome::internal`] or [`Failure::from_undeclared`] so that `?`
+/// on a declared error cannot compile into an unintended HTTP 500.
 ///
 /// A redirect or a failure that a handler returns directly is written
 /// `Err(value.into())`. The variants contain boxed values so that a handler's
@@ -964,6 +1022,13 @@ pub enum TerminalOutcome<DeclaredError> {
 	Failure(Box<Failure<DeclaredError>>),
 }
 
+impl<DeclaredError> TerminalOutcome<DeclaredError> {
+	/// Ends the handler with an undeclared internal server error (HTTP 500).
+	pub fn internal(error: impl Into<Box<dyn StdError + Send + Sync>>) -> Self {
+		Self::from(Failure::internal(error))
+	}
+}
+
 impl<DeclaredError> From<Redirect> for TerminalOutcome<DeclaredError> {
 	fn from(redirect: Redirect) -> Self {
 		Self::Redirect(Box::new(redirect))
@@ -973,27 +1038,5 @@ impl<DeclaredError> From<Redirect> for TerminalOutcome<DeclaredError> {
 impl<DeclaredError> From<Failure<DeclaredError>> for TerminalOutcome<DeclaredError> {
 	fn from(failure: Failure<DeclaredError>) -> Self {
 		Self::Failure(Box::new(failure))
-	}
-}
-
-impl<DeclaredError: 'static, Error> From<Error> for TerminalOutcome<DeclaredError>
-where
-	Error: StdError + Send + Sync + 'static,
-{
-	fn from(error: Error) -> Self {
-		if TypeId::of::<Error>() == TypeId::of::<DeclaredError>() {
-			let name = type_name::<Error>();
-			return Self::from(Failure::new(
-				FailureKind::Invalid(format!(
-					"`?` converted a value of the declared error type {name}; return \
-					 `Failure::from_declared(error, status)` instead"
-				)),
-				StatusCode::INTERNAL_SERVER_ERROR,
-			));
-		}
-		Self::from(Failure::from_undeclared(
-			error,
-			StatusCode::INTERNAL_SERVER_ERROR,
-		))
 	}
 }

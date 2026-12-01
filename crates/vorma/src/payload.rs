@@ -46,17 +46,23 @@ pub(crate) struct CompiledPatternWire<'a> {
 
 /// One matched position. Only successful positions have records.
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct RouteRecordWire<'a> {
 	pub(crate) pattern: &'a str,
 	#[serde(skip_serializing_if = "OrderedObject::is_empty")]
 	pub(crate) params: OrderedObject<'a>,
 	#[serde(skip_serializing_if = "<[String]>::is_empty")]
 	pub(crate) splat_values: &'a [String],
-	pub(crate) compiled_pattern: CompiledPatternWire<'a>,
+	/// Present only for views that define a `clientLoader`, so routes without
+	/// a client loader do not transmit matcher segments on the wire.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub(crate) compiled_pattern: Option<CompiledPatternWire<'a>>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub(crate) search_shape: Option<&'a SearchShape>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub(crate) search_input: Option<&'a serde_json::Value>,
+	#[serde(skip_serializing_if = "<[String]>::is_empty")]
+	pub(crate) client_only_search_params: &'a [String],
 	/// The view module; null for a view without a client definition.
 	pub(crate) import_url: Option<&'a str>,
 	/// Absent for a position without a loader or with a loader that has output
@@ -67,6 +73,7 @@ pub(crate) struct RouteRecordWire<'a> {
 
 /// The HTTP status and optional public error in every failure response.
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct FailureWire<'a> {
 	pub(crate) status: u16,
 	#[serde(flatten)]
@@ -74,6 +81,7 @@ pub(crate) struct FailureWire<'a> {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct PageFailureWire<'a> {
 	pub(crate) index: usize,
 	#[serde(flatten)]
@@ -81,11 +89,13 @@ pub(crate) struct PageFailureWire<'a> {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct EndpointErrorEnvelope<'a> {
 	pub(crate) failure: FailureWire<'a>,
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct HeadElWire<'a> {
 	tag: &'a str,
 	#[serde(skip_serializing_if = "OrderedObject::is_empty")]
@@ -98,7 +108,11 @@ pub(crate) struct HeadElWire<'a> {
 #[serde(untagged)]
 pub(crate) enum HeadItemWire<'a> {
 	El(HeadElWire<'a>),
-	RawHtml { raw_html: &'a str, key: String },
+	#[serde(rename_all = "camelCase")]
+	RawHtml {
+		raw_html: &'a str,
+		key: String,
+	},
 }
 
 #[derive(Serialize)]
@@ -177,6 +191,7 @@ pub(crate) struct PageWire<'a> {
 
 /// A browser navigation payload.
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct NavPayload<'a> {
 	#[serde(flatten)]
 	pub(crate) page: PageWire<'a>,
@@ -191,19 +206,43 @@ pub(crate) struct NavPayload<'a> {
 	pub(crate) static_public_asset_preloads: &'a [StaticPublicAssetPreload],
 }
 
+/// Deployment skew-protection parameters delivered in the initial bootstrap
+/// payload when skew protection is configured.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DeploymentSkewWire<'a> {
+	pub(crate) id: &'a str,
+	pub(crate) query_param: &'a str,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub(crate) header: Option<&'a str>,
+}
+
+/// Computes a 32-character lowercase hexadecimal BLAKE3 key for the canonical
+/// request destination (path and query without a lone trailing `?`).
+pub(crate) fn create_destination_key(path_and_query: &str) -> String {
+	let canonical = match path_and_query.split_once('?') {
+		Some((path, "")) => path,
+		_ => path_and_query,
+	};
+	blake3::hash(canonical.as_bytes()).to_hex()[..32].to_owned()
+}
+
 /// The initial document's payload.
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct SsrPayload<'a> {
 	#[serde(flatten)]
 	pub(crate) page: PageWire<'a>,
 	pub(crate) client_build_id: &'a str,
+	pub(crate) contract_version: &'a str,
+	pub(crate) destination_key: &'a str,
 	#[serde(skip_serializing_if = "DocumentAttrsWire::is_empty")]
 	pub(crate) document_attrs: DocumentAttrsWire<'a>,
 	/// Present only in development.
 	#[serde(skip_serializing_if = "std::ops::Not::not")]
 	pub(crate) is_dev: bool,
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub(crate) deployment_id: Option<&'a str>,
+	pub(crate) deployment: Option<DeploymentSkewWire<'a>>,
 }
 
 /// Ordered, deduplicated assets for a document and for a navigation, which
@@ -464,4 +503,33 @@ pub(crate) fn render_document(input: DocumentInput<'_>) -> String {
 		"</body></html>",
 	]
 	.concat()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::create_destination_key;
+
+	#[test]
+	fn destination_key_matches_blake3_and_strips_lone_trailing_question_mark() {
+		assert_eq!(
+			create_destination_key("/"),
+			"329f85ac6e6310f8fc8148a48307002a"
+		);
+		assert_ne!(
+			create_destination_key("/?q=x?"),
+			create_destination_key("/?q=x")
+		);
+		assert_eq!(
+			create_destination_key("/?"),
+			"329f85ac6e6310f8fc8148a48307002a"
+		);
+		assert_eq!(
+			create_destination_key("/stories/5?q=ada"),
+			"c633766ca7fced1324dd316f46dd2a5b"
+		);
+		assert_eq!(
+			create_destination_key(&"a".repeat(3500)),
+			"1b92971094cd12b8015bb0e6c0752cce"
+		);
+	}
 }

@@ -1,8 +1,5 @@
-import {
-	getClientState,
-	subscribeToClientState,
-	type ClientState,
-} from "../public-client.js";
+import type { VormaAdapterHost } from "../adapter-api.js";
+import type { ClientState } from "../public-client.js";
 import type { HookRuntime } from "./hooks.js";
 
 /*
@@ -77,32 +74,37 @@ function getEnumerableKeys(value: object): Array<PropertyKey> {
 }
 
 type Selection<Selected> = {
+	readonly host: VormaAdapterHost;
 	readonly state: ClientState;
 	readonly selectFn: (state: ClientState) => Selected;
 	readonly selected: Selected;
 };
 
-function subscribeToState(onChange: () => void): () => void {
-	return subscribeToClientState(() => onChange());
-}
+export function createClientStateHook(input: {
+	readonly useCallback: HookRuntime["useCallback"];
+	readonly useRef: HookRuntime["useRef"];
+	readonly useSyncExternalStore: HookRuntime["useSyncExternalStore"];
+	readonly useHost: () => VormaAdapterHost;
+}) {
+	const { useCallback, useRef, useSyncExternalStore, useHost } = input;
 
-export function createClientStateHook({
-	useRef,
-	useSyncExternalStore,
-}: Pick<HookRuntime, "useRef" | "useSyncExternalStore">) {
 	/**
 	 * The selected part of the client state. The component renders again only when
 	 * the selected value changes.
 	 *
-	 * It throws in a component that renders before the first page has committed,
-	 * which only a component outside the tree that Vorma mounts can do.
+	 * It throws in a component that renders before the first page has committed.
 	 */
 	function useClientState<Selected>(
 		selectFn: (state: ClientState) => Selected,
 	): Selected {
+		const host = useHost();
 		const selection = useRef<Selection<Selected> | undefined>(undefined);
+		const subscribe = useCallback(
+			(onChange: () => void) => host.client.subscribe(() => onChange()),
+			[host],
+		);
 		function getSnapshot(): Selected {
-			const state = getClientState();
+			const state = host.client.getState();
 			if (state === undefined) {
 				throw new Error(
 					"useClientState needs the first page to have committed. Use it in a component that Vorma renders, or after boot has finished.",
@@ -111,6 +113,7 @@ export function createClientStateHook({
 			const previous = selection.current;
 			if (
 				previous !== undefined &&
+				previous.host === host &&
 				previous.state === state &&
 				previous.selectFn === selectFn
 			) {
@@ -119,6 +122,7 @@ export function createClientStateHook({
 			const next = selectFn(state);
 			const selected =
 				previous !== undefined &&
+				previous.host === host &&
 				compareSelection({
 					previous: previous.selected,
 					next,
@@ -126,10 +130,10 @@ export function createClientStateHook({
 				})
 					? previous.selected
 					: next;
-			selection.current = { state, selectFn, selected };
+			selection.current = { host, state, selectFn, selected };
 			return selected;
 		}
-		return useSyncExternalStore(subscribeToState, getSnapshot);
+		return useSyncExternalStore(subscribe, getSnapshot);
 	}
 
 	return useClientState;
