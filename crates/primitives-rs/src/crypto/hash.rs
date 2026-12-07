@@ -37,7 +37,7 @@ pub struct Hasher {
 impl Hasher {
 	/// Starts the version 1 byte-stream protocol.
 	pub fn new() -> Self {
-		Self::with_domain(b"primitives-rs/hash/v1/bytes")
+		Self::with_domain(crate::contract::CRYPTO_HASH_V1_BYTES_DOMAIN)
 	}
 	fn with_domain(domain: &[u8]) -> Self {
 		let mut hasher = Self {
@@ -110,7 +110,7 @@ impl std::fmt::Debug for Fields<'_> {
 
 /// Hashes a purpose and ordered fields without ambiguous concatenation.
 pub fn hash_fields(input: Fields<'_>) -> Digest {
-	let mut hasher = Hasher::with_domain(b"primitives-rs/hash/v1/fields");
+	let mut hasher = Hasher::with_domain(crate::contract::CRYPTO_HASH_V1_FIELDS_DOMAIN);
 	crate::crypto::framing::update_fields(
 		&mut |bytes| hasher.update(bytes),
 		input.purpose,

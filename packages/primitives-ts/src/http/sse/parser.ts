@@ -1,10 +1,28 @@
-import { encodeUtf8 } from "../../encoding/utf8/index.ts";
+import * as Result from "effect/Result";
 import {
-	createErrorResult,
-	createSuccessResult,
-	type Result,
-} from "../../results/index.ts";
-import type { SseEvent } from "./event.ts";
+	SSE_DEFAULT_EVENT_TYPE,
+	SSE_FIELD_DATA,
+	SSE_FIELD_EVENT,
+	SSE_FIELD_ID,
+	SSE_FIELD_RETRY,
+} from "../../contract.ts";
+import { encodeUtf8 } from "../../encoding/utf8/index.ts";
+
+/** An SSE data event. */
+export type SseEvent = {
+	/** Event type name from the frame's `event` field, defaulting to `"message"`. */
+	readonly eventType: string;
+	/** Concatenated UTF-8 text from the frame's `data` lines separated by `\n`. */
+	readonly data: string;
+	/**
+	 * The stream's committed cursor after this event's frame: the value of the
+	 * frame's last `id` field without NUL, or the previous cursor when the frame
+	 * has no such field. An empty string means that the stream has no cursor.
+	 */
+	readonly id: string;
+};
+
+const UTF8_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
 
 type LinePosition = "initial" | "subsequent" | "after-cr";
 type FrameBuffer = {
@@ -23,9 +41,13 @@ type FrameBuffer = {
 };
 
 /** A complete frame; comments and cursor-only frames contain no event. */
-export type SseFrame = { readonly event: SseEvent | null };
+export type SseFrame = {
+	/** Parsed data event for the frame, or `null` for comment-only and cursor-only frames. */
+	readonly event: SseEvent | null;
+};
 /** A frame overflow permanently stops this parser. An invalid offset does not consume input. */
 export type SseParseError = {
+	/** Parse failure category (`frame-too-large` or `invalid-offset`). */
 	readonly kind: "frame-too-large" | "invalid-offset";
 };
 /** A bounded parser that consumes one frame at a time without an output queue. */
@@ -34,10 +56,11 @@ export type SseParser = {
 	readFrame(input: {
 		readonly chunk: Uint8Array;
 		readonly offset: number;
-	}): Result<
+	}): Result.Result<
 		{ readonly offset: number; readonly frame: SseFrame | null },
 		SseParseError
 	>;
+	/** Returns the latest committed event ID cursor, or an empty string when no cursor has been set. */
 	getLastEventId(): string;
 	/** The most recent retry value, or null; overflowing u64 values are ignored. */
 	getRetryMillis(): bigint | null;
@@ -60,24 +83,24 @@ export type SseParser = {
 export function createSseParser(input: {
 	readonly maxFrameSize: number;
 	readonly initialEventId?: string;
-}): Result<
+}): Result.Result<
 	SseParser,
 	{ readonly kind: "invalid-limit" | "invalid-initial-event-id" }
 > {
 	const maxSize = input.maxFrameSize;
 	if (!Number.isSafeInteger(maxSize) || maxSize < 1) {
-		return createErrorResult({ kind: "invalid-limit" });
+		return Result.fail({ kind: "invalid-limit" });
 	}
 	const initialEventId = input.initialEventId ?? "";
 	if (
 		initialEventId.length > maxSize * 3 ||
 		/[\0\r\n]/u.test(initialEventId)
 	) {
-		return createErrorResult({ kind: "invalid-initial-event-id" });
+		return Result.fail({ kind: "invalid-initial-event-id" });
 	}
 	const encodedId = encodeUtf8(initialEventId, { invalidText: "reject" });
-	if (encodedId.kind === "error" || encodedId.value.length > maxSize * 3) {
-		return createErrorResult({ kind: "invalid-initial-event-id" });
+	if (Result.isFailure(encodedId) || encodedId.success.length > maxSize * 3) {
+		return Result.fail({ kind: "invalid-initial-event-id" });
 	}
 	let state:
 		| { readonly kind: "reading"; readonly buffer: FrameBuffer }
@@ -97,10 +120,11 @@ export function createSseParser(input: {
 	};
 	let lastEventId = initialEventId;
 	let retryMillis: bigint | null = null;
-	const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 	function finishLine(buffer: FrameBuffer): SseFrame | null {
 		const lineSizeWithBreak = buffer.lineSize + 1;
-		let value = decoder.decode(buffer.line.subarray(0, buffer.lineSize));
+		let value = UTF8_DECODER.decode(
+			buffer.line.subarray(0, buffer.lineSize),
+		);
 		buffer.lineSize = 0;
 		if (buffer.linePosition === "initial" && value.startsWith("\uFEFF")) {
 			value = value.slice(1);
@@ -115,7 +139,8 @@ export function createSseParser(input: {
 				buffer.data === ""
 					? null
 					: {
-							eventType: buffer.eventType || "message",
+							eventType:
+								buffer.eventType || SSE_DEFAULT_EVENT_TYPE,
 							data: buffer.data.slice(0, -1),
 							id: lastEventId,
 						};
@@ -133,21 +158,21 @@ export function createSseParser(input: {
 			content = content.slice(1);
 		}
 		switch (field) {
-			case "data":
+			case SSE_FIELD_DATA:
 				buffer.data += `${content}\n`;
 				buffer.dataSize += lineSizeWithBreak;
 				break;
-			case "event":
+			case SSE_FIELD_EVENT:
 				buffer.eventType = content;
 				buffer.eventTypeSize = lineSizeWithBreak;
 				break;
-			case "id":
+			case SSE_FIELD_ID:
 				if (!content.includes("\0")) {
 					buffer.idBuffer = content;
 					buffer.idSize = lineSizeWithBreak;
 				}
 				break;
-			case "retry":
+			case SSE_FIELD_RETRY:
 				// More than 20 nonzero decimal digits cannot fit u64. Avoid a
 				// large BigInt conversion even when a caller permits large frames.
 				if (/^[0-9]+$/u.test(content)) {
@@ -163,7 +188,7 @@ export function createSseParser(input: {
 		}
 		return null;
 	}
-	return createSuccessResult({
+	return Result.succeed({
 		getLastEventId: () => lastEventId,
 		getRetryMillis: () => retryMillis,
 		readFrame({ chunk, offset }) {
@@ -172,10 +197,10 @@ export function createSseParser(input: {
 				offset < 0 ||
 				offset > chunk.length
 			) {
-				return createErrorResult({ kind: "invalid-offset" });
+				return Result.fail({ kind: "invalid-offset" });
 			}
 			if (state.kind === "failed") {
-				return createErrorResult({ kind: "frame-too-large" });
+				return Result.fail({ kind: "frame-too-large" });
 			}
 			const { buffer } = state;
 			while (offset < chunk.length) {
@@ -195,14 +220,14 @@ export function createSseParser(input: {
 					maxSize
 				) {
 					state = { kind: "failed" };
-					return createErrorResult({ kind: "frame-too-large" });
+					return Result.fail({ kind: "frame-too-large" });
 				}
 				if (byte === 10 || byte === 13) {
 					const frame = finishLine(buffer);
 					buffer.linePosition =
 						byte === 13 ? "after-cr" : "subsequent";
 					if (frame !== null) {
-						return createSuccessResult({ offset, frame });
+						return Result.succeed({ offset, frame });
 					}
 				} else {
 					if (buffer.lineSize === buffer.line.length) {
@@ -216,7 +241,7 @@ export function createSseParser(input: {
 					buffer.lineSize += 1;
 				}
 			}
-			return createSuccessResult({ offset, frame: null });
+			return Result.succeed({ offset, frame: null });
 		},
 	});
 }

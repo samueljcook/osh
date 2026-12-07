@@ -1,31 +1,47 @@
-import { callWithResultAsync, type Result } from "primitives-ts/results";
-import type { CommitReason, PageState } from "../protocol/results.js";
-import {
-	CancelPageCommit,
-	type BeforeLeaveFn,
-	type BeforePageCommitCtx,
-	type RendererNeutralViewDef,
-} from "../protocol/views.js";
-import type { CommitFailure } from "./commit.js";
-import type { Frame } from "./core-state.js";
-import type { ClientCtx } from "./ctx.js";
-import type { PreparedPage } from "./prepare.js";
-import { awaitWithAbort, type ClientScope } from "./runtime.js";
+import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
+import * as Result from "effect/Result";
+import type * as Scope from "effect/Scope";
+import { pageStateAtom } from "./atoms.ts";
+import type { CommitFailure } from "./commit.ts";
+import type { CommittedFrame } from "./core-state.ts";
+import type { ClientCtx } from "./ctx.ts";
+import type { PreparedPage } from "./prepare.ts";
+import { checkScopeClosed } from "./runtime.ts";
+import { getCoreState } from "./state.ts";
+import type { CommitReason, PageState } from "./types.ts";
+import type {
+	BeforeLeaveFn,
+	BeforePageCommitCtx,
+	RendererNeutralViewDef,
+} from "./views.ts";
+import { CancelPageCommit } from "./views.ts";
 
 /*
-Pre-flight `beforeLeave` guards run before any server fetch starts so unsaved
-form confirmations and cancellation guards do not waste network requests.
-Post-prepare `beforePageCommit` hooks and `commitPageFn` run concurrently after
-preparation completes and decide how the swap commits.
+Pre-flight `beforeLeave` guards run concurrently before any server fetch starts
+so that unsaved form confirmations and cancellation guards do not waste network
+requests. Post-prepare `beforePageCommit` hooks run concurrently after
+preparation completes, and `commitPageFn` then runs to control how the swap
+commits.
 */
 
-type PageCommitDecision =
-	| { readonly kind: "committed"; readonly frame: Frame }
+export type PageCommitDecision =
+	| { readonly kind: "committed"; readonly frame: CommittedFrame }
 	| { readonly kind: "cancelled" }
 	| { readonly kind: "superseded" }
 	| {
 			readonly kind: "failure";
-			readonly stage: "commit" | "document";
+			readonly stage: "commit";
+			readonly cause: unknown;
+	  }
+	| {
+			readonly kind: "failure";
+			readonly stage: "document";
+			readonly historyWritten: boolean;
 			readonly cause: unknown;
 	  };
 
@@ -53,10 +69,10 @@ export function previewPage(input: {
 
 /** Synchronously checks whether any pre-flight `beforeLeave` guards are active on the committed page. */
 export function checkHasBeforeLeaveHooks(ctx: ClientCtx): boolean {
-	if (ctx.publicState.getValue()?.page === undefined) {
+	if (Option.isNone(ctx.registry.get(pageStateAtom))) {
 		return false;
 	}
-	const frame = ctx.state.getValue().frame;
+	const frame = getCoreState(ctx).frame;
 	if (frame === undefined) {
 		return false;
 	}
@@ -66,100 +82,116 @@ export function checkHasBeforeLeaveHooks(ctx: ClientCtx): boolean {
 	return frame.entries.some((entry) => entry.view?.beforeLeave !== undefined);
 }
 
+type GuardOutcome = Effect.Effect<void | CancelPageCommit, unknown, any>;
+
+type GuardRejection =
+	| { readonly kind: "cancel" }
+	| { readonly kind: "failure"; readonly cause: unknown };
+
+type HookDecision =
+	| { readonly kind: "proceed" }
+	| { readonly kind: "cancel" }
+	| { readonly kind: "failure"; readonly cause: unknown };
+
+function runConcurrentGuards<Item>(input: {
+	readonly ctx: ClientCtx;
+	readonly items: ReadonlyArray<Item>;
+	readonly invokeFn: (item: Item) => GuardOutcome | undefined;
+}): Effect.Effect<HookDecision> {
+	if (input.items.length === 0) {
+		return Effect.succeed({ kind: "proceed" });
+	}
+	return Effect.forEach(
+		input.items,
+		(item): Effect.Effect<void, GuardRejection> => {
+			return Effect.flatMap(
+				Effect.exit(
+					Effect.suspend(() => {
+						const result = input.invokeFn(item);
+						return result === undefined
+							? Effect.void
+							: input.ctx.runtime.provideServices(result);
+					}),
+				),
+				(exit) => {
+					if (Exit.isSuccess(exit)) {
+						return exit.value === CancelPageCommit
+							? Effect.fail<GuardRejection>({ kind: "cancel" })
+							: Effect.void;
+					}
+					if (Cause.hasInterruptsOnly(exit.cause)) {
+						return Effect.interrupt;
+					}
+					return Effect.fail<GuardRejection>({
+						kind: "failure",
+						cause: Cause.squash(exit.cause),
+					});
+				},
+			);
+		},
+		{ concurrency: "unbounded", discard: true },
+	).pipe(
+		Effect.as<HookDecision>({ kind: "proceed" }),
+		Effect.catch((rejection): Effect.Effect<HookDecision> => {
+			return Effect.succeed(rejection);
+		}),
+	);
+}
+
 /**
  * Runs application `beforeLeaveFn` and every currently committed view's
  * `beforeLeave` hook concurrently before preparation sends a network request.
  */
-export async function runBeforeLeaveHooks(
+export function runBeforeLeaveHooks(
 	ctx: ClientCtx,
 	input: {
-		readonly scope: ClientScope;
+		readonly scope: Scope.Closeable;
 		readonly reason: "nav" | "popstate";
 		readonly destinationHref: string;
 	},
-): Promise<BeforeLeaveDecision> {
-	const currentPage = ctx.publicState.getValue()?.page;
-	const frame = ctx.state.getValue().frame;
-	if (currentPage === undefined || frame === undefined) {
-		return { kind: "proceed" };
-	}
-	const guards: Array<BeforeLeaveFn> = [];
-	if (ctx.options.beforeLeaveFn !== undefined) {
-		guards.push(ctx.options.beforeLeaveFn);
-	}
-	for (const entry of frame.entries) {
-		if (entry.view?.beforeLeave !== undefined) {
-			guards.push(entry.view.beforeLeave);
+): Effect.Effect<BeforeLeaveDecision> {
+	return Effect.gen(function* () {
+		const currentPage = Option.getOrUndefined(
+			ctx.registry.get(pageStateAtom),
+		);
+		const frame = getCoreState(ctx).frame;
+		if (currentPage === undefined || frame === undefined) {
+			return { kind: "proceed" };
 		}
-	}
-	if (guards.length === 0) {
-		return { kind: "proceed" };
-	}
-	const guardScope = input.scope.createChild();
-	const runAll = new Promise<HookDecision>((resolve) => {
-		let state:
-			| { readonly kind: "running"; readonly remaining: number }
-			| { readonly kind: "decided" } = {
-			kind: "running",
-			remaining: guards.length,
-		};
-		function decide(decision: HookDecision): void {
-			if (state.kind === "decided") {
-				return;
-			}
-			state = { kind: "decided" };
-			if (decision.kind !== "proceed") {
-				guardScope.dispose();
-			}
-			resolve(decision);
+		const guards: Array<BeforeLeaveFn<any>> = [];
+		if (ctx.options.beforeLeaveFn !== undefined) {
+			guards.push(ctx.options.beforeLeaveFn);
 		}
-		for (const guard of guards) {
-			void callWithResultAsync(() => {
+		for (const entry of frame.entries) {
+			if (entry.view?.beforeLeave !== undefined) {
+				guards.push(entry.view.beforeLeave);
+			}
+		}
+		if (guards.length === 0) {
+			return { kind: "proceed" };
+		}
+		const decision = yield* runConcurrentGuards({
+			ctx,
+			items: guards,
+			invokeFn: (guard) => {
 				return guard({
 					reason: input.reason,
 					current: currentPage,
 					destinationHref: input.destinationHref,
-					signal: guardScope.signal,
 				});
-			}).then((result) => {
-				if (state.kind === "decided") {
-					return;
-				}
-				if (result.kind === "error") {
-					decide({ kind: "failure", cause: result.error });
-					return;
-				}
-				if (result.value === CancelPageCommit) {
-					decide({ kind: "cancel" });
-					return;
-				}
-				state = { kind: "running", remaining: state.remaining - 1 };
-				if (state.remaining === 0) {
-					decide({ kind: "proceed" });
-				}
-			});
+			},
+		});
+		if (checkScopeClosed(input.scope)) {
+			return { kind: "superseded" };
 		}
+		if (decision.kind === "cancel") {
+			return { kind: "cancelled" };
+		}
+		if (decision.kind === "failure") {
+			return { kind: "failure", cause: decision.cause };
+		}
+		return { kind: "proceed" };
 	});
-	const waiting = await awaitWithAbort({
-		signal: input.scope.signal,
-		operationFn: () => runAll,
-	});
-	guardScope.dispose();
-	if (input.scope.signal.aborted) {
-		return { kind: "superseded" };
-	}
-	if (waiting.kind === "error") {
-		return waiting.error.kind === "aborted"
-			? { kind: "superseded" }
-			: { kind: "failure", cause: waiting.error.cause };
-	}
-	if (waiting.value.kind === "cancel") {
-		return { kind: "cancelled" };
-	}
-	if (waiting.value.kind === "failure") {
-		return { kind: "failure", cause: waiting.value.cause };
-	}
-	return { kind: "proceed" };
 }
 
 type HookTarget = {
@@ -171,7 +203,7 @@ function selectHookTargets(
 	ctx: ClientCtx,
 	prepared: PreparedPage,
 ): ReadonlyArray<HookTarget> {
-	const current = ctx.state.getValue().frame?.entries ?? [];
+	const current = getCoreState(ctx).frame?.entries ?? [];
 	const next = prepared.entries;
 	const targets: Array<HookTarget> = [];
 	for (const [index, entry] of current.entries()) {
@@ -196,213 +228,144 @@ function selectHookTargets(
 	return targets;
 }
 
-type HookDecision =
-	| { readonly kind: "proceed" }
-	| { readonly kind: "cancel" }
-	| { readonly kind: "failure"; readonly cause: unknown };
-
-function runHooks(
-	ctx: ClientCtx,
-	input: {
-		readonly scope: ClientScope;
-		readonly prepared: PreparedPage;
-		readonly reason: BeforePageCommitCtx["reason"];
-		readonly current: PageState;
-		readonly next: PageState;
-	},
-): Promise<HookDecision> {
-	const targets = selectHookTargets(ctx, input.prepared);
-	if (targets.length === 0) {
-		return Promise.resolve({ kind: "proceed" });
-	}
-	const hookScope = input.scope.createChild();
-	return new Promise((resolve) => {
-		let state:
-			| { readonly kind: "running"; readonly remaining: number }
-			| { readonly kind: "decided" } = {
-			kind: "running",
-			remaining: targets.length,
-		};
-		function decide(decision: HookDecision): void {
-			if (state.kind === "decided") {
-				return;
-			}
-			state = { kind: "decided" };
-			if (decision.kind !== "proceed") {
-				// The other hooks' signals abort.
-				hookScope.dispose();
-			}
-			resolve(decision);
-		}
-		for (const { view, presence } of targets) {
-			const hook = view.beforePageCommit;
-			void callWithResultAsync(() => {
-				return hook?.({
-					reason: input.reason,
-					presence,
-					current: input.current,
-					next: input.next,
-					signal: hookScope.signal,
-				});
-			}).then((result) => {
-				if (state.kind === "decided") {
-					return;
-				}
-				if (result.kind === "error") {
-					decide({ kind: "failure", cause: result.error });
-					return;
-				}
-				if (result.value === CancelPageCommit) {
-					decide({ kind: "cancel" });
-					return;
-				}
-				state = { kind: "running", remaining: state.remaining - 1 };
-				if (state.remaining === 0) {
-					decide({ kind: "proceed" });
-				}
-			});
-		}
-	});
-}
-
 /**
  * Runs the hooks and `commitPageFn`, then commits. `commitNowFn` is the
  * synchronous commit section: it returns undefined when the operation has been
  * superseded and then does nothing.
  */
-export async function runPageCommit(
+export function runPageCommit(
 	ctx: ClientCtx,
 	input: {
-		readonly scope: ClientScope;
+		readonly scope: Scope.Closeable;
 		readonly prepared: PreparedPage;
 		readonly reason: BeforePageCommitCtx["reason"];
 		readonly next: PageState;
-		readonly commitNowFn: () => Result<Frame, CommitFailure> | undefined;
+		readonly commitNowFn: () =>
+			| Result.Result<CommittedFrame, CommitFailure>
+			| undefined;
 	},
-): Promise<PageCommitDecision> {
-	const { scope } = input;
-	const currentPage = ctx.publicState.getValue()?.page;
-	if (currentPage !== undefined) {
-		const waiting = await awaitWithAbort({
-			signal: scope.signal,
-			operationFn: () => {
-				return runHooks(ctx, {
-					scope,
-					prepared: input.prepared,
-					reason: input.reason,
-					current: currentPage,
-					next: input.next,
-				});
-			},
-		});
-		if (scope.signal.aborted) {
-			return { kind: "superseded" };
-		}
-		if (waiting.kind === "error") {
-			return waiting.error.kind === "aborted"
-				? { kind: "superseded" }
-				: {
-						kind: "failure",
-						stage: "commit",
-						cause: waiting.error.cause,
-					};
-		}
-		const hooks = waiting.value;
-		if (hooks.kind === "cancel") {
-			return { kind: "cancelled" };
-		}
-		if (hooks.kind === "failure") {
-			return { kind: "failure", stage: "commit", cause: hooks.cause };
-		}
-	}
-	function toDecision(
-		committed: Result<Frame, CommitFailure> | undefined,
-	): PageCommitDecision {
-		if (committed === undefined) {
-			return { kind: "superseded" };
-		}
-		return committed.kind === "ok"
-			? { kind: "committed", frame: committed.value }
-			: { kind: "failure", ...committed.error };
-	}
-	const commitPageFn = ctx.options.commitPageFn;
-	if (commitPageFn === undefined || currentPage === undefined) {
-		return toDecision(input.commitNowFn());
-	}
-	type CommitState =
-		| { readonly kind: "waiting" }
-		| { readonly kind: "committing" }
-		| { readonly kind: "decided"; readonly decision: PageCommitDecision };
-	let state: CommitState = { kind: "waiting" };
-	const committed = Promise.withResolvers<void>();
-	function commit(): void {
-		if (state.kind !== "waiting" || scope.signal.aborted) {
-			return;
-		}
-		state = { kind: "committing" };
-		state = { kind: "decided", decision: toDecision(input.commitNowFn()) };
-		committed.resolve();
-	}
-	function finish(decision: PageCommitDecision): PageCommitDecision {
-		if (state.kind === "decided") {
-			return state.decision;
-		}
-		state = { kind: "decided", decision };
-		return decision;
-	}
-	const running = callWithResultAsync(() => {
-		return commitPageFn({
-			reason: input.reason,
-			current: currentPage,
-			next: input.next,
-			commit,
-			signal: scope.signal,
-		});
-	});
-	// The operation is committed as soon as `commit()` has run, whatever the
-	// returned promise does afterward, such as waiting for an animation to end.
-	const settled = await awaitWithAbort({
-		signal: scope.signal,
-		operationFn: () =>
-			Promise.race([running, committed.promise.then(() => undefined)]),
-	});
-	function getDecision(): PageCommitDecision | undefined {
-		return state.kind === "decided" ? state.decision : undefined;
-	}
-	const decision = getDecision();
-	if (decision !== undefined) {
-		return decision;
-	}
-	if (scope.signal.aborted) {
-		return finish({ kind: "superseded" });
-	}
-	if (settled.kind === "error") {
-		return finish(
-			settled.error.kind === "aborted"
-				? { kind: "superseded" }
-				: {
-						kind: "failure",
-						stage: "commit",
-						cause: settled.error.cause,
-					},
+): Effect.Effect<PageCommitDecision> {
+	return Effect.gen(function* () {
+		const { scope } = input;
+		const currentPage = Option.getOrUndefined(
+			ctx.registry.get(pageStateAtom),
 		);
-	}
-	const returned = await running;
-	if (returned.kind === "error") {
-		return finish({
-			kind: "failure",
-			stage: "commit",
-			cause: returned.error,
-		});
-	}
-	if (returned.value === CancelPageCommit) {
-		return finish({ kind: "cancelled" });
-	}
-	return finish({
-		kind: "failure",
-		stage: "commit",
-		cause: new Error(
-			"commitPageFn settled without calling commit() or returning CancelPageCommit. When commit() runs later, such as in the callback of a view transition, commitPageFn must return a promise that settles after commit() has run.",
-		),
+		if (currentPage !== undefined) {
+			const hooks = yield* runConcurrentGuards({
+				ctx,
+				items: selectHookTargets(ctx, input.prepared),
+				invokeFn: ({ view, presence }) => {
+					return view.beforePageCommit?.({
+						reason: input.reason,
+						presence,
+						current: currentPage,
+						next: input.next,
+					});
+				},
+			});
+			if (checkScopeClosed(scope)) {
+				return { kind: "superseded" };
+			}
+			if (hooks.kind === "cancel") {
+				return { kind: "cancelled" };
+			}
+			if (hooks.kind === "failure") {
+				return { kind: "failure", stage: "commit", cause: hooks.cause };
+			}
+		}
+		function toDecision(
+			committed: Result.Result<CommittedFrame, CommitFailure> | undefined,
+		): PageCommitDecision {
+			if (committed === undefined) {
+				return { kind: "superseded" };
+			}
+			return Result.isSuccess(committed)
+				? { kind: "committed", frame: committed.success }
+				: { kind: "failure", ...committed.failure };
+		}
+		const commitPageFn = ctx.options.commitPageFn;
+		if (commitPageFn === undefined || currentPage === undefined) {
+			return toDecision(input.commitNowFn());
+		}
+		type CommitState =
+			| { readonly kind: "waiting" }
+			| { readonly kind: "committing" }
+			| {
+					readonly kind: "decided";
+					readonly decision: PageCommitDecision;
+			  };
+		let state: CommitState = { kind: "waiting" };
+		const decided = yield* Deferred.make<PageCommitDecision>();
+
+		function finish(decision: PageCommitDecision): PageCommitDecision {
+			if (state.kind === "decided") {
+				return state.decision;
+			}
+			state = { kind: "decided", decision };
+			Deferred.doneUnsafe(decided, Effect.succeed(decision));
+			return decision;
+		}
+
+		function commit(): void {
+			if (state.kind !== "waiting" || checkScopeClosed(scope)) {
+				return;
+			}
+			state = { kind: "committing" };
+			finish(toDecision(input.commitNowFn()));
+		}
+
+		const commitFiber = yield* Effect.forkChild(
+			Effect.exit(
+				Effect.suspend(() => {
+					return ctx.runtime.provideServices(
+						commitPageFn({
+							reason: input.reason,
+							current: currentPage,
+							next: input.next,
+							commit,
+						}),
+					);
+				}),
+			).pipe(
+				Effect.andThen((exit) => {
+					return Effect.sync(() => {
+						if (state.kind === "decided") {
+							return;
+						}
+						if (
+							checkScopeClosed(scope) ||
+							(Exit.isFailure(exit) &&
+								Cause.hasInterruptsOnly(exit.cause))
+						) {
+							finish({ kind: "superseded" });
+							return;
+						}
+						if (Exit.isFailure(exit)) {
+							finish({
+								kind: "failure",
+								stage: "commit",
+								cause: Cause.squash(exit.cause),
+							});
+							return;
+						}
+						if (exit.value === CancelPageCommit) {
+							finish({ kind: "cancelled" });
+							return;
+						}
+						finish({
+							kind: "failure",
+							stage: "commit",
+							cause: new Error(
+								"commitPageFn settled without calling commit() or returning CancelPageCommit.",
+							),
+						});
+					});
+				}),
+			),
+		);
+
+		return yield* Deferred.await(decided).pipe(
+			Effect.ensuring(Fiber.interrupt(commitFiber)),
+		);
 	});
 }

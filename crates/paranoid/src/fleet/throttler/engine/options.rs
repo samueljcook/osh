@@ -1,6 +1,7 @@
 //! Explicit retry policy for exact accounting attempts; pending physical proof is not a failure count.
 
 use super::{Duration, HolderId, ThrottlerSettings, ThrottlerTimingError};
+use crate::fleet::resource_driver::ResourceAccountingTiming;
 use std::num::NonZeroUsize;
 
 /// Explicit retry cadence and failure budgets for managed Throttler accounting.
@@ -19,28 +20,36 @@ pub(crate) struct ThrottlerDriverTimingFields {
 /// Parsed accounting retry policy; pending physical proof does not consume a failure budget.
 #[derive(Clone, Copy)]
 pub(crate) struct ThrottlerDriverTiming {
-	pub(super) physical_proof_retry_interval: Duration,
-	pub(super) cleanup_retry_interval: Duration,
-	pub(super) max_consecutive_cleanup_failures: NonZeroUsize,
-	pub(super) outcome_retry_interval: Duration,
-	pub(super) max_consecutive_outcome_failures: NonZeroUsize,
+	inner: ResourceAccountingTiming,
 }
 impl ThrottlerDriverTiming {
 	/// Checks positive retry intervals and retains the explicit nonzero budgets.
 	pub fn new(fields: ThrottlerDriverTimingFields) -> Result<Self, ThrottlerTimingError> {
-		if fields.physical_proof_retry_interval.is_zero()
-			|| fields.cleanup_retry_interval.is_zero()
-			|| fields.outcome_retry_interval.is_zero()
-		{
-			return Err(ThrottlerTimingError);
-		}
-		Ok(Self {
-			physical_proof_retry_interval: fields.physical_proof_retry_interval,
-			cleanup_retry_interval: fields.cleanup_retry_interval,
-			max_consecutive_cleanup_failures: fields.max_consecutive_cleanup_failures,
-			outcome_retry_interval: fields.outcome_retry_interval,
-			max_consecutive_outcome_failures: fields.max_consecutive_outcome_failures,
-		})
+		let inner = ResourceAccountingTiming::new(
+			fields.physical_proof_retry_interval,
+			fields.cleanup_retry_interval,
+			fields.max_consecutive_cleanup_failures,
+			fields.outcome_retry_interval,
+			fields.max_consecutive_outcome_failures,
+		)
+		.ok_or(ThrottlerTimingError)?;
+		Ok(Self { inner })
+	}
+
+	pub(super) fn physical_proof_retry_interval(&self) -> Duration {
+		self.inner.physical_proof_retry_interval
+	}
+	pub(super) fn cleanup_retry_interval(&self) -> Duration {
+		self.inner.cleanup_retry_interval
+	}
+	pub(super) fn max_consecutive_cleanup_failures(&self) -> NonZeroUsize {
+		self.inner.max_consecutive_cleanup_failures
+	}
+	pub(super) fn outcome_retry_interval(&self) -> Duration {
+		self.inner.reconciliation_retry_interval
+	}
+	pub(super) fn max_consecutive_outcome_failures(&self) -> NonZeroUsize {
+		self.inner.max_consecutive_reconciliation_failures
 	}
 }
 

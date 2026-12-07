@@ -1,9 +1,4 @@
-import {
-	callWithResult,
-	createErrorResult,
-	createSuccessResult,
-	type Result,
-} from "../../results/index.ts";
+import * as Result from "effect/Result";
 
 /** A scalar form value. Null and undefined omit a submitted part. */
 export type FormFieldValue =
@@ -22,8 +17,18 @@ export type FormFields = Readonly<
 
 /** Why an object could not be converted to native FormData. */
 export type FormDataError =
-	| { readonly kind: "invalid-field"; readonly fieldName: string }
-	| { readonly kind: "failed"; readonly cause: unknown };
+	/** A property value was not a supported `FormFieldValue` or array of `FormFieldValue`. */
+	| {
+			readonly kind: "invalid-field";
+			/** Name of the field with an unsupported value. */
+			readonly fieldName: string;
+	  }
+	/** An accessor or platform `FormData` operation threw while building the payload. */
+	| {
+			readonly kind: "failed";
+			/** Underlying exception thrown during conversion. */
+			readonly cause: unknown;
+	  };
 
 /**
  * Converts an object's own enumerable fields to native FormData. Scalars become
@@ -39,46 +44,51 @@ export type FormDataError =
  */
 export function createFormData(
 	fields: FormFields,
-): Result<FormData, FormDataError> {
-	const converted = callWithResult((): Result<FormData, FormDataError> => {
-		const form = new FormData();
-		for (const [name, value] of Object.entries(fields)) {
-			for (const part of Array.isArray(value) ? value : [value]) {
-				if (part === undefined || part === null) {
-					continue;
+): Result.Result<FormData, FormDataError> {
+	const converted = Result.try({
+		try: (): Result.Result<FormData, FormDataError> => {
+			const form = new FormData();
+			for (const [name, value] of Object.entries(fields)) {
+				for (const part of Array.isArray(value) ? value : [value]) {
+					if (part === undefined || part === null) {
+						continue;
+					}
+					if (typeof part === "number" && !Number.isFinite(part)) {
+						return Result.fail({
+							kind: "invalid-field",
+							fieldName: name,
+						});
+					}
+					if (
+						typeof part === "string" ||
+						typeof part === "number" ||
+						typeof part === "bigint" ||
+						typeof part === "boolean"
+					) {
+						form.append(name, String(part));
+						continue;
+					}
+					// The native brand check accepts Blob and File values from another
+					// window without trusting a submitted toStringTag or constructor.
+					const blob = Result.try(() =>
+						Blob.prototype.slice.call(part, 0, 0),
+					);
+					if (Result.isFailure(blob)) {
+						return Result.fail({
+							kind: "invalid-field",
+							fieldName: name,
+						});
+					}
+					form.append(name, part as Blob);
 				}
-				if (typeof part === "number" && !Number.isFinite(part)) {
-					return createErrorResult({
-						kind: "invalid-field",
-						fieldName: name,
-					});
-				}
-				if (
-					typeof part === "string" ||
-					typeof part === "number" ||
-					typeof part === "bigint" ||
-					typeof part === "boolean"
-				) {
-					form.append(name, String(part));
-					continue;
-				}
-				// The native brand check accepts Blob and File values from another
-				// window without trusting a submitted toStringTag or constructor.
-				const blob = callWithResult(() =>
-					Blob.prototype.slice.call(part, 0, 0),
-				);
-				if (blob.kind === "error") {
-					return createErrorResult({
-						kind: "invalid-field",
-						fieldName: name,
-					});
-				}
-				form.append(name, part as Blob);
 			}
-		}
-		return createSuccessResult(form);
+			return Result.succeed(form);
+		},
+		catch: (cause): FormDataError => {
+			return { kind: "failed", cause };
+		},
 	});
-	return converted.kind === "error"
-		? createErrorResult({ kind: "failed", cause: converted.error })
-		: converted.value;
+	return Result.isFailure(converted)
+		? Result.fail(converted.failure)
+		: converted.success;
 }

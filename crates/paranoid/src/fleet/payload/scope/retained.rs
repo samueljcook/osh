@@ -11,25 +11,18 @@ use crate::scope::payload::managed::{ManagedPayloadError, ManagedPayloadRegistra
 use crate::scope::selection::{ScopeBindingError, ScopeSelection};
 use crate::scope::{PrimitivePayloadPolicy, ScopeError, ScopeIdentity, ScopeOwner, ScopePolicy};
 
-/// Explicit application codec retention, separate from installed payload policy and active use.
-pub(crate) enum RetainedPayloadCode {
-	/// Retains the actual typed schema for declared payload roles and complete Schema targets.
-	Schema(ManagedPayloadRegistration),
-}
-impl RetainedPayloadCode {
-	fn bind_final_candidate(
-		&self,
-		intrinsic: &PrimitiveScopeDeclaration<'_, '_>,
-		policy: ScopePolicy,
-	) -> Result<ScopeSelection, RetainedPayloadError> {
-		let ScopeOwner::Primitive(primitive) = policy.owner() else {
-			return Err(ScopeError::WrongOwner.into());
-		};
-		match (self, primitive.payload()) {
-			(Self::Schema(code), PrimitivePayloadPolicy::Schema(_)) => {
-				Ok(code.bind_final_candidate(intrinsic, policy)?)
-			}
-			_ => Err(RetainedPayloadError::ModeMismatch),
+fn bind_payload_final_candidate(
+	code: &ManagedPayloadRegistration,
+	intrinsic: &PrimitiveScopeDeclaration<'_, '_>,
+	policy: ScopePolicy,
+) -> Result<ScopeSelection, RetainedPayloadError> {
+	let ScopeOwner::Primitive(primitive) = policy.owner() else {
+		return Err(ScopeError::WrongOwner.into());
+	};
+	match primitive.payload() {
+		PrimitivePayloadPolicy::Schema(_) => Ok(code.bind_final_candidate(intrinsic, policy)?),
+		PrimitivePayloadPolicy::None | PrimitivePayloadPolicy::Opaque => {
+			Err(RetainedPayloadError::ModeMismatch)
 		}
 	}
 }
@@ -40,13 +33,13 @@ pub(crate) struct RetainedCacheEntryScopeCodeFields {
 	/// The actual shared intrinsic envelope owner.
 	pub(crate) component: Arc<CacheEntryComponent>,
 	/// Application codec retention, without selecting installed payload policy.
-	pub(crate) payload: RetainedPayloadCode,
+	pub(crate) payload: ManagedPayloadRegistration,
 }
 /// Retains actual CacheEntry scope code independently from advertised or active roles.
 pub(crate) struct RetainedCacheEntryScopeCode {
 	identity: ScopeIdentity,
 	component: Arc<CacheEntryComponent>,
-	payload: RetainedPayloadCode,
+	payload: ManagedPayloadRegistration,
 }
 impl RetainedCacheEntryScopeCode {
 	/// Retains the supplied actual owners without binding installed state.
@@ -68,14 +61,15 @@ impl RetainedCacheEntryScopeCode {
 			component: &self.component,
 		})
 	}
-	pub(crate) fn payload_code(&self) -> &RetainedPayloadCode {
+	pub(crate) fn payload_code(&self) -> &ManagedPayloadRegistration {
 		&self.payload
 	}
 	pub(crate) fn bind_final_candidate(
 		&self,
 		policy: ScopePolicy,
 	) -> Result<ScopeSelection, RetainedPayloadError> {
-		self.payload.bind_final_candidate(
+		bind_payload_final_candidate(
+			&self.payload,
 			&PrimitiveScopeDeclaration::CacheEntry(self.declaration()),
 			policy,
 		)
@@ -88,13 +82,13 @@ pub(crate) struct RetainedTopicEventScopeCodeFields {
 	/// The actual shared intrinsic envelope owner.
 	pub(crate) component: Arc<TopicEventComponent>,
 	/// Application codec retention, without selecting installed payload policy.
-	pub(crate) payload: RetainedPayloadCode,
+	pub(crate) payload: ManagedPayloadRegistration,
 }
 /// Retains actual TopicEvent scope code independently from advertised or active roles.
 pub(crate) struct RetainedTopicEventScopeCode {
 	identity: ScopeIdentity,
 	component: Arc<TopicEventComponent>,
-	payload: RetainedPayloadCode,
+	payload: ManagedPayloadRegistration,
 }
 impl RetainedTopicEventScopeCode {
 	/// Retains the supplied actual owners without binding installed state.
@@ -116,14 +110,15 @@ impl RetainedTopicEventScopeCode {
 			component: &self.component,
 		})
 	}
-	pub(crate) fn payload_code(&self) -> &RetainedPayloadCode {
+	pub(crate) fn payload_code(&self) -> &ManagedPayloadRegistration {
 		&self.payload
 	}
 	pub(crate) fn bind_final_candidate(
 		&self,
 		policy: ScopePolicy,
 	) -> Result<ScopeSelection, RetainedPayloadError> {
-		self.payload.bind_final_candidate(
+		bind_payload_final_candidate(
+			&self.payload,
 			&PrimitiveScopeDeclaration::TopicEvent(self.declaration()),
 			policy,
 		)

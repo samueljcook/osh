@@ -29,15 +29,13 @@
 use std::marker::PhantomData;
 
 use sqlx::postgres::{PgQueryResult, PgRow};
-use sqlx::{Decode, Executor, FromRow, Postgres, RawSql, Row, SqlSafeStr, Type};
+use sqlx::{Decode, Executor, FromRow, Postgres, RawSql, Row, SqlSafeStr, SqlStr, Type};
 
 use super::portable_query_literal::PortableQueryArgument;
 use super::portable_query_template::PortableQueryTemplate;
 use super::{DatabaseError, PortableQueryBindError, PortableQueryTemplateError};
 
-/// The operation label of a portable query that fails. An operation of Paranoid that runs a
-/// portable query replaces the label with its own.
-const PORTABLE_QUERY_LABEL: &str = "db.portable_query";
+use crate::contract::constants::DB_PORTABLE_QUERY_LABEL as PORTABLE_QUERY_LABEL;
 
 /// Constructs an unparameterized SQLx query using Postgres simple-query protocol.
 ///
@@ -97,20 +95,15 @@ impl PortableQueryBuildFailure {
 /// strings must use explicit `E'...'` syntax; ordinary-string backslashes are rejected so
 /// parsing cannot vary with `standard_conforming_strings`.
 pub fn portable_query(sql: impl SqlSafeStr) -> PortableQuery {
-	let sql = sql.into_sql_str();
-	match PortableQueryTemplate::parse(sql.as_str()) {
-		Ok(template) => PortableQuery {
-			statement: template.to_statement(),
-			build: Ok(PortableQueryBuild {
-				template,
-				fragments: Vec::new(),
-			}),
-		},
-		Err(error) => PortableQuery {
-			statement: sql.as_str().to_owned(),
-			build: Err(PortableQueryBuildFailure::Template(error)),
-		},
-	}
+	let statement = sql.into_sql_str();
+	let build = match PortableQueryTemplate::parse(statement.as_str()) {
+		Ok(template) => Ok(PortableQueryBuild {
+			template,
+			fragments: Vec::new(),
+		}),
+		Err(error) => Err(PortableQueryBuildFailure::Template(error)),
+	};
+	PortableQuery { statement, build }
 }
 
 /// Constructs a typed pooler-safe Postgres query.
@@ -142,7 +135,7 @@ where
 
 /// Constructs a portable query from a template that Paranoid owns. A template that does not
 /// parse is a defect in Paranoid, so this panics instead of returning the error.
-pub fn owned_portable_query(sql: impl SqlSafeStr) -> PortableQuery {
+pub(crate) fn owned_portable_query(sql: impl SqlSafeStr) -> PortableQuery {
 	let query = portable_query(sql);
 	assert!(
 		query.build.is_ok(),
@@ -152,7 +145,7 @@ pub fn owned_portable_query(sql: impl SqlSafeStr) -> PortableQuery {
 }
 
 /// The typed form of [`owned_portable_query`].
-pub fn owned_portable_query_as<O>(sql: impl SqlSafeStr) -> PortableQueryAs<O>
+pub(crate) fn owned_portable_query_as<O>(sql: impl SqlSafeStr) -> PortableQueryAs<O>
 where
 	O: for<'r> FromRow<'r, PgRow>,
 {
@@ -163,7 +156,7 @@ where
 }
 
 /// The scalar form of [`owned_portable_query`].
-pub fn owned_portable_query_scalar<O>(sql: impl SqlSafeStr) -> PortableQueryScalar<O>
+pub(crate) fn owned_portable_query_scalar<O>(sql: impl SqlSafeStr) -> PortableQueryScalar<O>
 where
 	O: for<'r> Decode<'r, Postgres> + Type<Postgres>,
 {
@@ -181,7 +174,7 @@ where
 #[derive(Debug)]
 pub struct PortableQuery {
 	/// The template as the statement that a failure names, which holds no values.
-	statement: String,
+	statement: SqlStr,
 	build: Result<PortableQueryBuild, PortableQueryBuildFailure>,
 }
 
@@ -268,7 +261,7 @@ impl PortableQuery {
 			.map_err(|failure| failure.clone().into_driver_error())?;
 		let sql = build
 			.template
-			.render(&build.fragments)
+			.render(self.statement.as_str(), &build.fragments)
 			.map_err(|error| PortableQueryBuildFailure::Template(error).into_driver_error())?;
 		Ok(unparameterized_simple_query(sqlx::AssertSqlSafe(sql)))
 	}
@@ -276,7 +269,7 @@ impl PortableQuery {
 	/// The failure of this query: the driver's error behind a [`DatabaseError`] that names the
 	/// template, which holds no values, as its statement.
 	fn to_database_error(&self, driver_error: sqlx::Error) -> DatabaseError {
-		DatabaseError::for_statement(PORTABLE_QUERY_LABEL, &self.statement, driver_error)
+		DatabaseError::for_statement(PORTABLE_QUERY_LABEL, self.statement.as_str(), driver_error)
 	}
 
 	async fn fetch_one_row<'e, E>(&self, executor: E) -> Result<PgRow, DatabaseError>
@@ -315,6 +308,48 @@ impl PortableQuery {
 		raw_sql
 			.fetch_optional(executor)
 			.await
+			.map_err(|error| self.to_database_error(error))
+	}
+
+	async fn fetch_one_mapped<'e, E, O>(
+		&self,
+		executor: E,
+		decode: impl FnOnce(&PgRow) -> Result<O, sqlx::Error>,
+	) -> Result<O, DatabaseError>
+	where
+		E: Executor<'e, Database = Postgres>,
+	{
+		let row = self.fetch_one_row(executor).await?;
+		decode(&row).map_err(|error| self.to_database_error(error))
+	}
+
+	async fn fetch_all_mapped<'e, E, O>(
+		&self,
+		executor: E,
+		mut decode: impl FnMut(&PgRow) -> Result<O, sqlx::Error>,
+	) -> Result<Vec<O>, DatabaseError>
+	where
+		E: Executor<'e, Database = Postgres>,
+	{
+		let rows = self.fetch_all_rows(executor).await?;
+		rows.iter()
+			.map(&mut decode)
+			.collect::<Result<_, _>>()
+			.map_err(|error| self.to_database_error(error))
+	}
+
+	async fn fetch_optional_mapped<'e, E, O>(
+		&self,
+		executor: E,
+		decode: impl FnOnce(&PgRow) -> Result<O, sqlx::Error>,
+	) -> Result<Option<O>, DatabaseError>
+	where
+		E: Executor<'e, Database = Postgres>,
+	{
+		self.fetch_optional_row(executor)
+			.await?
+			.map(|row| decode(&row))
+			.transpose()
 			.map_err(|error| self.to_database_error(error))
 	}
 
@@ -404,8 +439,9 @@ where
 	where
 		E: Executor<'e, Database = Postgres>,
 	{
-		let row = self.inner.fetch_one_row(executor).await?;
-		O::from_row(&row).map_err(|error| self.inner.to_database_error(error))
+		self.inner
+			.fetch_one_mapped(executor, |row| O::from_row(row))
+			.await
 	}
 
 	/// Fetches every row, each decoded as `O`. See [`PortableQueryAs::fetch_one`] for the
@@ -414,11 +450,9 @@ where
 	where
 		E: Executor<'e, Database = Postgres>,
 	{
-		let rows = self.inner.fetch_all_rows(executor).await?;
-		rows.iter()
-			.map(O::from_row)
-			.collect::<Result<_, _>>()
-			.map_err(|error| self.inner.to_database_error(error))
+		self.inner
+			.fetch_all_mapped(executor, |row| O::from_row(row))
+			.await
 	}
 
 	/// Fetches at most one row, decoded as `O`. See [`PortableQueryAs::fetch_one`] for the
@@ -428,11 +462,8 @@ where
 		E: Executor<'e, Database = Postgres>,
 	{
 		self.inner
-			.fetch_optional_row(executor)
-			.await?
-			.map(|row| O::from_row(&row))
-			.transpose()
-			.map_err(|error| self.inner.to_database_error(error))
+			.fetch_optional_mapped(executor, |row| O::from_row(row))
+			.await
 	}
 }
 
@@ -478,9 +509,9 @@ where
 	where
 		E: Executor<'e, Database = Postgres>,
 	{
-		let row = self.inner.fetch_one_row(executor).await?;
-		row.try_get(0)
-			.map_err(|error| self.inner.to_database_error(error))
+		self.inner
+			.fetch_one_mapped(executor, |row| row.try_get(0))
+			.await
 	}
 
 	/// Fetches every row's first column, each decoded as `O`. See
@@ -489,11 +520,9 @@ where
 	where
 		E: Executor<'e, Database = Postgres>,
 	{
-		let rows = self.inner.fetch_all_rows(executor).await?;
-		rows.iter()
-			.map(|row| row.try_get(0))
-			.collect::<Result<_, _>>()
-			.map_err(|error| self.inner.to_database_error(error))
+		self.inner
+			.fetch_all_mapped(executor, |row| row.try_get(0))
+			.await
 	}
 
 	/// Fetches at most one row's first column, decoded as `O`. See
@@ -503,10 +532,7 @@ where
 		E: Executor<'e, Database = Postgres>,
 	{
 		self.inner
-			.fetch_optional_row(executor)
-			.await?
-			.map(|row| row.try_get(0))
-			.transpose()
-			.map_err(|error| self.inner.to_database_error(error))
+			.fetch_optional_mapped(executor, |row| row.try_get(0))
+			.await
 	}
 }

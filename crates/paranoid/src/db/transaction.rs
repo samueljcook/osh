@@ -7,39 +7,21 @@ use super::{Database, DatabaseError, TransactionFailure, Tx, WriteDatabase, Writ
 
 /// Runs `work_fn` in a write transaction that the handle supplies or joins. The error type
 /// builds its own failures for the transaction control statements.
-pub async fn run_transaction_write<R, E: TransactionFailure>(
+pub(crate) async fn run_transaction_write<R, E: TransactionFailure>(
 	database: impl WriteDatabase,
 	operation_label: &'static str,
 	work_fn: impl AsyncFnOnce(&mut WriteTx<'_>) -> Result<R, E>,
 ) -> Result<R, E> {
-	database
-		.run_write(
-			operation_label,
-			E::from_database_error,
-			|_operation_label, error, rollback_error| {
-				E::from_rollback_failure(error, rollback_error)
-			},
-			work_fn,
-		)
-		.await
+	database.run_write(operation_label, work_fn).await
 }
 
 /// The read counterpart of [`run_transaction_write`].
-pub async fn run_transaction_read<R, E: TransactionFailure>(
+pub(crate) async fn run_transaction_read<R, E: TransactionFailure>(
 	database: impl Database,
 	operation_label: &'static str,
 	work_fn: impl AsyncFnOnce(&mut Tx<'_>) -> Result<R, E>,
 ) -> Result<R, E> {
-	database
-		.run_read(
-			operation_label,
-			E::from_database_error,
-			|_operation_label, error, rollback_error| {
-				E::from_rollback_failure(error, rollback_error)
-			},
-			work_fn,
-		)
-		.await
+	database.run_read(operation_label, work_fn).await
 }
 
 /// Finishes the pool-owned transaction of an operation that failed with `error`: rolls the
@@ -54,26 +36,24 @@ async fn finish_pool_owned_failed_transaction<E>(
 	operation_label: &'static str,
 	tx: Tx<'_>,
 	error: E,
-	build_rollback_error: impl FnOnce(&'static str, E, DatabaseError) -> E,
+	build_rollback_error: impl FnOnce(E, DatabaseError) -> E,
 ) -> E {
 	let statement_was_interrupted = tx.statement_was_interrupted();
 	match tx.rollback().await {
 		Ok(()) => error,
 		Err(_) if statement_was_interrupted => error,
-		Err(rollback_error) => build_rollback_error(
-			operation_label,
-			error,
-			rollback_error.with_operation_label(operation_label),
-		),
+		Err(rollback_error) => {
+			build_rollback_error(error, rollback_error.with_operation_label(operation_label))
+		}
 	}
 }
 
-pub async fn finish_pool_owned_write_transaction_and_preserve_rollback_error<T, E>(
+pub(crate) async fn finish_pool_owned_write_transaction_and_preserve_rollback_error<T, E>(
 	operation_label: &'static str,
 	tx: WriteTx<'_>,
 	result: Result<T, E>,
 	build_database_error: impl FnOnce(DatabaseError) -> E,
-	build_rollback_error: impl FnOnce(&'static str, E, DatabaseError) -> E,
+	build_rollback_error: impl FnOnce(E, DatabaseError) -> E,
 ) -> Result<T, E> {
 	match result {
 		Ok(value) => {
@@ -100,7 +80,7 @@ pub(crate) async fn finish_pool_owned_rollback_only_transaction_and_preserve_rol
 	tx: Tx<'_>,
 	result: Result<T, E>,
 	build_database_error: impl FnOnce(DatabaseError) -> E,
-	build_rollback_error: impl FnOnce(&'static str, E, DatabaseError) -> E,
+	build_rollback_error: impl FnOnce(E, DatabaseError) -> E,
 ) -> Result<T, E> {
 	match result {
 		Ok(value) => {
@@ -129,7 +109,7 @@ pub(crate) async fn finish_pool_owned_write_transaction_rolled_back_and_preserve
 	tx: WriteTx<'_>,
 	result: Result<T, E>,
 	build_database_error: impl FnOnce(DatabaseError) -> E,
-	build_rollback_error: impl FnOnce(&'static str, E, DatabaseError) -> E,
+	build_rollback_error: impl FnOnce(E, DatabaseError) -> E,
 ) -> Result<T, E> {
 	finish_pool_owned_rollback_only_transaction_and_preserve_rollback_error(
 		operation_label,
@@ -159,14 +139,14 @@ pub(crate) async fn run_transaction_write_rolled_back<R, E: TransactionFailure>(
 		tx.tx,
 		result,
 		E::from_database_error,
-		|_operation_label, error, rollback_error| E::from_rollback_failure(error, rollback_error),
+		E::from_rollback_failure,
 	)
 	.await
 }
 
 /// The caller publishes the registration's actual receipt before awaiting this runner.
 /// Its callback receives the same transaction but supplies no lifetime registration.
-pub async fn run_registered_transaction_write<R, E: TransactionFailure>(
+pub(crate) async fn run_registered_transaction_write<R, E: TransactionFailure>(
 	pool: &WritePool,
 	operation_label: &'static str,
 	registration: OwnedTransactionRegistration,
@@ -182,14 +162,14 @@ pub async fn run_registered_transaction_write<R, E: TransactionFailure>(
 		tx,
 		result,
 		E::from_database_error,
-		|_operation, error, rollback_error| E::from_rollback_failure(error, rollback_error),
+		E::from_rollback_failure,
 	)
 	.await
 }
 
 /// Executes a fixed READ ONLY observation and publishes it only after known rollback.
 /// Its registration and receipt cover acquisition, BEGIN and the actual ending.
-pub async fn run_registered_transaction_read<R, E: TransactionFailure>(
+pub(crate) async fn run_registered_transaction_read<R, E: TransactionFailure>(
 	pool: &WritePool,
 	operation_label: &'static str,
 	registration: OwnedTransactionRegistration,
@@ -205,7 +185,7 @@ pub async fn run_registered_transaction_read<R, E: TransactionFailure>(
 		tx,
 		result,
 		E::from_database_error,
-		|_operation, error, rollback_error| E::from_rollback_failure(error, rollback_error),
+		E::from_rollback_failure,
 	)
 	.await
 }

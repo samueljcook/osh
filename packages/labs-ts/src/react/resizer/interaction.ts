@@ -1,4 +1,4 @@
-import { callWithResult } from "primitives-ts/results";
+import * as Result from "effect/Result";
 import {
 	useCallback,
 	useRef,
@@ -327,11 +327,11 @@ export function useGrabAreaInteraction({
 			const element = event.currentTarget;
 			const pointerId = event.pointerId;
 			commitHover(groupState, target);
-			const captured = callWithResult(() => {
+			const captured = Result.try(() => {
 				return element.setPointerCapture(pointerId);
 			});
-			if (captured.kind === "error") {
-				globalThis.reportError(captured.error);
+			if (Result.isFailure(captured)) {
+				globalThis.reportError(captured.failure);
 				return;
 			}
 			setDragState(groupState, {
@@ -342,13 +342,20 @@ export function useGrabAreaInteraction({
 					pointerId,
 					positions: target.regions.map((region) => {
 						const state = getResizableRegionState(region);
+						const startSize = state.sizeValue.getValue();
+						const restoreSizeOnCollapse =
+							state.collapse.kind === "collapsible" &&
+							state.collapse.expansion.kind === "collapsed"
+								? state.collapse.expansion.restoreSize
+								: startSize;
 						return {
 							state,
 							startCoordinate: toPointerCoordinate(
 								state.edge,
 								event,
 							),
-							startSize: state.sizeValue.getValue(),
+							startSize,
+							restoreSizeOnCollapse,
 						};
 					}),
 				},
@@ -366,14 +373,19 @@ export function useGrabAreaInteraction({
 			) {
 				return;
 			}
-			for (const { state, startCoordinate, startSize } of ownership.drag
-				.positions) {
+			for (const {
+				state,
+				startCoordinate,
+				startSize,
+				restoreSizeOnCollapse,
+			} of ownership.drag.positions) {
 				const delta =
 					toPointerCoordinate(state.edge, event) - startCoordinate;
 				applyRegionSizeUpdate({
 					state,
 					nextSize: startSize + delta * toResizeDirection(state.edge),
 					allowSnapCollapse: true,
+					restoreSizeOnCollapse,
 				});
 			}
 		},

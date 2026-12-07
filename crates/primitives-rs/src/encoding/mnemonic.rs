@@ -212,7 +212,7 @@ fn word_index(word: &str, index: usize) -> Result<usize, MnemonicDecodeError> {
 }
 fn checksum(bytes: &[u8]) -> u32 {
 	let mut hasher = blake3::Hasher::new();
-	hasher.update(b"mnemonic-codec/v1/checksum");
+	hasher.update(crate::contract::MNEMONIC_CHECKSUM_DOMAIN);
 	hasher.update(&(bytes.len() as u64).to_be_bytes());
 	hasher.update(bytes);
 	let mut hash = hasher.finalize();

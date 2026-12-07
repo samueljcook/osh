@@ -33,7 +33,7 @@ mod document_indexes;
 pub(crate) use document_indexes::DocumentIndexCodecError;
 use document_indexes::{DocumentIndexWire, check_unique_indexes};
 
-const BACKEND_SCHEMA: &str = "paranoid.pg-backend-registration";
+use crate::contract::constants::PG_BACKEND_REGISTRATION_SCHEMA as BACKEND_SCHEMA;
 const BACKEND_REPRESENTATION_VERSION: u32 = 1;
 
 /// One actual immutable codec registry; clones of storage bindings share its exact instance.

@@ -1,5 +1,6 @@
 //! Bounded Cookie parsing and ordinary Set-Cookie validation and identity.
 
+use crate::contract::{COOKIE_PREFIX_HOST, COOKIE_PREFIX_SECURE};
 use cookie::{Cookie, SameSite};
 use http::{HeaderMap, HeaderValue, header};
 use std::fmt;
@@ -130,8 +131,8 @@ fn validate_and_render_set_cookie(cookie: &Cookie<'_>) -> Result<HeaderValue, Co
 		|| cookie.partitioned() == Some(true)
 		|| cookie.secure().is_none() && cookie.same_site() == Some(SameSite::None);
 	let name = cookie.name();
-	if (has_prefix_ignoring_ascii_case(name, "__Secure-") && !secure)
-		|| (has_prefix_ignoring_ascii_case(name, "__Host-")
+	if (has_prefix_ignoring_ascii_case(name, COOKIE_PREFIX_SECURE) && !secure)
+		|| (has_prefix_ignoring_ascii_case(name, COOKIE_PREFIX_HOST)
 			&& !(secure && cookie.path() == Some("/") && cookie.domain().is_none()))
 	{
 		return Err(CookieError::InvalidPrefixAttributes);
@@ -157,11 +158,7 @@ pub fn same_cookie_identity(first: &Cookie<'_>, second: &Cookie<'_>) -> bool {
 }
 
 pub(crate) fn validate_name(name: &str) -> Result<(), CookieError> {
-	if name.is_empty()
-		|| !name
-			.bytes()
-			.all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-	{
+	if name.is_empty() || !name.bytes().all(crate::http::syntax::is_http_token_byte) {
 		return Err(CookieError::InvalidName);
 	}
 	Ok(())

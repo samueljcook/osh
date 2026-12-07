@@ -8,7 +8,8 @@ use crate::queue::{
 	QueueJobComponent,
 	upgrade::{QueueJobPayloadStage, policy_stage, writer_stage},
 };
-use crate::upgrade::work::queue_checkpoint::{QueueJobCheckpointError, QueueJobScanProgress};
+use crate::upgrade::work::ScanProgress;
+use crate::upgrade::work::queue_checkpoint::QueueJobCheckpointError;
 
 pub(super) fn collect(
 	selection: &mut NativeUpgradeSelection,
@@ -42,8 +43,8 @@ pub(super) fn collect(
 		}
 		(QueueJobPayloadStage::Separating, Some(checkpoint)) => {
 			selection.steps.push(match checkpoint.progress() {
-				QueueJobScanProgress::Scanning { .. } => PgUpgradeStep::ConvertQueueJobs,
-				QueueJobScanProgress::Scanned { .. } => PgUpgradeStep::FinalizeQueueJobReaders,
+				ScanProgress::Scanning { .. } => PgUpgradeStep::ConvertQueueJobs,
+				ScanProgress::Scanned { .. } => PgUpgradeStep::FinalizeQueueJobReaders,
 			})
 		}
 		_ => return Err(crate::queue::upgrade::QueueJobUpgradeError::UnsupportedPolicy.into()),

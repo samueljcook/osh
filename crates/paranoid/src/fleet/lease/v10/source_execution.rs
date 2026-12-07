@@ -15,10 +15,12 @@ use crate::fleet::lease::state::{LeaseAcquisition, TentativeLeaseAuthority};
 use crate::fleet::lease::{Claim, ClaimDuration, ClaimError, LeaseKey, OperationError, Token};
 use crate::records::postgres::StateMutationCompletion;
 
-const LOCK_CLAIM_LABEL: &str = "lease.source.coexistence.lock_claim";
-const LOCK_COUNTER_LABEL: &str = "lease.source.coexistence.lock_counter";
-const SEED_FIRST_FENCE_LABEL: &str = "lease.source.coexistence.seed_first_fence";
-const OBSERVE_INTEGRITY_LABEL: &str = "lease.source.coexistence.observe_integrity";
+use crate::contract::constants::{
+	LEASE_SOURCE_COEXISTENCE_LOCK_CLAIM_LABEL as LOCK_CLAIM_LABEL,
+	LEASE_SOURCE_COEXISTENCE_LOCK_COUNTER_LABEL as LOCK_COUNTER_LABEL,
+	LEASE_SOURCE_COEXISTENCE_OBSERVE_INTEGRITY_LABEL as OBSERVE_INTEGRITY_LABEL,
+	LEASE_SOURCE_COEXISTENCE_SEED_FIRST_FENCE_LABEL as SEED_FIRST_FENCE_LABEL,
+};
 
 /// Integrity observations retain the logical key without copying private claim material.
 #[derive(Clone, Copy, Debug)]

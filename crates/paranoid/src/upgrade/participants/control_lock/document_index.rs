@@ -15,7 +15,7 @@ use crate::upgrade::participants::document_index::DocumentIndexRegistrationError
 
 use super::{InspectionState, PgParticipantControlLock};
 
-const CREATE_LABEL: &str = "db.state_storage.document_index.create";
+use crate::contract::constants::DB_STATE_STORAGE_DOCUMENT_INDEX_CREATE_LABEL as CREATE_LABEL;
 
 /// Physical inspection has no registration, Ready or adoption effect.
 #[derive(Debug, thiserror::Error)]

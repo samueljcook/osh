@@ -1,22 +1,22 @@
 [package]
 name = "paranoid-macros"
-version = "0.0.1-pre.12"
+version = "0.0.1-pre.13"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/samueljcook/osh"
 description = "Procedural macros for paranoid"
 publish = false
-include = ["/Cargo.toml", "/LICENSE", "/src/**/*.rs"]
+include = ["/Cargo.toml", "/LICENSE", "/src/**/*.rs", "!**/tests/**"]
 
 [lib]
 proc-macro = true
 
 [dependencies]
-paranoid-sql-lexer = { path = "../paranoid-sql-lexer", version = "0.0.1-pre.12" }
+paranoid-sql-lexer = { path = "../paranoid-sql-lexer", version = "0.0.1-pre.13" }
 proc-macro2 = "1"
 quote = "1"
-syn = { version = "2", features = ["full"] }
+syn = { version = "3", features = ["full"] }
 
 [package.metadata.release]
 family = "paranoid"

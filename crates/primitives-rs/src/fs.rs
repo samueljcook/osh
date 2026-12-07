@@ -36,9 +36,9 @@ mod publication;
 mod secret;
 
 pub use copy::{CopyDirError, CopyDirOptions, CopyDirOutcome, CopyFileOptions, FileCopySource};
-pub use dir::Dir;
+pub use dir::{Dir, DirEntry, DirEntryKind, ReadDir};
 #[cfg(feature = "process-lock")]
-pub(crate) use dir::apply_permissions;
+pub(crate) use dir::{apply_permissions, clear_nonblocking};
 #[cfg(feature = "fs-json")]
 pub use json::{JsonFileError, WriteJsonOptions};
 pub use options::{
@@ -46,6 +46,8 @@ pub use options::{
 	WriteFromReaderOptions, WriteMode, WriteOptions, WriteOutcome,
 };
 pub use path::{InvalidRelativePath, RelativePath};
+#[cfg(all(feature = "sqlite-backup", unix))]
+pub(crate) use publication::probe_platform_default_mode;
 #[cfg(feature = "fs-secret")]
 pub use secret::PermissionChangeOptions;
 

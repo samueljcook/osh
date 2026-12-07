@@ -1,21 +1,30 @@
-import { ENGLISH_WORDS } from "../../encoding/english-words/index.ts";
+import * as Result from "effect/Result";
+import { ENGLISH_WORDS } from "../../encoding/english-words.ts";
 import type { RandomBytesError } from "../../random/secure-bytes/index.ts";
-import type { Result } from "../../results/index.ts";
-import { callWithResult, createErrorResult } from "../../results/index.ts";
-import type { RandomWordIdError, RandomWordIdOptions } from "./index.ts";
+
+/** A malformed word count or a secure-randomness failure. */
+export type RandomWordIdError =
+	/** Requested word count is not a positive integer up to 4,294,967,295. */
+	{ readonly kind: "invalid-length" } | RandomBytesError;
+
+/** Explicit word count for a hyphen-separated English identifier. */
+export type RandomWordIdOptions = {
+	/** A positive integer at most 4,294,967,295, the JavaScript array length limit. */
+	readonly wordCount: number;
+};
 
 export function generateRandomWordIdWithSource(
 	{ wordCount }: RandomWordIdOptions,
 	randomFillFn: (
 		output: Uint8Array<ArrayBuffer>,
-	) => Result<void, RandomBytesError>,
-): Result<string, RandomWordIdError> {
+	) => Result.Result<void, RandomBytesError>,
+): Result.Result<string, RandomWordIdError> {
 	if (
 		!Number.isSafeInteger(wordCount) ||
 		wordCount <= 0 ||
 		wordCount > 0xffff_ffff
 	) {
-		return createErrorResult({ kind: "invalid-length" });
+		return Result.fail({ kind: "invalid-length" });
 	}
 	const words: Array<string> = [];
 	const random = new Uint8Array(Math.min(wordCount, 128) * 2);
@@ -24,10 +33,10 @@ export function generateRandomWordIdWithSource(
 		const count = Math.min(wordCount - words.length, random.length / 2);
 		const chunk = random.subarray(0, count * 2);
 		const filled = randomFillFn(chunk);
-		if (filled.kind === "error") {
+		if (Result.isFailure(filled)) {
 			words.fill("");
 			random.fill(0);
-			return filled;
+			return Result.fail(filled.failure);
 		}
 		for (let index = 0; index < chunk.length; index += 2) {
 			// Each 11-bit index has 32 preimages among uniformly random 16-bit samples.
@@ -36,8 +45,10 @@ export function generateRandomWordIdWithSource(
 		}
 	}
 	random.fill(0);
-	const text = callWithResult(() => words.join("-"));
-	return text.kind === "error"
-		? createErrorResult({ kind: "invalid-length" })
-		: text;
+	return Result.try({
+		try: () => words.join("-"),
+		catch: (): RandomWordIdError => {
+			return { kind: "invalid-length" };
+		},
+	});
 }

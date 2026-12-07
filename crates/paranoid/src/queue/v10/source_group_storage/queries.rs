@@ -6,7 +6,7 @@ use crate::queue::v10::schema_model::QueueProjectionField;
 use crate::queue::{QueueColumn, QueueSchemaLayout};
 use crate::records::postgres::v10::source_timestamp::append_timestamp_projection;
 
-pub(super) const CLOCK_AND_ISOLATION_SQL: &str = "SELECT pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp()) OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8 AS observed_at, pg_catalog.current_setting('transaction_isolation') AS isolation";
+pub(super) use crate::contract::constants::PG_CLOCK_AND_ISOLATION_SQL as CLOCK_AND_ISOLATION_SQL;
 
 pub(super) struct SourceQueries {
 	pub(super) jobs: AuditedSql,

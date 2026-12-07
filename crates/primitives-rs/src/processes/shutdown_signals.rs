@@ -96,25 +96,55 @@ enum NativeListener {
 impl ShutdownSignalListener {
 	/// Installs every requested listener on the active Tokio I/O runtime.
 	///
+	/// On Unix, Tokio delivers signal notifications to its runtime through a
+	/// non-blocking `UnixStream` socket pair, and its signal handler ignores
+	/// wakeup write failures. Before installing any handler, this constructor
+	/// verifies that the process can create a non-blocking Unix stream socket
+	/// pair and deliver one byte across it. If a sandbox denies creation or
+	/// sending (for example with `EPERM`), this constructor returns
+	/// [`ShutdownSignalError::Registration`] without registering handlers.
+	///
 	/// Registration errors are returned without substituting a different signal.
 	/// If a later registration fails, Tokio may retain a process-wide handler for
 	/// a signal that was registered earlier in this call.
 	pub fn new(signals: &[ShutdownSignal]) -> Result<Self, ShutdownSignalError> {
-		if signals.is_empty() {
-			return Err(ShutdownSignalError::EmptySignalList);
-		}
-		if let Some(&duplicate) = signals
-			.iter()
-			.enumerate()
-			.find_map(|(index, signal)| signals[..index].contains(signal).then_some(signal))
+		#[cfg(unix)]
 		{
-			return Err(ShutdownSignalError::DuplicateSignal(duplicate));
+			Self::new_with_wakeup_check(signals, verify_unix_signal_wakeup)
 		}
+		#[cfg(windows)]
+		{
+			Self::new_inner(signals)
+		}
+	}
+
+	#[cfg(unix)]
+	fn new_with_wakeup_check(
+		signals: &[ShutdownSignal],
+		check_wakeup: impl FnOnce() -> io::Result<()>,
+	) -> Result<Self, ShutdownSignalError> {
+		validate_signal_list(signals)?;
 		if tokio::runtime::Handle::try_current().is_err() {
 			return Err(ShutdownSignalError::Registration(io::Error::other(
 				"an active Tokio runtime is required",
 			)));
 		}
+		check_wakeup().map_err(ShutdownSignalError::Registration)?;
+		Self::register_all(signals)
+	}
+
+	#[cfg(windows)]
+	fn new_inner(signals: &[ShutdownSignal]) -> Result<Self, ShutdownSignalError> {
+		validate_signal_list(signals)?;
+		if tokio::runtime::Handle::try_current().is_err() {
+			return Err(ShutdownSignalError::Registration(io::Error::other(
+				"an active Tokio runtime is required",
+			)));
+		}
+		Self::register_all(signals)
+	}
+
+	fn register_all(signals: &[ShutdownSignal]) -> Result<Self, ShutdownSignalError> {
 		let listeners = signals
 			.iter()
 			.map(|&signal| {
@@ -175,6 +205,117 @@ impl Listener {
 		}
 	}
 }
+fn validate_signal_list(signals: &[ShutdownSignal]) -> Result<(), ShutdownSignalError> {
+	if signals.is_empty() {
+		return Err(ShutdownSignalError::EmptySignalList);
+	}
+	if let Some(&duplicate) = signals
+		.iter()
+		.enumerate()
+		.find_map(|(index, signal)| signals[..index].contains(signal).then_some(signal))
+	{
+		return Err(ShutdownSignalError::DuplicateSignal(duplicate));
+	}
+	Ok(())
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct UnixSignalWakeupError {
+	context: &'static str,
+	source: io::Error,
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for UnixSignalWakeupError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "{}: {}", self.context, self.source)
+	}
+}
+
+#[cfg(unix)]
+impl std::error::Error for UnixSignalWakeupError {
+	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		Some(&self.source)
+	}
+}
+
+#[cfg(unix)]
+fn unix_signal_wakeup_error(context: &'static str, source: io::Error) -> io::Error {
+	io::Error::new(source.kind(), UnixSignalWakeupError { context, source })
+}
+
+#[cfg(unix)]
+fn verify_unix_signal_wakeup() -> io::Result<()> {
+	verify_unix_signal_wakeup_with(std::os::unix::net::UnixStream::pair)
+}
+
+#[cfg(unix)]
+fn verify_unix_signal_wakeup_with<F>(create_pair: F) -> io::Result<()>
+where
+	F: FnOnce() -> io::Result<(
+		std::os::unix::net::UnixStream,
+		std::os::unix::net::UnixStream,
+	)>,
+{
+	use std::io::{Read, Write};
+
+	let (mut receiver, mut sender) = create_pair().map_err(|error| {
+		unix_signal_wakeup_error(
+			"Unix signal delivery requires creating a connected Unix stream socket pair",
+			error,
+		)
+	})?;
+	receiver.set_nonblocking(true).map_err(|error| {
+		unix_signal_wakeup_error(
+			"Unix signal delivery requires non-blocking Unix stream sockets",
+			error,
+		)
+	})?;
+	sender.set_nonblocking(true).map_err(|error| {
+		unix_signal_wakeup_error(
+			"Unix signal delivery requires non-blocking Unix stream sockets",
+			error,
+		)
+	})?;
+	let written = loop {
+		match sender.write(&[1]) {
+			Ok(count) => break count,
+			Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+			Err(error) => {
+				return Err(unix_signal_wakeup_error(
+					"Unix signal delivery requires sending bytes across a connected Unix stream socket pair",
+					error,
+				));
+			}
+		}
+	};
+	if written != 1 {
+		return Err(io::Error::other(
+			"Unix signal wakeup socket pair did not accept a wakeup byte",
+		));
+	}
+	let mut byte = [0u8; 1];
+	let read = loop {
+		match receiver.read(&mut byte) {
+			Ok(count) => break count,
+			Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+			Err(error) => {
+				return Err(unix_signal_wakeup_error(
+					"Unix signal delivery requires reading bytes from a connected Unix stream socket pair",
+					error,
+				));
+			}
+		}
+	};
+	if read != 1 || byte != [1] {
+		return Err(io::Error::other(
+			"Unix signal wakeup socket pair did not deliver the wakeup byte",
+		));
+	}
+	Ok(())
+}
+
 #[cfg(unix)]
 fn register(signal: ShutdownSignal) -> io::Result<NativeListener> {
 	use tokio::signal::unix::{SignalKind, signal as register};

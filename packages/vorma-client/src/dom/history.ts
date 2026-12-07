@@ -1,11 +1,7 @@
-import {
-	callWithResult,
-	createErrorResult,
-	type Result,
-} from "primitives-ts/results";
-import { BROWSER_STATE_PROTOCOL } from "../protocol/constants.js";
-import { createRandomId } from "./random-id.js";
-import type { ScrollPosition } from "./scroll.js";
+import * as Result from "effect/Result";
+import { BROWSER_STATE_PROTOCOL } from "../protocol/contract.ts";
+import { createRandomId } from "../random-id.ts";
+import type { ScrollPosition } from "./scroll.ts";
 
 /*
 Vorma owns the browser application's history entries. It stores navigation user
@@ -128,11 +124,11 @@ function readNavigationIndex(): number | undefined {
 }
 
 /** Reads native user state and Vorma's entry fields without imposing a user-data codec. */
-export function readBrowserHistoryEntry(): Result<
+export function readBrowserHistoryEntry(): Result.Result<
 	BrowserHistoryEntry,
 	HistoryStateError
 > {
-	const read = callWithResult(() => {
+	const read = Result.try(() => {
 		const state = readStateRecord(window.history.state);
 		const entryKey = state[ENTRY_KEY_FIELD];
 		return {
@@ -143,12 +139,12 @@ export function readBrowserHistoryEntry(): Result<
 			navigationIndex: readNavigationIndex(),
 		};
 	});
-	return read.kind === "ok"
-		? read
-		: createErrorResult({
+	return Result.isSuccess(read)
+		? Result.succeed(read.success)
+		: Result.fail({
 				kind: "history-state-error",
 				msg: "The browser refused the history read",
-				cause: read.error,
+				cause: read.failure,
 			});
 }
 
@@ -158,8 +154,8 @@ export function writeBrowserHistoryEntry(input: {
 	readonly placement: HistoryPlacement;
 	readonly userState: unknown;
 	readonly entryKey: string;
-}): Result<BrowserHistoryEntry, HistoryStateError> {
-	const written = callWithResult(() => {
+}): Result.Result<BrowserHistoryEntry, HistoryStateError> {
+	const written = Result.try(() => {
 		const current = readStateRecord(window.history.state);
 		const position = selectWrittenPosition({
 			current: readPosition(current),
@@ -181,11 +177,11 @@ export function writeBrowserHistoryEntry(input: {
 			);
 		}
 	});
-	if (written.kind === "error") {
-		return createErrorResult({
+	if (Result.isFailure(written)) {
+		return Result.fail({
 			kind: "history-state-error",
 			msg: "The browser refused the history write",
-			cause: written.error,
+			cause: written.failure,
 		});
 	}
 	return readBrowserHistoryEntry();
@@ -220,18 +216,16 @@ function readRememberedEntry(
 
 /** The remembered positions; storage that is absent, unreadable, or not in this shape remembers nothing. */
 function readRemembered(): RememberedScroll {
-	const stored = callWithResult(() =>
-		sessionStorage.getItem(SCROLL_STORAGE_KEY),
-	);
-	if (stored.kind === "error" || stored.value === null) {
+	const stored = Result.try(() => sessionStorage.getItem(SCROLL_STORAGE_KEY));
+	if (Result.isFailure(stored) || stored.success === null) {
 		return [];
 	}
-	const text = stored.value;
-	const parsed = callWithResult(() => JSON.parse(text) as unknown);
-	if (parsed.kind === "error" || !Array.isArray(parsed.value)) {
+	const text = stored.success;
+	const parsed = Result.try(() => JSON.parse(text) as unknown);
+	if (Result.isFailure(parsed) || !Array.isArray(parsed.success)) {
 		return [];
 	}
-	return parsed.value.flatMap(readRememberedEntry);
+	return parsed.success.flatMap(readRememberedEntry);
 }
 
 /** Remembers the scroll position of the entry that `key` names. */
@@ -239,7 +233,7 @@ export function rememberScroll(key: string, scroll: ScrollPosition): void {
 	const entries = readRemembered().filter(([other]) => other !== key);
 	entries.push([key, scroll]);
 	// A failed storage write must not prevent navigation.
-	callWithResult(() => {
+	Result.try(() => {
 		sessionStorage.setItem(
 			SCROLL_STORAGE_KEY,
 			JSON.stringify(entries.slice(-REMEMBERED_SCROLL_LIMIT)),
@@ -264,8 +258,8 @@ function readUrlWithoutFragment(url: URL): string {
  * that entry with `pushState` or `replaceState` and then reloads it. The
  * result is an error when the browser refused.
  */
-export function loadDocument(load: DocumentLoad): Result<void, unknown> {
-	return callWithResult(() => {
+export function loadDocument(load: DocumentLoad): Result.Result<void, unknown> {
+	return Result.try(() => {
 		if (load.kind === "reload") {
 			window.location.reload();
 			return;
@@ -296,6 +290,6 @@ export function loadDocument(load: DocumentLoad): Result<void, unknown> {
  * Moves the browser by a nonzero number of entries; the move completes later,
  * with a `popstate` event. A distance of zero would reload the document.
  */
-export function moveHistory(delta: number): Result<void, unknown> {
-	return callWithResult(() => window.history.go(delta));
+export function moveHistory(delta: number): Result.Result<void, unknown> {
+	return Result.try(() => window.history.go(delta));
 }

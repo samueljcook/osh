@@ -8,8 +8,8 @@ use super::{
 };
 use crate::fleet::cache::entry_state::{CacheEntryComponent, CacheEntryComponentFields};
 use crate::fleet::payload::scope::retained::{
-	RetainedCacheEntryScopeCode, RetainedCacheEntryScopeCodeFields, RetainedPayloadCode,
-	RetainedTopicEventScopeCode, RetainedTopicEventScopeCodeFields,
+	RetainedCacheEntryScopeCode, RetainedCacheEntryScopeCodeFields, RetainedTopicEventScopeCode,
+	RetainedTopicEventScopeCodeFields,
 };
 use crate::fleet::primitive_scope::{
 	ManagedPrimitiveRegistration, NativePrimitiveCodeAccess, PrimitiveScopeDeclaration,
@@ -114,7 +114,7 @@ impl AppPrimitiveDeclaration {
 			component: Arc::new(CacheEntryComponent::new(CacheEntryComponentFields {
 				code_access,
 			})),
-			payload: RetainedPayloadCode::Schema(payload_code(fields.scope.schema())),
+			payload: payload_code(fields.scope.schema()),
 		});
 		Self::build(
 			ManagedPrimitiveRegistration::CacheEntry(Arc::new(code)),
@@ -137,7 +137,7 @@ impl AppPrimitiveDeclaration {
 			component: Arc::new(TopicEventComponent::new(TopicEventComponentFields {
 				code_access,
 			})),
-			payload: RetainedPayloadCode::Schema(payload_code(fields.scope.schema())),
+			payload: payload_code(fields.scope.schema()),
 		});
 		Self::build(
 			ManagedPrimitiveRegistration::TopicEvent(Arc::new(code)),
@@ -155,7 +155,7 @@ impl AppPrimitiveDeclaration {
 			let declaration = managed.declaration();
 			let (support, mut initial_uses) = derive_primitive_support(&declaration, intent)?;
 			let (payload_support, payload_uses) = match (managed.payload_code(), payload_intent) {
-				(Some(RetainedPayloadCode::Schema(code)), Some(payload_intent)) => {
+				(Some(code), Some(payload_intent)) => {
 					derive_payload_support(&declaration, code, payload_intent)?
 				}
 				_ => (Vec::new(), Vec::new()),

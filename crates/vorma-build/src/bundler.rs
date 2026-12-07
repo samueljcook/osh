@@ -1,19 +1,16 @@
-//! Rolldown browser bundling, `@public/*` and `@public-map/*` ESM asset
-//! resolution, OXC static `clientLoader` detection, and per-route chunk projection.
+//! Rolldown browser bundling, `@public/*` ESM asset resolution, OXC static
+//! `clientLoader` detection, and per-route chunk projection.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::anyhow;
-use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-	Argument, ArrayExpressionElement, BindingPattern, ExportDefaultDeclarationKind, Expression,
-	ObjectPropertyKind, PropertyKey, Statement,
+	Expression, ImportDeclarationSpecifier, ObjectPropertyKind, PropertyKey, Statement,
 };
-use oxc_parser::Parser;
-use oxc_span::SourceType;
+use primitives_rs::fs::WriteMode;
 use rolldown::{
 	Bundler, BundlerOptions, BundlerTransformOptions, ChunkFilenamesOutputOption,
 	InlineConstConfig, InlineConstMode, InlineConstOption, InputItem, IsExternal,
@@ -21,6 +18,7 @@ use rolldown::{
 };
 use rolldown_common::{
 	AssetFilenamesOutputOption, Either, JsxOptions, ModuleType, Output, OutputChunk,
+	RawCompressOptions, RawMangleOptions, RawMinifyOptionsDetailed, ResolveOptions,
 	side_effects::HookSideEffects,
 };
 use rolldown_plugin::{
@@ -29,32 +27,33 @@ use rolldown_plugin::{
 };
 
 use crate::config::{BuildMode, ClientConfig, JsxMode, SourcemapMode};
-use crate::css::{
-	CssBuildTracker, PUBLIC_ASSET_SPECIFIER_PREFIX, VIRTUAL_CSS_FROM_QUERY, VIRTUAL_CSS_MOD_PREFIX,
-	VIRTUAL_CSS_PREFIX, VormaCssPlugin,
+use crate::contract::{
+	CLIENT_ENTRY_CHUNK_NAME, ClientModuleMetadata, EFFECT_UI_ADAPTER_MODULE_SPECIFIER,
+	PUBLIC_ASSET_SPECIFIER_PREFIX, PUBLIC_ASSETS_PLUGIN_NAME, REACT_ADAPTER_MODULE_SPECIFIER,
+	RESOLVE_CONDITION_DEVELOPMENT, RESOLVE_CONDITION_PRODUCTION, VIEW_CLIENT_LOADER_PROP_NAME,
+	VIEW_FACTORY_EXPORT_NAME, VIEW_LOADERS_PLUGIN_NAME, VIEW_PATTERN_PROP_NAME,
+	VIRTUAL_PUBLIC_PREFIX,
 };
+use crate::css::{CssBuildTracker, VormaCssPlugin, css_module_path, static_chunk_imports};
 use crate::error::BuildError;
-use crate::metadata::{ClientModuleMetadata, PublishedOutputFile};
+use crate::metadata::PublishedOutputFile;
 use crate::public_assets::{StaticPublicAssetProjection, to_published_file_url};
+use crate::publication::write_file_atomically;
 
-const VIRTUAL_PUBLIC_PREFIX: &str = "\0vorma-public:";
-const PUBLIC_MAP_SPECIFIER_PREFIX: &str = "@public-map/";
-const VIRTUAL_PUBLIC_MAP_PREFIX: &str = "\0vorma-public-map:";
-
-/// Rolldown plugin resolving `@public/<key>` and `@public-map/<dir>` ESM
-/// imports to side-effect-free modules.
+/// Rolldown plugin resolving `@public/<key>` ESM imports to side-effect-free
+/// modules.
 ///
 /// Multi-pass `inline_const` inlines `@public/<key>` string literals directly
-/// into importing chunks with zero extra shared URL chunks.
+/// into importing chunks with zero extra shared URL chunks, which also prevents
+/// denied `@public/*` URLs from leaking through barrel-re-exported shared chunks.
 #[derive(Debug)]
 struct VormaPublicAssetPlugin {
 	public_assets: Arc<StaticPublicAssetProjection>,
-	direct_public_urls: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl Plugin for VormaPublicAssetPlugin {
 	fn name(&self) -> Cow<'static, str> {
-		Cow::Borrowed("vorma-public-assets")
+		Cow::Borrowed(PUBLIC_ASSETS_PLUGIN_NAME)
 	}
 
 	fn register_hook_usage(&self) -> HookUsage {
@@ -79,19 +78,6 @@ impl Plugin for VormaPublicAssetPlugin {
 				..Default::default()
 			}));
 		}
-		if let Some(dir) = args.specifier.strip_prefix(PUBLIC_MAP_SPECIFIER_PREFIX) {
-			if !self.public_assets.dynamic_asset_maps.contains_key(dir) {
-				return Err(anyhow!(
-					"unknown dynamic asset map {:?}; declare {dir:?} in static_public_assets.dynamic_asset_dirs",
-					args.specifier
-				));
-			}
-			return Ok(Some(HookResolveIdOutput {
-				id: format!("{VIRTUAL_PUBLIC_MAP_PREFIX}{dir}").into(),
-				side_effects: Some(HookSideEffects::False),
-				..Default::default()
-			}));
-		}
 		Ok(None)
 	}
 
@@ -101,10 +87,6 @@ impl Plugin for VormaPublicAssetPlugin {
 				self.public_assets.urls_by_key.get(key).ok_or_else(|| {
 					anyhow!("missing static public asset key during load: {key:?}")
 				})?;
-			self.direct_public_urls
-				.lock()
-				.expect("direct public URLs lock is not poisoned")
-				.insert(url.clone());
 			let code = format!("export default {};\n", serde_json::to_string(url)?);
 			return Ok(Some(HookLoadOutput {
 				code: code.into(),
@@ -113,26 +95,43 @@ impl Plugin for VormaPublicAssetPlugin {
 				..Default::default()
 			}));
 		}
-		if let Some(dir) = args.id.strip_prefix(VIRTUAL_PUBLIC_MAP_PREFIX) {
-			let entries = self
-				.public_assets
-				.dynamic_asset_maps
-				.get(dir)
-				.ok_or_else(|| {
-					anyhow!("missing dynamic asset map directory during load: {dir:?}")
-				})?;
-			let code = format!(
-				"export default Object.freeze({});\n",
-				serde_json::to_string(entries)?
-			);
-			return Ok(Some(HookLoadOutput {
-				code: code.into(),
-				side_effects: Some(HookSideEffects::False),
-				module_type: Some(ModuleType::Js),
-				..Default::default()
-			}));
-		}
 		Ok(None)
+	}
+}
+
+/// Reads each view's parsed module once, after application plugins have transformed it.
+#[derive(Debug, Default)]
+struct VormaViewLoaderPlugin {
+	views_without_loaders: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
+}
+
+impl Plugin for VormaViewLoaderPlugin {
+	fn name(&self) -> Cow<'static, str> {
+		Cow::Borrowed(VIEW_LOADERS_PLUGIN_NAME)
+	}
+	fn register_hook_usage(&self) -> HookUsage {
+		HookUsage::TransformAst
+	}
+	async fn transform_ast(
+		&self,
+		_ctx: &PluginContext,
+		args: rolldown_plugin::HookTransformAstArgs<'_>,
+	) -> rolldown_plugin::HookTransformAstReturn {
+		if args.is_user_defined_entry {
+			let absent = views_without_client_loaders(args.ast.program());
+			if !absent.is_empty() {
+				self.views_without_loaders
+					.lock()
+					.expect("view loader lock is not poisoned")
+					.insert(args.id.to_owned(), absent);
+			}
+		}
+		Ok(args.ast)
+	}
+	fn transform_ast_meta(&self) -> Option<rolldown_plugin::PluginHookMeta> {
+		Some(rolldown_plugin::PluginHookMeta {
+			order: Some(rolldown_plugin::PluginOrder::Post),
+		})
 	}
 }
 
@@ -152,7 +151,6 @@ pub(crate) async fn bundle_client(
 ) -> Result<ClientBundleOutput, BuildError> {
 	let minify = input.mode == BuildMode::Prod;
 	let css_tracker = Arc::new(Mutex::new(CssBuildTracker::default()));
-	let direct_public_urls = Arc::new(Mutex::new(BTreeSet::new()));
 
 	// Deduplicate view files so multiple patterns pointing to one array-view file
 	// produce one shared entry chunk without duplicate Rolldown inputs.
@@ -178,7 +176,7 @@ pub(crate) async fn bundle_client(
 
 	let mut inputs = Vec::with_capacity(1 + unique_view_files.len());
 	inputs.push(InputItem {
-		name: Some("entry".to_owned()),
+		name: Some(CLIENT_ENTRY_CHUNK_NAME.to_owned()),
 		import: entry_canonical.to_string_lossy().into_owned(),
 	});
 	for (file_path, entry_name) in &unique_view_files {
@@ -218,12 +216,40 @@ pub(crate) async fn bundle_client(
 		(SourcemapMode::Hidden, _) => Some(SourceMapType::Hidden),
 	};
 
+	let resolve_condition = match input.mode {
+		BuildMode::Prod => RESOLVE_CONDITION_PRODUCTION,
+		BuildMode::Dev => RESOLVE_CONDITION_DEVELOPMENT,
+	};
+
+	let minify_options = if minify {
+		// Match `oxc_minifier`'s release-mode pass ceiling explicitly (`11` passes
+		// after iteration `0`) so debug-profile build binaries do not panic on
+		// `oxc_minifier`'s `iteration > 10` debug assertion when `max_iterations`
+		// is `None`.
+		RawMinifyOptions::Object(RawMinifyOptionsDetailed {
+			mangle: Some(RawMangleOptions::default()),
+			mangle_properties: None,
+			compress: Some(RawCompressOptions {
+				max_iterations: Some(11),
+				..RawCompressOptions::default()
+			}),
+			remove_whitespace: true,
+			ascii_only: false,
+		})
+	} else {
+		RawMinifyOptions::Bool(false)
+	};
+
 	let options = BundlerOptions {
 		input: Some(inputs),
 		cwd: Some(input.root_dir.to_path_buf()),
 		dir: Some(input.out_public_dir.to_string_lossy().into_owned()),
 		platform: Some(Platform::Browser),
 		format: Some(OutputFormat::Esm),
+		resolve: Some(ResolveOptions {
+			condition_names: Some(vec![resolve_condition.to_owned()]),
+			..Default::default()
+		}),
 		entry_filenames: Some(ChunkFilenamesOutputOption::String(
 			"[name]-[hash].js".to_owned(),
 		)),
@@ -239,8 +265,10 @@ pub(crate) async fn bundle_client(
 		sourcemap,
 		define,
 		external,
-		minify: Some(RawMinifyOptions::Bool(minify)),
+		minify: Some(minify_options),
 		optimization: Some(OptimizationOption {
+			// Inlining `@public/*` constants across re-exports prevents denied
+			// public asset URLs from leaking through barrel-re-exported shared chunks.
 			inline_const: Some(InlineConstOption::Config(InlineConstConfig {
 				mode: Some(InlineConstMode::All),
 				pass: 3,
@@ -251,30 +279,31 @@ pub(crate) async fn bundle_client(
 		..Default::default()
 	};
 
-	let mut plugins = Vec::with_capacity(2 + input.client.extra_rolldown_plugins.len());
+	let mut plugins = Vec::with_capacity(3 + input.client.extra_rolldown_plugins.len());
 	plugins.push(VormaPublicAssetPlugin::new_shared(VormaPublicAssetPlugin {
 		public_assets: Arc::clone(input.public_assets),
-		direct_public_urls: Arc::clone(&direct_public_urls),
 	}));
 	plugins.push(VormaCssPlugin::new_shared(VormaCssPlugin {
 		public_assets: Arc::clone(input.public_assets),
-		out_public_dir: input.out_public_dir.to_path_buf(),
 		serve_url_path_prefix: input.serve_url_path_prefix.to_owned(),
 		minify,
 		tracker: Arc::clone(&css_tracker),
 	}));
 	plugins.extend(input.client.extra_rolldown_plugins.iter().cloned());
+	let views_without_loaders = Arc::default();
+	plugins.push(VormaViewLoaderPlugin::new_shared(VormaViewLoaderPlugin {
+		views_without_loaders: Arc::clone(&views_without_loaders),
+	}));
 
 	let mut bundler = Bundler::with_plugins(options, plugins)
-		.map_err(|errs| BuildError::Bundle(format_rolldown_diagnostics(&errs)))?;
+		.map_err(|errs| BuildError::Bundle(format!("{errs:?}")))?;
 	let bundle_output = bundler
 		.write()
 		.await
-		.map_err(|errs| BuildError::Bundle(format_rolldown_diagnostics(&errs)))?;
+		.map_err(|errs| BuildError::Bundle(format!("{errs:?}")))?;
 
 	let mut chunks: Vec<Arc<OutputChunk>> = Vec::new();
 	let mut emitted_files: Vec<PublishedOutputFile> = Vec::new();
-	let mut watched_files: BTreeSet<PathBuf> = BTreeSet::new();
 
 	for asset in bundle_output.assets {
 		match asset {
@@ -289,22 +318,13 @@ pub(crate) async fn bundle_client(
 				});
 				if let Some(map_filename) = &chunk.sourcemap_filename {
 					let map_path = input.out_public_dir.join(map_filename);
-					if let Ok(bytes) = std::fs::read(&map_path) {
-						emitted_files.push(PublishedOutputFile {
-							file_name: map_filename.clone(),
-							url: to_published_file_url(input.serve_url_path_prefix, map_filename),
-							hash_hex: blake3::hash(&bytes).to_hex().to_string(),
-						});
-					}
-				}
-				for mod_id in &chunk.modules.keys {
-					let raw = mod_id.as_str();
-					if !raw.starts_with('\0') {
-						let path = PathBuf::from(raw);
-						if path.is_file() {
-							watched_files.insert(path);
-						}
-					}
+					let bytes =
+						std::fs::read(&map_path).map_err(|err| BuildError::io(&map_path, err))?;
+					emitted_files.push(PublishedOutputFile {
+						file_name: map_filename.clone(),
+						url: to_published_file_url(input.serve_url_path_prefix, map_filename),
+						hash_hex: blake3::hash(&bytes).to_hex().to_string(),
+					});
 				}
 				chunks.push(chunk);
 			}
@@ -324,17 +344,26 @@ pub(crate) async fn bundle_client(
 	let tracker = css_tracker
 		.lock()
 		.expect("CSS tracker lock is not poisoned");
-	let direct_urls = direct_public_urls
-		.lock()
-		.expect("direct public URLs lock is not poisoned");
-	for artifact in tracker.compiled.values() {
+	let css_files: BTreeMap<_, _> = chunks
+		.iter()
+		.flat_map(|chunk| chunk.modules.keys.iter())
+		.filter_map(|id| css_module_path(id.as_str()).and_then(|path| tracker.compiled.get(path)))
+		.map(|artifact| (&artifact.file_name, artifact))
+		.collect();
+	for (file_name, artifact) in css_files {
+		write_file_atomically(
+			&input.out_public_dir.join(file_name),
+			artifact.code.as_bytes(),
+			WriteMode::IfChanged,
+			BuildError::Publication,
+		)?;
 		emitted_files.push(PublishedOutputFile {
-			file_name: artifact.file_name.clone(),
+			file_name: file_name.clone(),
 			url: artifact.url.clone(),
 			hash_hex: artifact.hash_hex.clone(),
 		});
 	}
-	watched_files.extend(tracker.watched_files.iter().cloned());
+	let watched_files = tracker.watched_files.clone();
 
 	let chunks_by_filename: BTreeMap<String, Arc<OutputChunk>> = chunks
 		.iter()
@@ -350,17 +379,18 @@ pub(crate) async fn bundle_client(
 			chunk,
 			&chunks_by_filename,
 			&tracker,
-			&direct_urls,
 			input.serve_url_path_prefix,
 		);
 		entry_modules_by_name.insert(chunk.name.to_string(), module_meta);
 	}
 
 	let client_entry = entry_modules_by_name
-		.remove("entry")
+		.remove(CLIENT_ENTRY_CHUNK_NAME)
 		.ok_or_else(|| BuildError::Bundle("Rolldown did not emit client entry chunk".to_owned()))?;
 
-	let mut source_cache: BTreeMap<PathBuf, String> = BTreeMap::new();
+	let views_without_loaders = views_without_loaders
+		.lock()
+		.expect("view loader lock is not poisoned");
 	let mut client_views = BTreeMap::new();
 	for (pattern, (entry_name, source_path)) in &pattern_to_entry_name {
 		let mut module_meta = entry_modules_by_name
@@ -371,19 +401,9 @@ pub(crate) async fn bundle_client(
 				))
 			})?
 			.clone();
-		let source = match source_cache.get(source_path) {
-			Some(cached) => cached.as_str(),
-			None => {
-				let read = std::fs::read_to_string(source_path)
-					.map_err(|err| BuildError::io(source_path, err))?;
-				source_cache.insert(source_path.clone(), read);
-				source_cache
-					.get(source_path)
-					.map(String::as_str)
-					.unwrap_or("")
-			}
-		};
-		module_meta.has_client_loader = detect_has_client_loader(source_path, source, pattern);
+		module_meta.has_client_loader = !views_without_loaders
+			.get(source_path.to_string_lossy().as_ref())
+			.is_some_and(|patterns| patterns.contains(pattern));
 		client_views.insert(pattern.clone(), module_meta);
 	}
 
@@ -416,12 +436,6 @@ fn build_transform_options(client: &ClientConfig, mode: BuildMode) -> BundlerTra
 			development: Some(is_dev),
 			..Default::default()
 		})),
-		JsxMode::Preact => Some(Either::Right(JsxOptions {
-			runtime: Some("automatic".to_owned()),
-			import_source: Some("preact".to_owned()),
-			development: Some(is_dev),
-			..Default::default()
-		})),
 		JsxMode::Custom {
 			runtime,
 			import_source,
@@ -448,148 +462,106 @@ fn project_entry_chunk(
 	entry_chunk: &OutputChunk,
 	chunks_by_filename: &BTreeMap<String, Arc<OutputChunk>>,
 	tracker: &CssBuildTracker,
-	direct_public_urls: &BTreeSet<String>,
 	serve_url_path_prefix: &str,
 ) -> ClientModuleMetadata {
-	// Walk only static chunk imports (never dynamic_imports).
-	let mut visited_order = Vec::new();
-	let mut visited_set = BTreeSet::new();
-	let mut queue = VecDeque::new();
-
-	let entry_filename = entry_chunk.filename.to_string();
-	visited_set.insert(entry_filename.clone());
-	queue.push_back(entry_filename.clone());
-
-	while let Some(filename) = queue.pop_front() {
-		visited_order.push(filename.clone());
-		if let Some(chunk) = chunks_by_filename.get(&filename) {
-			for import_file in &chunk.imports {
-				let dep_name = import_file.to_string();
-				if chunks_by_filename.contains_key(&dep_name)
-					&& visited_set.insert(dep_name.clone())
-				{
-					queue.push_back(dep_name);
-				}
-			}
-		}
-	}
-
-	let import_url = to_published_file_url(serve_url_path_prefix, &entry_filename);
+	let entry_filename = entry_chunk.filename.as_str();
+	let visited_order = static_chunk_imports(entry_filename, |file| {
+		chunks_by_filename
+			.get(file)
+			.into_iter()
+			.flat_map(|chunk| chunk.imports.iter().map(|id| id.as_str()))
+	});
+	let import_url = to_published_file_url(serve_url_path_prefix, entry_filename);
 	let mut dep_urls = Vec::new();
 	let mut included_modules = BTreeSet::new();
-	let mut referenced_public_urls = BTreeSet::new();
 
-	for filename in &visited_order {
-		if filename != &entry_filename {
-			dep_urls.push(to_published_file_url(serve_url_path_prefix, filename));
-		}
+	for filename in visited_order {
 		let Some(chunk) = chunks_by_filename.get(filename) else {
 			continue;
 		};
-		// Surviving content-hashed `@public/*` URLs present in emitted JS chunk code.
-		for public_url in direct_public_urls {
-			if chunk.code.contains(public_url.as_str()) {
-				referenced_public_urls.insert(public_url.clone());
-			}
+		if filename != entry_filename {
+			dep_urls.push(to_published_file_url(serve_url_path_prefix, filename));
+		}
+		if let Some((url, importers)) = &tracker.lazy_runtime
+			&& importers.contains(&chunk.preliminary_filename)
+			&& !dep_urls.contains(url)
+		{
+			dep_urls.push(url.clone());
 		}
 		included_modules.extend(chunk.modules.keys.iter().map(|id| id.as_str()));
 	}
 
-	// Rolldown can inline modules and split a route across chunks. Walk the entry's static imports
-	// in source order so that content hashes and chunk placement cannot change the CSS cascade,
-	// while emitting only CSS virtual modules that survived tree-shaking in `included_modules`.
-	let mut css_bundle_urls = Vec::new();
-	let mut seen_css = BTreeSet::new();
-	let mut visited = BTreeSet::new();
-	let mut pending = Vec::new();
-	if let Some(entry) = &entry_chunk.facade_module_id {
-		pending.push(entry.as_str());
-	}
-	while let Some(id) = pending.pop() {
-		let css = id
-			.strip_prefix(VIRTUAL_CSS_PREFIX)
-			.or_else(|| id.strip_prefix(VIRTUAL_CSS_MOD_PREFIX));
-		if let Some(raw) = css {
-			let path = raw
-				.split_once(VIRTUAL_CSS_FROM_QUERY)
-				.map_or(raw, |(path, _)| path);
-			if included_modules.contains(id)
-				&& let Some(artifact) = tracker.compiled.get(path)
-				&& seen_css.insert(&artifact.url)
-			{
-				css_bundle_urls.push(artifact.url.clone());
-				referenced_public_urls.extend(artifact.referenced_public_urls.iter().cloned());
-			}
-		} else if visited.insert(id)
-			&& let Some(imports) = tracker.imports.get(id)
-		{
-			pending.extend(imports.iter().rev().map(String::as_str));
-		}
-	}
+	let stylesheets = tracker.entry_stylesheets(
+		entry_chunk.facade_module_id.as_ref().map(|id| id.as_str()),
+		&included_modules,
+	);
+	let css_bundle_urls = stylesheets.iter().map(|css| css.url.clone()).collect();
 
 	ClientModuleMetadata {
 		import_url,
 		dep_urls,
 		css_bundle_urls,
-		referenced_static_public_asset_urls: referenced_public_urls.into_iter().collect(),
 		has_client_loader: false,
 	}
 }
 
-/// Statically determines whether a client view module defines a `clientLoader`
-/// for `target_pattern`.
-///
-/// Conservative on unrecognized or spread constructs (returns `true` whenever a
-/// `clientLoader` cannot be ruled out statically) so that valid client loaders
-/// always receive `compiledPattern` on the wire.
-pub(crate) fn detect_has_client_loader(
-	file_path: &Path,
-	source: &str,
-	target_pattern: &str,
-) -> bool {
-	let Ok(source_type) = SourceType::from_path(file_path) else {
-		return true;
-	};
-	let allocator = Allocator::default();
-	let parsed = Parser::new(&allocator, source, source_type).parse();
-	if !parsed.diagnostics.is_empty() {
-		return true;
-	}
-
-	let mut top_level_inits: BTreeMap<&str, &Expression<'_>> = BTreeMap::new();
+/// Only literal definitions establish that a view has no client loader. Application code
+/// can attach a loader to a named object before exporting it.
+fn views_without_client_loaders(program: &oxc_ast::ast::Program<'_>) -> BTreeSet<String> {
+	let mut view_factories = BTreeSet::new();
 	let mut default_expr: Option<&Expression<'_>> = None;
 
-	for stmt in &parsed.program.body {
+	for stmt in &program.body {
 		match stmt {
-			Statement::VariableDeclaration(decl) => {
-				for declarator in &decl.declarations {
-					if let BindingPattern::BindingIdentifier(ident) = &declarator.id
-						&& let Some(init) = &declarator.init
+			Statement::ImportDeclaration(import)
+				if matches!(
+					import.source.value.as_str(),
+					Some(REACT_ADAPTER_MODULE_SPECIFIER | EFFECT_UI_ADAPTER_MODULE_SPECIFIER)
+				) =>
+			{
+				for spec in import.specifiers.iter().flatten() {
+					if let ImportDeclarationSpecifier::ImportSpecifier(named) = spec
+						&& named.imported.name() == VIEW_FACTORY_EXPORT_NAME
 					{
-						top_level_inits.insert(ident.name.as_str(), init);
+						view_factories.insert(named.local.name.as_str());
 					}
 				}
 			}
 			Statement::ExportDefaultDeclaration(export) => {
 				default_expr = export.declaration.as_expression();
-				if default_expr.is_none() {
-					return match &export.declaration {
-						ExportDefaultDeclarationKind::FunctionDeclaration(_)
-						| ExportDefaultDeclarationKind::ClassDeclaration(_)
-						| ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => true,
-						_ => true,
-					};
-				}
 			}
 			_ => {}
 		}
 	}
 
 	let Some(expr) = default_expr else {
-		return true;
+		return BTreeSet::new();
 	};
-	let mut depth = 0usize;
-	expr_has_client_loader(expr, target_pattern, &top_level_inits, &mut depth)
+	let mut known = BTreeMap::new();
+	let mut add = |entry| match extract_view_entry(entry, &view_factories) {
+		ViewEntryAnalysis::Static {
+			pattern,
+			has_client_loader,
+		} => {
+			*known.entry(pattern.to_owned()).or_insert(false) |= has_client_loader;
+			true
+		}
+		ViewEntryAnalysis::Unknown => false,
+	};
+	let complete = match unwrap_ts_and_parens(expr) {
+		Expression::ArrayExpression(array) => array
+			.elements
+			.iter()
+			.all(|element| element.as_expression().is_some_and(&mut add)),
+		other => add(other),
+	};
+	if !complete {
+		return BTreeSet::new();
+	}
+	known
+		.into_iter()
+		.filter_map(|(pattern, present)| (!present).then_some(pattern))
+		.collect()
 }
 
 fn unwrap_ts_and_parens<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
@@ -605,72 +577,6 @@ fn unwrap_ts_and_parens<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> 
 	}
 }
 
-fn resolve_expr<'a>(
-	expr: &'a Expression<'a>,
-	bindings: &BTreeMap<&'a str, &'a Expression<'a>>,
-	depth: &mut usize,
-) -> &'a Expression<'a> {
-	let unwrapped = unwrap_ts_and_parens(expr);
-	if *depth >= 8 {
-		return unwrapped;
-	}
-	if let Expression::Identifier(ident) = unwrapped
-		&& let Some(bound) = bindings.get(ident.name.as_str())
-	{
-		*depth += 1;
-		return resolve_expr(bound, bindings, depth);
-	}
-	unwrapped
-}
-
-fn expr_has_client_loader<'a>(
-	expr: &'a Expression<'a>,
-	target_pattern: &str,
-	bindings: &BTreeMap<&'a str, &'a Expression<'a>>,
-	depth: &mut usize,
-) -> bool {
-	let resolved = resolve_expr(expr, bindings, depth);
-	match resolved {
-		Expression::ArrayExpression(array) => {
-			let mut matched_pattern = false;
-			for elem in &array.elements {
-				let Some(item_expr) = array_element_expr(elem) else {
-					// Spread or hole in exported view array: stay conservative.
-					return true;
-				};
-				match extract_view_entry(item_expr, bindings, depth) {
-					ViewEntryAnalysis::Static {
-						pattern,
-						has_client_loader,
-					} => {
-						if pattern == target_pattern {
-							if has_client_loader {
-								return true;
-							}
-							matched_pattern = true;
-						}
-					}
-					ViewEntryAnalysis::Unknown => return true,
-				}
-			}
-			!matched_pattern
-		}
-		_ => match extract_view_entry(resolved, bindings, depth) {
-			ViewEntryAnalysis::Static {
-				has_client_loader, ..
-			} => has_client_loader,
-			ViewEntryAnalysis::Unknown => true,
-		},
-	}
-}
-
-fn array_element_expr<'a>(elem: &'a ArrayExpressionElement<'a>) -> Option<&'a Expression<'a>> {
-	match elem {
-		ArrayExpressionElement::SpreadElement(_) | ArrayExpressionElement::Elision(_) => None,
-		_ => elem.as_expression(),
-	}
-}
-
 enum ViewEntryAnalysis<'a> {
 	Static {
 		pattern: &'a str,
@@ -681,67 +587,32 @@ enum ViewEntryAnalysis<'a> {
 
 fn extract_view_entry<'a>(
 	expr: &'a Expression<'a>,
-	bindings: &BTreeMap<&'a str, &'a Expression<'a>>,
-	depth: &mut usize,
+	view_factories: &BTreeSet<&str>,
 ) -> ViewEntryAnalysis<'a> {
-	let resolved = resolve_expr(expr, bindings, depth);
+	let resolved = unwrap_ts_and_parens(expr);
 	match resolved {
 		Expression::CallExpression(call) => {
-			if !is_create_view_callee(&call.callee) {
+			let Expression::Identifier(callee) = unwrap_ts_and_parens(&call.callee) else {
+				return ViewEntryAnalysis::Unknown;
+			};
+			if !view_factories.contains(callee.name.as_str()) {
 				return ViewEntryAnalysis::Unknown;
 			}
-			// Supports `createView(pattern, options)` and `createView({ pattern, ... })`.
-			match call.arguments.as_slice() {
-				[Argument::StringLiteral(pat), options_arg] => {
-					let Some(pattern) = pat.value.as_str() else {
-						return ViewEntryAnalysis::Unknown;
-					};
-					let Some(options_expr) = options_arg.as_expression() else {
-						return ViewEntryAnalysis::Unknown;
-					};
-					let Some(has_client_loader) =
-						object_has_client_loader(options_expr, bindings, depth)
-					else {
-						return ViewEntryAnalysis::Unknown;
-					};
-					ViewEntryAnalysis::Static {
-						pattern,
-						has_client_loader,
-					}
-				}
-				[options_arg] => {
-					let Some(options_expr) = options_arg.as_expression() else {
-						return ViewEntryAnalysis::Unknown;
-					};
-					analyze_view_object(options_expr, bindings, depth)
-				}
-				_ => ViewEntryAnalysis::Unknown,
-			}
+			let [options] = call.arguments.as_slice() else {
+				return ViewEntryAnalysis::Unknown;
+			};
+			let Some(options) = options.as_expression() else {
+				return ViewEntryAnalysis::Unknown;
+			};
+			analyze_view_object(options)
 		}
-		Expression::ObjectExpression(_) => analyze_view_object(resolved, bindings, depth),
+		Expression::ObjectExpression(_) => analyze_view_object(resolved),
 		_ => ViewEntryAnalysis::Unknown,
 	}
 }
 
-fn is_create_view_callee(callee: &Expression<'_>) -> bool {
-	match unwrap_ts_and_parens(callee) {
-		Expression::Identifier(ident) => {
-			matches!(ident.name.as_str(), "createView" | "defineView" | "view")
-		}
-		Expression::StaticMemberExpression(member) => matches!(
-			member.property.name.as_str(),
-			"createView" | "defineView" | "view"
-		),
-		_ => false,
-	}
-}
-
-fn analyze_view_object<'a>(
-	expr: &'a Expression<'a>,
-	bindings: &BTreeMap<&'a str, &'a Expression<'a>>,
-	depth: &mut usize,
-) -> ViewEntryAnalysis<'a> {
-	let resolved = resolve_expr(expr, bindings, depth);
+fn analyze_view_object<'a>(expr: &'a Expression<'a>) -> ViewEntryAnalysis<'a> {
+	let resolved = unwrap_ts_and_parens(expr);
 	let Expression::ObjectExpression(obj) = resolved else {
 		return ViewEntryAnalysis::Unknown;
 	};
@@ -754,7 +625,7 @@ fn analyze_view_object<'a>(
 				let Some(name) = static_property_name(&prop.key, prop.computed) else {
 					return ViewEntryAnalysis::Unknown;
 				};
-				if name == "pattern" {
+				if name == VIEW_PATTERN_PROP_NAME {
 					if let Expression::StringLiteral(lit) = unwrap_ts_and_parens(&prop.value)
 						&& let Some(pat_str) = lit.value.as_str()
 					{
@@ -762,7 +633,9 @@ fn analyze_view_object<'a>(
 					} else {
 						return ViewEntryAnalysis::Unknown;
 					}
-				} else if name == "clientLoader" && !is_literal_undefined(&prop.value) {
+				} else if name == "__proto__" {
+					return ViewEntryAnalysis::Unknown;
+				} else if name == VIEW_CLIENT_LOADER_PROP_NAME {
 					has_client_loader = true;
 				}
 			}
@@ -777,29 +650,6 @@ fn analyze_view_object<'a>(
 	}
 }
 
-fn object_has_client_loader<'a>(
-	expr: &'a Expression<'a>,
-	bindings: &BTreeMap<&'a str, &'a Expression<'a>>,
-	depth: &mut usize,
-) -> Option<bool> {
-	let resolved = resolve_expr(expr, bindings, depth);
-	let Expression::ObjectExpression(obj) = resolved else {
-		return None;
-	};
-	for prop in &obj.properties {
-		match prop {
-			ObjectPropertyKind::SpreadProperty(_) => return None,
-			ObjectPropertyKind::ObjectProperty(prop) => {
-				let name = static_property_name(&prop.key, prop.computed)?;
-				if name == "clientLoader" && !is_literal_undefined(&prop.value) {
-					return Some(true);
-				}
-			}
-		}
-	}
-	Some(false)
-}
-
 fn static_property_name<'a>(key: &'a PropertyKey<'a>, computed: bool) -> Option<&'a str> {
 	if computed {
 		return match key {
@@ -811,60 +661,5 @@ fn static_property_name<'a>(key: &'a PropertyKey<'a>, computed: bool) -> Option<
 		PropertyKey::StaticIdentifier(ident) => Some(ident.name.as_str()),
 		PropertyKey::StringLiteral(lit) => lit.value.as_str(),
 		_ => None,
-	}
-}
-
-fn is_literal_undefined(expr: &Expression<'_>) -> bool {
-	matches!(
-		unwrap_ts_and_parens(expr),
-		Expression::Identifier(ident) if ident.name.as_str() == "undefined"
-	)
-}
-
-fn format_rolldown_diagnostics<E: std::fmt::Debug>(errs: &E) -> String {
-	format!("{errs:?}")
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn detects_absence_and_presence_of_client_loader() {
-		let path = Path::new("view.tsx");
-		let no_loader = r#"
-			import { createView } from "@vorma/client/react";
-			export default createView("/about", {
-				Component: () => <div>About</div>,
-			});
-		"#;
-		assert!(!detect_has_client_loader(path, no_loader, "/about"));
-
-		let with_loader = r#"
-			import { createView } from "@vorma/client/react";
-			export default createView("/items/:id", {
-				clientLoader: async () => ({ loaded: true }),
-				Component: () => <div />,
-			});
-		"#;
-		assert!(detect_has_client_loader(path, with_loader, "/items/:id"));
-
-		let array_views = r#"
-			import { createView } from "@vorma/client/react";
-			const root = createView("/", { Component: () => <div /> });
-			const detail = createView("/items/:id", {
-				clientLoader: () => 42,
-				Component: () => <div />,
-			});
-			export default [root, detail];
-		"#;
-		assert!(!detect_has_client_loader(path, array_views, "/"));
-		assert!(detect_has_client_loader(path, array_views, "/items/:id"));
-
-		let spread_unknown = r#"
-			import { createView } from "@vorma/client/react";
-			export default createView("/spread", { ...sharedOptions });
-		"#;
-		assert!(detect_has_client_loader(path, spread_unknown, "/spread"));
 	}
 }

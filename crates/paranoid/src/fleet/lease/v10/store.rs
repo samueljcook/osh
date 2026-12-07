@@ -11,21 +11,6 @@ pub struct StoreConfig {
 	pub fencing_counter_table: PgQualifiedTableName,
 }
 
-#[cfg(test)]
-impl Default for StoreConfig {
-	fn default() -> Self {
-		Self {
-			protocol: crate::installation::protocol::protocol_for_tests(),
-			claim_table: crate::db::table_name_for_tests(
-				crate::fleet::lease::TEST_LEASE_TABLE_NAME,
-			),
-			fencing_counter_table: crate::db::table_name_for_tests(
-				crate::fleet::lease::TEST_LEASE_FENCING_COUNTER_TABLE_NAME,
-			),
-		}
-	}
-}
-
 impl StoreConfig {
 	/// Creates a lease store config with explicit validated table names.
 	pub(crate) fn new_with_fencing_counter_table(

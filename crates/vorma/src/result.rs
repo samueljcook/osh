@@ -26,8 +26,7 @@ use primitives_rs::serialization::json::FiniteFloats;
 use primitives_rs::tsgen::{
 	FieldDef, FieldPresence, TsGen, TypeDef, TypeIdentity, TypeRef, TypeRegistry,
 };
-use serde::ser::SerializeStruct;
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 
 use crate::document::{AttrValue, DocumentParts, HeadEl, HeadItem};
 use crate::pattern::{ApiPatternParams, ViewPatternParams, ViewPatternSearch};
@@ -105,9 +104,9 @@ impl ResponseMeta {
 		create_header_change_fn: fn(HeaderName, HeaderValue) -> HeaderChange,
 	) where
 		Name: TryInto<HeaderName>,
-		<Name as TryInto<HeaderName>>::Error: Into<http::Error>,
+		<Name as TryInto<HeaderName>>::Error: fmt::Display,
 		Value: TryInto<HeaderValue>,
-		<Value as TryInto<HeaderValue>>::Error: Into<http::Error>,
+		<Value as TryInto<HeaderValue>>::Error: fmt::Display,
 	{
 		let ResponseMetaState::Valid { header_changes, .. } = &mut self.headers_and_cookies else {
 			return;
@@ -115,16 +114,13 @@ impl ResponseMeta {
 		let name = match name.try_into() {
 			Ok(name) => name,
 			Err(error) => {
-				return self.make_invalid(format!("a header is invalid: {}", error.into()));
+				return self.make_invalid(format!("a header is invalid: {error}"));
 			}
 		};
 		match value.try_into() {
 			Ok(value) => header_changes.push(create_header_change_fn(name, value)),
 			Err(error) => {
-				self.make_invalid(format!(
-					"a header is invalid: header {name}: {}",
-					error.into()
-				));
+				self.make_invalid(format!("a header is invalid: header {name}: {error}"));
 			}
 		}
 	}
@@ -201,9 +197,9 @@ macro_rules! response_meta_methods {
 			pub fn set_header<Name, Value>(mut self, name: Name, value: Value) -> Self
 			where
 				Name: TryInto<HeaderName>,
-				<Name as TryInto<HeaderName>>::Error: Into<http::Error>,
+				<Name as TryInto<HeaderName>>::Error: fmt::Display,
 				Value: TryInto<HeaderValue>,
-				<Value as TryInto<HeaderValue>>::Error: Into<http::Error>,
+				<Value as TryInto<HeaderValue>>::Error: fmt::Display,
 			{
 				self.meta
 					.change_header(name, value, |name, value| HeaderChange::Set { name, value });
@@ -215,9 +211,9 @@ macro_rules! response_meta_methods {
 			pub fn add_header<Name, Value>(mut self, name: Name, value: Value) -> Self
 			where
 				Name: TryInto<HeaderName>,
-				<Name as TryInto<HeaderName>>::Error: Into<http::Error>,
+				<Name as TryInto<HeaderName>>::Error: fmt::Display,
 				Value: TryInto<HeaderValue>,
-				<Value as TryInto<HeaderValue>>::Error: Into<http::Error>,
+				<Value as TryInto<HeaderValue>>::Error: fmt::Display,
 			{
 				self.meta
 					.change_header(name, value, |name, value| HeaderChange::Add { name, value });
@@ -401,9 +397,7 @@ impl<Output> Render<Output> {
 			meta: ResponseMeta::default(),
 		}
 	}
-}
 
-impl<Output> Render<Output> {
 	/// The view's output.
 	pub fn output(&self) -> &Output {
 		&self.output
@@ -438,9 +432,7 @@ impl<Output> Respond<Output> {
 			meta: ResponseMeta::default(),
 		}
 	}
-}
 
-impl<Output> Respond<Output> {
 	/// The endpoint's output.
 	pub fn output(&self) -> &Output {
 		&self.output
@@ -635,10 +627,9 @@ impl ApiEndpointTarget {
 	/// Sets search input for a follow-up `GET` request. The input must fit the
 	/// endpoint's input type, and the endpoint must receive every entry of the
 	/// href's query in its input. The input cannot have the key `vorma-json`,
-	/// which Vorma's wire protocol reserves, and, while Vercel skew protection
-	/// is on, the key `dpl`, which Vercel reads to choose the deployment that
-	/// serves the request. An array in the input can contain only scalars and
-	/// null because the href repeats the array's key for each item. Input
+	/// which Vorma's wire protocol reserves. An array in the input can contain
+	/// only scalars and null because the href repeats the array's key for each
+	/// item. Input
 	/// that breaks these rules or cannot be serialized, such as input with a
 	/// float that is NaN or an infinity, makes the result invalid: Vorma
 	/// reports it and answers 500.
@@ -693,9 +684,7 @@ impl Redirect {
 			meta: ResponseMeta::default(),
 		}
 	}
-}
 
-impl Redirect {
 	/// Where the redirect sends the user.
 	pub fn target(&self) -> &RedirectTarget {
 		&self.target
@@ -733,9 +722,7 @@ impl ApiEndpointRedirect {
 			meta: ResponseMeta::default(),
 		}
 	}
-}
 
-impl ApiEndpointRedirect {
 	/// The endpoint that answers the call.
 	pub fn target(&self) -> &ApiEndpointTarget {
 		&self.target
@@ -841,18 +828,11 @@ impl TsGen for NoDeclaredError {
 
 /// The fixed public failure of task middleware. The browser receives its
 /// `client_msg`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RequestRejected {
 	/// Text that the browser receives.
 	pub client_msg: String,
-}
-
-impl Serialize for RequestRejected {
-	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-		let mut state = serializer.serialize_struct("RequestRejected", 1)?;
-		state.serialize_field("clientMsg", &self.client_msg)?;
-		state.end()
-	}
 }
 
 const REQUEST_REJECTED_TYPE_KEY: &str = "vorma::RequestRejected";
@@ -955,9 +935,7 @@ impl<DeclaredError> Failure<DeclaredError> {
 	pub fn internal(error: impl Into<Box<dyn StdError + Send + Sync>>) -> Self {
 		Self::from_undeclared(error, StatusCode::INTERNAL_SERVER_ERROR)
 	}
-}
 
-impl<DeclaredError> Failure<DeclaredError> {
 	/// The failure's status.
 	pub fn status(&self) -> StatusCode {
 		self.status

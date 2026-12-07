@@ -28,7 +28,8 @@ use crate::upgrade::policy::UpgradeCompatibilityError;
 use crate::upgrade::policy::document_stage::{
 	BoxedDocumentStageError, DocumentWriterStage, ResolvedDocumentTargets,
 };
-use crate::upgrade::work::document_checkpoint::{DocumentCheckpointContext, DocumentScanProgress};
+use crate::upgrade::work::ScanProgress;
+use crate::upgrade::work::document_checkpoint::DocumentCheckpointContext;
 use crate::upgrade::work::document_verification::{
 	DocumentVerificationBatch, DocumentVerificationExtent, DocumentVerificationProgress,
 	DocumentVerificationUpdate,
@@ -232,7 +233,7 @@ impl PgControlProgressLock<'_, '_> {
 			.document_conversion_checkpoint(fields.scope)
 			.ok_or(DocumentVerificationPageError::ConversionNotScanned)?;
 		if !stage.matches_policy(conversion.invariant())
-			|| !matches!(conversion.progress(), DocumentScanProgress::Scanned { .. })
+			|| !matches!(conversion.progress(), ScanProgress::Scanned { .. })
 		{
 			return Err(DocumentVerificationPageError::ConversionNotScanned);
 		}

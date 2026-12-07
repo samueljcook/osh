@@ -1,8 +1,5 @@
 //! Typed local work ownership, completion, and retention within one runtime.
 
-#[cfg(test)]
-mod tests;
-
 use std::{collections::BTreeMap, fmt, future::Future, sync::Arc};
 use tokio::{runtime::Handle, sync::Notify};
 

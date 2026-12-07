@@ -1,10 +1,17 @@
-//! [`PgInstallation`] opens the installation in one PostgreSQL schema. When the schema contains no
-//! installation of this version, opening creates one, or imports the Paranoid 0.0.0-pre.10
-//! installation at the [`PgV10Location`] that the caller names; otherwise it checks the recorded
-//! installation against this code. [`PgInstallation::inspect`] reports which state is recorded in
-//! the schema without changing anything. [`PgInstallationObserver`] reads Queue and Fleet state
-//! through a neutral pool without registering a participant, pinning and checking the installed
-//! contracts in each read transaction.
+//! [`PgInstallation`] opens the installation in one PostgreSQL schema. Paranoid owns every table,
+//! column, namespace, and index inside that schema; applications must interact with Paranoid
+//! storage exclusively through Paranoid's Rust APIs rather than querying internal tables directly.
+//! Every storage-representation and physical-layout change evolves through Paranoid's
+//! zero-downtime online upgrade machinery with versioned protocol admission, dual readers during
+//! rolling upgrades, bounded resumable backfill, and typed fail-closed rejection for unsupported
+//! binaries.
+//!
+//! When the schema contains no installation of this version, opening creates one, or imports the
+//! Paranoid 0.0.0-pre.10 installation at the [`PgV10Location`] that the caller names; otherwise it
+//! checks the recorded installation against this code. [`PgInstallation::inspect`] reports which
+//! state is recorded in the schema without changing anything. [`PgInstallationObserver`] reads
+//! Queue and Fleet state through a neutral pool without registering a participant, pinning and
+//! checking the installed contracts in each read transaction.
 //!
 //! An import leaves the 0.0.0-pre.10 installation in place. During a rolling deployment,
 //! 0.0.0-pre.10 instances and runtimes of this version serve from the same data: Raw values,
@@ -40,7 +47,6 @@ use layout::PgStorageLayout;
 
 pub(crate) mod administration;
 mod binding_fingerprint;
-mod bootstrap;
 mod bootstrap_lock;
 pub(crate) mod component_ledger;
 mod component_schema;
@@ -56,7 +62,7 @@ pub(crate) mod schema_ledger;
 mod schema_migration;
 pub(crate) mod v10;
 pub use crate::db::ProtocolError;
-pub(crate) use bootstrap::BootstrapError;
+pub(crate) use bootstrap_lock::BootstrapError;
 pub use component_ledger::{PgComponentSchemaError, PgComponentSchemaErrorKind};
 pub use component_schema::{
 	ComponentSchema, ComponentSchemaCompatibility, ComponentSchemaError, ComponentSchemaMigration,

@@ -58,7 +58,7 @@ trait CacheReadPurpose: Copy {
 struct FreshRead;
 impl CacheReadPurpose for FreshRead {
 	type Miss = ();
-	const LABEL: &'static str = "fleet.native_cache.fetch_fresh";
+	const LABEL: &'static str = crate::contract::constants::FLEET_NATIVE_CACHE_FETCH_FRESH_LABEL;
 	fn miss_without_epoch(self) -> Option<()> {
 		Some(())
 	}
@@ -76,7 +76,8 @@ impl CacheReadPurpose for FreshRead {
 struct ComputationStartRead;
 impl CacheReadPurpose for ComputationStartRead {
 	type Miss = i64;
-	const LABEL: &'static str = "fleet.native_cache.observe_computation_start";
+	const LABEL: &'static str =
+		crate::contract::constants::FLEET_NATIVE_CACHE_OBSERVE_COMPUTATION_START_LABEL;
 	fn miss_without_epoch(self) -> Option<i64> {
 		None
 	}

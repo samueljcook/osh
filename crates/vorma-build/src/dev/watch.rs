@@ -1,17 +1,20 @@
 //! Native filesystem notifications wake the development build. Snapshots coalesce editor saves and reconcile missed events.
 
-use crate::config::{ResolvedLayout, VormaBuildConfig, resolve_path};
-use crate::error::BuildError;
-use notify::Watcher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use notify::Watcher;
+
+use crate::config::{ResolvedLayout, VormaBuildConfig, resolve_path};
+use crate::contract::IGNORED_WATCH_DIR_NAMES;
+use crate::error::BuildError;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FileStamp {
-	len: u64,
-	modified_nanos: u128,
+	pub(super) len: u64,
+	pub(super) modified_nanos: u128,
 }
 
 fn read_file_stamp(path: &Path) -> Option<FileStamp> {
@@ -33,8 +36,16 @@ fn read_file_stamp(path: &Path) -> Option<FileStamp> {
 pub(super) struct DevWatcher {
 	watcher: notify::RecommendedWatcher,
 	dirs: BTreeSet<PathBuf>,
+	initialized: bool,
 	changes: tokio::sync::watch::Receiver<u64>,
 	signal: tokio::sync::watch::Sender<u64>,
+}
+
+pub(super) struct WatchSets<'a> {
+	pub(super) server_sources: &'a BTreeSet<PathBuf>,
+	pub(super) fallback_server_roots: &'a BTreeSet<PathBuf>,
+	pub(super) client_watched: &'a BTreeSet<PathBuf>,
+	pub(super) critical_css_sources: &'a BTreeSet<PathBuf>,
 }
 
 impl DevWatcher {
@@ -59,6 +70,7 @@ impl DevWatcher {
 		Ok(Self {
 			watcher,
 			dirs: BTreeSet::new(),
+			initialized: false,
 			changes,
 			signal,
 		})
@@ -68,12 +80,16 @@ impl DevWatcher {
 		self.signal.send_modify(|seq| *seq = seq.wrapping_add(1));
 	}
 
+	pub(super) fn mark_seen(&mut self) {
+		let _ = self.changes.borrow_and_update();
+	}
+
 	pub(super) async fn changed(&mut self) -> Result<(), BuildError> {
 		self.changes
 			.changed()
 			.await
 			.map_err(|err| BuildError::Dev(err.to_string()))?;
-		let _ = self.changes.borrow_and_update();
+		self.mark_seen();
 		Ok(())
 	}
 
@@ -81,17 +97,10 @@ impl DevWatcher {
 		&mut self,
 		config: &VormaBuildConfig,
 		layout: &ResolvedLayout,
-		server_sources: &BTreeSet<PathBuf>,
-		client_watched: &BTreeSet<PathBuf>,
-		critical_css_sources: &BTreeSet<PathBuf>,
+		sets: &WatchSets<'_>,
 	) -> Result<BTreeMap<PathBuf, FileStamp>, BuildError> {
-		let (files, dirs) = collect_watched_files_and_dirs(
-			config,
-			layout,
-			server_sources,
-			client_watched,
-			critical_css_sources,
-		)?;
+		let mut files = BTreeMap::new();
+		let dirs = collect_watched_entries(config, layout, sets, Some(&mut files))?;
 		self.update_watched_dirs(dirs)?;
 		Ok(files)
 	}
@@ -104,14 +113,13 @@ impl DevWatcher {
 		snapshot: &mut BTreeMap<PathBuf, FileStamp>,
 		config: &VormaBuildConfig,
 		layout: &ResolvedLayout,
-		server_sources: &BTreeSet<PathBuf>,
-		client_watched: &BTreeSet<PathBuf>,
-		critical_css_sources: &BTreeSet<PathBuf>,
+		sets: &WatchSets<'_>,
 	) -> Result<(), BuildError> {
-		for file in server_sources
+		for file in sets
+			.server_sources
 			.iter()
-			.chain(client_watched)
-			.chain(critical_css_sources)
+			.chain(sets.client_watched)
+			.chain(sets.critical_css_sources)
 		{
 			if !snapshot.contains_key(file)
 				&& let Some(stamp) = read_file_stamp(file)
@@ -119,22 +127,37 @@ impl DevWatcher {
 				snapshot.insert(file.clone(), stamp);
 			}
 		}
-		let (_files, dirs) = collect_watched_files_and_dirs(
-			config,
-			layout,
-			server_sources,
-			client_watched,
-			critical_css_sources,
-		)?;
+		let mut fallback_files = BTreeMap::new();
+		let mut fallback_dirs = BTreeSet::new();
+		for root in sets.fallback_server_roots {
+			let mut ancestors = BTreeSet::new();
+			scan(
+				root,
+				layout,
+				&mut ancestors,
+				Some(&mut fallback_files),
+				&mut fallback_dirs,
+			)?;
+		}
+		for (file, stamp) in fallback_files {
+			snapshot.entry(file).or_insert(stamp);
+		}
+		let dirs = collect_watched_entries(config, layout, sets, None)?;
 		self.update_watched_dirs(dirs)?;
 		Ok(())
 	}
 
 	fn update_watched_dirs(&mut self, dirs: BTreeSet<PathBuf>) -> Result<(), BuildError> {
-		// Watch the closest existing parent of a missing input so that its creation wakes the loop.
+		// Watch the closest existing canonical parent of each path so that missing
+		// inputs wake on creation and aliased paths (such as `../server` vs `server`)
+		// never register duplicate OS watch descriptors for the same directory.
 		let dirs: BTreeSet<_> = dirs
 			.iter()
-			.filter_map(|p| p.ancestors().find(|p| p.is_dir()).map(Path::to_owned))
+			.filter_map(|p| {
+				p.ancestors()
+					.find(|ancestor| ancestor.is_dir())
+					.map(|dir| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned()))
+			})
 			.collect();
 		let mut added = false;
 		for dir in dirs.difference(&self.dirs) {
@@ -154,26 +177,27 @@ impl DevWatcher {
 			}
 		}
 		self.dirs = dirs;
-		if added {
+		if self.initialized && added {
 			self.rescan();
 		}
+		self.initialized = true;
 		Ok(())
 	}
 }
 
-fn collect_watched_files_and_dirs(
+fn collect_watched_entries(
 	config: &VormaBuildConfig,
 	layout: &ResolvedLayout,
-	server_sources: &BTreeSet<PathBuf>,
-	client_watched: &BTreeSet<PathBuf>,
-	critical_css_sources: &BTreeSet<PathBuf>,
-) -> Result<(BTreeMap<PathBuf, FileStamp>, BTreeSet<PathBuf>), BuildError> {
-	let mut files = BTreeMap::new();
+	sets: &WatchSets<'_>,
+	mut files: Option<&mut BTreeMap<PathBuf, FileStamp>>,
+) -> Result<BTreeSet<PathBuf>, BuildError> {
 	let mut dirs = BTreeSet::new();
-	for file in server_sources
+	for file in sets
+		.server_sources
 		.iter()
-		.chain(client_watched)
-		.chain(critical_css_sources)
+		.chain(sets.client_watched)
+		.chain(sets.critical_css_sources)
+		.chain(layout.critical_css_file.iter())
 	{
 		if let Some(parent) = file.parent() {
 			dirs.insert(parent.to_owned());
@@ -184,8 +208,10 @@ fn collect_watched_files_and_dirs(
 		{
 			dirs.insert(parent.to_owned());
 		}
-		if let Some(stamp) = read_file_stamp(file) {
-			files.insert(file.clone(), stamp);
+		if let Some(out) = files.as_deref_mut()
+			&& let Some(stamp) = read_file_stamp(file)
+		{
+			out.insert(file.clone(), stamp);
 		}
 	}
 	let mut roots = vec![
@@ -196,6 +222,7 @@ fn collect_watched_files_and_dirs(
 			.unwrap_or(&layout.root_dir)
 			.to_owned(),
 	];
+	roots.extend(sets.fallback_server_roots.iter().cloned());
 	for hook in &config.pre_build_hooks {
 		roots.extend(
 			hook.watch_paths
@@ -203,28 +230,60 @@ fn collect_watched_files_and_dirs(
 				.map(|path| resolve_path(&layout.root_dir, path)),
 		);
 	}
-	if config
-		.dev
-		.as_ref()
-		.is_some_and(|dev| !dev.on_change.is_empty())
-	{
-		roots.push(layout.root_dir.clone());
+	if let Some(dev) = &config.dev {
+		for rule in &dev.on_change {
+			roots.extend(
+				rule.triggers
+					.iter()
+					.filter(|pattern| !pattern.starts_with('!'))
+					.map(|pattern| watch_root_for_pattern(&layout.root_dir, pattern)),
+			);
+		}
 	}
+	roots.sort();
+	roots.dedup();
 	for root in roots {
 		if let Some(parent) = root.parent() {
 			dirs.insert(parent.to_owned());
 		}
 		let mut ancestors = BTreeSet::new();
-		scan(&root, layout, &mut ancestors, &mut files, &mut dirs)?;
+		scan(
+			&root,
+			layout,
+			&mut ancestors,
+			files.as_deref_mut(),
+			&mut dirs,
+		)?;
 	}
-	Ok((files, dirs))
+	Ok(dirs)
+}
+
+/// A glob can match any descendant of its literal directory prefix.
+fn watch_root_for_pattern(root: &Path, pattern: &str) -> PathBuf {
+	let mut prefix = root.to_owned();
+	for part in pattern.trim_start_matches("./").split('/') {
+		if IGNORED_WATCH_DIR_NAMES.contains(&part) {
+			prefix.push(part);
+			break;
+		}
+		if part.is_empty()
+			|| part == "."
+			|| part == ".."
+			|| !part.bytes().all(|byte| {
+				byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b' ')
+			}) {
+			break;
+		}
+		prefix.push(part);
+	}
+	prefix
 }
 
 fn scan(
 	path: &Path,
 	layout: &ResolvedLayout,
 	ancestors: &mut BTreeSet<PathBuf>,
-	files: &mut BTreeMap<PathBuf, FileStamp>,
+	mut files: Option<&mut BTreeMap<PathBuf, FileStamp>>,
 	dirs: &mut BTreeSet<PathBuf>,
 ) -> Result<(), BuildError> {
 	if is_ignored_watch_path(path, layout) {
@@ -235,7 +294,7 @@ fn scan(
 		Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
 		Err(err) => return Err(BuildError::io(path, err)),
 	};
-	if meta.is_symlink() {
+	let (target_meta, watch_dir, canonical_opt) = if meta.is_symlink() {
 		let canonical = match fs::canonicalize(path) {
 			Ok(canonical) => canonical,
 			Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -246,39 +305,34 @@ fn scan(
 			Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
 			Err(err) => return Err(BuildError::io(path, err)),
 		};
-		if target_meta.is_dir() {
-			if !ancestors.insert(canonical.clone()) {
-				return Ok(());
-			}
-			dirs.insert(canonical.clone());
-			for entry in fs::read_dir(path).map_err(|err| BuildError::io(path, err))? {
-				let entry = entry.map_err(|err| BuildError::io(path, err))?;
-				scan(&entry.path(), layout, ancestors, files, dirs)?;
-			}
-			ancestors.remove(&canonical);
-		} else if target_meta.is_file() {
-			if let Some(parent) = canonical.parent() {
-				dirs.insert(parent.to_owned());
-			}
-			if let Some(stamp) = read_file_stamp(path) {
-				files.insert(path.to_owned(), stamp);
-			}
-		}
-	} else if meta.is_dir() {
-		let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+		(target_meta, canonical.clone(), Some(canonical))
+	} else {
+		(meta, path.to_owned(), None)
+	};
+
+	if target_meta.is_dir() {
+		let canonical = canonical_opt
+			.unwrap_or_else(|| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()));
 		if !ancestors.insert(canonical.clone()) {
 			return Ok(());
 		}
-		dirs.insert(path.to_owned());
+		dirs.insert(watch_dir);
 		for entry in fs::read_dir(path).map_err(|err| BuildError::io(path, err))? {
 			let entry = entry.map_err(|err| BuildError::io(path, err))?;
-			scan(&entry.path(), layout, ancestors, files, dirs)?;
+			scan(&entry.path(), layout, ancestors, files.as_deref_mut(), dirs)?;
 		}
 		ancestors.remove(&canonical);
-	} else if meta.is_file()
-		&& let Some(stamp) = read_file_stamp(path)
-	{
-		files.insert(path.to_owned(), stamp);
+	} else if target_meta.is_file() {
+		if let Some(canonical) = canonical_opt
+			&& let Some(parent) = canonical.parent()
+		{
+			dirs.insert(parent.to_owned());
+		}
+		if let Some(out) = files
+			&& let Some(stamp) = read_file_stamp(path)
+		{
+			out.insert(path.to_owned(), stamp);
+		}
 	}
 	Ok(())
 }
@@ -291,7 +345,7 @@ fn is_ignored_watch_path(path: &Path, layout: &ResolvedLayout) -> bool {
 		return true;
 	}
 	if let Some(name) = path.file_name().and_then(|s| s.to_str())
-		&& matches!(name, "node_modules" | "target" | ".git")
+		&& IGNORED_WATCH_DIR_NAMES.contains(&name)
 	{
 		return true;
 	}

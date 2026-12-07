@@ -1,5 +1,5 @@
 //! Current actual Writer admission owns one complete atomic namespace transaction.
-use super::{NativeRawScopeDeleteFields, core_layout};
+use super::core_layout;
 use crate::db::{DatabaseError, WriteDatabase, run_transaction_write};
 use crate::kv::raw::engine::error::{NativeRawError, RawDeletionFailure, RawOperationFailure};
 use crate::kv::raw::engine::store::{NativeRawKvBindings, RawSourceRouteError};
@@ -76,7 +76,7 @@ pub(in crate::kv) async fn delete_selection_core(
 ) -> Result<RecordSelectionDeleteResult, NativeRawSelectionDeleteError> {
 	run_transaction_write(
 		database,
-		"kv.native_store.delete_selection_atomically",
+		crate::contract::constants::KV_NATIVE_STORE_DELETE_SELECTION_ATOMICALLY_LABEL,
 		async |tx| {
 			bindings
 				.admission
@@ -112,13 +112,13 @@ pub(in crate::kv) async fn delete_selection_core(
 	.await
 }
 pub(in crate::kv) async fn delete_selection_scope(
-	fields: NativeRawScopeDeleteFields<'_>,
+	fields: super::super::NativeRawScopeTarget<'_>,
 	database: impl WriteDatabase,
 	request: &RecordSelectionDeleteRequest,
 ) -> Result<RecordSelectionDeleteResult, NativeRawSelectionDeleteError> {
 	run_transaction_write(
 		database,
-		"kv.native_scope.delete_selection_atomically",
+		crate::contract::constants::KV_NATIVE_SCOPE_DELETE_SELECTION_ATOMICALLY_LABEL,
 		async |tx| {
 			fields
 				.admission

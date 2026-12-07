@@ -16,6 +16,10 @@
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use crate::contract::{
+	HTTP_HEADER_SEC_FETCH_SITE, HTTP_ORIGIN_NULL, SEC_FETCH_SITE_CROSS_SITE, SEC_FETCH_SITE_NONE,
+	SEC_FETCH_SITE_SAME_ORIGIN, SEC_FETCH_SITE_SAME_SITE,
+};
 use http::header::{HOST, HeaderName, ORIGIN};
 use http::request::Parts;
 use http::{HeaderMap, Method, Request, Uri};
@@ -29,7 +33,7 @@ pub const MAX_TRUSTED_ORIGINS: usize = 128;
 /// Maximum byte length of one request authority (`Host` header or URI authority).
 const MAX_REQUEST_AUTHORITY_SIZE: usize = 1024;
 
-const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
+const SEC_FETCH_SITE: HeaderName = HeaderName::from_static(HTTP_HEADER_SEC_FETCH_SITE);
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum OriginScheme {
@@ -293,15 +297,15 @@ impl CrossOriginProtection {
 				.to_str()
 				.map_err(|_| CrossOriginRejection::MalformedSecFetchSite)?;
 			return match value {
-				"same-origin" | "none" => Ok(()),
-				"cross-site" => {
+				SEC_FETCH_SITE_SAME_ORIGIN | SEC_FETCH_SITE_NONE => Ok(()),
+				SEC_FETCH_SITE_CROSS_SITE => {
 					if self.request_origin_is_trusted(headers) {
 						Ok(())
 					} else {
 						Err(CrossOriginRejection::CrossSite)
 					}
 				}
-				"same-site" => {
+				SEC_FETCH_SITE_SAME_SITE => {
 					if self.request_origin_is_trusted(headers) {
 						Ok(())
 					} else {
@@ -322,7 +326,7 @@ impl CrossOriginProtection {
 		let raw_origin = first_origin
 			.to_str()
 			.map_err(|_| CrossOriginRejection::MalformedOrigin)?;
-		if raw_origin == "null" {
+		if raw_origin == HTTP_ORIGIN_NULL {
 			return Err(CrossOriginRejection::NullOrigin);
 		}
 		let origin =

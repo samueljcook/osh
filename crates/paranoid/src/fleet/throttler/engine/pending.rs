@@ -204,7 +204,7 @@ impl NativeThrottlerOperation {
 		let result = execute_registered(
 			bindings,
 			registration,
-			"fleet.native_throttler.acquire",
+			crate::contract::constants::FLEET_NATIVE_THROTTLER_ACQUIRE_LABEL,
 			OperationWait::ConfirmedLifetime(runtime.clone()),
 			async |tx| {
 				let contracts = pack
@@ -380,7 +380,7 @@ impl NativeThrottlerOperation {
 		execute_registered(
 			bindings,
 			registration,
-			"fleet.native_throttler.dispatch_outcome",
+			crate::contract::constants::FLEET_NATIVE_THROTTLER_DISPATCH_OUTCOME_LABEL,
 			OperationWait::ConfirmedLifetime(runtime.clone()),
 			async |tx| {
 				let contracts = pack
@@ -456,7 +456,7 @@ impl NativeThrottlerOperation {
 		let execution = execute_registered(
 			bindings,
 			registration,
-			"fleet.native_throttler.reconcile_outcome",
+			crate::contract::constants::FLEET_NATIVE_THROTTLER_RECONCILE_OUTCOME_LABEL,
 			OperationWait::Cleanup {
 				proof_deadline,
 				receiver,
@@ -560,7 +560,7 @@ impl NativeThrottlerOperation {
 		let execution = execute_registered(
 			bindings,
 			registration,
-			"fleet.native_throttler.cleanup",
+			crate::contract::constants::FLEET_NATIVE_THROTTLER_CLEANUP_LABEL,
 			OperationWait::Cleanup {
 				proof_deadline,
 				receiver,
@@ -881,7 +881,7 @@ impl NativeThrottlerOperation {
 		let operation = execute_registered(
 			bindings,
 			registration,
-			"fleet.native_throttler.prove_pending_origins",
+			crate::contract::constants::FLEET_NATIVE_THROTTLER_PROVE_PENDING_ORIGINS_LABEL,
 			OperationWait::Protected(until),
 			async |tx| {
 				pack.prove_origins(tx, self.attempt.ordering_mut()?).await?;
@@ -1244,7 +1244,7 @@ async fn execute_registered<R>(
 		tx,
 		result,
 		NativeThrottlerError::from_database_error,
-		|_, operation_error, rollback_error| NativeThrottlerError::RollbackFailed {
+		|operation_error, rollback_error| NativeThrottlerError::RollbackFailed {
 			operation_error: Box::new(operation_error),
 			rollback_error: Box::new(rollback_error),
 		},

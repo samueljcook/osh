@@ -1,4 +1,5 @@
 use super::*;
+use crate::contract::COOKIE_ENCRYPTED_PURPOSE;
 use crate::crypto::{
 	self as crypto, encrypted_value::EncryptedValue, encryption::EncryptInput, keysets::Keyset,
 };
@@ -7,7 +8,6 @@ use crate::secret_bytes::SecretBytes;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{fmt, marker::PhantomData, sync::Arc};
 
-const ENCRYPTED_PURPOSE: &str = "primitives-rs.cookies.encrypted.v1";
 const COOKIE_JSON_LIMITS: crate::serialization::json::JsonLimits =
 	crate::serialization::json::JsonLimits {
 		max_size: MAX_SET_COOKIE_SIZE,
@@ -139,7 +139,7 @@ impl<T: Serialize> EncryptedCookieDefinition<T> {
 	/// can be a bearer credential. Do not log it.
 	pub fn create_cookie(&self, value: &T) -> Result<Cookie<'static>, EncryptedCookieError> {
 		let bytes = serialize_json(value)?;
-		let keyset = self.keys.derive_child_keyset(ENCRYPTED_PURPOSE)?;
+		let keyset = self.keys.derive_child_keyset(COOKIE_ENCRYPTED_PURPOSE)?;
 		let envelope = EncryptedValue::encrypt_bytes(
 			&keyset,
 			EncryptInput {
@@ -159,15 +159,9 @@ impl<T: Serialize> EncryptedCookieDefinition<T> {
 		let plaintext_len = serialize_json(value)?.expose_secret().len();
 		let envelope_len = crypto::encryption::envelope_len_for_plaintext_len(plaintext_len)
 			.ok_or(EncryptedCookieError::PayloadTooLarge)?;
-		let remainder_chars = match envelope_len % 3 {
-			0 => 0,
-			1 => 2,
-			_ => 3,
-		};
-		let encoded_len = (envelope_len / 3)
-			.checked_mul(4)
-			.and_then(|full| full.checked_add(remainder_chars))
-			.ok_or(EncryptedCookieError::PayloadTooLarge)?;
+		let encoded_len =
+			crate::encoding::binary_to_text::base64_unpadded_encoded_len(envelope_len)
+				.ok_or(EncryptedCookieError::PayloadTooLarge)?;
 		self.definition
 			.check_size_for_ascii_value_len(encoded_len)?;
 		Ok(())
@@ -179,7 +173,7 @@ impl<T: DeserializeOwned> EncryptedCookieDefinition<T> {
 		let bytes = decode_envelope_bytes(value)?;
 		let envelope: EncryptedValue = EncryptedValue::try_from(bytes)
 			.map_err(|_| EncryptedCookieError::InvalidEncryptedValue)?;
-		let keyset = self.keys.derive_child_keyset(ENCRYPTED_PURPOSE)?;
+		let keyset = self.keys.derive_child_keyset(COOKIE_ENCRYPTED_PURPOSE)?;
 		let plaintext = envelope
 			.decrypt_bytes(&keyset, &self.associated_data)
 			.map_err(|_| EncryptedCookieError::InvalidEncryptedValue)?;

@@ -1,4 +1,8 @@
 use super::{EntryIdentity, Error};
+use crate::contract::{
+	SECRET_SERVICE_ATTR_SERVICE, SECRET_SERVICE_ATTR_USERNAME, SECRET_SERVICE_CONTENT_TYPE,
+	SECRET_SERVICE_LABEL_PREFIX,
+};
 use secret_service::{
 	EncryptionType,
 	blocking::{Item, SecretService},
@@ -31,8 +35,8 @@ pub(super) struct Entry {
 impl Entry {
 	fn attributes(&self) -> HashMap<&str, &str> {
 		HashMap::from([
-			("service", self.service.as_str()),
-			("username", self.account.as_str()),
+			(SECRET_SERVICE_ATTR_SERVICE, self.service.as_str()),
+			(SECRET_SERVICE_ATTR_USERNAME, self.account.as_str()),
 		])
 	}
 
@@ -59,17 +63,27 @@ impl Entry {
 	}
 
 	pub(super) fn write(&self, bytes: &[u8]) -> Result<(), Error> {
-		const CONTENT_TYPE: &str = "text/plain";
 		if let Some(item) = self.find()? {
-			return item.set_secret(bytes, CONTENT_TYPE).map_err(map_error);
+			return item
+				.set_secret(bytes, SECRET_SERVICE_CONTENT_TYPE)
+				.map_err(map_error);
 		}
 		let collection = self.session.get_default_collection().map_err(map_error)?;
 		if collection.is_locked().map_err(map_error)? {
 			collection.unlock().map_err(map_error)?;
 		}
-		let label = format!("keyring:{}@{}", self.account, self.service);
+		let label = format!(
+			"{SECRET_SERVICE_LABEL_PREFIX}{}@{}",
+			self.account, self.service
+		);
 		collection
-			.create_item(&label, self.attributes(), bytes, true, CONTENT_TYPE)
+			.create_item(
+				&label,
+				self.attributes(),
+				bytes,
+				true,
+				SECRET_SERVICE_CONTENT_TYPE,
+			)
 			.map_err(map_error)?;
 		Ok(())
 	}

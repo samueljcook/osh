@@ -22,22 +22,21 @@ use primitives_rs::encoding::binary_to_text::ByteEncoding;
 use crate::db::PgIdentifier;
 use crate::db::bytea::Bytea;
 use crate::db::{
-	AuditedSql, DatabaseError, DatabaseOperationKind, PgQualifiedTableName, SchemaError,
-	SimpleQuery, Tx, WriteTx, owned_portable_query_as,
+	AuditedSql, AuditedSqlBuilder, DatabaseError, DatabaseOperationKind, IndexCreationMode,
+	PgQualifiedTableName, SchemaError, SimpleQuery, Tx, WriteTx, owned_portable_query_as,
 };
 use crate::records::postgres::{PgPointStorage, StateStorageError, decode_physical_record};
 
-const SELECT_DUE_QUEUE_JOBS_LABEL: &str = "db.state_storage.select_due_queue_jobs";
-const SELECT_RUNNING_QUEUE_JOBS_LABEL: &str = "db.state_storage.select_running_queue_jobs";
-const SELECT_RUNNING_QUEUE_JOBS_BY_OWNER_LABEL: &str =
-	"db.state_storage.select_running_queue_jobs_by_owner";
-const LIST_QUEUE_JOBS_LABEL: &str = "db.state_storage.list_queue_jobs";
-const SELECT_FINISHED_QUEUE_JOBS_LABEL: &str = "db.state_storage.select_finished_queue_jobs";
-const SELECT_EXPIRED_QUEUE_DEAD_LETTERS_LABEL: &str =
-	"db.state_storage.select_expired_queue_dead_letters";
-const CREATE_QUEUE_SELECTION_INDEX_LABEL: &str = "db.state_storage.create_queue_selection_index";
-const VALIDATE_QUEUE_SELECTION_INDEX_LABEL: &str =
-	"db.state_storage.validate_queue_selection_index";
+use crate::contract::constants::{
+	DB_STATE_STORAGE_CREATE_QUEUE_SELECTION_INDEX_LABEL as CREATE_QUEUE_SELECTION_INDEX_LABEL,
+	DB_STATE_STORAGE_LIST_QUEUE_JOBS_LABEL as LIST_QUEUE_JOBS_LABEL,
+	DB_STATE_STORAGE_SELECT_DUE_QUEUE_JOBS_LABEL as SELECT_DUE_QUEUE_JOBS_LABEL,
+	DB_STATE_STORAGE_SELECT_EXPIRED_QUEUE_DEAD_LETTERS_LABEL as SELECT_EXPIRED_QUEUE_DEAD_LETTERS_LABEL,
+	DB_STATE_STORAGE_SELECT_FINISHED_QUEUE_JOBS_LABEL as SELECT_FINISHED_QUEUE_JOBS_LABEL,
+	DB_STATE_STORAGE_SELECT_RUNNING_QUEUE_JOBS_BY_OWNER_LABEL as SELECT_RUNNING_QUEUE_JOBS_BY_OWNER_LABEL,
+	DB_STATE_STORAGE_SELECT_RUNNING_QUEUE_JOBS_LABEL as SELECT_RUNNING_QUEUE_JOBS_LABEL,
+	DB_STATE_STORAGE_VALIDATE_QUEUE_SELECTION_INDEX_LABEL as VALIDATE_QUEUE_SELECTION_INDEX_LABEL,
+};
 
 /// Due pending jobs of the given tasks, excluding every job while the queue is paused and the
 /// jobs of a paused task. A pause is a record in the pause namespace `$5`, under the key
@@ -221,47 +220,39 @@ CREATE INDEX {index} ON ONLY {table} USING btree (
 
 /// The task index is additive: older runtimes can use it without changing stored formats.
 pub(crate) fn task_due_index_name() -> PgIdentifier {
-	PgIdentifier::new("paranoid_queue_due_task").expect("the Queue task index name is valid")
+	PgIdentifier::new(crate::contract::constants::INDEX_PARANOID_QUEUE_DUE_TASK)
+		.expect("the Queue task index name is valid")
 }
 
 pub(crate) fn task_due_index_statement(
 	table: &PgQualifiedTableName,
 	index: &PgIdentifier,
-	allow_existing: bool,
+	mode: IndexCreationMode,
 ) -> AuditedSql {
-	if allow_existing {
-		crate::audited_sql!(
-			r#"CREATE INDEX IF NOT EXISTS {index} ON ONLY {table}
- USING btree (
-    namespace,
-    (index_fields OPERATOR(pg_catalog.->) '7461736b5f6e616d65'::pg_catalog.text OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text),
-    ((index_fields OPERATOR(pg_catalog.->) '72756e5f61745f6f725f6166746572'::pg_catalog.text OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)::pg_catalog.int8),
-    key
-) WHERE body IS NOT NULL
-    AND (index_fields OPERATOR(pg_catalog.->) '737461747573'::pg_catalog.text
-        OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)
-        OPERATOR(pg_catalog.=) '70656e64696e67'::pg_catalog.text
-"#,
-			index = index,
-			table = table
-		)
-	} else {
-		crate::audited_sql!(
-			r#"CREATE INDEX {index} ON ONLY {table}
- USING btree (
-    namespace,
-    (index_fields OPERATOR(pg_catalog.->) '7461736b5f6e616d65'::pg_catalog.text OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text),
-    ((index_fields OPERATOR(pg_catalog.->) '72756e5f61745f6f725f6166746572'::pg_catalog.text OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)::pg_catalog.int8),
-    key
-) WHERE body IS NOT NULL
-    AND (index_fields OPERATOR(pg_catalog.->) '737461747573'::pg_catalog.text
-        OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)
-        OPERATOR(pg_catalog.=) '70656e64696e67'::pg_catalog.text
-"#,
-			index = index,
-			table = table
-		)
+	let mut sql = AuditedSqlBuilder::new();
+	match mode {
+		IndexCreationMode::TransactionalNew => sql.push_text("CREATE INDEX "),
+		IndexCreationMode::OnlineConcurrently => {
+			sql.push_text("CREATE INDEX CONCURRENTLY IF NOT EXISTS ");
+		}
 	}
+	sql.push_argument(index);
+	sql.push_text(" ON ONLY ");
+	sql.push_argument(table);
+	sql.push_text(
+		r#"
+ USING btree (
+    namespace pg_catalog.bytea_ops,
+    (index_fields OPERATOR(pg_catalog.->) '7461736b5f6e616d65'::pg_catalog.text OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text) pg_catalog.text_ops,
+    ((index_fields OPERATOR(pg_catalog.->) '72756e5f61745f6f725f6166746572'::pg_catalog.text OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)::pg_catalog.int8) pg_catalog.int8_ops,
+    key pg_catalog.bytea_ops
+) WHERE body IS NOT NULL
+    AND (index_fields OPERATOR(pg_catalog.->) '737461747573'::pg_catalog.text
+        OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)
+        OPERATOR(pg_catalog.=) '70656e64696e67'::pg_catalog.text
+"#,
+	);
+	sql.finish()
 }
 
 pub(crate) fn task_due_index_validation_check(
@@ -271,65 +262,13 @@ pub(crate) fn task_due_index_validation_check(
 	let qualified_index = PgQualifiedTableName::new(table.schema().clone(), index.clone());
 	let index_name = qualified_index.quoted().to_string();
 	let table_name = table.quoted().to_string();
-	crate::audited_sql!(
-		r#"EXISTS (
-            SELECT 1 FROM pg_catalog.pg_index idx
-            JOIN pg_catalog.pg_class index_class ON index_class.oid OPERATOR(pg_catalog.=) idx.indexrelid
-            JOIN pg_catalog.pg_am am ON am.oid OPERATOR(pg_catalog.=) index_class.relam
-            WHERE idx.indexrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass(pg_catalog.convert_from({index_name}, 'UTF8'))
-              AND idx.indrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass(pg_catalog.convert_from({table_name}, 'UTF8'))
-              AND am.amname OPERATOR(pg_catalog.=) 'btree'
-              AND index_class.relam OPERATOR(pg_catalog.=) 403
-              AND idx.indisvalid AND idx.indisready AND idx.indislive AND NOT idx.indisunique
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM pg_catalog.pg_depend dep
-                  WHERE dep.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
-                    AND dep.objid OPERATOR(pg_catalog.=) idx.indexrelid
-                    AND NOT (
-                        (dep.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
-                         AND dep.refobjid OPERATOR(pg_catalog.=) idx.indrelid)
-                        OR (dep.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_collation'::pg_catalog.regclass
-                         AND dep.refobjid OPERATOR(pg_catalog.=) ANY (idx.indcollation))
-                        OR (dep.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_constraint'::pg_catalog.regclass
-                         AND EXISTS (
-                             SELECT 1
-                             FROM pg_catalog.pg_constraint con
-                             WHERE con.oid OPERATOR(pg_catalog.=) dep.refobjid
-                               AND con.conindid OPERATOR(pg_catalog.=) idx.indexrelid
-                               AND con.conrelid OPERATOR(pg_catalog.=) idx.indrelid
-                               AND con.contype OPERATOR(pg_catalog.=) ANY (ARRAY['p', 'u']::pg_catalog."char"[])
-                         ))
-                    )
-              )
-              AND idx.indnatts OPERATOR(pg_catalog.=) 4 AND idx.indnkeyatts OPERATOR(pg_catalog.=) 4
-              AND idx.indoption OPERATOR(pg_catalog.=) '0 0 0 0'::pg_catalog.int2vector
-              AND idx.indcollation[0] OPERATOR(pg_catalog.=) 0::pg_catalog.oid
-              AND idx.indcollation[1] OPERATOR(pg_catalog.=) 'pg_catalog."default"'::pg_catalog.regcollation::pg_catalog.oid
-              AND idx.indcollation[2] OPERATOR(pg_catalog.=) 0::pg_catalog.oid
-              AND idx.indcollation[3] OPERATOR(pg_catalog.=) 0::pg_catalog.oid
-              AND pg_catalog.regexp_replace(pg_catalog.pg_get_expr(idx.indpred, idx.indrelid, false), '[()]', '', 'g')
-                  OPERATOR(pg_catalog.=) 'body IS NOT NULL AND index_fields -> ''737461747573''::text ->> ''value''::text = ''70656e64696e67''::text'
-              AND pg_catalog.pg_get_indexdef(idx.indexrelid, 1, false) OPERATOR(pg_catalog.=) 'namespace'
-              AND pg_catalog.pg_get_indexdef(idx.indexrelid, 4, false) OPERATOR(pg_catalog.=) 'key'
-              AND pg_catalog.regexp_replace(pg_catalog.pg_get_indexdef(idx.indexrelid, 2, false), '[()]', '', 'g')
-                  OPERATOR(pg_catalog.=) 'index_fields -> ''7461736b5f6e616d65''::text ->> ''value''::text'
-              AND pg_catalog.regexp_replace(pg_catalog.pg_get_indexdef(idx.indexrelid, 3, false), '[()]', '', 'g')
-                  OPERATOR(pg_catalog.=) 'index_fields -> ''72756e5f61745f6f725f6166746572''::text ->> ''value''::text::bigint'
-              AND NOT EXISTS (
-                  SELECT 1 FROM pg_catalog.unnest(idx.indclass::pg_catalog.oid[]) WITH ORDINALITY AS classes(oid, position)
-                  JOIN pg_catalog.pg_opclass op ON op.oid OPERATOR(pg_catalog.=) classes.oid
-                  WHERE op.opcnamespace OPERATOR(pg_catalog.<>) 'pg_catalog'::pg_catalog.regnamespace
-                     OR op.opcname OPERATOR(pg_catalog.<>) CASE classes.position
-                         WHEN 2 THEN 'text_ops'
-                         WHEN 3 THEN 'int8_ops'
-                         ELSE 'bytea_ops'
-                     END
-              )
-        )"#,
-		index_name = index_name.as_bytes(),
-		table_name = table_name.as_bytes(),
-	)
+	let mut sql = AuditedSqlBuilder::new();
+	sql.push_text(crate::contract::constants::PG_BTREE_INDEX_CHECK_PREFIX_SQL);
+	sql.push_argument(index_name.as_bytes());
+	sql.push_text(crate::contract::constants::PG_BTREE_INDEX_CHECK_MID_SQL);
+	sql.push_argument(table_name.as_bytes());
+	sql.push_text(crate::contract::constants::PG_QUEUE_TASK_DUE_INDEX_CHECK_SUFFIX_SQL);
+	sql.finish()
 }
 
 fn finished_index_statement(table: &PgQualifiedTableName, index: &PgIdentifier) -> AuditedSql {
@@ -381,18 +320,7 @@ CREATE INDEX {index} ON ONLY {table} USING btree (
 	)
 }
 
-const VALIDATE_SELECTION_INDEXES_SQL: &str = "
-SELECT NOT EXISTS (
-    SELECT 1 FROM pg_catalog.unnest($1::pg_catalog.text[]) AS expected(name)
-    WHERE NOT EXISTS (
-        SELECT 1 FROM pg_catalog.pg_index
-        WHERE indexrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass(expected.name)
-          AND indrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($2)
-          AND indisvalid
-          AND indisready
-          AND indislive
-    )
-)";
+use crate::contract::constants::PG_QUEUE_VALIDATE_SELECTION_INDEXES_SQL as VALIDATE_SELECTION_INDEXES_SQL;
 
 /// The indexes that Queue job selection uses.
 pub(crate) struct QueueSelectionIndexes<'a> {
@@ -418,8 +346,12 @@ impl<'a> QueueSelectionIndexes<'a> {
 	) -> Result<(), SchemaError> {
 		let statements = [
 			due_index_statement(table, self.due),
-			task_due_index_statement(table, &task_due_index_name(), false),
-			super::list_index::create_index_statement(table, false),
+			task_due_index_statement(
+				table,
+				&task_due_index_name(),
+				IndexCreationMode::TransactionalNew,
+			),
+			super::list_index::create_index_statement(table, IndexCreationMode::TransactionalNew),
 			running_index_statement(table, self.running),
 			finished_index_statement(table, self.finished),
 			dead_letters_index_statement(table, self.dead_letters),
@@ -549,7 +481,10 @@ impl QueueDuePointStorage for PgPointStorage {
 			.collect();
 		let rows = owned_portable_query_as::<(Bytea,)>(query)
 			.bind_validated(jobs.as_bytes())
-			.bind_validated(ByteEncoding::HexLower.encode(b"pending"))
+			.bind_validated(
+				ByteEncoding::HexLower
+					.encode(crate::contract::constants::QUEUE_JOB_STATUS_PENDING.as_bytes()),
+			)
 			.bind_validated(tasks)
 			.bind_validated(i64::from(limit))
 			.bind_validated(pauses.as_bytes())
@@ -575,7 +510,10 @@ impl QueueDuePointStorage for PgPointStorage {
 		);
 		let rows = owned_portable_query_as::<(Bytea,)>(query)
 			.bind_validated(jobs.as_bytes())
-			.bind_validated(ByteEncoding::HexLower.encode(b"running"))
+			.bind_validated(
+				ByteEncoding::HexLower
+					.encode(crate::contract::constants::QUEUE_JOB_STATUS_RUNNING.as_bytes()),
+			)
 			.bind_validated(i64::from(limit))
 			.bind_validated(stale_threshold_micros)
 			.fetch_all(tx.inner.as_mut())
@@ -651,7 +589,10 @@ impl QueueDuePointStorage for PgPointStorage {
 		);
 		let rows = owned_portable_query_as::<(Bytea,)>(query)
 			.bind_validated(jobs.as_bytes())
-			.bind_validated(ByteEncoding::HexLower.encode(b"running"))
+			.bind_validated(
+				ByteEncoding::HexLower
+					.encode(crate::contract::constants::QUEUE_JOB_STATUS_RUNNING.as_bytes()),
+			)
 			.bind_validated(ByteEncoding::HexLower.encode(owner.as_bytes()))
 			.fetch_all(tx.inner.as_mut())
 			.await

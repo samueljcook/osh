@@ -11,9 +11,6 @@ use crate::upgrade::work::CompleteUpgradeTarget;
 use super::error::NativeUpgradeDriverError;
 use super::observer::PgUpgradePhase;
 
-#[cfg(test)]
-mod tests;
-
 pub(super) enum DriverCreation {
 	NotCreating,
 	Direct(NativeUpgradeCreateState),

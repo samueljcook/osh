@@ -22,7 +22,7 @@ use crate::db::{
 };
 use crate::records::postgres::{StateStorageError, decode_physical_record};
 
-const SELECT_LABEL: &str = "db.state_storage.document_selection.select";
+use crate::contract::constants::DB_STATE_STORAGE_DOCUMENT_SELECTION_SELECT_LABEL as SELECT_LABEL;
 
 type SelectionRow = (
 	Option<Bytea>,
@@ -190,10 +190,10 @@ fn build_selection_query<T, C, P>(
 	let query = request.query;
 	binding.require_query(query)?;
 	let mut sql = AuditedSqlBuilder::new();
+	sql.push_text("WITH observation AS MATERIALIZED (SELECT ");
+	sql.push_text(crate::contract::constants::PG_CLOCK_TIMESTAMP_UNIX_MICROS_SQL);
 	sql.push_text(
-		"WITH observation AS MATERIALIZED (\
-         SELECT pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp()) \
-         OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8 AS observed_at) \
+		" AS observed_at) \
          SELECT selected.namespace, selected.key, selected.body, selected.expires_at, \
          selected.updated_at, selected.index_fields::pg_catalog.text AS projection_wire, \
          observation.observed_at \

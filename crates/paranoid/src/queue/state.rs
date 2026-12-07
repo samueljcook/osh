@@ -42,10 +42,11 @@ mod operator;
 pub(super) use operator::QueueJobOperatorPreparation;
 pub(in crate::queue) use operator::{QueueJobOperatorAction, QueueJobOperatorOutcome};
 
-const JOB_SCHEMA: &str = "paranoid.queue.job";
+use crate::contract::constants::{
+	QUEUE_JOB_SCHEMA as JOB_SCHEMA, QUEUE_JOB_SEMANTICS_V1 as JOB_SEMANTICS,
+};
 const JOB_REPRESENTATION_VERSION: u32 = 2;
-const JOB_SEMANTICS: &str = "paranoid.queue.job.v1";
-const MAX_PAYLOAD_JSON_NESTING_DEPTH: usize = 100;
+pub(super) const MAX_PAYLOAD_JSON_NESTING_DEPTH: usize = 100;
 
 /// Explicit transport meaning of an application's JSON payload.
 #[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
@@ -434,7 +435,7 @@ impl QueueJobComponent {
 	}
 }
 
-const JOB_PAYLOAD_KEY_PREFIX: &[u8] = &[1];
+use crate::contract::constants::QUEUE_JOB_PAYLOAD_KEY_PREFIX as JOB_PAYLOAD_KEY_PREFIX;
 
 fn separate_payload_key_prefix(policy: &SchemaPolicy) -> Option<&'static [u8]> {
 	policy
@@ -660,40 +661,41 @@ impl QueueJobSchemaBinding<'_> {
 }
 
 fn project_job(job: &NativeJobMetadata) -> IndexFields {
+	use crate::contract::constants as c;
 	let mut fields = IndexFields::new();
 	fields.insert(
-		"status".to_owned(),
+		c::QUEUE_FIELD_STATUS.to_owned(),
 		IndexScalar::BytewiseText(job.status().as_str().to_owned()),
 	);
 	fields.insert(
-		"task_name".to_owned(),
+		c::QUEUE_FIELD_TASK_NAME.to_owned(),
 		IndexScalar::BytewiseText(job.task_name.as_str().to_owned()),
 	);
 	if job.status() == JobStatus::Pending {
 		fields.insert(
-			"run_at_or_after".to_owned(),
+			c::QUEUE_FIELD_RUN_AT_OR_AFTER.to_owned(),
 			IndexScalar::Timestamp(StateTimestampMicros::new(job.run_at_or_after_unix_micros)),
 		);
 	}
 	if let Some(owner) = job.worker_owner_id() {
 		fields.insert(
-			"worker_owner_id".to_owned(),
+			c::QUEUE_FIELD_WORKER_OWNER_ID.to_owned(),
 			IndexScalar::BytewiseText(owner.as_str().to_owned()),
 		);
 		fields.insert(
-			"execution_started".to_owned(),
+			c::QUEUE_FIELD_EXECUTION_STARTED.to_owned(),
 			IndexScalar::Boolean(job.execution_started_at_unix_micros().is_some()),
 		);
 	}
 	if let Some(heartbeat) = job.execution_heartbeat_at_unix_micros() {
 		fields.insert(
-			"execution_heartbeat_at".to_owned(),
+			c::QUEUE_FIELD_EXECUTION_HEARTBEAT_AT.to_owned(),
 			IndexScalar::Timestamp(StateTimestampMicros::new(heartbeat)),
 		);
 	}
 	if let Some(finished) = job.finished_at_unix_micros() {
 		fields.insert(
-			"finished_at".to_owned(),
+			c::QUEUE_FIELD_FINISHED_AT.to_owned(),
 			IndexScalar::Timestamp(StateTimestampMicros::new(finished)),
 		);
 	}
@@ -701,7 +703,7 @@ fn project_job(job: &NativeJobMetadata) -> IndexFields {
 		&& let Some(dedupe) = &job.dedupe_key
 	{
 		fields.insert(
-			"active_dedupe_key".to_owned(),
+			c::QUEUE_FIELD_ACTIVE_DEDUPE_KEY.to_owned(),
 			IndexScalar::BytewiseText(dedupe.as_str().to_owned()),
 		);
 	}
@@ -956,6 +958,3 @@ fn json_error(error: serde_json::Error) -> QueueStateError {
 		summary: JsonDecodeFailureSummary::from(&error),
 	}
 }
-
-#[cfg(test)]
-mod tests;

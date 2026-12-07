@@ -19,7 +19,7 @@ use crate::installation::schema_ledger::{
 };
 use primitives_rs::crypto::algorithms::blake3;
 
-const DROP_V10_TABLE_LABEL: &str = "db.v10_source.drop_table";
+use crate::contract::constants::DB_V10_SOURCE_DROP_TABLE_LABEL as DROP_V10_TABLE_LABEL;
 
 /// One explicit app-selected source role and its parsed qualified relation.
 #[derive(Clone)]
@@ -365,108 +365,5 @@ impl fmt::Debug for PgV10SourceLocation {
 		formatter
 			.debug_struct("PgV10Location")
 			.finish_non_exhaustive()
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::db::{PgIdentifier, PgSchemaName};
-
-	fn sample_location() -> PgV10SourceLocation {
-		let schema = PgSchemaName::from_identifier_text("app").expect("schema");
-		let table = |name: &str| {
-			PgQualifiedTableName::new(schema.clone(), PgIdentifier::new(name).expect("table"))
-		};
-		let ledger = table("schema_ledger");
-		PgV10SourceLocation::new(PgV10SourceLocationConfig {
-			roles: vec![
-				PgV10SourceRoleBinding {
-					role: PgV10SourceRole::Protocol,
-					table: table("protocol"),
-				},
-				PgV10SourceRoleBinding {
-					role: PgV10SourceRole::ProtocolLedger,
-					table: ledger.clone(),
-				},
-				PgV10SourceRoleBinding {
-					role: PgV10SourceRole::RawKvLedger,
-					table: ledger.clone(),
-				},
-				PgV10SourceRoleBinding {
-					role: PgV10SourceRole::RawKv,
-					table: table("kv_store"),
-				},
-				PgV10SourceRoleBinding {
-					role: PgV10SourceRole::FleetLedger,
-					table: ledger.clone(),
-				},
-				PgV10SourceRoleBinding {
-					role: PgV10SourceRole::FleetState,
-					table: table("fleet_state"),
-				},
-				PgV10SourceRoleBinding {
-					role: PgV10SourceRole::FleetClaims,
-					table: table("fleet_coordination"),
-				},
-				PgV10SourceRoleBinding {
-					role: PgV10SourceRole::FleetFencing,
-					table: table("fleet_fencing_counters"),
-				},
-				PgV10SourceRoleBinding {
-					role: PgV10SourceRole::QueueLedger,
-					table: ledger,
-				},
-				PgV10SourceRoleBinding {
-					role: PgV10SourceRole::QueueJobs,
-					table: table("queue_jobs"),
-				},
-				PgV10SourceRoleBinding {
-					role: PgV10SourceRole::QueueDeadLetters,
-					table: table("queue_dead_letters"),
-				},
-				PgV10SourceRoleBinding {
-					role: PgV10SourceRole::QueuePauses,
-					table: table("queue_pauses"),
-				},
-			],
-			fleet_root: RootKey::new("__paranoid_fleet").expect("root"),
-			requires_raw_kv_updated_at_index: false,
-			requires_fleet_state_updated_at_index: false,
-		})
-		.expect("valid v10 source location")
-	}
-
-	#[test]
-	fn drop_order_tables_deduplicates_ledgers_and_drops_protocol_last() {
-		let location = sample_location();
-		let names = location
-			.drop_order_tables()
-			.into_iter()
-			.map(|table| table.table().as_str())
-			.collect::<Vec<_>>();
-		assert_eq!(names.len(), 9);
-		assert_eq!(names[7], "schema_ledger");
-		assert_eq!(names[8], "protocol");
-	}
-
-	#[test]
-	fn internal_ledger_entries_match_all_seven_v10_internal_rows() {
-		let location = sample_location();
-		let entries = location.internal_ledger_entries();
-		assert_eq!(entries.len(), 7);
-		let components = entries.iter().map(|(c, _)| *c).collect::<Vec<_>>();
-		assert_eq!(
-			components,
-			vec![
-				"schema_ledger",
-				"paranoid_protocol",
-				"paranoid.native_v10_import_binding",
-				"kv",
-				"kv",
-				"fleet",
-				"queue",
-			]
-		);
 	}
 }

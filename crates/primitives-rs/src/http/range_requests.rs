@@ -365,10 +365,4 @@ fn parse_decimal(text: &str) -> Option<u64> {
 	text.parse().ok()
 }
 
-fn trim_ows_text(text: &str) -> &str {
-	text.trim_matches([' ', '\t'])
-}
-
-fn is_token_byte(byte: u8) -> bool {
-	byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
-}
+use crate::http::syntax::{is_http_token_byte as is_token_byte, trim_ows as trim_ows_text};

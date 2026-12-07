@@ -2,10 +2,10 @@
 use super::super::{Bytea, DatabaseOperationKind, WriteTx, owned_portable_query_as};
 use super::records::RawDeleteRecords;
 use super::{RawDeleteLayout, RawDeleteStorageError, RecordDeletionStep};
+use crate::contract::constants::DB_STATE_STORAGE_RAW_DELETE_APPLY_LABEL as APPLY_LABEL;
 use crate::db::{AuditedSql, AuditedSqlBuilder};
 use crate::records::RecordKey;
 use std::collections::BTreeSet;
-const APPLY_LABEL: &str = "db.state_storage.raw_delete.apply";
 type Row = (i64, Bytea, Bytea);
 pub(in crate::kv) struct CmdFields<'a> {
 	pub(in crate::kv) records: &'a RawDeleteRecords,

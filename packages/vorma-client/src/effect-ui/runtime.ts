@@ -1,0 +1,600 @@
+import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
+import * as Command from "effect/ui/Command";
+import * as Component from "effect/ui/Component";
+import * as BrowserHost from "effect/ui/html/BrowserHost";
+import * as Html from "effect/ui/html/Html";
+import * as Mount from "effect/ui/Mount";
+import * as UiSchema from "effect/ui/UiSchema";
+import type * as View from "effect/ui/View";
+import {
+	createClientDefinitionWithAdapter,
+	toBrowserPageError,
+	type CoreOptions,
+	type PageError,
+	type RouteEntry,
+	type VormaAdapterHost,
+	type VormaClientDefinition,
+} from "../adapter/index.ts";
+import { VormaClient } from "../engine/public-client.ts";
+import { VormaCommandsLayer, type VormaCommandServices } from "./commands.ts";
+import { EFFECT_UI_CONTRACT } from "./contract.ts";
+import {
+	opaqueSchema,
+	type DefaultErrorProps,
+	type DefaultLinkProps,
+	type EffectUiErrorComponent,
+	type EffectUiRuntimeComponent,
+} from "./schemas.ts";
+import {
+	effectUiAdapterCtxAtom,
+	VormaAdapterCtxShared,
+	VormaCommittedFrameRevision,
+	VormaPositionSlot,
+	type EffectUiAdapterCtx,
+} from "./services.ts";
+
+/** Services automatically supplied by `@vorma/client/effect-ui` to every mounted component tree. */
+export type VormaProvidedServices =
+	| Html.Host
+	| VormaClient
+	| AtomRegistry.AtomRegistry
+	| VormaCommandServices;
+
+/** Options for creating a Vorma Effect UI client definition (`{ layer, boot }`). */
+export type VormaClientOptions<
+	Services = never,
+	ServicesError = never,
+> = CoreOptions<Services, ServicesError> & {
+	/** Renders a failure when the parent view has no `childErrorComponent`, and renders a failed boot. */
+	readonly defaultErrorComponent: EffectUiErrorComponent<
+		DefaultErrorProps,
+		VormaProvidedServices | NoInfer<Services>
+	>;
+	/** Props that every `Link` starts from; props or attributes on an individual `Link` take precedence. */
+	readonly defaultLinkProps?: DefaultLinkProps;
+	/** Optional root key forwarded to `BrowserHost.mountEffect` for repeated mounts in one document. */
+	readonly key?: string;
+};
+
+type RuntimeViewProps = {
+	readonly pattern: string;
+	readonly params: Readonly<Record<string, string>>;
+	readonly splatValues: ReadonlyArray<string>;
+	readonly input: unknown;
+	readonly serverOutput: unknown;
+	readonly clientOutput: unknown;
+};
+
+type PositionRecoveryState =
+	| { readonly kind: "healthy"; readonly epoch: number }
+	| {
+			readonly kind: "view-render-failed";
+			readonly epoch: number;
+			readonly failedAtRevision: number;
+	  }
+	| {
+			readonly kind: "error-component-failed";
+			readonly epoch: number;
+			readonly failedAtRevision: number;
+	  };
+
+type RenderErrorCacheEntry = {
+	readonly cause: unknown;
+	readonly pattern: string | undefined;
+	readonly error: PageError;
+};
+
+const viewPropsByEntry = new WeakMap<RouteEntry, RuntimeViewProps>();
+const renderErrorCacheByHost = new WeakMap<
+	VormaAdapterHost,
+	Map<number, RenderErrorCacheEntry>
+>();
+
+function projectViewProps(entry: RouteEntry): RuntimeViewProps {
+	const cached = viewPropsByEntry.get(entry);
+	if (cached !== undefined) {
+		return cached;
+	}
+	const projected: RuntimeViewProps = {
+		pattern: entry.pattern,
+		params: entry.params,
+		splatValues: entry.splatValues,
+		input: entry.input,
+		serverOutput: entry.serverOutput,
+		clientOutput: entry.clientOutput,
+	};
+	viewPropsByEntry.set(entry, projected);
+	return projected;
+}
+
+function readCachedRenderError(input: {
+	readonly host: VormaAdapterHost;
+	readonly positionIndex: number;
+	readonly pattern: string | undefined;
+	readonly cause: unknown;
+}): PageError {
+	let byPosition = renderErrorCacheByHost.get(input.host);
+	if (byPosition === undefined) {
+		byPosition = new Map();
+		renderErrorCacheByHost.set(input.host, byPosition);
+	}
+	const existing = byPosition.get(input.positionIndex);
+	if (
+		existing !== undefined &&
+		Object.is(existing.cause, input.cause) &&
+		existing.pattern === input.pattern
+	) {
+		return existing.error;
+	}
+	const error = toBrowserPageError({
+		kind: "render-failure",
+		pattern: input.pattern,
+		cause: input.cause,
+	});
+	byPosition.set(input.positionIndex, {
+		cause: input.cause,
+		pattern: input.pattern,
+		error,
+	});
+	return error;
+}
+
+function checkHasOutletSlot(component: EffectUiRuntimeComponent): boolean {
+	return component.definition.slots.includes(
+		EFFECT_UI_CONTRACT.slotNames.outlet,
+	);
+}
+
+const CommitRevisionMount = Mount.make(
+	EFFECT_UI_CONTRACT.mountNames.commitRevision,
+	{
+		args: {
+			revision: Schema.Number,
+		},
+		paint: () => undefined,
+	},
+	(node: HTMLElement, _initial, changes) => {
+		return Effect.gen(function* () {
+			// Apply `display: contents` through CSSOM rather than an inline `style`
+			// attribute so `#vorma-root` flex and grid layouts pass straight through
+			// the outlet wrapper under strict production `style-src` CSP.
+			if (
+				node.style.getPropertyValue(
+					EFFECT_UI_CONTRACT.css.displayProperty,
+				) === ""
+			) {
+				node.style.setProperty(
+					EFFECT_UI_CONTRACT.css.displayProperty,
+					EFFECT_UI_CONTRACT.css.displayContentsValue,
+				);
+				yield* Scope.addFinalizer(
+					yield* Scope.Scope,
+					Effect.sync(() => {
+						if (
+							node.style.getPropertyValue(
+								EFFECT_UI_CONTRACT.css.displayProperty,
+							) === EFFECT_UI_CONTRACT.css.displayContentsValue
+						) {
+							node.style.removeProperty(
+								EFFECT_UI_CONTRACT.css.displayProperty,
+							);
+						}
+					}),
+				);
+			}
+			const registry = yield* AtomRegistry.AtomRegistry;
+			yield* Stream.runForEach(changes, ({ revision }) => {
+				return Effect.sync(() => {
+					const adapterCtx = Option.getOrUndefined(
+						registry.get(effectUiAdapterCtxAtom),
+					);
+					adapterCtx?.host.markFrameCommitted(revision);
+				});
+			});
+			return Component.noop;
+		});
+	},
+);
+
+class ReportRenderFailureCommand extends Command.Service<ReportRenderFailureCommand>()(
+	EFFECT_UI_CONTRACT.commandNames.reportRenderFailure,
+	{
+		args: {
+			revision: Schema.Number,
+			positionIndex: Schema.Number,
+			pattern: Schema.UndefinedOr(Schema.String),
+			cause: Schema.Unknown,
+		},
+		success: Schema.Unknown,
+		error: Schema.Never,
+	},
+) {
+	static readonly layer = this.toLayer(
+		Effect.gen(function* () {
+			const registry = yield* AtomRegistry.AtomRegistry;
+			return ({ revision, positionIndex, pattern, cause }) => {
+				return Effect.sync(() => {
+					const adapterCtx = Option.getOrUndefined(
+						registry.get(effectUiAdapterCtxAtom),
+					);
+					adapterCtx?.host.reportRenderFailure({
+						revision,
+						positionIndex,
+						pattern,
+						cause,
+					});
+					return Component.noop;
+				});
+			};
+		}),
+	);
+}
+
+const PositionOutletMessage = UiSchema.TaggedEnum({
+	SlotChanged: {},
+	ChildRenderFailed: {
+		revision: Schema.Number,
+		pattern: Schema.UndefinedOr(Schema.String),
+		cause: Schema.Unknown,
+	},
+	ErrorComponentFailed: {
+		revision: Schema.Number,
+		pattern: Schema.UndefinedOr(Schema.String),
+		cause: Schema.Unknown,
+	},
+});
+
+type PositionOutletMsg = typeof PositionOutletMessage.Type;
+
+type RuntimeComponentCall = (
+	h: View.HelperBase<PositionOutletMsg, unknown>,
+	options: {
+		readonly key: string;
+		readonly props: unknown;
+		readonly slots?: Readonly<
+			Record<string, View.Input<PositionOutletMsg, any>>
+		>;
+		readonly onFailure?: (failure: {
+			readonly cause: Cause.Cause<unknown>;
+		}) => PositionOutletMsg | undefined;
+		readonly fallback?: (failure: {
+			readonly cause: Cause.Cause<unknown>;
+		}) => View.Content<PositionOutletMsg>;
+	},
+) => View.Child<PositionOutletMsg>;
+
+function renderErrorNode(input: {
+	readonly h: Html.H<PositionOutletMsg>;
+	readonly host: VormaAdapterHost;
+	readonly revision: number;
+	readonly positionIndex: number;
+	readonly pattern: string | undefined;
+	readonly error: PageError;
+	readonly positionErrorComponent: EffectUiRuntimeComponent;
+	readonly fallbackErrorComponent: EffectUiRuntimeComponent | undefined;
+}): View.Child<PositionOutletMsg> {
+	const errorCall =
+		input.positionErrorComponent as unknown as RuntimeComponentCall;
+	const errorKey = `${EFFECT_UI_CONTRACT.keys.positionErrorPrefix}${input.positionIndex}:${input.revision}`;
+	if (input.fallbackErrorComponent === undefined) {
+		return errorCall(input.h, {
+			key: errorKey,
+			props: { error: input.error },
+		});
+	}
+	const fallbackCall =
+		input.fallbackErrorComponent as unknown as RuntimeComponentCall;
+	const fallbackKey = `${EFFECT_UI_CONTRACT.keys.positionFallbackErrorPrefix}${input.positionIndex}:${input.revision}`;
+	return errorCall(input.h, {
+		key: errorKey,
+		props: { error: input.error },
+		onFailure: (failure) => {
+			return PositionOutletMessage.ErrorComponentFailed({
+				revision: input.revision,
+				pattern: input.pattern,
+				cause: Cause.squash(failure.cause),
+			});
+		},
+		fallback: (failure) => {
+			return fallbackCall(input.h, {
+				key: fallbackKey,
+				props: {
+					error: readCachedRenderError({
+						host: input.host,
+						positionIndex: input.positionIndex,
+						pattern: input.pattern,
+						cause: Cause.squash(failure.cause),
+					}),
+				},
+			});
+		},
+	});
+}
+
+/**
+ * Per-position route outlet reading only its own `VormaPositionSlot` family
+ * entry. When a navigation changes only a descendant route, unchanged ancestor
+ * `VormaPositionOutlet` instances and their mounted view components do not
+ * re-render.
+ */
+const VormaPositionOutlet = Html.component({
+	name: EFFECT_UI_CONTRACT.componentNames.positionOutlet,
+	props: Schema.Struct({
+		positionIndex: Schema.Number,
+	}),
+	model: opaqueSchema<PositionRecoveryState>(),
+	message: PositionOutletMessage,
+	reads: {
+		adapterCtx: VormaAdapterCtxShared,
+		slot: {
+			owner: VormaPositionSlot,
+			select: (_model, props) => props.positionIndex,
+			onChange: () => PositionOutletMessage.SlotChanged(),
+		},
+	},
+}).make({
+	init: (): PositionRecoveryState => {
+		return { kind: "healthy", epoch: 0 };
+	},
+	update: ($, message) => {
+		const adapterCtx = Option.getOrUndefined($.reads.adapterCtx);
+		const liveRevision = adapterCtx?.host.getFrame()?.revision;
+		return PositionOutletMessage.match(message, {
+			SlotChanged: (): PositionRecoveryState => {
+				if (
+					$.model.kind !== "healthy" &&
+					liveRevision !== $.model.failedAtRevision
+				) {
+					return { kind: "healthy", epoch: $.model.epoch + 1 };
+				}
+				return $.model;
+			},
+			ChildRenderFailed: ({ revision, pattern, cause }) => {
+				if (adapterCtx === undefined || liveRevision !== revision) {
+					return $.model;
+				}
+				const nextModel: PositionRecoveryState =
+					$.model.kind === "view-render-failed" &&
+					$.model.failedAtRevision === revision
+						? $.model
+						: {
+								kind: "view-render-failed",
+								epoch: $.model.epoch,
+								failedAtRevision: revision,
+							};
+				return $.set(nextModel).run(
+					ReportRenderFailureCommand.make({
+						revision,
+						positionIndex: $.props.positionIndex,
+						pattern,
+						cause,
+					}).pipe(Command.map(() => Component.noop)),
+				);
+			},
+			ErrorComponentFailed: ({ revision, pattern, cause }) => {
+				if (adapterCtx === undefined || liveRevision !== revision) {
+					return $.model;
+				}
+				const nextModel: PositionRecoveryState =
+					$.model.kind !== "healthy" &&
+					$.model.failedAtRevision === revision
+						? $.model
+						: {
+								kind: "error-component-failed",
+								epoch: $.model.epoch,
+								failedAtRevision: revision,
+							};
+				return $.set(nextModel).run(
+					ReportRenderFailureCommand.make({
+						revision,
+						positionIndex: $.props.positionIndex,
+						pattern,
+						cause,
+					}).pipe(Command.map(() => Component.noop)),
+				);
+			},
+		});
+	},
+	view: (h, model): View.Content<PositionOutletMsg> => {
+		const adapterCtx = Option.getOrUndefined(h.reads.adapterCtx);
+		const slot = h.reads.slot;
+		if (
+			adapterCtx === undefined ||
+			slot.positionErrorComponent === undefined
+		) {
+			return h.text("");
+		}
+		const { host } = adapterCtx;
+		const positionIndex = h.props.positionIndex;
+		const liveRevision = host.getFrame()?.revision ?? 0;
+		const isViewRenderFailure =
+			model.kind === "view-render-failed" &&
+			model.failedAtRevision === liveRevision;
+
+		if (slot.frameError !== undefined && !isViewRenderFailure) {
+			return renderErrorNode({
+				h,
+				host,
+				revision: slot.errorRevision ?? liveRevision,
+				positionIndex,
+				pattern: slot.entry?.pattern,
+				error: slot.frameError.error,
+				positionErrorComponent: slot.positionErrorComponent,
+				fallbackErrorComponent: slot.fallbackErrorComponent,
+			});
+		}
+
+		const entry = slot.entry;
+		if (entry === undefined) {
+			return h.text("");
+		}
+		const nextOutlet = (
+			VormaPositionOutlet as unknown as RuntimeComponentCall
+		)(h, {
+			key: `${EFFECT_UI_CONTRACT.keys.positionOutletPrefix}${positionIndex + 1}`,
+			props: { positionIndex: positionIndex + 1 },
+		});
+		if (entry.view === undefined || entry.view.component === undefined) {
+			return nextOutlet;
+		}
+
+		const viewComponent = entry.view.component as EffectUiRuntimeComponent;
+		const viewCall = viewComponent as unknown as RuntimeComponentCall;
+		const viewKey = `${EFFECT_UI_CONTRACT.keys.positionViewPrefix}${positionIndex}:${entry.pattern}:${model.epoch}`;
+		const viewProps = projectViewProps(entry);
+		const slots = checkHasOutletSlot(viewComponent)
+			? { [EFFECT_UI_CONTRACT.slotNames.outlet]: nextOutlet }
+			: undefined;
+		const positionErrorComponent = slot.positionErrorComponent;
+		const fallbackErrorComponent = slot.fallbackErrorComponent;
+
+		return viewCall(h, {
+			key: viewKey,
+			props: viewProps,
+			...(slots === undefined ? {} : { slots }),
+			onFailure: (failure) => {
+				return PositionOutletMessage.ChildRenderFailed({
+					revision: host.getFrame()?.revision ?? liveRevision,
+					pattern: entry.pattern,
+					cause: Cause.squash(failure.cause),
+				});
+			},
+			fallback: (failure) => {
+				const failureRevision =
+					host.getFrame()?.revision ?? liveRevision;
+				return renderErrorNode({
+					h,
+					host,
+					revision: failureRevision,
+					positionIndex,
+					pattern: entry.pattern,
+					error: readCachedRenderError({
+						host,
+						positionIndex,
+						pattern: entry.pattern,
+						cause: Cause.squash(failure.cause),
+					}),
+					positionErrorComponent,
+					fallbackErrorComponent,
+				});
+			},
+		});
+	},
+});
+
+const VormaFrameOutlet = Html.component({
+	name: EFFECT_UI_CONTRACT.componentNames.frameOutlet,
+	props: Schema.Struct({}),
+	model: Schema.Struct({}),
+	message: Schema.Never,
+	reads: {
+		revision: VormaCommittedFrameRevision,
+	},
+}).make({
+	init: () => {
+		return {};
+	},
+	update: ($) => $.model,
+	view: (h) => {
+		const revision = h.reads.revision;
+		if (revision === undefined) {
+			return h.div.attr(EFFECT_UI_CONTRACT.attrs.outlet, "");
+		}
+		return h.div
+			.attr(EFFECT_UI_CONTRACT.attrs.outlet, "")
+			.onMount(CommitRevisionMount({ revision }))
+			.children(
+				VormaPositionOutlet(h, {
+					key: `${EFFECT_UI_CONTRACT.keys.positionOutletPrefix}0`,
+					props: { positionIndex: 0 },
+				}),
+			);
+	},
+});
+
+function createEffectUiMountRoot(input: {
+	readonly defaultErrorComponent: EffectUiRuntimeComponent;
+	readonly defaultLinkProps: DefaultLinkProps | undefined;
+	readonly key: string | undefined;
+}): (args: {
+	readonly rootElement: HTMLElement;
+	readonly host: VormaAdapterHost;
+}) => () => void {
+	return ({ rootElement, host }) => {
+		const initialFrame = host.getFrame();
+		if (initialFrame === undefined) {
+			throw new Error(
+				"A Vorma Effect UI root requires a committed page frame before mount.",
+			);
+		}
+		const adapterCtx: EffectUiAdapterCtx = {
+			host,
+			defaultErrorComponent: input.defaultErrorComponent,
+			defaultLinkProps: input.defaultLinkProps,
+		};
+		host.registry.set(effectUiAdapterCtxAtom, Option.some(adapterCtx));
+
+		const mountScope = Scope.makeUnsafe("sequential");
+		const baseServices = Context.add(
+			Context.add(
+				Context.add(host.getServices(), Scope.Scope, mountScope),
+				VormaClient,
+				host.client,
+			),
+			AtomRegistry.AtomRegistry,
+			host.registry,
+		);
+		const commandServices = Effect.runSyncWith(baseServices)(
+			Layer.buildWithScope(
+				Layer.mergeAll(
+					VormaCommandsLayer,
+					ReportRenderFailureCommand.layer,
+				),
+				mountScope,
+			),
+		);
+		const fullServices = Context.merge(baseServices, commandServices);
+		Effect.runSyncWith(fullServices)(
+			BrowserHost.mountEffect(VormaFrameOutlet, {}, rootElement, {
+				head: false,
+				...(input.key === undefined ? {} : { key: input.key }),
+			}),
+		);
+		return () => {
+			host.registry.set(effectUiAdapterCtxAtom, Option.none());
+			const closing = Scope.closeUnsafe(mountScope, Exit.void);
+			if (closing !== undefined) {
+				Effect.runFork(closing);
+			}
+		};
+	};
+}
+
+/** Creates an inert Vorma Effect UI client definition (`{ layer, boot }`). */
+export function createVormaClient<Services = never, ServicesError = never>(
+	options: VormaClientOptions<Services, ServicesError>,
+): VormaClientDefinition<Services, ServicesError> {
+	const { defaultErrorComponent, defaultLinkProps, key, ...coreOptions } =
+		options;
+	return createClientDefinitionWithAdapter({
+		options: coreOptions,
+		adapter: {
+			mountRoot: createEffectUiMountRoot({
+				defaultErrorComponent:
+					defaultErrorComponent as unknown as EffectUiRuntimeComponent,
+				defaultLinkProps,
+				key,
+			}),
+			commitNotification: "async",
+		},
+	});
+}

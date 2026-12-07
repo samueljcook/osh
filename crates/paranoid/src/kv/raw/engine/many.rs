@@ -11,10 +11,9 @@ use crate::kv::raw::postgres::many::{
 	RawSourceManyPointStorage as _, SourceRawPhysicalManyRequest,
 };
 use crate::records::RecordIdentity;
-use crate::records::postgres::PgPointStorage;
+use crate::runtime::admission::NativeOperationError;
 use crate::runtime::admission::bindings::InstallationStorageRoute;
-use crate::runtime::admission::{NativeOperationError, PgNativeAdmission};
-use crate::scope::{RawRole, RawScopeDeclaration};
+use crate::scope::RawRole;
 
 use super::error::{NativeRawError, RawOperationFailure};
 use super::store::{NativeRawKvBindings, RawSourceRouteError};
@@ -91,100 +90,103 @@ pub(super) async fn read_core(
 	if request.is_empty() {
 		return Ok(RawManyReadResult::Empty);
 	}
-	run_transaction_read(database, "kv.native_store.get_many", async |tx| {
-		bindings
-			.admission
-			.execute_read_with_contracts(tx, async |contracts, tx| {
-				let declaration = bindings.component.declaration();
-				let _bound = contracts
-					.bind(&declaration)
-					.map_err(NativeOperationError::Admission)?;
-				let result: Result<_, RawManyFailure> = async {
-					let observation = match contracts.storage_route() {
-						InstallationStorageRoute::NativeFresh
-						| InstallationStorageRoute::NativeImported => {
-							bindings
-								.storage
-								.read_raw_many(
-									tx,
-									RawPhysicalManyRequest {
-										namespace: &bindings.namespace,
-										request,
-									},
-								)
-								.await?
-						}
-						route @ (InstallationStorageRoute::SourceCoexistence
-						| InstallationStorageRoute::SourceRelocation) => {
-							let source = bindings.source_storage()?;
-							let keys = request.source_keys().map_err(|error| {
-								RawManyFailure::SourceKey {
-									identity: RecordIdentity::new(
-										bindings.namespace.clone(),
-										error.key().clone(),
-									),
-									source: Box::new(error),
-								}
-							})?;
-							let fields = SourceRawPhysicalManyRequest {
-								namespace: &bindings.namespace,
-								keys: &keys,
-							};
-							if route == InstallationStorageRoute::SourceCoexistence {
-								source.source().read_raw_many(tx, fields).await?
-							} else {
-								source.relocation().read_raw_many(tx, fields).await?
+	run_transaction_read(
+		database,
+		crate::contract::constants::KV_NATIVE_STORE_GET_MANY_LABEL,
+		async |tx| {
+			bindings
+				.admission
+				.execute_read_with_contracts(tx, async |contracts, tx| {
+					let declaration = bindings.component.declaration();
+					let _bound = contracts
+						.bind(&declaration)
+						.map_err(NativeOperationError::Admission)?;
+					let result: Result<_, RawManyFailure> = async {
+						let observation = match contracts.storage_route() {
+							InstallationStorageRoute::NativeFresh
+							| InstallationStorageRoute::NativeImported => {
+								bindings
+									.storage
+									.read_raw_many(
+										tx,
+										RawPhysicalManyRequest {
+											namespace: &bindings.namespace,
+											request,
+										},
+									)
+									.await?
 							}
-						}
-					};
-					Ok(observation)
-				}
-				.await;
-				result.map_err(NativeOperationError::Operation)
-			})
-			.await
-			.map_err(NativeRawManyError::from_operation)
-	})
+							route @ (InstallationStorageRoute::SourceCoexistence
+							| InstallationStorageRoute::SourceRelocation) => {
+								let source = bindings.source_storage()?;
+								let keys = request.source_keys().map_err(|error| {
+									RawManyFailure::SourceKey {
+										identity: RecordIdentity::new(
+											bindings.namespace.clone(),
+											error.key().clone(),
+										),
+										source: Box::new(error),
+									}
+								})?;
+								let fields = SourceRawPhysicalManyRequest {
+									namespace: &bindings.namespace,
+									keys: &keys,
+								};
+								if route == InstallationStorageRoute::SourceCoexistence {
+									source.source().read_raw_many(tx, fields).await?
+								} else {
+									source.relocation().read_raw_many(tx, fields).await?
+								}
+							}
+						};
+						Ok(observation)
+					}
+					.await;
+					result.map_err(NativeOperationError::Operation)
+				})
+				.await
+				.map_err(NativeRawManyError::from_operation)
+		},
+	)
 	.await
 }
 
-pub(super) struct NativeRawScopeManyFields<'a> {
-	pub(super) declaration: &'a RawScopeDeclaration,
-	pub(super) storage: &'a PgPointStorage,
-	pub(super) admission: &'a PgNativeAdmission,
-}
 pub(super) async fn read_scope(
-	fields: NativeRawScopeManyFields<'_>,
+	fields: super::NativeRawScopeTarget<'_>,
 	database: impl Database,
 	request: &RawManyReadRequest,
 ) -> Result<RawManyReadResult, NativeRawManyError> {
 	if request.is_empty() {
 		return Ok(RawManyReadResult::Empty);
 	}
-	run_transaction_read(database, "kv.native_scope.get_many", async |tx| {
-		fields
-			.admission
-			.execute_read_with_contracts(tx, async |contracts, tx| {
-				let declaration = fields.declaration.declaration();
-				let _bound = contracts
-					.bind_raw_scope(fields.declaration, &declaration, RawRole::Reader)
-					.map_err(NativeOperationError::Admission)?;
-				let observation = fields
-					.storage
-					.read_raw_many(
-						tx,
-						RawPhysicalManyRequest {
-							namespace: fields.declaration.identity().namespace(),
-							request,
-						},
-					)
-					.await
-					.map_err(RawManyFailure::Storage)
-					.map_err(NativeOperationError::Operation)?;
-				Ok(observation)
-			})
-			.await
-			.map_err(NativeRawManyError::from_operation)
-	})
+	run_transaction_read(
+		database,
+		crate::contract::constants::KV_NATIVE_SCOPE_GET_MANY_LABEL,
+		async |tx| {
+			fields
+				.admission
+				.execute_read_with_contracts(tx, async |contracts, tx| {
+					let declaration = fields.declaration.declaration();
+					let _bound = contracts
+						.bind_raw_scope(fields.declaration, &declaration, RawRole::Reader)
+						.map_err(NativeOperationError::Admission)?;
+					let observation = fields
+						.storage
+						.read_raw_many(
+							tx,
+							RawPhysicalManyRequest {
+								namespace: fields.declaration.identity().namespace(),
+								request,
+							},
+						)
+						.await
+						.map_err(RawManyFailure::Storage)
+						.map_err(NativeOperationError::Operation)?;
+					Ok(observation)
+				})
+				.await
+				.map_err(NativeRawManyError::from_operation)
+		},
+	)
 	.await
 }

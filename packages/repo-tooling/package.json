@@ -1,6 +1,6 @@
 {
 	"name": "@sjcx/repo-tooling",
-	"version": "0.0.1-pre.1",
+	"version": "0.0.1-pre.2",
 	"private": true,
 	"release": {
 		"standalone": true,
@@ -8,7 +8,7 @@
 		"readme": true
 	},
 	"scripts": {
-		"build": "tsc --build tsconfig.json && node finish-build.ts"
+		"build": "tsc --build tsconfig.json"
 	},
 	"description": "Shared oxfmt, oxlint, and TypeScript configuration for repository workspaces.",
 	"type": "module",
@@ -38,11 +38,11 @@
 			"types": "./dist/oxlint/plugin/index.d.ts",
 			"import": "./dist/oxlint/plugin/index.js"
 		},
-		"./tsconfig.base.json": "./dist/tsconfig.base.json",
-		"./tsconfig.package.json": "./dist/tsconfig.package.json"
+		"./tsconfig.base.json": "./src/tsconfig.base.json",
+		"./tsconfig.package.json": "./src/tsconfig.package.json"
 	},
 	"dependencies": {
-		"@oxlint/plugins": "^1.80.0"
+		"@oxlint/plugins": "^1.96.0"
 	},
 	"peerDependencies": {
 		"oxfmt": ">=0.0.0-0",
@@ -65,10 +65,10 @@
 		}
 	},
 	"devDependencies": {
-		"@types/node": "^26.4.0",
-		"oxfmt": "^0.67.0",
-		"oxlint": "^1.82.0",
-		"oxlint-tsgolint": "^7.0.2001",
+		"@types/node": "^26.6.11",
+		"oxfmt": "^0.81.0",
+		"oxlint": "^1.96.0",
+		"oxlint-tsgolint": "^7.0.2009",
 		"typescript": "^7.0.2"
 	},
 	"sideEffects": false

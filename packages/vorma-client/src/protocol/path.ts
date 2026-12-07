@@ -1,10 +1,5 @@
-import {
-	callWithResult,
-	createErrorResult,
-	createSuccessResult,
-	type Result,
-} from "primitives-ts/results";
-import { PATTERN_PROTOCOL } from "./constants.js";
+import * as Result from "effect/Result";
+import { PATTERN_PROTOCOL } from "./contract.ts";
 
 /*
 Path wire encoding. A request pathname, a route pattern, and a param each
@@ -12,44 +7,69 @@ have one canonical spelling: well-formed Unicode, percent-encoded with the
 characters of `encodeWireText`. The matcher consumes only that spelling.
 */
 
+/** Validation error returned when encoding or decoding a route path or wire segment fails. */
 export type PathWireError =
-	| { readonly kind: "path-must-be-absolute"; readonly path: string }
+	/** Path or route pattern does not begin with `/`. */
+	| {
+			readonly kind: "path-must-be-absolute";
+			/** Relative path or pattern text that failed validation. */
+			readonly path: string;
+	  }
+	/** Percent escape in a wire segment is truncated or has non-hexadecimal digits. */
 	| {
 			readonly kind: "malformed-percent-encoding";
+			/** Wire segment containing the invalid `%` escape. */
 			readonly segment: string;
+			/** Zero-based code-unit index of the malformed `%` escape within `segment`. */
 			readonly offset: number;
 	  }
+	/** Percent-decoded bytes of a wire segment are not valid UTF-8. */
 	| {
 			readonly kind: "invalid-percent-encoded-utf8";
+			/** Wire segment containing invalid UTF-8 byte escapes. */
 			readonly segment: string;
 	  }
+	/** Input string contains an unpaired UTF-16 surrogate code unit. */
 	| {
 			readonly kind: "malformed-unicode";
+			/** Input string containing the unpaired surrogate. */
 			readonly value: string;
+			/** Zero-based UTF-16 code-unit index of the unpaired surrogate within `value`. */
 			readonly offset: number;
 	  }
+	/** Dynamic or splat path segment is empty. */
 	| { readonly kind: "empty-path-segment" }
-	| { readonly kind: "dot-path-segment"; readonly value: "." | ".." }
+	/** Path segment is `.` or `..`, which URL normalization would remove. */
+	| {
+			readonly kind: "dot-path-segment";
+			/** Forbidden dot segment (`"."` or `".."`). */
+			readonly value: "." | "..";
+	  }
+	/** Single path wire segment contains a literal `/` separator. */
 	| {
 			readonly kind: "path-segment-contains-separator";
+			/** Offending wire segment containing `/`. */
 			readonly segment: string;
 	  }
+	/** Authored route pattern contains a literal `.` or `..` static segment. */
 	| {
 			readonly kind: "static-dot-path-segment";
+			/** Authored route pattern containing the dot segment. */
 			readonly pattern: string;
+			/** Offending static dot segment (`"."` or `".."`). */
 			readonly segment: "." | "..";
 	  };
 
 /** Converts an absolute request pathname to the canonical spelling used for matching. */
 export function canonicalizeRequestPath(
 	path: string,
-): Result<string, PathWireError> {
+): Result.Result<string, PathWireError> {
 	if (!path.startsWith("/")) {
-		return createErrorResult({ kind: "path-must-be-absolute", path });
+		return Result.fail({ kind: "path-must-be-absolute", path });
 	}
 	const wellFormed = checkWellFormedUnicode(path);
-	if (wellFormed.kind === "error") {
-		return wellFormed;
+	if (Result.isFailure(wellFormed)) {
+		return Result.fail(wellFormed.failure);
 	}
 	const encoded: Array<string> = [];
 	for (const segment of path.split("/")) {
@@ -58,27 +78,27 @@ export function canonicalizeRequestPath(
 			continue;
 		}
 		const decoded = decodePercentSegment(segment);
-		if (decoded.kind === "error") {
-			return decoded;
+		if (Result.isFailure(decoded)) {
+			return Result.fail(decoded.failure);
 		}
-		encoded.push(encodeWireText(decoded.value));
+		encoded.push(encodeWireText(decoded.success));
 	}
-	return createSuccessResult(encoded.join("/"));
+	return Result.succeed(encoded.join("/"));
 }
 
 /** Encodes an authored route pattern without interpreting static percent escapes. */
 export function encodeRoutePattern(
 	pattern: string,
-): Result<string, PathWireError> {
+): Result.Result<string, PathWireError> {
 	if (!pattern.startsWith("/")) {
-		return createErrorResult({
+		return Result.fail({
 			kind: "path-must-be-absolute",
 			path: pattern,
 		});
 	}
 	const wellFormed = checkWellFormedUnicode(pattern);
-	if (wellFormed.kind === "error") {
-		return wellFormed;
+	if (Result.isFailure(wellFormed)) {
+		return Result.fail(wellFormed.failure);
 	}
 	const encoded: Array<string> = [];
 	for (const segment of pattern.split("/")) {
@@ -91,7 +111,7 @@ export function encodeRoutePattern(
 			continue;
 		}
 		if (segment === "." || segment === "..") {
-			return createErrorResult({
+			return Result.fail({
 				kind: "static-dot-path-segment",
 				pattern,
 				segment,
@@ -99,7 +119,7 @@ export function encodeRoutePattern(
 		}
 		encoded.push(encodeWireText(segment));
 	}
-	return createSuccessResult(encoded.join("/"));
+	return Result.succeed(encoded.join("/"));
 }
 
 export type DecodedMatch = {
@@ -115,67 +135,68 @@ export type DecodedMatch = {
 export function decodeMatch(match: {
 	readonly dynamicParams: Readonly<Record<string, string>>;
 	readonly splatValues: ReadonlyArray<string>;
-}): Result<DecodedMatch, PathWireError> {
+}): Result.Result<DecodedMatch, PathWireError> {
 	const paramEntries: Array<readonly [string, string]> = [];
 	for (const [name, value] of Object.entries(match.dynamicParams)) {
 		const decoded = decodePathSegment(value);
-		if (decoded.kind === "error") {
-			return decoded;
+		if (Result.isFailure(decoded)) {
+			return Result.fail(decoded.failure);
 		}
-		paramEntries.push([name, decoded.value]);
+		paramEntries.push([name, decoded.success]);
 	}
 	const params: Readonly<Record<string, string>> =
 		Object.fromEntries(paramEntries);
 	const splatValues: Array<string> = [];
 	for (const value of match.splatValues) {
 		const decoded = decodePathSegment(value);
-		if (decoded.kind === "error") {
-			return decoded;
+		if (Result.isFailure(decoded)) {
+			return Result.fail(decoded.failure);
 		}
-		splatValues.push(decoded.value);
+		splatValues.push(decoded.success);
 	}
-	return createSuccessResult({ params, splatValues });
+	return Result.succeed({ params, splatValues });
 }
 
 /** Encodes one non-empty logical dynamic or splat value as one wire segment. */
 export function encodePathSegment(
 	value: string,
-): Result<string, PathWireError> {
+): Result.Result<string, PathWireError> {
 	if (value === "") {
-		return createErrorResult({ kind: "empty-path-segment" });
+		return Result.fail({ kind: "empty-path-segment" });
 	}
 	if (value === "." || value === "..") {
-		return createErrorResult({ kind: "dot-path-segment", value });
+		return Result.fail({ kind: "dot-path-segment", value });
 	}
 	const wellFormed = checkWellFormedUnicode(value);
-	if (wellFormed.kind === "error") {
-		return wellFormed;
+	if (Result.isFailure(wellFormed)) {
+		return Result.fail(wellFormed.failure);
 	}
-	return createSuccessResult(encodeWireText(value));
+	return Result.succeed(encodeWireText(value));
 }
 
 /** Decodes one matched wire segment to the logical value supplied to application code. */
 export function decodePathSegment(
 	segment: string,
-): Result<string, PathWireError> {
+): Result.Result<string, PathWireError> {
 	if (segment === "") {
-		return createErrorResult({ kind: "empty-path-segment" });
+		return Result.fail({ kind: "empty-path-segment" });
 	}
 	if (segment.includes("/")) {
-		return createErrorResult({
+		return Result.fail({
 			kind: "path-segment-contains-separator",
 			segment,
 		});
 	}
 	const decoded = decodePercentSegment(segment);
-	if (decoded.kind === "error") {
-		return decoded;
+	if (Result.isFailure(decoded)) {
+		return Result.fail(decoded.failure);
 	}
-	return decoded.value === "." || decoded.value === ".."
-		? createErrorResult({ kind: "dot-path-segment", value: decoded.value })
+	return decoded.success === "." || decoded.success === ".."
+		? Result.fail({ kind: "dot-path-segment", value: decoded.success })
 		: decoded;
 }
 
+/** Formats a `PathWireError` as a human-readable message fragment. */
 export function formatPathWireError(error: PathWireError): string {
 	switch (error.kind) {
 		case "path-must-be-absolute":
@@ -200,13 +221,13 @@ export function formatPathWireError(error: PathWireError): string {
 /** Returns an error for a value with an unpaired surrogate, which is not well-formed Unicode. */
 export function checkWellFormedUnicode(
 	value: string,
-): Result<void, PathWireError> {
+): Result.Result<void, PathWireError> {
 	for (let offset = 0; offset < value.length; offset++) {
 		const unit = value.charCodeAt(offset);
 		if (unit >= 0xd800 && unit <= 0xdbff) {
 			const next = value.charCodeAt(offset + 1);
 			if (!(next >= 0xdc00 && next <= 0xdfff)) {
-				return createErrorResult({
+				return Result.fail({
 					kind: "malformed-unicode",
 					value,
 					offset,
@@ -214,27 +235,29 @@ export function checkWellFormedUnicode(
 			}
 			offset += 1;
 		} else if (unit >= 0xdc00 && unit <= 0xdfff) {
-			return createErrorResult({
+			return Result.fail({
 				kind: "malformed-unicode",
 				value,
 				offset,
 			});
 		}
 	}
-	return createSuccessResult(undefined);
+	return Result.succeed(undefined);
 }
 
-function decodePercentSegment(segment: string): Result<string, PathWireError> {
+function decodePercentSegment(
+	segment: string,
+): Result.Result<string, PathWireError> {
 	const wellFormed = checkWellFormedUnicode(segment);
-	if (wellFormed.kind === "error") {
-		return wellFormed;
+	if (Result.isFailure(wellFormed)) {
+		return Result.fail(wellFormed.failure);
 	}
 	for (let offset = 0; offset < segment.length; offset++) {
 		if (segment[offset] === "%") {
 			const high = toHexValue(segment.charCodeAt(offset + 1));
 			const low = toHexValue(segment.charCodeAt(offset + 2));
 			if (high === null || low === null) {
-				return createErrorResult({
+				return Result.fail({
 					kind: "malformed-percent-encoding",
 					segment,
 					offset,
@@ -243,10 +266,10 @@ function decodePercentSegment(segment: string): Result<string, PathWireError> {
 			offset += 2;
 		}
 	}
-	const decoded = callWithResult(() => decodeURIComponent(segment));
-	return decoded.kind === "ok"
-		? decoded
-		: createErrorResult({ kind: "invalid-percent-encoded-utf8", segment });
+	const decoded = Result.try(() => decodeURIComponent(segment));
+	return Result.isSuccess(decoded)
+		? Result.succeed(decoded.success)
+		: Result.fail({ kind: "invalid-percent-encoded-utf8", segment });
 }
 
 function encodeWireText(value: string): string {

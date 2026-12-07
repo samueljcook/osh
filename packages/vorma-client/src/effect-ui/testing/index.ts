@@ -1,0 +1,152 @@
+/**
+ * `@vorma/client/effect-ui/testing` provides Effect UI component testing
+ * helpers (`createVormaTestLayer` and `createVormaTestClient`) backed by a
+ * real scoped `AtomRegistry`, `VormaCommandsLayer`, and Effect UI adapter
+ * context.
+ * Applications importing this entry must declare `effect` 4.2 or later.
+ */
+
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import * as Schema from "effect/Schema";
+import * as Html from "effect/ui/html/Html";
+import { VormaClient } from "../../engine/coordinator.ts";
+import {
+	createVormaTestClient,
+	type VormaTestCalls,
+	type VormaTestClient,
+	type VormaTestClientHandlers,
+	type VormaTestClientOptions,
+	type VormaTestNavCall,
+	type VormaTestPageMatch,
+	type VormaTestPrefetchCall,
+	type VormaTestRenderFailure,
+	type VormaTestStateSeed,
+} from "../../testing/index.ts";
+import { VormaCommandsLayer, type VormaCommandServices } from "../commands.ts";
+import { EFFECT_UI_CONTRACT } from "../contract.ts";
+import {
+	defaultErrorPropsSchema,
+	type DefaultErrorProps,
+	type DefaultLinkProps,
+	type EffectUiErrorComponent,
+	type EffectUiRuntimeComponent,
+} from "../schemas.ts";
+import {
+	effectUiAdapterCtxAtom,
+	type EffectUiAdapterCtx,
+} from "../services.ts";
+
+const DefaultTestErrorComponent = Html.component({
+	name: EFFECT_UI_CONTRACT.componentNames.testError,
+	props: defaultErrorPropsSchema(),
+	model: Schema.Struct({}),
+	message: Schema.Never,
+}).make({
+	init: () => {
+		return {};
+	},
+	update: ($) => $.model,
+	view: (h) => h.div,
+});
+
+/** Options accepted by `createVormaTestLayer`. */
+export type VormaEffectUiTestLayerOptions = {
+	/** Pre-created `VormaTestClient`; mutually exclusive with `state` and `handlers`. */
+	readonly client?: VormaTestClient;
+	/** Initial state seed used to create an internal `VormaTestClient` when `client` is omitted. */
+	readonly state?: VormaTestStateSeed;
+	/** Optional operation overrides used to create an internal `VormaTestClient` when `client` is omitted. */
+	readonly handlers?: VormaTestClientHandlers;
+	/** Default link props supplied to every Effect UI `Link` rendered under this test layer. */
+	readonly defaultLinkProps?: DefaultLinkProps;
+	/** Default error component stored in the Effect UI adapter context. */
+	readonly defaultErrorComponent?: EffectUiErrorComponent<DefaultErrorProps>;
+};
+
+/**
+ * Creates a scoped Effect `Layer` providing `VormaClient`, `AtomRegistry`,
+ * `VormaCommandsLayer`, and the Effect UI adapter context so that components
+ * using Effect UI `Link`, `VormaPageState`, `VormaLinkState`, or Vorma
+ * Commands can be mounted and tested without booting a full browser client.
+ *
+ * Keep the layer's `Scope` open for the lifetime of any mounted component
+ * (for example, wrap the test body with `Effect.scoped` and
+ * `Effect.provide(createVormaTestLayer(...))`, pass it to Effect UI `TestHost`,
+ * or build it inside the mount's `Scope` with `Layer.build`).
+ */
+export function createVormaTestLayer(
+	options?: VormaEffectUiTestLayerOptions,
+): Layer.Layer<VormaClient | AtomRegistry.AtomRegistry | VormaCommandServices> {
+	if (
+		options?.client !== undefined &&
+		(options.state !== undefined || options.handlers !== undefined)
+	) {
+		throw new Error(
+			"Pass either `client` or `state`/`handlers` to createVormaTestLayer, not both.",
+		);
+	}
+	const baseLayer: Layer.Layer<VormaClient | AtomRegistry.AtomRegistry> =
+		Layer.effectContext(
+			Effect.gen(function* () {
+				const ownsClient = options?.client === undefined;
+				const activeClient =
+					options?.client ??
+					createVormaTestClient({
+						...(options?.state === undefined
+							? {}
+							: { state: options.state }),
+						...(options?.handlers === undefined
+							? {}
+							: { handlers: options.handlers }),
+					});
+				const adapterCtx: EffectUiAdapterCtx = {
+					host: activeClient.host,
+					defaultErrorComponent: (options?.defaultErrorComponent ??
+						DefaultTestErrorComponent) as unknown as EffectUiRuntimeComponent,
+					defaultLinkProps: options?.defaultLinkProps,
+				};
+				activeClient.registry.set(
+					effectUiAdapterCtxAtom,
+					Option.some(adapterCtx),
+				);
+				yield* Effect.addFinalizer(() => {
+					return Effect.sync(() => {
+						activeClient.registry.set(
+							effectUiAdapterCtxAtom,
+							Option.none(),
+						);
+						if (ownsClient) {
+							activeClient.dispose();
+						}
+					});
+				});
+				return Context.add(
+					Context.add(
+						activeClient.host.getServices(),
+						VormaClient,
+						activeClient.client,
+					),
+					AtomRegistry.AtomRegistry,
+					activeClient.registry,
+				);
+			}),
+		);
+	return Layer.provideMerge(VormaCommandsLayer, baseLayer);
+}
+
+export {
+	createVormaTestClient,
+	type VormaTestCalls,
+	type VormaTestClient,
+	type VormaTestClientHandlers,
+	type VormaTestClientOptions,
+	type VormaTestNavCall,
+	type VormaTestPageMatch,
+	type VormaTestPrefetchCall,
+	type VormaTestRenderFailure,
+	type VormaTestStateSeed,
+};

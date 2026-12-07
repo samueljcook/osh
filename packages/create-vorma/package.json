@@ -30,7 +30,7 @@
 	},
 	"devDependencies": {
 		"@sjcx/repo-tooling": "workspace:*",
-		"@types/node": "^26.4.0",
+		"@types/node": "^26.6.11",
 		"typescript": "^7.0.2"
 	}
 }

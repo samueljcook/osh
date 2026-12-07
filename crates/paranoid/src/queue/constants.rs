@@ -3,14 +3,20 @@ use super::{ComponentSchemaMigrationVersion, Duration, QueueColumn, id};
 /// Size, in bytes, of queue job identifiers.
 pub const JOB_ID_LEN: usize = id::SORTABLE_ID_LEN;
 
-pub(crate) const QUEUE_SCHEMA_COMPONENT: &str = "queue";
+pub(crate) use crate::contract::constants::QUEUE_SCHEMA_COMPONENT;
 pub(in crate::queue) const QUEUE_SCHEMA_V1_TARGET: ComponentSchemaMigrationVersion<'static> =
-	ComponentSchemaMigrationVersion::new(1, "paranoid.queue.v1");
+	ComponentSchemaMigrationVersion::new(
+		1,
+		crate::contract::constants::QUEUE_MIGRATION_FINGERPRINT_V1,
+	);
 /// The version that instances of an earlier compatibility epoch run on. Preparation under such
 /// an epoch stops at this version, and activation continues from it.
 pub(in crate::queue) const QUEUE_SCHEMA_SOURCE_EPOCH_TARGET: ComponentSchemaMigrationVersion<
 	'static,
-> = ComponentSchemaMigrationVersion::new(2, "paranoid.queue.v2");
+> = ComponentSchemaMigrationVersion::new(
+	2,
+	crate::contract::constants::QUEUE_MIGRATION_FINGERPRINT_V2,
+);
 
 /// Maximum task name length in bytes.
 pub const MAX_TASK_NAME_LEN: usize = 128;
@@ -25,7 +31,7 @@ pub const MAX_WORKER_OWNER_ID_LEN: usize = 512;
 pub const MAX_QUEUE_WORKER_NAME_LEN: usize =
 	MAX_WORKER_OWNER_ID_LEN - QUEUE_WORKER_OWNER_ID_SUFFIX_LEN;
 
-pub(in crate::queue) const QUEUE_WORKER_OWNER_ID_SEPARATOR: &str = ".";
+pub(in crate::queue) use crate::contract::constants::QUEUE_WORKER_OWNER_ID_SEPARATOR;
 pub(in crate::queue) const QUEUE_WORKER_OWNER_ID_SUFFIX_LEN: usize = 1 + id::SORTABLE_ID_TEXT_LEN;
 
 /// Maximum configurable serialized JSON payload size per queued job.
@@ -71,33 +77,31 @@ pub const MAX_RETRY_BACKOFF: Duration =
 /// milliseconds.
 pub const MAX_WORKER_DATABASE_OPERATION_TIMEOUT: Duration = Duration::from_millis(2_147_483_647);
 
-pub(in crate::queue) const GLOBAL_PAUSE_KEY: &str = "__global__";
-pub(in crate::queue) const TASK_PAUSE_KEY_PREFIX: &str = "task:";
-pub(in crate::queue) const STALE_EXECUTION_ERROR_MESSAGE: &str =
-	"execution expired (stale threshold exceeded)";
-
-pub(in crate::queue) const INDEX_KIND: &str = "idx";
-pub(in crate::queue) const UNIQUE_INDEX_KIND: &str = "uidx";
-pub(in crate::queue) const CHECK_KIND: &str = "chk";
-
-pub(in crate::queue) const PENDING_RUN_AT_INDEX_SUFFIX: &str = "pending_run_at";
-pub(in crate::queue) const PENDING_TASK_RUN_AT_INDEX_SUFFIX: &str = "pending_task_run_at";
-pub(in crate::queue) const TASK_STATUS_INDEX_SUFFIX: &str = "task_status";
-pub(in crate::queue) const WORKER_INDEX_SUFFIX: &str = "worker";
-pub(in crate::queue) const EXECUTION_HEARTBEAT_INDEX_SUFFIX: &str = "execution_heartbeat";
-pub(in crate::queue) const CLEANUP_INDEX_SUFFIX: &str = "cleanup";
-pub(in crate::queue) const ACTIVE_DEDUPE_INDEX_SUFFIX: &str = "dedupe_active";
+pub(in crate::queue) use crate::contract::constants::{
+	MIGRATION_CHECK_KIND as CHECK_KIND, MIGRATION_INDEX_KIND as INDEX_KIND,
+	MIGRATION_UNIQUE_INDEX_KIND as UNIQUE_INDEX_KIND,
+	QUEUE_ACTIVE_DEDUPE_INDEX_SUFFIX as ACTIVE_DEDUPE_INDEX_SUFFIX,
+	QUEUE_CLEANUP_INDEX_SUFFIX as CLEANUP_INDEX_SUFFIX,
+	QUEUE_DEAD_LETTER_NUMERIC_CONSTRAINT_SUFFIX as DEAD_LETTER_NUMERIC_CONSTRAINT_SUFFIX,
+	QUEUE_DEAD_LETTER_REASON_CONSTRAINT_SUFFIX as DEAD_LETTER_REASON_CONSTRAINT_SUFFIX,
+	QUEUE_DEAD_LETTER_TEXT_CONSTRAINT_SUFFIX as DEAD_LETTER_TEXT_CONSTRAINT_SUFFIX,
+	QUEUE_EXECUTION_HEARTBEAT_INDEX_SUFFIX as EXECUTION_HEARTBEAT_INDEX_SUFFIX,
+	QUEUE_GLOBAL_PAUSE_KEY as GLOBAL_PAUSE_KEY,
+	QUEUE_JOB_CLAIM_TOKEN_CONSTRAINT_SUFFIX as JOB_CLAIM_TOKEN_CONSTRAINT_SUFFIX,
+	QUEUE_JOB_LIFECYCLE_CONSTRAINT_SUFFIX as JOB_LIFECYCLE_CONSTRAINT_SUFFIX,
+	QUEUE_JOB_NUMERIC_CONSTRAINT_SUFFIX as JOB_NUMERIC_CONSTRAINT_SUFFIX,
+	QUEUE_JOB_STATUS_CONSTRAINT_SUFFIX as JOB_STATUS_CONSTRAINT_SUFFIX,
+	QUEUE_JOB_TEXT_CONSTRAINT_SUFFIX as JOB_TEXT_CONSTRAINT_SUFFIX,
+	QUEUE_ORIGINAL_JOB_INDEX_SUFFIX as ORIGINAL_JOB_INDEX_SUFFIX,
+	QUEUE_PAUSE_KEY_TASK_CONSTRAINT_SUFFIX as PAUSE_KEY_TASK_CONSTRAINT_SUFFIX,
+	QUEUE_PAUSE_TEXT_CONSTRAINT_SUFFIX as PAUSE_TEXT_CONSTRAINT_SUFFIX,
+	QUEUE_PENDING_RUN_AT_INDEX_SUFFIX as PENDING_RUN_AT_INDEX_SUFFIX,
+	QUEUE_PENDING_TASK_RUN_AT_INDEX_SUFFIX as PENDING_TASK_RUN_AT_INDEX_SUFFIX,
+	QUEUE_STALE_EXECUTION_ERROR_MESSAGE as STALE_EXECUTION_ERROR_MESSAGE,
+	QUEUE_TASK_DEAD_LETTERED_AT_INDEX_SUFFIX as TASK_DEAD_LETTERED_AT_INDEX_SUFFIX,
+	QUEUE_TASK_PAUSE_KEY_PREFIX as TASK_PAUSE_KEY_PREFIX,
+	QUEUE_TASK_STATUS_INDEX_SUFFIX as TASK_STATUS_INDEX_SUFFIX,
+	QUEUE_WORKER_INDEX_SUFFIX as WORKER_INDEX_SUFFIX,
+};
 pub(in crate::queue) const DEAD_LETTERED_AT_INDEX_SUFFIX: &str = QueueColumn::DeadLetteredAt.name();
-pub(in crate::queue) const TASK_DEAD_LETTERED_AT_INDEX_SUFFIX: &str = "task_dead_lettered_at";
-pub(in crate::queue) const ORIGINAL_JOB_INDEX_SUFFIX: &str = "original_job";
 pub(in crate::queue) const PAUSE_TASK_INDEX_SUFFIX: &str = QueueColumn::TaskName.name();
-pub(in crate::queue) const JOB_STATUS_CONSTRAINT_SUFFIX: &str = "status_allowed";
-pub(in crate::queue) const JOB_LIFECYCLE_CONSTRAINT_SUFFIX: &str = "status_lifecycle_shape";
-pub(in crate::queue) const JOB_NUMERIC_CONSTRAINT_SUFFIX: &str = "numeric_domains";
-pub(in crate::queue) const JOB_TEXT_CONSTRAINT_SUFFIX: &str = "text_domains";
-pub(in crate::queue) const JOB_CLAIM_TOKEN_CONSTRAINT_SUFFIX: &str = "claim_token_shape";
-pub(in crate::queue) const DEAD_LETTER_REASON_CONSTRAINT_SUFFIX: &str = "reason_allowed";
-pub(in crate::queue) const DEAD_LETTER_NUMERIC_CONSTRAINT_SUFFIX: &str = "numeric_domains";
-pub(in crate::queue) const DEAD_LETTER_TEXT_CONSTRAINT_SUFFIX: &str = "text_domains";
-pub(in crate::queue) const PAUSE_KEY_TASK_CONSTRAINT_SUFFIX: &str = "key_task_match";
-pub(in crate::queue) const PAUSE_TEXT_CONSTRAINT_SUFFIX: &str = "text_domains";

@@ -4,11 +4,11 @@
 
 use crate::upgrade::policy::document_reader::DocumentReaderCompletion;
 
-use super::document_checkpoint::{
-	DocumentCheckpointContext, DocumentCheckpointError, DocumentScanProgress,
-};
+use super::document_checkpoint::{DocumentCheckpointContext, DocumentCheckpointError};
 use super::document_verification::DocumentVerificationProgress;
-use super::{PgUpgradeStatus, UpgradeWork, UpgradeWorkError, UpgradeWorkGenerationChange};
+use super::{
+	PgUpgradeStatus, ScanProgress, UpgradeWork, UpgradeWorkError, UpgradeWorkGenerationChange,
+};
 
 pub(in crate::upgrade) struct DocumentReaderRetirementWorkFields<'a, 'prepared> {
 	pub(crate) context: DocumentCheckpointContext<'a>,
@@ -67,7 +67,7 @@ impl UpgradeWork {
 				}
 				.into());
 			}
-			if !matches!(checkpoint.progress, DocumentScanProgress::Scanned { .. }) {
+			if !matches!(checkpoint.progress, ScanProgress::Scanned { .. }) {
 				return Err(DocumentCheckpointError::CompletionScanIncomplete {
 					scope: scope.clone(),
 				}

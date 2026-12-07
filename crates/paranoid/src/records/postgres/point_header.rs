@@ -8,7 +8,7 @@ use super::{
 	owned_portable_query_as,
 };
 
-const READ_POINT_HEADER_LABEL: &str = "db.state_storage.read_point_header";
+use crate::contract::constants::DB_STATE_STORAGE_READ_POINT_HEADER_LABEL as READ_POINT_HEADER_LABEL;
 
 pub(super) fn read_query(table: &PgQualifiedTableName) -> AuditedSql {
 	crate::audited_sql!(
@@ -98,7 +98,8 @@ impl PgSourcePointStorage {
 	) -> Result<RecordHeaderObservation, SourcePointError> {
 		let mut completion = tx.track_state_mutation();
 		let query = source_snapshot_query(self.table(), SourceSnapshotQueryKind::ReadHeader);
-		const LABEL: &str = "db.state_storage.source_point.read_header";
+		const LABEL: &str =
+			crate::contract::constants::DB_STATE_STORAGE_SOURCE_POINT_READ_HEADER_LABEL;
 		tx.record_database_operation(DatabaseOperationKind::FetchOne, LABEL, Some(query.as_str()));
 		let (
 			present,
@@ -147,7 +148,8 @@ impl PgRelocatingPointStorage {
 				native: self.native_storage().table(),
 			},
 		);
-		const LABEL: &str = "db.state_storage.relocating_point.read_header";
+		const LABEL: &str =
+			crate::contract::constants::DB_STATE_STORAGE_RELOCATING_POINT_READ_HEADER_LABEL;
 		tx.record_database_operation(DatabaseOperationKind::FetchOne, LABEL, Some(query.as_str()));
 		let (
 			native_present,

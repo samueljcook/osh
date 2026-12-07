@@ -49,35 +49,39 @@ impl<T, C, P> PgDocument<'_, T, C, P> {
 		};
 		let result = async {
 			request.require_context(&context).map_err(Cause::Request)?;
-			run_transaction_read(database, "db.native_document.read_keys", async |tx| {
-				self.admission
-					.execute_read_with_contracts(tx, async |contracts, tx| {
-						let _reader = contracts
-							.bind_document_reader(&self.declaration)
-							.map_err(NativeOperationError::Admission)?;
-						let page = self
-							.storage
-							.read_key_headers(
-								tx,
-								KeyHeaderPageFields {
-									namespace: self.declaration.identity().namespace(),
-									page: request,
-									selection: request.selection(),
-								},
-							)
-							.await
-							.map_err(|error| {
-								NativeOperationError::Operation(Cause::Page(Box::new(error)))
-							})?;
-						Ok(RecordKeyPage::from_headers(DocumentKeyPageFields {
-							page,
-							request,
-							context,
-						}))
-					})
-					.await
-					.map_err(Cause::from_operation)
-			})
+			run_transaction_read(
+				database,
+				crate::contract::constants::DB_NATIVE_DOCUMENT_READ_KEYS_LABEL,
+				async |tx| {
+					self.admission
+						.execute_read_with_contracts(tx, async |contracts, tx| {
+							let _reader = contracts
+								.bind_document_reader(&self.declaration)
+								.map_err(NativeOperationError::Admission)?;
+							let page = self
+								.storage
+								.read_key_headers(
+									tx,
+									KeyHeaderPageFields {
+										namespace: self.declaration.identity().namespace(),
+										page: request,
+										selection: request.selection(),
+									},
+								)
+								.await
+								.map_err(|error| {
+									NativeOperationError::Operation(Cause::Page(Box::new(error)))
+								})?;
+							Ok(RecordKeyPage::from_headers(DocumentKeyPageFields {
+								page,
+								request,
+								context,
+							}))
+						})
+						.await
+						.map_err(Cause::from_operation)
+				},
+			)
 			.await
 		}
 		.await;
@@ -101,28 +105,32 @@ impl<T, C, P> PgDocument<'_, T, C, P> {
 		database: impl Database,
 		selection: &RecordKeySelection,
 	) -> Result<RecordLiveCount, PgDocumentNamespaceError> {
-		let result = run_transaction_read(database, "db.native_document.count_live", async |tx| {
-			self.admission
-				.execute_read_with_contracts(tx, async |contracts, tx| {
-					let _reader = contracts
-						.bind_document_reader(&self.declaration)
-						.map_err(NativeOperationError::Admission)?;
-					self.storage
-						.count_raw_live(
-							tx,
-							RawCountSelection {
-								namespace: self.declaration.identity().namespace(),
-								selection,
-							},
-						)
-						.await
-						.map_err(|error| {
-							NativeOperationError::Operation(Cause::Count(Box::new(error)))
-						})
-				})
-				.await
-				.map_err(Cause::from_operation)
-		})
+		let result = run_transaction_read(
+			database,
+			crate::contract::constants::DB_NATIVE_DOCUMENT_COUNT_LIVE_LABEL,
+			async |tx| {
+				self.admission
+					.execute_read_with_contracts(tx, async |contracts, tx| {
+						let _reader = contracts
+							.bind_document_reader(&self.declaration)
+							.map_err(NativeOperationError::Admission)?;
+						self.storage
+							.count_raw_live(
+								tx,
+								RawCountSelection {
+									namespace: self.declaration.identity().namespace(),
+									selection,
+								},
+							)
+							.await
+							.map_err(|error| {
+								NativeOperationError::Operation(Cause::Count(Box::new(error)))
+							})
+					})
+					.await
+					.map_err(Cause::from_operation)
+			},
+		)
 		.await;
 		result.map_err(|source| {
 			PgDocumentNamespaceError::new(PgDocumentNamespaceErrorFields {
@@ -147,8 +155,10 @@ impl<T, C, P> PgDocument<'_, T, C, P> {
 		database: impl WriteDatabase,
 		request: &RecordDeleteBatchRequest,
 	) -> Result<RecordDeleteBatchResult, PgDocumentNamespaceError> {
-		let result =
-			run_transaction_write(database, "db.native_document.delete_batch", async |tx| {
+		let result = run_transaction_write(
+			database,
+			crate::contract::constants::DB_NATIVE_DOCUMENT_DELETE_BATCH_LABEL,
+			async |tx| {
 				self.admission
 					.execute_write_with_contracts(tx, async |contracts, tx| {
 						let _producer = contracts
@@ -170,8 +180,9 @@ impl<T, C, P> PgDocument<'_, T, C, P> {
 					})
 					.await
 					.map_err(Cause::from_operation)
-			})
-			.await;
+			},
+		)
+		.await;
 		result.map_err(|source| {
 			PgDocumentNamespaceError::new(PgDocumentNamespaceErrorFields {
 				scope: self.declaration.identity(),
@@ -197,7 +208,7 @@ impl<T, C, P> PgDocument<'_, T, C, P> {
 	) -> Result<RecordSelectionDeleteResult, PgDocumentNamespaceError> {
 		let result = run_transaction_write(
 			database,
-			"db.native_document.delete_selection_atomically",
+			crate::contract::constants::DB_NATIVE_DOCUMENT_DELETE_SELECTION_ATOMICALLY_LABEL,
 			async |tx| {
 				self.admission
 					.execute_write_with_contracts(tx, async |contracts, tx| {

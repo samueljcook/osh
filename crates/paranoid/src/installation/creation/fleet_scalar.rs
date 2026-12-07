@@ -63,11 +63,18 @@ impl PgNativeFleetScalarStorage {
 		&self.placement
 	}
 	pub(super) fn roles(&self) -> [BindingRole<'_>; 4] {
+		use crate::contract::constants as c;
 		[
-			("Fleet Once completion", self.once_completion()),
-			("Fleet Cache epoch", self.cache_epoch()),
-			("Fleet Topic sequence", self.topic_sequence()),
-			("Fleet subscription cursor", self.subscription_cursor()),
+			(
+				c::BINDING_ROLE_FLEET_ONCE_COMPLETION,
+				self.once_completion(),
+			),
+			(c::BINDING_ROLE_FLEET_CACHE_EPOCH, self.cache_epoch()),
+			(c::BINDING_ROLE_FLEET_TOPIC_SEQUENCE, self.topic_sequence()),
+			(
+				c::BINDING_ROLE_FLEET_SUBSCRIPTION_CURSOR,
+				self.subscription_cursor(),
+			),
 		]
 		.map(|(name, namespace)| BindingRole {
 			name,
@@ -77,7 +84,10 @@ impl PgNativeFleetScalarStorage {
 		})
 	}
 	pub(super) fn frame_fingerprint(&self, hasher: &mut blake3::Hasher) {
-		frame_fingerprint_input(hasher, b"fleet-scalar-placement.v1");
+		frame_fingerprint_input(
+			hasher,
+			crate::contract::constants::FLEET_SCALAR_PLACEMENT_FINGERPRINT_DOMAIN,
+		);
 		frame_fingerprint_input(hasher, self.placement.table.schema().as_str().as_bytes());
 		frame_fingerprint_input(hasher, self.placement.table.table().as_str().as_bytes());
 		for namespace in self.placement.namespaces() {

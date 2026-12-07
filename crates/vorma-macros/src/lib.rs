@@ -9,16 +9,16 @@
 
 use std::collections::BTreeMap;
 
-use primitives_rs::path_matcher::{
-	FlatPatternLanguage, FlatPatternOptions, NestedPatternLanguage, NestedPatternOptions, Pattern,
-	Segment,
-};
+use primitives_rs::path_matcher::Segment;
 use proc_macro2::Span;
 use quote::quote;
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::{Attribute, Ident, LitStr, Token, Type, Visibility, braced, parse_macro_input};
-use vorma_path_wire::{DYNAMIC_PARAM_PREFIX, INDEX_SEGMENT, SPLAT_SEGMENT};
+use vorma_path_wire::{compile_api_pattern, compile_view_pattern};
+
+const SEARCH_OPTION_KEYWORD: &str = "search";
+const SPLAT_FIELD_NAME: &str = "splat_values";
 
 struct TypedParamField {
 	name: Ident,
@@ -40,7 +40,7 @@ struct PatternDeclaration {
 	name: Ident,
 	pattern: LitStr,
 	typed_params: Vec<TypedParamField>,
-	search_type: Option<Type>,
+	search_option: Option<(Span, Type)>,
 }
 
 impl Parse for PatternDeclaration {
@@ -59,18 +59,18 @@ impl Parse for PatternDeclaration {
 				content.parse_terminated(TypedParamField::parse, Token![,])?;
 			typed_params = fields.into_iter().collect();
 		}
-		let mut search_type = None;
+		let mut search_option = None;
 		if input.peek(Token![,]) {
 			input.parse::<Token![,]>()?;
 			let keyword: Ident = input.parse()?;
-			if keyword != "search" {
+			if keyword != SEARCH_OPTION_KEYWORD {
 				return Err(syn::Error::new(
 					keyword.span(),
-					"expected `search = <Type>` after `,`",
+					format!("expected `{SEARCH_OPTION_KEYWORD} = <Type>` after `,`"),
 				));
 			}
 			input.parse::<Token![=]>()?;
-			search_type = Some(input.parse()?);
+			search_option = Some((keyword.span(), input.parse()?));
 		}
 		if input.peek(Token![;]) {
 			input.parse::<Token![;]>()?;
@@ -81,7 +81,7 @@ impl Parse for PatternDeclaration {
 			name,
 			pattern,
 			typed_params,
-			search_type,
+			search_option,
 		})
 	}
 }
@@ -138,36 +138,13 @@ enum PatternKind {
 	ApiEndpoint,
 }
 
-fn compile(pattern: &str, kind: PatternKind) -> Result<Pattern, String> {
-	let wire = vorma_path_wire::canonicalize_pattern(pattern).map_err(|error| error.to_string())?;
-	let compiled = match kind {
-		PatternKind::View => NestedPatternLanguage::new(NestedPatternOptions {
-			dynamic_param_prefix: DYNAMIC_PARAM_PREFIX,
-			splat_segment_identifier: SPLAT_SEGMENT,
-			explicit_index_segment_identifier: INDEX_SEGMENT.to_owned(),
-		})
-		.map_err(|error| error.to_string())?
-		.compile_pattern(&wire)
-		.map(|pattern| pattern.into_pattern()),
-		PatternKind::ApiEndpoint => FlatPatternLanguage::new(FlatPatternOptions {
-			dynamic_param_prefix: DYNAMIC_PARAM_PREFIX,
-			splat_segment_identifier: SPLAT_SEGMENT,
-		})
-		.map_err(|error| error.to_string())?
-		.compile_pattern(&wire)
-		.map(|pattern| pattern.into_pattern()),
-	};
-	compiled.map_err(|error| error.to_string())
-}
-
-/// A raw identifier for a parameter name so that a name such as `type` or
-/// `gen` remains a field. Names that cannot be raw identifiers are refused,
-/// and so is `splat_values`, which names the splat field.
 fn to_field_ident(name: &str, span: Span) -> syn::Result<Ident> {
-	if name == "splat_values" {
+	if name == SPLAT_FIELD_NAME {
 		return Err(syn::Error::new(
 			span,
-			"the parameter name `splat_values` is reserved for the splat field; rename the parameter",
+			format!(
+				"the parameter name `{SPLAT_FIELD_NAME}` is reserved for the splat field; rename the parameter"
+			),
 		));
 	}
 	let refused = matches!(name, "self" | "Self" | "super" | "crate" | "_");
@@ -190,17 +167,25 @@ fn expand(
 		name,
 		pattern,
 		typed_params,
-		search_type,
+		search_option,
 	} = declaration;
-	if matches!(kind, PatternKind::ApiEndpoint) && search_type.is_some() {
+	if matches!(kind, PatternKind::ApiEndpoint)
+		&& let Some((search_span, _)) = &search_option
+	{
 		return Err(syn::Error::new(
-			name.span(),
-			"`search = <Type>` is supported on `view_pattern!` declarations only",
+			*search_span,
+			format!(
+				"`{SEARCH_OPTION_KEYWORD} = <Type>` is supported on `view_pattern!` declarations only"
+			),
 		));
 	}
+	let search_type = search_option.map(|(_, ty)| ty);
 	let span = pattern.span();
-	let compiled =
-		compile(&pattern.value(), kind).map_err(|message| syn::Error::new(span, message))?;
+	let compiled = match kind {
+		PatternKind::View => compile_view_pattern(&pattern.value()).map(|p| p.into_pattern()),
+		PatternKind::ApiEndpoint => compile_api_pattern(&pattern.value()).map(|p| p.into_pattern()),
+	}
+	.map_err(|message| syn::Error::new(span, message))?;
 	let mut param_names = Vec::new();
 	let mut param_fields = Vec::new();
 	let mut has_splat = false;
@@ -271,21 +256,22 @@ fn expand(
 		PatternKind::View => (quote!(::vorma::ViewPatternParams), "view pattern"),
 		PatternKind::ApiEndpoint => (quote!(::vorma::ApiPatternParams), "API pattern"),
 	};
+	let splat_ident = Ident::new(SPLAT_FIELD_NAME, span);
 	let splat_field = has_splat.then(|| {
 		quote! {
 			#[doc = "The path segments that the splat matched, decoded. A value can contain `/`, so it is not safe to use as a file path without checking."]
-			pub splat_values: ::std::vec::Vec<::std::string::String>,
+			pub #splat_ident: ::std::vec::Vec<::std::string::String>,
 		}
 	});
-	let take_splat = has_splat.then(|| quote!(splat_values: decoded_match.take_splat_values(),));
+	let take_splat = has_splat.then(|| quote!(#splat_ident: decoded_match.take_splat_values(),));
 	let give_splat = if has_splat {
-		quote!(self.splat_values)
+		quote!(self.#splat_ident)
 	} else {
 		quote!(::std::vec::Vec::new())
 	};
 	let into_decoded_match = quote! {
-		fn into_decoded_match(self) -> ::vorma::__private::DecodedMatch {
-			::vorma::__private::DecodedMatch::new(
+		fn into_decoded_match(self) -> ::vorma::__internal::DecodedMatch {
+			::vorma::__internal::DecodedMatch::new(
 				::std::vec![#(#into_pairs)*],
 				#give_splat,
 			)
@@ -322,7 +308,7 @@ fn expand(
 			const PATTERN: &'static str = #pattern;
 
 			fn from_decoded_match(
-				mut decoded_match: ::vorma::__private::DecodedMatch,
+				mut decoded_match: ::vorma::__internal::DecodedMatch,
 			) -> ::std::result::Result<Self, ::vorma::ParamDecodeError> {
 				let _ = &mut decoded_match;
 				::std::result::Result::Ok(Self {
@@ -348,8 +334,7 @@ fn expand(
 /// documents them.
 #[proc_macro_derive(TsGen, attributes(serde, tsgen))]
 pub fn derive_ts_gen(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-	let input = parse_macro_input!(input as syn::DeriveInput);
-	primitives_rs_macros_core::expand_ts_gen(input, &quote! { ::vorma::tsgen })
-		.unwrap_or_else(syn::Error::into_compile_error)
+	primitives_rs_macros_core::expand_ts_gen(input.into(), &quote! { ::vorma::tsgen })
+		.unwrap_or_else(|err| err)
 		.into()
 }

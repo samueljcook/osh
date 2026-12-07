@@ -10,7 +10,7 @@ use crate::contract::{
 use crate::records::state_schema::{StateRepresentationFormat, StateSchema, StateVersion};
 use serde::{Deserialize, Serialize};
 
-const SCHEMA: &str = "paranoid.queue.recovery-settings";
+use crate::contract::constants::QUEUE_RECOVERY_SETTINGS_SCHEMA as SCHEMA;
 const REPRESENTATION_VERSION: u32 = 1;
 
 /// The actual registry supplies the declaration, selected writer and sealed validator.

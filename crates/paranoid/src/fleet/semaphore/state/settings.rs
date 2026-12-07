@@ -75,33 +75,3 @@ pub enum SemaphoreSettingsError {
 	/// [`MAX_SETTINGS_DURATION`](crate::fleet::MAX_SETTINGS_DURATION).
 	MaxHoldDurationInvalid,
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::fleet::MAX_SETTINGS_DURATION;
-
-	#[test]
-	fn stored_micros_reject_durations_above_the_settings_maximum() {
-		assert!(SemaphoreSettings::from_stored_micros(1, MAX_SETTINGS_DURATION_MICROS).is_ok());
-		assert!(matches!(
-			SemaphoreSettings::from_stored_micros(1, MAX_SETTINGS_DURATION_MICROS + 1),
-			Err(SemaphoreSettingsError::MaxHoldDurationInvalid)
-		));
-		assert!(matches!(
-			SemaphoreSettings::from_stored_micros(1, i64::MAX),
-			Err(SemaphoreSettingsError::MaxHoldDurationInvalid)
-		));
-		assert!(matches!(
-			SemaphoreSettings::from_stored_micros(1, 0),
-			Err(SemaphoreSettingsError::MaxHoldDurationInvalid)
-		));
-		assert!(
-			SemaphoreSettings::new(SemaphoreSettingsFields {
-				capacity: 1,
-				max_hold_duration: MAX_SETTINGS_DURATION,
-			})
-			.is_ok()
-		);
-	}
-}

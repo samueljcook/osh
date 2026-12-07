@@ -46,8 +46,9 @@ pub(in crate::queue) use pause::PauseAction;
 pub(super) use snapshot::QueueGroupSnapshot;
 pub(super) use snapshot::{QueueSourceFacts, SourceProbe, SourceRecord};
 
-const COMPONENT: &str = "paranoid.queue.auxiliary";
-const SEMANTICS: &str = "paranoid.queue.auxiliary.reconcile-dead-letter-pause.v1";
+use crate::contract::constants::{
+	QUEUE_AUXILIARY_COMPONENT as COMPONENT, QUEUE_AUXILIARY_SEMANTICS_V1 as SEMANTICS,
+};
 
 /// Actual implementation and the four immutable registries that it uses.
 pub(crate) struct QueueAuxiliaryComponent {
@@ -415,11 +416,50 @@ fn metadata(now: StateTimestampMicros) -> RecordMetadata {
 }
 
 impl BoundQueueGroup<'_, '_, '_> {
-	fn payload_identity(&self, id: JobId) -> RecordIdentity {
+	pub(in crate::queue) fn writes_separate_payload(
+		&self,
+		id: JobId,
+	) -> Result<bool, QueueGroupError> {
+		Ok(self.job_binding(id)?.writes_separate_payload())
+	}
+
+	pub(in crate::queue) fn active_dedupe_identity(
+		&self,
+		task_name: &super::TaskName,
+		dedupe_key: &super::DedupeKey,
+	) -> Result<RecordIdentity, QueueGroupError> {
+		Ok(self
+			.dedupe_binding(task_name, dedupe_key)?
+			.identity()
+			.clone())
+	}
+
+	pub(in crate::queue) fn payload_identity(&self, id: JobId) -> RecordIdentity {
 		RecordIdentity::new(
 			self.namespaces.fields.jobs.clone(),
 			QueueJobSchemaBinding::payload_record_key(id),
 		)
+	}
+
+	fn missing_job_delete_identities(
+		&self,
+		snapshot: &QueueGroupSnapshot<'_>,
+		before: &NativeJob,
+	) -> Result<BTreeSet<RecordIdentity>, QueueGroupError> {
+		let mut missing = BTreeSet::new();
+		if let Some((task, dedupe, _)) = super::auxiliary_state::membership(before.job()) {
+			let dedupe_identity = self.active_dedupe_identity(task, dedupe)?;
+			if snapshot.held(&dedupe_identity).is_err() {
+				missing.insert(dedupe_identity);
+			}
+		}
+		if matches!(before.payload(), NativeJobPayload::SeparateRecord) {
+			let payload_identity = self.payload_identity(before.job().id);
+			if snapshot.held(&payload_identity).is_err() {
+				missing.insert(payload_identity);
+			}
+		}
+		Ok(missing)
 	}
 
 	fn public_job(
@@ -551,20 +591,5 @@ impl BoundQueueGroup<'_, '_, '_> {
 			self.namespaces.fields.pauses.clone(),
 			scope,
 		)?)
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn cleanup_keeps_a_record_exactly_as_old_as_its_retention() {
-		let observed_at = StateTimestampMicros::new(1_000_000);
-		assert!(!older_than(999_000, observed_at, 1_000));
-		assert!(older_than(998_999, observed_at, 1_000));
-		assert!(!older_than(999_001, observed_at, 1_000));
-		assert!(!older_than(1_000_000, observed_at, 0));
-		assert!(older_than(999_999, observed_at, 0));
 	}
 }

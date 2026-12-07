@@ -4,8 +4,9 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
-use crate::contract::policy_wire::{ComponentPolicyWire, SchemaPolicyWire};
-use crate::contract::{RepresentationPolicy, StateStorageEnvelope};
+use crate::contract::policy_wire::{
+	ComponentPolicyWire, RepresentationPolicyWire, SchemaPolicyWire,
+};
 use crate::kv::document::schema::{
 	IndexContract, IndexContractIdentity, IndexFieldDef, IndexScalarType,
 };
@@ -152,67 +153,8 @@ impl<'a> IndexWire<'a> {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SupportedRepresentationWire<'a> {
-	representation: RepresentationWire,
+	representation: RepresentationPolicyWire,
 	indexes: Vec<IndexWire<'a>>,
-}
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct RepresentationWire {
-	version: u32,
-	envelope: EnvelopeWire,
-}
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum EnvelopeWire {
-	SourceBytes,
-	NativeJson,
-}
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum DocumentRoleWire {
-	Reader,
-	Producer,
-	Maintenance,
-}
-impl From<DocumentRole> for DocumentRoleWire {
-	fn from(role: DocumentRole) -> Self {
-		match role {
-			DocumentRole::Reader => Self::Reader,
-			DocumentRole::Producer => Self::Producer,
-			DocumentRole::Maintenance => Self::Maintenance,
-		}
-	}
-}
-impl From<DocumentRoleWire> for DocumentRole {
-	fn from(role: DocumentRoleWire) -> Self {
-		match role {
-			DocumentRoleWire::Reader => Self::Reader,
-			DocumentRoleWire::Producer => Self::Producer,
-			DocumentRoleWire::Maintenance => Self::Maintenance,
-		}
-	}
-}
-impl From<RepresentationPolicy> for RepresentationWire {
-	fn from(representation: RepresentationPolicy) -> Self {
-		Self {
-			version: representation.version,
-			envelope: match representation.envelope {
-				StateStorageEnvelope::SourceBytes => EnvelopeWire::SourceBytes,
-				StateStorageEnvelope::NativeJson => EnvelopeWire::NativeJson,
-			},
-		}
-	}
-}
-impl From<RepresentationWire> for RepresentationPolicy {
-	fn from(representation: RepresentationWire) -> Self {
-		Self {
-			version: representation.version,
-			envelope: match representation.envelope {
-				EnvelopeWire::SourceBytes => StateStorageEnvelope::SourceBytes,
-				EnvelopeWire::NativeJson => StateStorageEnvelope::NativeJson,
-			},
-		}
-	}
 }
 
 #[derive(Debug, thiserror::Error)]

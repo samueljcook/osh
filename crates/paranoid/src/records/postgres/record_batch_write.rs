@@ -7,7 +7,7 @@ use super::{
 use crate::records::{EncodedRecord, RecordIdentity, RecordKey};
 use std::collections::BTreeSet;
 
-const LABEL: &str = "db.state_storage.write_record_batch";
+use crate::contract::constants::DB_STATE_STORAGE_WRITE_RECORD_BATCH_LABEL as LABEL;
 // A conversion page can contain large values. Split transport requests without splitting
 // the caller's transaction or rejecting a value that exceeds this batching target.
 const TARGET_INPUT_SIZE: usize = 4 * 1024 * 1024;

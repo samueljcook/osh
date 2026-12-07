@@ -1,8 +1,8 @@
 //! One same-registry task owns acquisition, acknowledged delivery and exact release accounting.
 
 use super::delivery::{
-	CallerDelivery, DeliveryAcknowledgement, InitialDelivery, InitialDeliveryState,
-	NativeSemaphoreClient, NativeSemaphorePendingDelivery, NativeSemaphoreStartResult,
+	CallerDelivery, InitialDelivery, NativeSemaphoreClient, NativeSemaphorePendingDelivery,
+	NativeSemaphoreStartResult,
 };
 use super::{
 	Arc, NativeSemaphoreAcquireFields, NativeSemaphoreAcquisitionChoice,
@@ -413,11 +413,7 @@ impl NativeSemaphoreExecutionBindings {
 			work: owner.id(),
 		});
 		let (sender, receiver) = oneshot::channel();
-		let pending = NativeSemaphorePendingDelivery {
-			receiver,
-			shared: Arc::clone(&shared),
-			acknowledgement: DeliveryAcknowledgement::Awaiting,
-		};
+		let pending = NativeSemaphorePendingDelivery::new(receiver, Arc::clone(&shared));
 		let bindings = Arc::clone(self);
 		owner.spawn_owned_task(&self.originating_runtime, move |owner| async move {
 			let mut driver = Driver {
@@ -470,10 +466,7 @@ impl Driver {
 			Err(error) => Err(error),
 		};
 		let acquired = matches!(&value, Ok(NativeSemaphoreStartResult::Acquired(_)));
-		let _ = response.send(InitialDelivery {
-			state: InitialDeliveryState::Queued(value),
-			shared: Arc::clone(&self.shared),
-		});
+		let _ = response.send(InitialDelivery::new(value, Arc::clone(&self.shared)));
 		let delivered = if acquired {
 			self.wait_task().await
 		} else {
@@ -568,10 +561,7 @@ impl Driver {
 					let result = match self.operation.try_start_caller_work() {
 						Ok(permit) => {
 							state.phase = DriverPhase::CallerQueued { held, permit };
-							Ok(CallerDelivery {
-								shared: Arc::clone(&self.shared),
-								acknowledgement: DeliveryAcknowledgement::Awaiting,
-							})
+							Ok(CallerDelivery::new(Arc::clone(&self.shared)))
 						}
 						Err(error) => {
 							state.phase = DriverPhase::Closing { held: Some(held) };
@@ -615,12 +605,12 @@ impl Driver {
 			usize::from(self.operation.attempt_was_ordered() && !self.operation.has_completion());
 		loop {
 			let budget = if self.operation.has_pending_release() {
-				timing.max_consecutive_release_failures
+				timing.max_consecutive_release_failures()
 			} else {
-				timing.max_consecutive_cleanup_failures
+				timing.max_consecutive_cleanup_failures()
 			};
 			if failures >= budget.get() && !self.operation.has_completion() {
-				self.finish_unresolved(timing.physical_proof_retry_interval)
+				self.finish_unresolved(timing.physical_proof_retry_interval())
 					.await;
 				return;
 			}
@@ -658,7 +648,7 @@ impl Driver {
 						error.as_ref(),
 						NativeSemaphoreError::InvalidTiming | NativeSemaphoreError::OperationState
 					) {
-						self.finish_unresolved(timing.physical_proof_retry_interval)
+						self.finish_unresolved(timing.physical_proof_retry_interval())
 							.await;
 						return;
 					}
@@ -666,12 +656,12 @@ impl Driver {
 						failures = failures.saturating_add(1);
 					}
 					let budget = if self.operation.has_pending_release() {
-						timing.max_consecutive_release_failures
+						timing.max_consecutive_release_failures()
 					} else {
-						timing.max_consecutive_cleanup_failures
+						timing.max_consecutive_cleanup_failures()
 					};
 					if failures >= budget.get() {
-						self.finish_unresolved(timing.physical_proof_retry_interval)
+						self.finish_unresolved(timing.physical_proof_retry_interval())
 							.await;
 						return;
 					}
@@ -679,15 +669,15 @@ impl Driver {
 			}
 			let interval =
 				if !self.operation.attempt_was_ordered() || self.operation.has_completion() {
-					timing.physical_proof_retry_interval
+					timing.physical_proof_retry_interval()
 				} else if self.operation.has_pending_release() {
-					timing.release_retry_interval
+					timing.release_retry_interval()
 				} else {
-					timing.cleanup_retry_interval
+					timing.cleanup_retry_interval()
 				};
 			if let Err(error) = sleep_retry(interval).await {
 				self.operation.retain_driver_cause(Arc::new(error));
-				self.finish_unresolved(timing.physical_proof_retry_interval)
+				self.finish_unresolved(timing.physical_proof_retry_interval())
 					.await;
 				return;
 			}

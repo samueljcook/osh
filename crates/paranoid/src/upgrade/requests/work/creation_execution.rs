@@ -325,7 +325,7 @@ impl PgNativeUpgradeRequests {
 		request.state.begin_create(registration.receipt());
 		run_registered_transaction_write(
 			&self.config.control_pool,
-			"db.native_upgrade_requests.request_work",
+			crate::contract::constants::DB_NATIVE_UPGRADE_REQUESTS_REQUEST_WORK_LABEL,
 			registration,
 			async |tx| {
 				request.enrollment.require_transaction(tx)?;
@@ -364,7 +364,7 @@ impl PgNativeUpgradeRequests {
 		let registration = request.enrollment.prepare_transaction()?;
 		let (recovered, observed) = run_registered_transaction_read(
 			&self.config.control_pool,
-			"db.native_upgrade_requests.recover_creation",
+			crate::contract::constants::DB_NATIVE_UPGRADE_REQUESTS_RECOVER_CREATION_LABEL,
 			registration,
 			async |tx| {
 				request.enrollment.require_transaction(tx)?;

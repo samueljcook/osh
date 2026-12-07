@@ -4,7 +4,6 @@ use crate::upgrade::observation::{
 	NativeUpgradeObservedControl, NativeUpgradeObservedControlFields,
 };
 use crate::upgrade::participants::ParticipantInspectionFields;
-use crate::upgrade::wait::{deadline_after_positive_wait, tokio_instant};
 
 use crate::runtime::admission::upgrade::NativeUpgradeInvocation;
 use crate::runtime::targets::ResolvedNativeRuntimeTarget;
@@ -14,7 +13,7 @@ use crate::upgrade::policy::assessment::{
 	ParticipantPolicyAssessment, ParticipantPolicyAssessmentFields,
 };
 use crate::upgrade::policy::control_replacement::EffectiveControlReplacement;
-use crate::upgrade::work::{PgUpgradeStatus, UpgradeSourceOrigin, UpgradeWork, UpgradeWorkError};
+use crate::upgrade::work::{PgUpgradeStatus, UpgradeWork, UpgradeWorkError};
 
 use super::{
 	NativeUpgradeParticipantsError, ParticipantInspectionBudget, ParticipantInspectionCoverage,
@@ -22,7 +21,6 @@ use super::{
 };
 use crate::db::WriteTx;
 use crate::db::transaction::run_registered_transaction_write;
-use crate::runtime::admission::bindings::InstallationStorageRoute;
 
 pub(in crate::upgrade) struct ScopeWriterPromotionRequest<'a> {
 	pub(crate) invocation: NativeUpgradeInvocation<'a>,
@@ -69,7 +67,12 @@ impl PgNativeUpgradeParticipants {
 			registration,
 			async |tx| {
 				request.invocation.require_transaction(tx)?;
-				self.promote_scope_writer_in_transaction(tx, &request).await
+				let mut completion = tx.track_state_mutation();
+				let outcome = self
+					.promote_scope_writer_in_transaction(tx, &request)
+					.await?;
+				completion.complete();
+				Ok(outcome)
 			},
 		)
 		.await
@@ -80,39 +83,13 @@ impl PgNativeUpgradeParticipants {
 		tx: &mut WriteTx<'_>,
 		request: &ScopeWriterPromotionRequest<'_>,
 	) -> Result<ScopeWriterPromotionResult, NativeUpgradeParticipantsError> {
-		let deadline = deadline_after_positive_wait(
-			self.config.control_pin_wait_timeout,
-			NativeUpgradeParticipantsError::InvalidControlPinWaitTimeout,
-		)?;
-		let interruption = tx.statement_interruption_marker();
-		let (source_phase, mut physical) =
-			tokio::time::timeout_at(tokio_instant(deadline), async {
-				let source_phase = self
-					.config
-					.installation_binding
-					.pin_source_if_present(tx)
-					.await?;
-				let physical = self
-					.config
-					.control_storage
-					.lock_exclusive_for_participant_work(tx, self.config.conflict_attempts)
-					.await?;
-				Ok::<_, NativeUpgradeParticipantsError>((source_phase, physical))
-			})
-			.await
-			.map_err(|_| {
-				interruption.mark_interrupted();
-				NativeUpgradeParticipantsError::ControlPinWaitElapsed
-			})??;
-		let (decoded, route, parsed_backend) =
-			self.decode_control_with_registration(physical.snapshot(), source_phase)?;
-		let current = decoded.into_state();
-		let origin = match route {
-			InstallationStorageRoute::NativeFresh => UpgradeSourceOrigin::Fresh,
-			InstallationStorageRoute::SourceCoexistence
-			| InstallationStorageRoute::SourceRelocation
-			| InstallationStorageRoute::NativeImported => UpgradeSourceOrigin::Imported,
-		};
+		let super::LockedExclusiveControl {
+			mut physical,
+			current,
+			route,
+			parsed_backend,
+			origin,
+		} = self.lock_exclusive_control(tx).await?;
 		request.resolved.candidate().require_control_target(
 			&current,
 			&self.config.administration.declaration(),

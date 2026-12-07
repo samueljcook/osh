@@ -198,7 +198,7 @@ where
 					let mut charsets = media_type
 						.params()
 						.iter()
-						.filter(|param| param.name() == "charset");
+						.filter(|param| param.name() == crate::contract::FORM_PART_CHARSET_PARAM);
 					match (charsets.next(), charsets.next()) {
 						(Some(charset), None) => {
 							encoding_rs::Encoding::for_label(charset.value().as_bytes())
@@ -286,7 +286,9 @@ fn parse_disposition(disposition: &[u8]) -> Result<PartDisposition, FormDecodeEr
 		Some(separator) => (&disposition[..separator], &disposition[separator..]),
 		None => (disposition, &[][..]),
 	};
-	if !trim_ows_bytes(disposition_type).eq_ignore_ascii_case(b"form-data") {
+	if !trim_ows_bytes(disposition_type)
+		.eq_ignore_ascii_case(crate::contract::FORM_DISPOSITION_TYPE_FORM_DATA)
+	{
 		return Err(FormDecodeError::MalformedMultipart);
 	}
 	let mut name = None;
@@ -341,17 +343,19 @@ fn parse_disposition(disposition: &[u8]) -> Result<PartDisposition, FormDecodeEr
 			DispositionValue::Unquoted(raw_value)
 		};
 
-		if parameter.eq_ignore_ascii_case(b"name") {
+		if parameter.eq_ignore_ascii_case(crate::contract::FORM_DISPOSITION_PARAM_NAME) {
 			if name.is_some() {
 				return Err(FormDecodeError::MalformedMultipart);
 			}
 			name = Some(value.field_name()?);
-		} else if parameter.eq_ignore_ascii_case(b"filename") {
+		} else if parameter.eq_ignore_ascii_case(crate::contract::FORM_DISPOSITION_PARAM_FILENAME) {
 			if file_name.is_some() {
 				return Err(FormDecodeError::MalformedMultipart);
 			}
 			file_name = Some(value.file_name());
-		} else if parameter.eq_ignore_ascii_case(b"filename*") {
+		} else if parameter
+			.eq_ignore_ascii_case(crate::contract::FORM_DISPOSITION_PARAM_FILENAME_EXT)
+		{
 			if extended_file_name {
 				return Err(FormDecodeError::MalformedMultipart);
 			}
@@ -407,35 +411,9 @@ fn unescape_quoted_quotes(bytes: &[u8]) -> Vec<u8> {
 	unescaped
 }
 
-fn trim_ows_bytes(bytes: &[u8]) -> &[u8] {
-	trim_trailing_ows_bytes(trim_leading_ows_bytes(bytes))
-}
-
-fn trim_leading_ows_bytes(mut bytes: &[u8]) -> &[u8] {
-	while let Some((&first, rest)) = bytes.split_first() {
-		if matches!(first, b' ' | b'\t') {
-			bytes = rest;
-		} else {
-			break;
-		}
-	}
-	bytes
-}
-
-fn trim_trailing_ows_bytes(mut bytes: &[u8]) -> &[u8] {
-	while let Some((&last, rest)) = bytes.split_last() {
-		if matches!(last, b' ' | b'\t') {
-			bytes = rest;
-		} else {
-			break;
-		}
-	}
-	bytes
-}
-
-fn is_http_token_byte(byte: u8) -> bool {
-	byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
-}
+use crate::http::syntax::{
+	is_http_token_byte, trim_leading_ows_bytes, trim_ows_bytes, trim_trailing_ows_bytes,
+};
 
 async fn store_file<S, E>(
 	reader: &mut MultipartReader<S>,

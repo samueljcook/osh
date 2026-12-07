@@ -1,13 +1,13 @@
 [package]
 name = "paranoid-sql-lexer"
-version = "0.0.1-pre.12"
+version = "0.0.1-pre.13"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/samueljcook/osh"
 description = "Shared PostgreSQL lexical scanner for Paranoid templates and queries."
 publish = false
-include = ["/Cargo.toml", "/LICENSE", "/src/**/*.rs"]
+include = ["/Cargo.toml", "/LICENSE", "/src/**/*.rs", "!**/tests/**"]
 
 [package.metadata.release]
 family = "paranoid"

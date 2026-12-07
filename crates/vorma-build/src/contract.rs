@@ -1,183 +1,134 @@
-//! Declaration contract parsing and loading from the Rust server.
+//! Build-time protocol, CLI, filename, and virtual-module constants for `vorma-build`.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+pub use vorma_path_wire::contract::*;
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+/// CLI subcommand that generates `vorma.gen.ts` and `vorma.gen.ambient.d.ts`.
+pub const CLI_GEN_SUBCOMMAND: &str = "gen";
 
-use crate::config::ContractSource;
-use crate::error::BuildError;
-use crate::process::run_supervised_command;
+/// CLI subcommand that runs a production build and promotes it into `<dist_dir>/prod`.
+pub const CLI_BUILD_SUBCOMMAND: &str = "build";
 
-/// Expected declaration contract format version emitted by `crates/vorma`.
-pub(crate) const CONTRACT_FORMAT_VERSION: u32 = 1;
+/// CLI subcommand that runs the development build and server supervisor.
+pub const CLI_DEV_SUBCOMMAND: &str = "dev";
 
-/// Placeholder token in [`ContractSource::ServerCommand`] replaced with the
-/// temporary contract file path. When absent, the path is appended as the final argument.
-pub(crate) const CONTRACT_FILE_ARG_PLACEHOLDER: &str = "{contract_file}";
+/// Placeholder token in [`crate::ContractSource::ServerCommand`] replaced with the
+/// temporary contract file path. When absent, `vorma-build` appends the path as the final argument.
+pub const CONTRACT_FILE_ARG_PLACEHOLDER: &str = "{vorma_contract_file}";
 
-/// One TypeScript type expression and the named declarations that it references.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct TypeText {
-	pub(crate) text: String,
-	#[serde(default)]
-	pub(crate) references: BTreeSet<String>,
-}
+/// Placeholder token in [`crate::VormaBuildConfig::verify_server_cmd`] replaced with
+/// the staged build directory path. When absent, `vorma-build` appends the path as the final argument.
+pub const VERIFY_BUILD_DIR_ARG_PLACEHOLDER: &str = "{vorma_build_dir}";
 
-/// One handler's TypeScript types (`None` means no input, output, or declared error).
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct TypesContract {
-	pub(crate) input: Option<TypeText>,
-	pub(crate) output: Option<TypeText>,
-	pub(crate) error: Option<TypeText>,
-}
+/// Default build output directory when `dist_dir` is omitted from `vorma.toml`.
+pub const DEFAULT_DIST_DIR: &str = "dist";
 
-/// One view loader declared by the Rust server.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ViewLoaderContract {
-	pub(crate) location: String,
-	pub(crate) pattern: String,
-	#[serde(default)]
-	pub(crate) client_view_file: Option<String>,
-	#[serde(default)]
-	pub(crate) search_shape: Option<Value>,
-	pub(crate) types: TypesContract,
-}
+/// Default preferred local TCP port for the development server.
+pub const DEFAULT_DEV_PORT: u16 = 8080;
 
-/// One client-only view route declared by the Rust server without a loader handler.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ClientViewContract {
-	pub(crate) location: String,
-	pub(crate) pattern: String,
-	pub(crate) client_view_file: String,
-}
+/// Lock file name protecting production builds under `dist_dir`.
+pub const PROD_LOCK_FILE_NAME: &str = ".vorma-prod.lock";
 
-/// One API endpoint declared by the Rust server.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ApiEndpointContract {
-	pub(crate) location: String,
-	pub(crate) api_endpoint_kind: String,
-	pub(crate) method: String,
-	pub(crate) pattern: String,
-	pub(crate) api_endpoint_input_kind: String,
-	#[serde(default)]
-	pub(crate) search_shape: Option<Value>,
-	pub(crate) types: TypesContract,
-}
+/// Lock file name protecting development builds under `dist_dir`.
+pub const DEV_LOCK_FILE_NAME: &str = ".vorma-dev.lock";
 
-/// One named TypeScript declaration exported by the server's `TsGen` registry.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct TypeDeclaration {
-	pub(crate) name: String,
-	pub(crate) declaration: String,
-	#[serde(default)]
-	pub(crate) references: BTreeSet<String>,
-}
+/// Temporary staging directory name inside `dist_dir` during production builds.
+pub const STAGING_DIR_NAME: &str = ".vorma-staging";
 
-/// Complete declaration contract read from `vorma::App`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct DeclarationContractFile {
-	pub(crate) declarations_hash: String,
-	pub(crate) format_version: u32,
-	#[serde(default)]
-	pub(crate) type_declarations: Vec<TypeDeclaration>,
-	#[serde(default)]
-	pub(crate) view_loaders: Vec<ViewLoaderContract>,
-	#[serde(default)]
-	pub(crate) client_views: Vec<ClientViewContract>,
-	#[serde(default)]
-	pub(crate) api_endpoints: Vec<ApiEndpointContract>,
-}
+/// Temporary directory prefix for staged production builds under [`STAGING_DIR_NAME`].
+pub const PROD_STAGING_DIR_PREFIX: &str = "prod-";
 
-/// Loads the declaration contract from an inline JSON string or a server command.
-pub(crate) async fn load_contract(
-	source: &ContractSource,
-	root_dir: &Path,
-	extra_env: &BTreeMap<String, String>,
-) -> Result<DeclarationContractFile, BuildError> {
-	let raw = match source {
-		ContractSource::InlineJson(json) => json.clone(),
-		ContractSource::ServerCommand(cmd) => {
-			read_contract_via_command(cmd, root_dir, extra_env).await?
-		}
-	};
-	parse_contract_json(&raw)
-}
+/// Line prefix written to stdout when `vorma dev` is ready to accept connections.
+pub const DEV_READY_STDOUT_PREFIX: &str = "Vorma development: ";
 
-/// Runs `cmd` with the temporary contract output path supplied explicitly on
-/// the command line (substituting `{contract_file}` if present, or appending
-/// the path as the final argument) and returns the JSON text written by the command.
-pub(crate) async fn read_contract_via_command(
-	cmd: &[String],
-	cwd: &Path,
-	extra_env: &BTreeMap<String, String>,
-) -> Result<String, BuildError> {
-	if cmd.is_empty() || cmd[0].is_empty() {
-		return Err(BuildError::Contract(
-			"contract server command must contain a non-empty executable".to_owned(),
-		));
-	}
-	let temp_name = format!(
-		"vorma-contract-{}-{}.json",
-		std::process::id(),
-		blake3::hash(
-			format!(
-				"{:?}:{}",
-				cwd,
-				std::time::SystemTime::now()
-					.duration_since(std::time::UNIX_EPOCH)
-					.map_or(0, |d| d.as_nanos())
-			)
-			.as_bytes()
-		)
-		.to_hex()
-		.as_str()[..12]
-			.to_owned()
-	);
-	let temp_path = std::env::temp_dir().join(temp_name);
-	let temp_path_str = temp_path.to_string_lossy().into_owned();
-	let mut resolved_cmd = Vec::with_capacity(cmd.len() + 1);
-	let mut substituted = false;
-	for arg in cmd {
-		if arg == CONTRACT_FILE_ARG_PLACEHOLDER {
-			resolved_cmd.push(temp_path_str.clone());
-			substituted = true;
-		} else {
-			resolved_cmd.push(arg.clone());
-		}
-	}
-	if !substituted {
-		resolved_cmd.push(temp_path_str);
-	}
+/// First line written to every Vorma-generated TypeScript file.
+pub const GENERATED_SOURCE_HEADER: &str = "// Code generated by Vorma. DO NOT EDIT.";
 
-	let result = run_supervised_command(&resolved_cmd, cwd, extra_env).await;
-	let read_res = match result {
-		Ok(()) => std::fs::read_to_string(&temp_path).map_err(|err| {
-			BuildError::Contract(format!(
-				"server command exited 0 without writing declaration contract file {}: {err}",
-				temp_path.display()
-			))
-		}),
-		Err(err) => Err(err),
-	};
-	let _ = std::fs::remove_file(&temp_path);
-	read_res
-}
+/// Default filename used when deriving an ambient declaration sibling path.
+pub const DEFAULT_TS_GEN_FILE_NAME: &str = "vorma.gen.ts";
 
-/// Parses and validates a declaration contract JSON document.
-pub(crate) fn parse_contract_json(raw: &str) -> Result<DeclarationContractFile, BuildError> {
-	let contract: DeclarationContractFile = serde_json::from_str(raw)
-		.map_err(|err| BuildError::Contract(format!("invalid declaration contract JSON: {err}")))?;
-	if contract.format_version != CONTRACT_FORMAT_VERSION {
-		return Err(BuildError::Contract(format!(
-			"unsupported declaration contract format version {} (expected {})",
-			contract.format_version, CONTRACT_FORMAT_VERSION
-		)));
-	}
-	Ok(contract)
-}
+/// Filename suffix appended to the generated TypeScript stem for ambient declarations.
+pub const AMBIENT_TYPES_FILE_SUFFIX: &str = ".ambient.d.ts";
+
+/// File extension identifying plain CSS stylesheets.
+pub const CSS_FILE_SUFFIX: &str = ".css";
+
+/// File extension identifying CSS Module stylesheets.
+pub const CSS_MODULE_FILE_SUFFIX: &str = ".module.css";
+
+/// Filename prefix for the emitted shared dynamic-import stylesheet loader.
+pub const LAZY_STYLES_FILE_PREFIX: &str = "lazy-styles-";
+
+/// Virtual module ID prefix for side-effect plain CSS files.
+pub const VIRTUAL_CSS_PREFIX: &str = "\0vorma-css:";
+
+/// Virtual module ID prefix for CSS Module files.
+pub const VIRTUAL_CSS_MOD_PREFIX: &str = "\0vorma-css-mod:";
+
+/// Query separator between a canonical CSS path and its per-importer hash.
+pub const VIRTUAL_CSS_FROM_QUERY: &str = "?from=";
+
+/// Virtual module ID prefix for `@public/<key>` static asset imports.
+pub const VIRTUAL_PUBLIC_PREFIX: &str = "\0vorma-public:";
+
+/// Rolldown plugin name for Vorma's CSS compiler plugin.
+pub const CSS_PLUGIN_NAME: &str = "vorma-css";
+
+/// Rolldown plugin name for Vorma's static public asset resolver plugin.
+pub const PUBLIC_ASSETS_PLUGIN_NAME: &str = "vorma-public-assets";
+
+/// Rolldown plugin name for Vorma's view loader AST analyzer plugin.
+pub const VIEW_LOADERS_PLUGIN_NAME: &str = "vorma-view-loaders";
+
+/// Rolldown entry chunk name for the browser entry module.
+pub const CLIENT_ENTRY_CHUNK_NAME: &str = "entry";
+
+/// Package export and import condition enabled during production browser builds.
+pub const RESOLVE_CONDITION_PRODUCTION: &str = "production";
+
+/// Package export and import condition enabled during development browser builds.
+pub const RESOLVE_CONDITION_DEVELOPMENT: &str = "development";
+
+/// Named factory function imported from Vorma renderer adapters to declare views.
+pub const VIEW_FACTORY_EXPORT_NAME: &str = "createView";
+
+/// Named factory function imported from Vorma renderer adapters to create a client definition.
+pub const CLIENT_FACTORY_EXPORT_NAME: &str = "createVormaClient";
+
+/// Exported type name of a Vorma client definition in `@vorma/client`.
+pub const CLIENT_DEFINITION_TYPE_NAME: &str = "VormaClientDefinition";
+
+/// Type-level services carrier property name on `VormaClientDefinition`.
+pub const CLIENT_DEFINITION_SERVICES_PROP_NAME: &str = "_services";
+
+/// ECMAScript default export binding name.
+pub const DEFAULT_EXPORT_NAME: &str = "default";
+
+/// Property name identifying a view's route pattern in static view objects.
+pub const VIEW_PATTERN_PROP_NAME: &str = "pattern";
+
+/// Property name identifying a view's client loader in static view objects.
+pub const VIEW_CLIENT_LOADER_PROP_NAME: &str = "clientLoader";
+
+/// SSE event `kind` sent while `vorma dev` is rebuilding.
+pub const DEV_EVENT_REBUILDING: &str = "rebuilding";
+
+/// SSE event `kind` requesting a full browser reload.
+pub const DEV_EVENT_RELOAD: &str = "reload";
+
+/// SSE event `kind` requesting in-place client loader revalidation.
+pub const DEV_EVENT_REVALIDATE: &str = "revalidate";
+
+/// SSE event `kind` requesting an in-place critical CSS swap.
+pub const DEV_EVENT_CSS: &str = "css";
+
+/// SSE event `kind` requesting in-place stylesheet `<link>` swaps.
+pub const DEV_EVENT_CSS_LINKS: &str = "css-links";
+
+/// SSE event `kind` reporting a development build or server error.
+pub const DEV_EVENT_ERROR: &str = "error";
+
+/// SSE event `kind` reporting that the development server is ready.
+pub const DEV_EVENT_READY: &str = "ready";
+
+/// Directory names excluded from development file watching.
+pub const IGNORED_WATCH_DIR_NAMES: &[&str] = &["node_modules", "target", ".git"];

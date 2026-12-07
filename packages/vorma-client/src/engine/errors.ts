@@ -1,0 +1,188 @@
+import * as Data from "effect/Data";
+import type * as Effect from "effect/Effect";
+import type { RedirectStatus } from "../protocol/contract.ts";
+import type {
+	AnyApiEndpointCall,
+	ApiEndpointDeclaredErrorOf,
+	MutationApiEndpointCall,
+} from "../protocol/generated-types.ts";
+import type {
+	ApiEndpointCallId,
+	BuildSkew,
+	NavResult,
+	RevalidationFailureReason,
+} from "./types.ts";
+
+/** Raised when an Effect or `clientRuntime` runs outside a mounted Vorma client. */
+export class ClientUnavailableError extends Data.TaggedError(
+	"ClientUnavailableError",
+)<{
+	/** Human-readable explanation of why the client is unavailable. */
+	readonly msg: string;
+}> {}
+
+/** Raised when booting a Vorma client fails. */
+export class ClientBootError extends Data.TaggedError("ClientBootError")<{
+	/** Human-readable summary of the boot failure. */
+	readonly msg: string;
+	/** Underlying cause of the boot failure. */
+	readonly cause: unknown;
+}> {}
+
+/** Raised when a navigation or link target cannot be encoded to a valid href. */
+export class InvalidTargetError extends Data.TaggedError("InvalidTargetError")<{
+	/** Human-readable explanation of why the target is invalid. */
+	readonly msg: string;
+}> {}
+
+/** Raised when a navigation fails at target resolution, history state validation, request, module load, commit, or document update. */
+export class NavError extends Data.TaggedError("NavError")<{
+	/** Navigation stage at which the failure occurred. */
+	readonly stage:
+		| "target"
+		| "history-state"
+		| "request"
+		| "modules"
+		| "commit"
+		| "document";
+	/** Human-readable summary of the navigation failure. */
+	readonly msg: string;
+	/** Underlying cause of the navigation failure. */
+	readonly cause: unknown;
+}> {}
+
+/** Raised when a route prefetch fails. */
+export class PrefetchError extends Data.TaggedError("PrefetchError")<{
+	/** Category of the prefetch failure. */
+	readonly reason: "invalid-target" | "failed";
+	/** Human-readable summary of the prefetch failure. */
+	readonly msg: string;
+	/** Underlying cause of the prefetch failure. */
+	readonly cause: unknown;
+}> {}
+
+/** Raised when page or query revalidation fails. */
+export class RevalidationError extends Data.TaggedError("RevalidationError")<{
+	/** Category of the revalidation failure. */
+	readonly reason: RevalidationFailureReason;
+	/** Underlying cause of the revalidation failure. */
+	readonly cause: unknown;
+}> {}
+
+type EndpointResponseMeta = {
+	/** Opaque identifier assigned to this API endpoint call. */
+	readonly callId: ApiEndpointCallId;
+	/** HTTP status code returned by the server. */
+	readonly status: number;
+	/** HTTP response headers returned by the server. */
+	readonly headers: Headers;
+};
+
+/** Raised when an API endpoint returns one of its declared domain errors. */
+export class DeclaredEndpointError<
+	DeclaredError = unknown,
+> extends Data.TaggedError("DeclaredEndpointError")<
+	EndpointResponseMeta & {
+		/** Typed declared error payload returned by the endpoint. */
+		readonly declaredError: DeclaredError;
+	}
+> {}
+
+/** Raised when server middleware rejects an API endpoint call with a public message. */
+export class EndpointRejectedError extends Data.TaggedError(
+	"EndpointRejectedError",
+)<
+	EndpointResponseMeta & {
+		/** Public rejection message returned by server middleware. */
+		readonly clientMsg: string;
+	}
+> {}
+
+/** Raised when an API endpoint fails without disclosing a declared error payload. */
+export class UndeclaredEndpointError extends Data.TaggedError(
+	"UndeclaredEndpointError",
+)<EndpointResponseMeta> {}
+
+/** Raised when a query endpoint responds with a client redirect instead of query output. */
+export class QueryRedirectedError extends Data.TaggedError(
+	"QueryRedirectedError",
+)<{
+	/** Opaque identifier assigned to this query call. */
+	readonly callId: ApiEndpointCallId;
+	/** Destination URL returned by the redirect response. */
+	readonly href: string;
+	/** HTTP redirect status code returned by the server, when present. */
+	readonly redirectStatus: RedirectStatus | undefined;
+	/** Effect that executes the client navigation to `href`. */
+	readonly nav: Effect.Effect<NavResult, NavError>;
+}> {}
+
+/** Raised when a later call with the same `supersedeKey` replaces an in-flight call. */
+export class EndpointSupersededError extends Data.TaggedError(
+	"EndpointSupersededError",
+)<{
+	/** Opaque identifier assigned to the superseded call. */
+	readonly callId: ApiEndpointCallId;
+	/** Supersede key shared by the replaced call and its replacement. */
+	readonly supersedeKey: string;
+}> {}
+
+/** Raised when an API endpoint call's input or request options cannot be encoded. */
+export class InvalidEndpointInputError extends Data.TaggedError(
+	"InvalidEndpointInputError",
+)<{
+	/** Human-readable explanation of why the endpoint input or options are invalid. */
+	readonly msg: string;
+}> {}
+
+/** Raised when an API endpoint call fails at transport, request preparation, or response decoding. */
+export class EndpointTransportError extends Data.TaggedError(
+	"EndpointTransportError",
+)<{
+	/** Opaque identifier assigned to the failed call. */
+	readonly callId: ApiEndpointCallId;
+	/** Human-readable summary of the transport or decoding failure. */
+	readonly msg: string;
+	/** Underlying cause of the transport or decoding failure. */
+	readonly cause: unknown;
+}> {}
+
+/** Raised when the server refuses an API endpoint call because of build skew. */
+export class BuildSkewError extends Data.TaggedError("BuildSkewError")<{
+	/** Opaque identifier assigned to the refused call. */
+	readonly callId: ApiEndpointCallId;
+	/** Build skew details reported by the refusing response. */
+	readonly skew: BuildSkew;
+}> {}
+
+/** Union of all typed errors that a query endpoint call can fail with. */
+export type QueryEndpointError<
+	Call extends AnyApiEndpointCall = AnyApiEndpointCall,
+> =
+	| DeclaredEndpointError<ApiEndpointDeclaredErrorOf<Call>>
+	| EndpointRejectedError
+	| UndeclaredEndpointError
+	| QueryRedirectedError
+	| EndpointSupersededError
+	| InvalidEndpointInputError
+	| EndpointTransportError
+	| BuildSkewError;
+
+/** Union of all typed errors that a mutation endpoint call can fail with. */
+export type MutationEndpointError<
+	Call extends AnyApiEndpointCall = AnyApiEndpointCall,
+> =
+	| DeclaredEndpointError<ApiEndpointDeclaredErrorOf<Call>>
+	| EndpointRejectedError
+	| UndeclaredEndpointError
+	| EndpointSupersededError
+	| InvalidEndpointInputError
+	| EndpointTransportError
+	| BuildSkewError;
+
+/** Typed error union for an API endpoint call, narrowed by query versus mutation. */
+export type ApiEndpointError<
+	Call extends AnyApiEndpointCall = AnyApiEndpointCall,
+> = Call extends MutationApiEndpointCall
+	? MutationEndpointError<Call>
+	: QueryEndpointError<Call>;

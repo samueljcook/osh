@@ -9,15 +9,17 @@ use super::super::{
 	owned_portable_query_as,
 };
 use super::{RawSlotStorageError, SlotOwner};
+use crate::contract::constants::{
+	DB_STATE_STORAGE_RAW_SLOT_OBSERVE_SEED_SUBSET_LABEL as OBSERVE_SEED_SUBSET_LABEL,
+	DB_STATE_STORAGE_RAW_SLOT_SEED_NATIVE_LABEL as SEED_NATIVE_LABEL,
+	DB_STATE_STORAGE_RAW_SLOT_SEED_SOURCE_LABEL as SEED_SOURCE_LABEL,
+};
 use crate::db::{AuditedSql, AuditedSqlBuilder};
 use crate::kv::raw::model::slot::{
 	RawSlotSeedIntent, RawSlotSeedOverflowError, prepare_raw_slot_seed,
 };
 use crate::records::RecordKey;
 use std::collections::BTreeSet;
-const SEED_NATIVE_LABEL: &str = "db.state_storage.raw_slot.seed_native";
-const OBSERVE_SEED_SUBSET_LABEL: &str = "db.state_storage.raw_slot.observe_seed_subset";
-const SEED_SOURCE_LABEL: &str = "db.state_storage.raw_slot.seed_source";
 type SourceSeedRow = (
 	super::super::Bytea,
 	bool,

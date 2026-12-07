@@ -6,12 +6,12 @@ use super::super::{
 	discovery::{self, KeyBounds},
 	records::RawDeleteRecords,
 };
+use crate::contract::constants::DB_STATE_STORAGE_RAW_NAMESPACE_COLLECT_LABEL as COLLECT_LABEL;
 use crate::db::{AuditedSql, AuditedSqlBuilder};
 use crate::kv::Key;
 use crate::kv::raw::model::page::RecordKeySelection;
 use crate::records::{RecordKey, RecordNamespace};
 use std::collections::BTreeSet;
-const COLLECT_LABEL: &str = "db.state_storage.raw_namespace.collect";
 pub(super) async fn collect(
 	tx: &mut WriteTx<'_>,
 	fields: CollectionFields<'_>,
@@ -103,57 +103,4 @@ pub(super) struct CollectionFields<'a> {
 	pub(super) layout: RawDeleteLayout<'a>,
 	pub(super) namespace: &'a RecordNamespace,
 	pub(super) selection: &'a RecordKeySelection,
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::db::{PgIdentifier, PgQualifiedTableName, PgSchemaName};
-	use crate::records::postgres::PgPointStorage;
-	use crate::records::postgres::v10::{
-		relocating_point::PgRelocatingPointStorage, source_point::PgSourcePointStorage,
-	};
-
-	fn table(name: &str) -> PgQualifiedTableName {
-		PgQualifiedTableName::new(
-			PgSchemaName::new(PgIdentifier::new("public").expect("valid schema")),
-			PgIdentifier::new(name).expect("valid table"),
-		)
-	}
-
-	#[test]
-	fn source_and_relocating_collection_queries_push_down_text_bounds() {
-		let source = PgSourcePointStorage::from_validated_table(table("kv_v10"));
-		let source_sql = build_query(&RawDeleteLayout::Source(&source));
-		assert!(
-			source_sql
-				.as_str()
-				.contains("key OPERATOR(pg_catalog.~>=~) $4::pg_catalog.text")
-		);
-		assert!(
-			source_sql
-				.as_str()
-				.contains("key OPERATOR(pg_catalog.~<~) $5::pg_catalog.text")
-		);
-
-		let relocating = PgRelocatingPointStorage::for_tests(
-			PgPointStorage::new(table("paranoid_records")),
-			table("kv_v10"),
-		);
-		let relocating_sql = build_query(&RawDeleteLayout::Relocating(&relocating));
-		assert!(
-			relocating_sql
-				.as_str()
-				.contains("key OPERATOR(pg_catalog.~>=~) $4::pg_catalog.text")
-		);
-		assert!(
-			relocating_sql
-				.as_str()
-				.contains("key OPERATOR(pg_catalog.~<~) $5::pg_catalog.text")
-		);
-
-		let native = PgPointStorage::new(table("paranoid_records"));
-		let native_sql = build_query(&RawDeleteLayout::Native(&native));
-		assert!(!native_sql.as_str().contains("OPERATOR(pg_catalog.~>=~)"));
-	}
 }

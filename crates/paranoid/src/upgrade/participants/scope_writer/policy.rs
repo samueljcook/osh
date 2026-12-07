@@ -19,8 +19,8 @@ pub(in crate::upgrade) enum ScopeWriterKind {
 impl ScopeWriterKind {
 	pub(super) fn transaction_label(self) -> &'static str {
 		match self {
-			Self::Document => "db.native_upgrade_participants.promote_document_writer",
-			Self::Payload => "db.native_upgrade_participants.promote_payload_writer",
+			Self::Document => crate::contract::constants::DB_NATIVE_UPGRADE_PARTICIPANTS_PROMOTE_DOCUMENT_WRITER_LABEL,
+			Self::Payload => crate::contract::constants::DB_NATIVE_UPGRADE_PARTICIPANTS_PROMOTE_PAYLOAD_WRITER_LABEL,
 		}
 	}
 

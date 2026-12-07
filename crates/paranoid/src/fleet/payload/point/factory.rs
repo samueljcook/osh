@@ -3,7 +3,7 @@
 use crate::contract::ComponentDeclaration;
 use crate::fleet::payload::scope::cache::CacheEntryScopeDeclaration;
 use crate::fleet::payload::scope::retained::{
-	RetainedCacheEntryScopeCode, RetainedPayloadCode, RetainedTopicEventScopeCode,
+	RetainedCacheEntryScopeCode, RetainedTopicEventScopeCode,
 };
 use crate::fleet::payload::scope::topic::TopicEventScopeDeclaration;
 use crate::fleet::primitive_scope::ManagedPrimitiveRegistration;
@@ -157,16 +157,12 @@ pub(super) fn retained_point_code<D: PayloadPointDeclaration>(
 	Ok(Some(Arc::clone(code)))
 }
 pub(super) fn require_retained_payload<T, C>(
-	code: Option<&RetainedPayloadCode>,
+	code: Option<&crate::scope::payload::managed::ManagedPayloadRegistration>,
 	declaration: &PayloadSchemaDeclaration<'_, '_, T, C>,
 ) -> Result<(), ScopeError> {
 	match code {
 		None => Ok(()),
-		Some(RetainedPayloadCode::Schema(code))
-			if code.matches_capabilities(declaration.schema().capabilities()) =>
-		{
-			Ok(())
-		}
+		Some(code) if code.matches_capabilities(declaration.schema().capabilities()) => Ok(()),
 		Some(_) => Err(ScopeError::DifferentPayloadDeclaration),
 	}
 }

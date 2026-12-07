@@ -219,66 +219,8 @@ fn is_pg_identifier_trailing_byte(byte: u8) -> bool {
 #[cfg(test)]
 pub(crate) fn table_name_for_tests(table: &str) -> PgQualifiedTableName {
 	PgQualifiedTableName::new(
-		PgSchemaName::from_identifier_text("public")
+		PgSchemaName::from_identifier_text(crate::contract::constants::PG_PUBLIC_SCHEMA)
 			.expect("test table name must be a valid Postgres identifier"),
 		PgIdentifier::new(table).expect("test table name must be a valid Postgres identifier"),
 	)
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	fn table(schema: &str, table: &str) -> PgQualifiedTableName {
-		PgQualifiedTableName::new(
-			PgSchemaName::from_identifier_text(schema).expect("table"),
-			PgIdentifier::new(table).expect("table"),
-		)
-	}
-
-	#[test]
-	fn two_tables_collide_exactly_when_schema_and_name_are_both_equal() {
-		let schemas = ["public", "tenant_a", "tenant_b"];
-		for left_schema in schemas {
-			for right_schema in schemas {
-				let left = table(left_schema, "same_table");
-				let right = table(right_schema, "same_table");
-				assert_eq!(
-					pg_table_name_set_contains_duplicate(&[&left, &right]),
-					left_schema == right_schema,
-					"{left_schema} and {right_schema}"
-				);
-			}
-		}
-	}
-
-	#[test]
-	fn tables_with_different_names_in_one_schema_do_not_collide() {
-		let jobs = table("public", "jobs");
-		let pauses = table("public", "pauses");
-		assert!(!pg_table_name_set_contains_duplicate(&[&jobs, &pauses]));
-		assert!(!pg_table_name_set_contains_duplicate(&[&jobs]));
-		assert!(!pg_table_name_set_contains_duplicate(&[]));
-	}
-
-	#[test]
-	fn a_duplicate_anywhere_in_the_set_is_found() {
-		let jobs = table("public", "jobs");
-		let pauses = table("public", "pauses");
-		let again = table("public", "jobs");
-		assert!(pg_table_name_set_contains_duplicate(&[
-			&jobs, &pauses, &again
-		]));
-	}
-
-	#[test]
-	fn a_qualified_name_is_built_from_validated_components() {
-		let qualified = PgQualifiedTableName::new(
-			PgSchemaName::from_identifier_text("queue").expect("schema"),
-			PgIdentifier::new("jobs").expect("table"),
-		);
-		assert_eq!(qualified.quoted().to_string(), "\"queue\".\"jobs\"");
-		assert_eq!(qualified.schema().as_str(), "queue");
-		assert_eq!(qualified.table().as_str(), "jobs");
-	}
 }

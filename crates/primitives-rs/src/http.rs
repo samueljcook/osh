@@ -24,3 +24,13 @@ pub mod range_requests;
 pub mod security_headers;
 #[cfg(feature = "sse")]
 pub mod sse;
+#[cfg(any(
+	feature = "conditional-responses",
+	feature = "cookie-headers",
+	feature = "cookies",
+	feature = "csrf",
+	feature = "form-data",
+	feature = "media-types",
+	feature = "range-requests"
+))]
+pub(crate) mod syntax;

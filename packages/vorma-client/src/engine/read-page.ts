@@ -1,15 +1,18 @@
-import { fetchWithResult } from "primitives-ts/http/fetch";
-import { callWithResult } from "primitives-ts/results";
-import { HTTP_PROTOCOL, type RedirectStatus } from "../protocol/constants.js";
-import type { BuildSkew, RequestKind } from "../protocol/results.js";
+import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
+import type { RedirectStatus } from "../protocol/contract.ts";
+import { HTTP_PROTOCOL } from "../protocol/contract.ts";
+import type { NavPayload } from "../protocol/wire.ts";
+import { readNavPayload } from "../protocol/wire.ts";
+import { getBootMetadata } from "./boot-metadata.ts";
+import type { BootMetadata, ClientCtx } from "./ctx.ts";
 import {
-	readNavPayload,
-	readRedirectStatus,
-	type NavPayload,
-} from "../protocol/wire.js";
-import { getBootMetadata } from "./boot-metadata.js";
-import type { BootMetadata, ClientCtx } from "./ctx.js";
-import { awaitWithAbort, type ClientScope } from "./runtime.js";
+	readClientRedirect,
+	readResponseText,
+	sendPreparedRequest,
+} from "./http-transport.ts";
+import { readDestination } from "./targets.ts";
+import type { BuildSkew, RequestKind } from "./types.ts";
 
 export type PageRead =
 	| { readonly kind: "payload"; readonly payload: NavPayload }
@@ -27,8 +30,7 @@ export type PageRead =
 	 * successful and carries no JSON payload.
 	 */
 	| { readonly kind: "document" }
-	| { readonly kind: "failure"; readonly cause: unknown }
-	| { readonly kind: "aborted" };
+	| { readonly kind: "failure"; readonly cause: unknown };
 
 const REQUEST_HEADERS = HTTP_PROTOCOL.requestHeaders;
 const RESPONSE_HEADERS = HTTP_PROTOCOL.responseHeaders;
@@ -61,65 +63,31 @@ function removeQueryPairs(input: {
 		.join("&");
 }
 
-/**
- * The keys that Vorma's transport adds to a page address: `vorma-json`, plus
- * the configured deployment query key while deployment skew protection is on.
- */
-function listTransportKeys(metadata: BootMetadata): ReadonlySet<string> {
-	return new Set(
-		metadata.deployment === undefined
-			? [QUERY_KEYS.viewPayload]
-			: [QUERY_KEYS.viewPayload, metadata.deployment.queryParam],
-	);
-}
+const TRANSPORT_KEYS: ReadonlySet<string> = new Set([QUERY_KEYS.viewPayload]);
 
-/** The URL without the keys that Vorma's transport adds to a page address. */
-function stripTransportKeys(input: {
-	readonly url: URL;
-	readonly metadata: BootMetadata;
-}): URL {
-	const stripped = new URL(input.url.href);
+/** The URL without Vorma's transport query parameter (`vorma-json`). */
+function stripTransportKeys(url: URL): URL {
+	const stripped = new URL(url.href);
 	stripped.search = removeQueryPairs({
-		search: input.url.search,
-		keys: listTransportKeys(input.metadata),
+		search: url.search,
+		keys: TRANSPORT_KEYS,
 	});
 	return stripped;
 }
 
 /**
  * The page request's URL: the destination without its hash, with the build ID
- * key appended, and, for a revalidation while skew protection is on, the
- * configured deployment key. A key of the same name in the destination is
- * removed first.
+ * key appended. A key of the same name in the destination is removed first.
  */
 function buildPageRequestUrl(input: {
 	readonly url: URL;
 	readonly metadata: BootMetadata;
-	readonly requestKind: Extract<
-		RequestKind,
-		"nav" | "prefetch" | "revalidation"
-	>;
 }): URL {
-	const { metadata } = input;
-	const transportPairs: ReadonlyArray<readonly [string, string]> = [
-		[QUERY_KEYS.viewPayload, metadata.clientBuildId],
-		...(input.requestKind === "revalidation" &&
-		metadata.deployment !== undefined
-			? [
-					[
-						metadata.deployment.queryParam,
-						metadata.deployment.id,
-					] as const,
-				]
-			: []),
-	];
 	const kept = removeQueryPairs({
 		search: input.url.search,
-		keys: new Set(transportPairs.map(([key]) => key)),
+		keys: TRANSPORT_KEYS,
 	});
-	const appended = transportPairs
-		.map(([key, value]) => `${key}=${encodeURIComponent(value)}`)
-		.join("&");
+	const appended = `${encodeURIComponent(QUERY_KEYS.viewPayload)}=${encodeURIComponent(input.metadata.clientBuildId)}`;
 	const requestUrl = new URL(input.url.href);
 	requestUrl.hash = "";
 	requestUrl.search = kept === "" ? appended : `${kept}&${appended}`;
@@ -128,13 +96,13 @@ function buildPageRequestUrl(input: {
 
 /**
  * Builds the page request for a destination, runs the application's request
- * preparation, sends it, and classifies the response. The request never
- * follows an HTTP redirect itself: a redirect that Vorma did not make, such as
- * an authentication proxy's, makes the read a `document` read, so that a
- * navigation loads the requested URL as a document and the browser follows the
- * redirect.
+ * preparation, sends it inside an isolated request `Scope`, and classifies the
+ * response. The request never follows an HTTP redirect itself: a redirect that
+ * Vorma did not make, such as an authentication proxy's, makes the read a
+ * `document` read, so that a navigation loads the requested URL as a document
+ * and the browser follows the redirect.
  */
-export async function readPage(
+export function readPage(
 	ctx: ClientCtx,
 	input: {
 		readonly url: URL;
@@ -142,174 +110,138 @@ export async function readPage(
 			RequestKind,
 			"nav" | "prefetch" | "revalidation"
 		>;
-		readonly scope: ClientScope;
 	},
-): Promise<PageRead> {
-	const metadata = getBootMetadata(ctx);
-	const requestUrl = buildPageRequestUrl({
-		url: input.url,
-		metadata,
-		requestKind: input.requestKind,
-	});
-	const built = callWithResult(() => {
-		return new Request(requestUrl, {
-			headers: {
-				accept: "application/json",
-				[REQUEST_HEADERS.clientAcceptsRedirect]: "1",
-			},
-			redirect: "manual",
-		});
-	});
-	if (built.kind === "error") {
-		return { kind: "failure", cause: built.error };
-	}
-	let request = built.value;
-	const prepare = ctx.options.prepareRequestFn;
-	if (prepare !== undefined) {
-		const prepared = await awaitWithAbort({
-			signal: input.scope.signal,
-			operationFn: () => {
-				return prepare({
-					request,
-					requestKind: input.requestKind,
-					callId: undefined,
-				});
-			},
-		});
-		if (prepared.kind === "error") {
-			return prepared.error.kind === "aborted"
-				? { kind: "aborted" }
-				: { kind: "failure", cause: prepared.error.cause };
-		}
-		request = prepared.value;
-	}
-	const sent = await fetchWithResult({
-		request,
-		// A prepared request keeps the manual redirect mode.
-		options: { signal: input.scope.signal, redirect: "manual" },
-	});
-	if (sent.kind === "error") {
-		return sent.error.kind === "aborted"
-			? { kind: "aborted" }
-			: { kind: "failure", cause: sent.error.cause };
-	}
-	if (input.scope.signal.aborted) {
-		return { kind: "aborted" };
-	}
-	const response = sent.value;
-	if (response.type === "opaqueredirect") {
-		return { kind: "document" };
-	}
-	const strippedRequestUrl = stripTransportKeys({
-		url: requestUrl,
-		metadata,
-	});
-	const requestedHref = `${strippedRequestUrl.pathname}${strippedRequestUrl.search}`;
-	const serverBuildId = response.headers.get(RESPONSE_HEADERS.clientBuildId);
-	if (response.headers.get(RESPONSE_HEADERS.buildSkew) !== null) {
-		return {
-			kind: "build-skew",
-			skew: {
-				clientBuildId: metadata.clientBuildId,
-				serverBuildId: serverBuildId ?? undefined,
-				requestedHref,
-				requestKind: input.requestKind,
-				status: response.status,
-			},
-		};
-	}
-	const redirectTarget = response.headers.get(
-		RESPONSE_HEADERS.clientRedirect,
-	);
-	if (redirectTarget !== null) {
-		const status = readRedirectStatus(
-			response.headers.get(RESPONSE_HEADERS.clientRedirectStatus),
-		);
-		if (status.kind === "error") {
-			return { kind: "failure", cause: status.error };
-		}
-		// Resolve references against the destination without transport query keys.
-		const baseUrl = callWithResult(() => {
-			const stripped = stripTransportKeys({
-				url: new URL(response.url || requestUrl.href),
+): Effect.Effect<PageRead> {
+	return Effect.scoped(
+		Effect.gen(function* () {
+			const metadata = getBootMetadata(ctx);
+			const requestUrl = buildPageRequestUrl({
+				url: input.url,
 				metadata,
 			});
-			stripped.hash = "";
-			return stripped;
-		});
-		return baseUrl.kind === "ok"
-			? {
-					kind: "redirect",
-					location: redirectTarget,
-					baseUrl: baseUrl.value,
-					status: status.value,
-				}
-			: { kind: "failure", cause: baseUrl.error };
-	}
-	if (serverBuildId === null) {
-		return { kind: "document" };
-	}
-	if (serverBuildId !== metadata.clientBuildId) {
-		// The payload's module URLs belong to the other build's module graph.
-		return {
-			kind: "build-skew",
-			skew: {
-				clientBuildId: metadata.clientBuildId,
-				serverBuildId,
-				requestedHref,
+			const built = Result.try(() => {
+				return new Request(requestUrl, {
+					headers: {
+						accept: HTTP_PROTOCOL.mediaTypes.json,
+						[REQUEST_HEADERS.clientAcceptsRedirect]:
+							HTTP_PROTOCOL.headerFlagValue,
+					},
+					redirect: "manual",
+				});
+			});
+			if (Result.isFailure(built)) {
+				return { kind: "failure", cause: built.failure };
+			}
+			const sent = yield* sendPreparedRequest(ctx, {
+				request: built.success,
 				requestKind: input.requestKind,
-				status: response.status,
-			},
-		};
-	}
-	const contentType = response.headers.get("content-type") ?? "";
-	const isJson =
-		contentType.split(";", 1)[0]?.trim().toLowerCase() ===
-		"application/json";
-	if (!response.ok && !isJson) {
-		// The document request for the same URL shows the server's answer.
-		return { kind: "document" };
-	}
-	if (!isJson) {
-		return {
-			kind: "failure",
-			cause: new Error(
-				`The page request answered with the content type ${JSON.stringify(contentType)}.`,
-			),
-		};
-	}
-	const text = await awaitWithAbort({
-		signal: input.scope.signal,
-		operationFn: () => response.text(),
-	});
-	if (text.kind === "error") {
-		return text.error.kind === "aborted"
-			? { kind: "aborted" }
-			: { kind: "failure", cause: text.error.cause };
-	}
-	if (input.scope.signal.aborted) {
-		return { kind: "aborted" };
-	}
-	const parsed = callWithResult(() => JSON.parse(text.value) as unknown);
-	if (parsed.kind === "error") {
-		return { kind: "failure", cause: parsed.error };
-	}
-	const payload = readNavPayload(parsed.value);
-	if (payload.kind === "error") {
-		return { kind: "failure", cause: payload.error };
-	}
-	const failure = payload.value.failure;
-	if (
-		failure === undefined
-			? !response.ok
-			: failure.status !== response.status
-	) {
-		return {
-			kind: "failure",
-			cause: new Error(
-				"The page payload does not match the HTTP response status.",
-			),
-		};
-	}
-	return { kind: "payload", payload: payload.value };
+				callId: undefined,
+				redirect: "manual",
+			});
+			if (sent.kind !== "ok") {
+				return { kind: "failure", cause: sent.cause };
+			}
+			const response = sent.response;
+			if (response.type === "opaqueredirect") {
+				return { kind: "document" };
+			}
+			const strippedRequestUrl = stripTransportKeys(requestUrl);
+			const requestedHref = readDestination(strippedRequestUrl);
+			const serverBuildId = response.headers.get(
+				RESPONSE_HEADERS.clientBuildId,
+			);
+			if (response.headers.get(RESPONSE_HEADERS.buildSkew) !== null) {
+				return {
+					kind: "build-skew",
+					skew: {
+						clientBuildId: metadata.clientBuildId,
+						serverBuildId: serverBuildId ?? undefined,
+						requestedHref,
+						requestKind: input.requestKind,
+						status: response.status,
+					},
+				};
+			}
+			const redirect = readClientRedirect(response.headers);
+			if (redirect.kind === "invalid") {
+				return { kind: "failure", cause: redirect.error };
+			}
+			if (redirect.kind === "redirect") {
+				// Resolve references against the destination without transport query keys.
+				const baseUrl = Result.try(() => {
+					const stripped = stripTransportKeys(
+						new URL(response.url || requestUrl.href),
+					);
+					stripped.hash = "";
+					return stripped;
+				});
+				return Result.isSuccess(baseUrl)
+					? {
+							kind: "redirect",
+							location: redirect.location,
+							baseUrl: baseUrl.success,
+							status: redirect.status,
+						}
+					: { kind: "failure", cause: baseUrl.failure };
+			}
+			if (serverBuildId === null) {
+				return { kind: "document" };
+			}
+			if (serverBuildId !== metadata.clientBuildId) {
+				// The payload's module URLs belong to the other build's module graph.
+				return {
+					kind: "build-skew",
+					skew: {
+						clientBuildId: metadata.clientBuildId,
+						serverBuildId,
+						requestedHref,
+						requestKind: input.requestKind,
+						status: response.status,
+					},
+				};
+			}
+			const contentType = response.headers.get("content-type") ?? "";
+			const isJson =
+				contentType.split(";", 1)[0]?.trim().toLowerCase() ===
+				HTTP_PROTOCOL.mediaTypes.json;
+			if (!response.ok && !isJson) {
+				// The document request for the same URL shows the server's answer.
+				return { kind: "document" };
+			}
+			if (!isJson) {
+				return {
+					kind: "failure",
+					cause: new Error(
+						`The page request answered with the content type ${JSON.stringify(contentType)}.`,
+					),
+				};
+			}
+			const body = yield* readResponseText(response);
+			if (body.kind !== "ok") {
+				return { kind: "failure", cause: body.cause };
+			}
+			const parsed = Result.try(() => JSON.parse(body.text) as unknown);
+			if (Result.isFailure(parsed)) {
+				return { kind: "failure", cause: parsed.failure };
+			}
+			const payload = readNavPayload(parsed.success);
+			if (Result.isFailure(payload)) {
+				return { kind: "failure", cause: payload.failure };
+			}
+			const failure = payload.success.failure;
+			if (
+				failure === undefined
+					? !response.ok
+					: failure.status !== response.status
+			) {
+				return {
+					kind: "failure",
+					cause: new Error(
+						"The page payload does not match the HTTP response status.",
+					),
+				};
+			}
+			return { kind: "payload", payload: payload.success };
+		}),
+	);
 }

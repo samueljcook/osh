@@ -49,9 +49,12 @@ fn take_frame<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], AuxiliaryStateError>
 pub(in crate::queue) fn parse_pause_key(
 	key: &RecordKey,
 ) -> Result<QueuePauseScope, AuxiliaryStateError> {
+	use crate::contract::constants::{
+		QUEUE_PAUSE_KEY_GLOBAL_TAG, QUEUE_PAUSE_KEY_TASK_TAG, QUEUE_PAUSE_KEY_VERSION,
+	};
 	let scope = match key.as_bytes() {
-		[1, 0] => QueuePauseScope::Global,
-		[1, 1, task @ ..] => QueuePauseScope::Task(
+		[QUEUE_PAUSE_KEY_VERSION, QUEUE_PAUSE_KEY_GLOBAL_TAG] => QueuePauseScope::Global,
+		[QUEUE_PAUSE_KEY_VERSION, QUEUE_PAUSE_KEY_TASK_TAG, task @ ..] => QueuePauseScope::Task(
 			TaskName::new(
 				std::str::from_utf8(task)
 					.map_err(|_| invalid("pause task is not UTF8"))?

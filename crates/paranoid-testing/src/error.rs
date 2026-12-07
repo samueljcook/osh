@@ -165,11 +165,23 @@ impl Error for PgTestHarnessError {
 /// The failures of [`PgTestHarness::shutdown`](crate::PgTestHarness::shutdown).
 ///
 /// Shutdown attempts every step even when one fails, so this lists each failure.
-#[derive(Debug, thiserror::Error)]
-#[error("test harness shutdown failed in {} steps; the first: {}", .failures.len(), .failures[0])]
+#[derive(Debug)]
 pub struct PgTestHarnessShutdownError {
 	pub(crate) failures: Vec<PgTestHarnessError>,
 }
+
+impl fmt::Display for PgTestHarnessShutdownError {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(
+			formatter,
+			"test harness shutdown failed in {} steps; the first: {}",
+			self.failures.len(),
+			self.failures[0]
+		)
+	}
+}
+
+impl Error for PgTestHarnessShutdownError {}
 
 impl PgTestHarnessShutdownError {
 	/// Returns `None` for an empty list, which is a successful shutdown.

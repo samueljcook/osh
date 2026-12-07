@@ -101,19 +101,11 @@ impl PgInstallationObserver {
 		let (native, control, installation, queue_source, installation_id) =
 			match inspect_installation(fields.pool, &layout, None).await? {
 				InspectedInstallation::Fresh => {
-					let opened =
-						PgNativeInstallation::open_recorded(fields.pool, layout, fields.identity)
-							.await?;
-					let id = opened.installation_id();
-					let (native, control) = opened.into_parts();
-					let native = Arc::new(native);
-					let installation = Arc::new(PgInstallationAdmissionBinding::Fresh {
-						native: Arc::clone(&native),
-					});
+					let (native, control, installation, id) =
+						open_fresh_installation(fields.pool, layout, fields.identity).await?;
 					(native, control, installation, None, id)
 				}
 				InspectedInstallation::ImportedFromV10(_) => {
-					let fallback_identity = fields.identity;
 					match PgRecordedImportedInstallation::open_recorded(
 						fields.pool,
 						layout.clone(),
@@ -144,19 +136,9 @@ impl PgInstallationObserver {
 								inspect_installation(fields.pool, &layout, None).await,
 								Ok(InspectedInstallation::Fresh)
 							) {
-								let opened = PgNativeInstallation::open_recorded(
-									fields.pool,
-									layout,
-									fallback_identity,
-								)
-								.await?;
-								let id = opened.installation_id();
-								let (native, control) = opened.into_parts();
-								let native = Arc::new(native);
-								let installation =
-									Arc::new(PgInstallationAdmissionBinding::Fresh {
-										native: Arc::clone(&native),
-									});
+								let (native, control, installation, id) =
+									open_fresh_installation(fields.pool, layout, fields.identity)
+										.await?;
 								(native, control, installation, None, id)
 							} else {
 								return Err(error.into());
@@ -266,7 +248,7 @@ impl PgInstallationObserver {
 	) -> Result<Option<PgLeaseHolder>, PgLeaseError> {
 		run_transaction_read(
 			database,
-			"db.observer.fetch_live_lease_holder",
+			crate::contract::constants::DB_OBSERVER_FETCH_LIVE_LEASE_HOLDER_LABEL,
 			async |tx| {
 				self.admission
 					.execute_read_with_contracts(tx, async |contracts, tx| {
@@ -332,6 +314,28 @@ impl PgInstallationObserverOpenError {
 			_ => None,
 		}
 	}
+}
+
+type OpenedFreshInstallation = (
+	Arc<super::creation::PgNativeStorageBindings>,
+	super::control_state::InstallationControlComponent,
+	Arc<PgInstallationAdmissionBinding>,
+	SortableId,
+);
+
+async fn open_fresh_installation(
+	pool: &Pool,
+	layout: super::creation::PgNativeStorageBindings,
+	identity: RecordedInstallationIdentity,
+) -> Result<OpenedFreshInstallation, NativeInstallationError> {
+	let opened = PgNativeInstallation::open_recorded(pool, layout, identity).await?;
+	let id = opened.installation_id();
+	let (native, control) = opened.into_parts();
+	let native = Arc::new(native);
+	let installation = Arc::new(PgInstallationAdmissionBinding::Fresh {
+		native: Arc::clone(&native),
+	});
+	Ok((native, control, installation, id))
 }
 
 #[derive(Debug, thiserror::Error)]

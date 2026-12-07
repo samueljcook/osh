@@ -134,9 +134,7 @@ impl Dir {
 		let policy = options.file;
 		let mut operation = options.operation.take();
 		check_cancellation(operation.as_ref())?;
-		policy.permissions.check_supported()?;
-		policy.durability.check_supported()?;
-		policy.mode.check_supported()?;
+		policy.check_supported()?;
 		let (parent, name) = self.open_parent_dir(path)?;
 		inspect_write_destination(&parent, name, policy.mode)?;
 		let mut temporary = TemporaryFile::create(&parent, policy.permissions)?;
@@ -197,9 +195,7 @@ impl Dir {
 		source: FileMoveSource<'_>,
 		options: WriteOptions,
 	) -> Result<WriteOutcome, WriteError> {
-		options.permissions.check_supported()?;
-		options.durability.check_supported()?;
-		options.mode.check_supported()?;
+		options.check_supported()?;
 		let (source_parent, source_name) = source.dir.open_parent_dir(source.path)?;
 		let mut file =
 			open_regular_file(&source_parent, source_name, file_sync(options.durability))?;
@@ -279,9 +275,7 @@ impl Dir {
 		max_size: u64,
 		options: WriteOptions,
 	) -> Result<WriteOutcome, WriteError> {
-		options.permissions.check_supported()?;
-		options.durability.check_supported()?;
-		options.mode.check_supported()?;
+		options.check_supported()?;
 		let source_size = source.metadata()?.len();
 		if source_size > max_size {
 			return Err(copy_limit_error().into());
@@ -501,6 +495,23 @@ enum TemporaryState {
 	Published,
 }
 
+#[cfg(unix)]
+fn probe_platform_default_permissions(parent: &CapDir) -> io::Result<cap_std::fs::Permissions> {
+	// An empty probe records the effective creation mode, including the umask,
+	// without changing process-wide state. It never receives input contents:
+	// chmod would not revoke a descriptor opened before a mode restriction.
+	let mut options = OpenOptions::new();
+	options.create_new(true).read(true).write(true);
+	let mut probe = TemporaryFile::create_with_options(parent, &options, None)?;
+	Ok(probe.file_mut().metadata()?.permissions())
+}
+
+#[cfg(all(feature = "sqlite-backup", unix))]
+pub(crate) fn probe_platform_default_mode(parent: &CapDir) -> io::Result<u32> {
+	use cap_std::fs::PermissionsExt;
+	Ok(probe_platform_default_permissions(parent)?.mode() & 0o777)
+}
+
 impl<'a> TemporaryFile<'a> {
 	fn file_mut(&mut self) -> &mut File {
 		match &mut self.state {
@@ -521,12 +532,8 @@ impl<'a> TemporaryFile<'a> {
 		#[cfg(unix)]
 		let platform_default_permissions = {
 			use cap_std::fs::OpenOptionsExt;
-			// An empty probe records the effective creation mode, including the umask,
-			// without changing process-wide state. It never receives input contents:
-			// chmod would not revoke a descriptor opened before a mode restriction.
 			let inherited = if matches!(permissions, Permissions::PlatformDefault) {
-				let mut probe = Self::create_with_options(parent, &options, None)?;
-				Some(probe.file_mut().metadata()?.permissions())
+				Some(probe_platform_default_permissions(parent)?)
 			} else {
 				None
 			};
@@ -546,8 +553,10 @@ impl<'a> TemporaryFile<'a> {
 			crate::random::secure_bytes::fill_random_bytes(&mut random)
 				.map_err(io::Error::other)?;
 			let name = OsString::from(format!(
-				".primitives-{:032x}.tmp",
-				u128::from_le_bytes(random)
+				"{}{:032x}{}",
+				crate::contract::ATOMIC_WRITE_TEMP_FILE_PREFIX,
+				u128::from_le_bytes(random),
+				crate::contract::ATOMIC_WRITE_TEMP_FILE_SUFFIX,
 			));
 			match parent.open_with(&name, options) {
 				Ok(file) => {
@@ -822,69 +831,4 @@ fn read_exact_checked(
 		buffer = &mut buffer[count..];
 	}
 	Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::io::cooperative::{
-		CancelOutcome, CancellationHandle, IoControlError, IoOperationOptions,
-	};
-
-	struct CancellingReader(CancellationHandle);
-	impl Read for CancellingReader {
-		fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-			assert_eq!(self.0.cancel(), CancelOutcome::Accepted);
-			Err(io::ErrorKind::Interrupted.into())
-		}
-	}
-
-	#[test]
-	fn comparison_retries_check_cancellation_without_changing_source_progress() {
-		let operation = IoOperation::new(IoOperationOptions {
-			on_progress_fn: None,
-		});
-		let mut source = CancellingReader(operation.cancellation_handle());
-		let mut existing = b"same".as_slice();
-		let error =
-			stream_contents_match(&mut source, &mut existing, 4, Some(&operation)).unwrap_err();
-		assert!(matches!(
-			WriteError::from(error),
-			WriteError::IoControl(IoControlError::Cancelled)
-		));
-		assert_eq!(existing, b"same");
-		assert_eq!(operation.bytes_read(), 0);
-	}
-
-	struct CancellingWriter {
-		handle: CancellationHandle,
-		writes: usize,
-	}
-	impl Write for CancellingWriter {
-		fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-			self.writes += 1;
-			assert_eq!(self.handle.cancel(), CancelOutcome::Accepted);
-			Ok(1)
-		}
-		fn flush(&mut self) -> io::Result<()> {
-			Ok(())
-		}
-	}
-
-	#[test]
-	fn partial_writes_check_cancellation_before_writing_more_bytes() {
-		let operation = IoOperation::new(IoOperationOptions {
-			on_progress_fn: None,
-		});
-		let mut writer = CancellingWriter {
-			handle: operation.cancellation_handle(),
-			writes: 0,
-		};
-		let error = write_chunk(&mut writer, b"input", Some(&operation)).unwrap_err();
-		assert!(matches!(
-			WriteError::from(error),
-			WriteError::IoControl(IoControlError::Cancelled)
-		));
-		assert_eq!(writer.writes, 1);
-	}
 }

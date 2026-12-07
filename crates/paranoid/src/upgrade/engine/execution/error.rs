@@ -41,9 +41,6 @@ impl NativeUpgradeStepExecutionError {
 	pub(crate) fn typed_source(&self) -> &NativeUpgradeStepExecutionCauseError {
 		&self.source
 	}
-	pub(crate) fn involves_database_failure(&self) -> bool {
-		self.source.involves_database_failure()
-	}
 	pub(crate) fn commit_outcome_is_unknown(&self) -> bool {
 		self.source.commit_outcome_is_unknown()
 	}
@@ -88,19 +85,6 @@ impl NativeUpgradeStepExecutionCauseError {
 		}
 	}
 
-	pub(crate) fn involves_database_failure(&self) -> bool {
-		match self {
-			Self::Admission(error) => error.involves_database_failure(),
-			Self::IndexPlacement(error) => error.involves_database_failure(),
-			Self::IndexRequest(error) => error.involves_database_failure(),
-			Self::ReadyRequest(error) => error.involves_database_failure(),
-			Self::Participants(error) => error.involves_database_failure(),
-			Self::SourceWriter(error) => error.involves_database_failure(),
-			Self::SourceData(error) => error.involves_database_failure(),
-			Self::Batch(error) => error.involves_database_failure(),
-			Self::WorkAbsent | Self::ContextMismatch => false,
-		}
-	}
 	pub(crate) fn commit_outcome_is_unknown(&self) -> bool {
 		match self {
 			Self::Admission(error) => error.commit_outcome_is_unknown(),

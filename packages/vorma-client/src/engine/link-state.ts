@@ -1,23 +1,30 @@
-import { callWithResult } from "primitives-ts/results";
+import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import type {
-	RawTarget,
 	NavTarget,
 	PatternMatch,
+	RawTarget,
 	ViewPattern,
-} from "../protocol/generated-types.js";
-import { canonicalizeRequestPath } from "../protocol/path.js";
-import type { ClientState } from "../protocol/results.js";
-import { resolveTargetHref } from "./targets.js";
+} from "../protocol/generated-types.ts";
+import { canonicalizeRequestPath } from "../protocol/path.ts";
+import { readDocumentBaseHref, resolveTargetHref } from "./targets.ts";
+import type { ClientState } from "./types.ts";
 
+/** Matching rules controlling how a link computes its active and pending states. */
 export type LinkStateRules = {
 	/** Reports neither active nor pending. */
 	readonly skipMatching?: boolean;
+	/** When true, exact matching also requires identical URL search parameters. */
 	readonly includeSearch?: boolean;
+	/** When true, exact matching also requires an identical URL hash fragment. */
 	readonly includeHash?: boolean;
 };
 
+/** Active and pending matching status for a navigation link. */
 export type LinkState = {
+	/** Match status against the committed page URL and route patterns. */
 	readonly active: { readonly exact: boolean; readonly ancestor: boolean };
+	/** Match status against the currently pending navigation target, if any. */
 	readonly pending: { readonly exact: boolean; readonly ancestor: boolean };
 };
 
@@ -28,10 +35,10 @@ const NO_MATCH: LinkState = {
 
 type ParsedHref = { readonly url: URL; readonly path: string | null };
 
-function parseHref(href: string): ParsedHref {
-	const url = new URL(href, window.location.href);
+function parseHref(href: string, base: string | URL): ParsedHref {
+	const url = new URL(href, base);
 	const path = canonicalizeRequestPath(url.pathname);
-	return { url, path: path.kind === "ok" ? path.value : null };
+	return { url, path: Result.isSuccess(path) ? path.success : null };
 }
 
 function checkExactMatch(input: {
@@ -74,8 +81,11 @@ function checkAncestorMatch(input: {
  * page's href and patterns, and the pending navigation's href.
  */
 export type LinkStateFacts = {
+	/** Full href of the committed page. */
 	readonly committedHref: string;
+	/** Ordered route patterns matched by the committed page. */
 	readonly committedPatterns: ReadonlyArray<string>;
+	/** Full href of the in-flight navigation target, or `undefined` when idle. */
 	readonly pendingHref: string | undefined;
 };
 
@@ -96,6 +106,7 @@ export function selectLinkStateFacts(state: ClientState): LinkStateFacts {
 	return facts;
 }
 
+/** Computes both `LinkState` and `isCurrentPage` (for `aria-current="page"`) in one pass. */
 export function computeLinkStateWithCurrentPage(input: {
 	readonly href: string;
 	readonly targetPattern: string | undefined;
@@ -106,35 +117,41 @@ export function computeLinkStateWithCurrentPage(input: {
 	if (rules?.skipMatching === true) {
 		return { state: NO_MATCH, isCurrentPage: false };
 	}
-	const parsed = callWithResult(() => parseHref(input.href));
+	const committed = Result.try(() =>
+		parseHref(facts.committedHref, readDocumentBaseHref()),
+	);
+	if (Result.isFailure(committed)) {
+		return { state: NO_MATCH, isCurrentPage: false };
+	}
+	const baseUrl = committed.success.url;
+	const parsed = Result.try(() => parseHref(input.href, baseUrl));
 	if (
-		parsed.kind === "error" ||
-		parsed.value.url.origin !== window.location.origin
+		Result.isFailure(parsed) ||
+		parsed.success.url.origin !== baseUrl.origin
 	) {
 		return { state: NO_MATCH, isCurrentPage: false };
 	}
 	const appliedRules: LinkStateRules = rules ?? {};
-	const targetHref = parsed.value;
-	const committed = callWithResult(() => parseHref(facts.committedHref));
-	if (committed.kind === "error") {
-		return { state: NO_MATCH, isCurrentPage: false };
-	}
+	const targetHref = parsed.success;
 	const pendingText = facts.pendingHref;
 	const pending =
 		pendingText === undefined
 			? undefined
-			: callWithResult(() => parseHref(pendingText));
-	const pendingHref = pending?.kind === "ok" ? pending.value : undefined;
+			: Result.try(() => parseHref(pendingText, baseUrl));
+	const pendingHref =
+		pending !== undefined && Result.isSuccess(pending)
+			? pending.success
+			: undefined;
 	const state: LinkState = {
 		active: {
 			exact: checkExactMatch({
 				target: targetHref,
-				compared: committed.value,
+				compared: committed.success,
 				rules: appliedRules,
 			}),
 			ancestor: checkAncestorMatch({
 				target: targetHref,
-				compared: committed.value,
+				compared: committed.success,
 				targetPattern: input.targetPattern,
 				comparedPatterns: facts.committedPatterns,
 			}),
@@ -159,7 +176,7 @@ export function computeLinkStateWithCurrentPage(input: {
 	};
 	const isCurrentPage = checkExactMatch({
 		target: targetHref,
-		compared: committed.value,
+		compared: committed.success,
 		rules: { ...appliedRules, includeSearch: true, includeHash: false },
 	});
 	return { state, isCurrentPage };
@@ -192,11 +209,11 @@ export function getLinkState(
 ): LinkState {
 	const runtimeTarget = target as RawTarget;
 	const resolved = resolveTargetHref(runtimeTarget);
-	if (resolved.kind === "error") {
+	if (Result.isFailure(resolved)) {
 		return NO_MATCH;
 	}
 	return computeLinkState({
-		href: resolved.value,
+		href: resolved.success,
 		targetPattern: runtimeTarget.pattern,
 		facts: selectLinkStateFacts(state),
 		rules,
@@ -207,8 +224,9 @@ export function getLinkState(
 export function getPatternMatch<Pattern extends ViewPattern>(
 	state: ClientState,
 	pattern: Pattern,
-): PatternMatch<Pattern> | undefined {
-	return state.page.matches.find((match) => match.pattern === pattern) as
-		| PatternMatch<Pattern>
-		| undefined;
+): Option.Option<PatternMatch<Pattern>> {
+	const found = state.page.matches.find(
+		(match) => match.pattern === pattern,
+	) as PatternMatch<Pattern> | undefined;
+	return Option.fromNullishOr(found);
 }

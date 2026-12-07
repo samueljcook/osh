@@ -1,12 +1,9 @@
 {
 	"extends": "@sjcx/repo-tooling/tsconfig.package.json",
 	"compilerOptions": {
-		"lib": ["ES2022", "ES2024.Promise", "DOM", "DOM.Iterable"],
-		"target": "ES2022",
-		"types": [],
+		"lib": ["ES2022", "DOM", "DOM.Iterable"],
 		"outDir": "dist",
 		"rootDir": "src",
-		"emitDeclarationOnly": false,
 		"sourceMap": true,
 		"tsBuildInfoFile": "dist/browser.tsbuildinfo"
 	},

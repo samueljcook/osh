@@ -8,11 +8,13 @@ use super::super::{
 	owned_portable_query_as,
 };
 use super::{RawSlotStorageError, SlotOwner};
+use crate::contract::constants::{
+	DB_STATE_STORAGE_RAW_SLOT_ADVISORY_LABEL as ADVISORY_LABEL,
+	DB_STATE_STORAGE_RAW_SLOT_PROBE_SOURCE_LABEL as PROBE_SOURCE_LABEL,
+};
 use crate::db::{AuditedSql, AuditedSqlBuilder};
 use crate::records::{RecordKey, RecordMetadata, StateTimestampMicros};
 use std::collections::{BTreeMap, BTreeSet};
-const ADVISORY_LABEL: &str = "db.state_storage.raw_slot.advisory";
-const PROBE_SOURCE_LABEL: &str = "db.state_storage.raw_slot.probe_source";
 #[derive(Default)]
 pub(super) struct Pair {
 	pub(super) native: Option<RecordMetadata>,

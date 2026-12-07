@@ -27,6 +27,24 @@ impl<T: Serialize> EncryptedValue<T> {
 	/// This operation zeroizes its owned plaintext buffers, including buffers
 	/// replaced during growth. The application retains ownership of the input value. JSON follows
 	/// Serde's representation; schema evolution belongs to the application.
+	///
+	/// ```
+	/// use primitives_rs::crypto::{Key32, keysets::derive_keyset_from_latest_first_keys};
+	/// use primitives_rs::crypto::encrypted_value::{EncryptedValue, JsonEncryptInput};
+	/// use serde::{Deserialize, Serialize};
+	/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+	/// #[derive(Serialize, Deserialize)]
+	/// struct Settings { theme: String }
+	/// let keys = derive_keyset_from_latest_first_keys([Key32::generate()?], "settings.v1")?;
+	/// let value = Settings { theme: "dark".to_owned() };
+	/// let encrypted = EncryptedValue::encrypt_json(&keys, JsonEncryptInput {
+	///     value: &value, associated_data: b"account:42/schema:1",
+	/// })?;
+	/// let decoded = encrypted.decrypt_json(&keys, b"account:42/schema:1")?;
+	/// assert_eq!(decoded.value.theme, "dark");
+	/// # Ok(())
+	/// # }
+	/// ```
 	pub fn encrypt_json(
 		keyset: &Keyset,
 		input: JsonEncryptInput<'_, T>,

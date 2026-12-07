@@ -1,7 +1,14 @@
 use super::{
 	AtomicLiveMutationCurrent, AtomicMutationCurrent, Duration, MIN_TTL, StateTimestampMicros, Ttl,
-	TtlError, duration_to_rounded_micros,
+	TtlError,
 };
+
+fn duration_to_rounded_micros(duration: Duration) -> Result<i64, TtlError> {
+	primitives_rs::time::duration_to_ceil_micros_i64(duration).map_err(|error| match error {
+		primitives_rs::time::DurationConversionError::Zero => TtlError::Zero,
+		primitives_rs::time::DurationConversionError::Overflow => TtlError::TooLarge,
+	})
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("TTL expiration exceeds the signed timestamp domain")]

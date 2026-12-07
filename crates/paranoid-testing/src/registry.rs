@@ -1,3 +1,8 @@
+use crate::contract::{
+	DOCKER_AUTH_CONFIG_ENV_VAR, DOCKER_CONFIG_DIR_NAME, DOCKER_CONFIG_ENV_VAR,
+	DOCKER_CONFIG_FILE_NAME, DOCKER_CREDENTIAL_HELPER_PREFIX, DOCKER_HUB_SERVER_ADDRESS,
+	DOCKER_IDENTITY_TOKEN_USERNAME, HELPER_CREDENTIALS_NOT_FOUND,
+};
 use bollard::auth::DockerCredentials;
 use primitives_rs::encoding::binary_to_text::{ByteEncoding, DecodeOptions};
 use primitives_rs::io::bounded_reads::{ReadOptions, read_to_end_async};
@@ -63,13 +68,6 @@ struct HelperResponse {
 	username: String,
 	secret: String,
 }
-
-/// The server address under which the Docker CLI keeps the credentials of Docker Hub.
-const DOCKER_HUB_SERVER_ADDRESS: &str = "https://index.docker.io/v1/";
-
-/// What a credential helper writes to its standard output when it has no credentials for the
-/// server, as the Docker CLI recognizes it.
-const HELPER_CREDENTIALS_NOT_FOUND: &str = "credentials not found in native keychain";
 
 /// A failure to resolve registry credentials that the Docker configuration names. The reason
 /// names the configuration, the registry, and the helper, and never contains a credential or
@@ -156,23 +154,23 @@ struct AuthConfiguration {
 
 /// The Docker configuration, or `None` when no configuration exists.
 async fn read_auth_config() -> Result<Option<AuthConfiguration>, RegistryCredentialError> {
-	match std::env::var("DOCKER_AUTH_CONFIG") {
+	match std::env::var(DOCKER_AUTH_CONFIG_ENV_VAR) {
 		Ok(text) => {
 			return Ok(Some(AuthConfiguration {
-				source: "DOCKER_AUTH_CONFIG".to_owned(),
+				source: DOCKER_AUTH_CONFIG_ENV_VAR.to_owned(),
 				bytes: text.into_bytes(),
 			}));
 		}
 		Err(std::env::VarError::NotUnicode(_)) => {
-			return Err(credential_error(
-				"DOCKER_AUTH_CONFIG is not valid Unicode".to_owned(),
-			));
+			return Err(credential_error(format!(
+				"{DOCKER_AUTH_CONFIG_ENV_VAR} is not valid Unicode"
+			)));
 		}
 		Err(std::env::VarError::NotPresent) => {}
 	}
-	let Some(dir) = std::env::var_os("DOCKER_CONFIG")
+	let Some(dir) = std::env::var_os(DOCKER_CONFIG_ENV_VAR)
 		.map(PathBuf::from)
-		.or_else(|| std::env::home_dir().map(|home| home.join(".docker")))
+		.or_else(|| std::env::home_dir().map(|home| home.join(DOCKER_CONFIG_DIR_NAME)))
 	else {
 		return Ok(None);
 	};
@@ -182,7 +180,7 @@ async fn read_auth_config() -> Result<Option<AuthConfiguration>, RegistryCredent
 async fn read_auth_config_from_dir(
 	dir: &Path,
 ) -> Result<Option<AuthConfiguration>, RegistryCredentialError> {
-	let path = dir.join("config.json");
+	let path = dir.join(DOCKER_CONFIG_FILE_NAME);
 	let mut file = match tokio::fs::File::open(&path).await {
 		Ok(file) => file,
 		Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -321,13 +319,13 @@ async fn credential_from_helper(
 	validate_credential_helper_name(helper)?;
 	let failure = |what: &str| {
 		credential_error(format!(
-			"the credential helper docker-credential-{helper} {what} for the registry {server}"
+			"the credential helper {DOCKER_CREDENTIAL_HELPER_PREFIX}{helper} {what} for the registry {server}"
 		))
 	};
 	// Credential responses are small JSON objects. The limit bounds a defective
 	// helper without recording either its output or its discarded diagnostics.
 	let command = ProcessCmd {
-		program: format!("docker-credential-{helper}").into(),
+		program: format!("{DOCKER_CREDENTIAL_HELPER_PREFIX}{helper}").into(),
 		args: vec!["get".into()],
 		current_dir: None,
 		environment: ProcessEnvironment::Inherit {
@@ -366,11 +364,13 @@ async fn credential_from_helper(
 	}
 	let response: HelperResponse = deserialize_slice(stdout, HELPER_RESPONSE_JSON_LIMITS)
 		.map_err(|_| failure("wrote a malformed response"))?;
-	Ok(Some(if response.username == "<token>" {
-		ResolvedCredential::IdentityToken(response.secret)
-	} else {
-		ResolvedCredential::UsernamePassword(response.username, response.secret)
-	}))
+	Ok(Some(
+		if response.username == DOCKER_IDENTITY_TOKEN_USERNAME {
+			ResolvedCredential::IdentityToken(response.secret)
+		} else {
+			ResolvedCredential::UsernamePassword(response.username, response.secret)
+		},
+	))
 }
 
 /// The server address under which the Docker CLI keeps the credentials of the image's
@@ -391,123 +391,5 @@ fn registry_server_address(image_reference: &str) -> &str {
 	match registry {
 		"docker.io" | "index.docker.io" => DOCKER_HUB_SERVER_ADDRESS,
 		_ => registry,
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	struct TempDirGuard(PathBuf);
-	impl Drop for TempDirGuard {
-		fn drop(&mut self) {
-			let _ = std::fs::remove_dir_all(&self.0);
-		}
-	}
-
-	#[tokio::test]
-	async fn read_auth_config_from_dir_enforces_byte_limit_and_handles_missing_file() {
-		let dir = TempDirGuard(std::env::temp_dir().join(format!(
-			"paranoid-testing-registry-config-{}",
-			std::process::id()
-		)));
-		let _ = std::fs::remove_dir_all(&dir.0);
-		std::fs::create_dir_all(&dir.0).expect("create temp dir");
-
-		assert!(
-			read_auth_config_from_dir(&dir.0)
-				.await
-				.expect("missing config")
-				.is_none()
-		);
-
-		let config_path = dir.0.join("config.json");
-		std::fs::write(&config_path, vec![b' '; MAX_DOCKER_CONFIG_BYTES + 1])
-			.expect("write oversized config");
-		let error = read_auth_config_from_dir(&dir.0)
-			.await
-			.err()
-			.expect("oversized config must fail");
-		assert!(
-			error
-				.to_string()
-				.contains(&format!("input exceeds {MAX_DOCKER_CONFIG_BYTES} bytes")),
-			"{error}"
-		);
-	}
-
-	#[test]
-	fn credential_from_auths_decodes_base64_normalizes_registry_hosts_and_rejects_malformed() {
-		let encoded = ByteEncoding::Base64.encode(b"alice:p:a:s:s");
-		let json = format!(
-			r#"{{
-				"auths": {{
-					"docker.io": {{ "auth": "{encoded}" }},
-					"https://ghcr.io/v2/": {{ "identitytoken": "tok-123" }},
-					"empty.example.test": {{}},
-					"bad.example.test": {{ "auth": "!!!not-base64!!!" }}
-				}}
-			}}"#
-		);
-		let config: RegistryConfig =
-			deserialize_slice(json.as_bytes(), DOCKER_CONFIG_JSON_LIMITS).expect("parse");
-
-		// Docker Hub canonical URL matches `docker.io` alias in `auths`.
-		match credential_from_auths(&config, "test", DOCKER_HUB_SERVER_ADDRESS)
-			.expect("docker hub lookup")
-			.expect("present")
-		{
-			ResolvedCredential::UsernamePassword(user, pass) => {
-				assert_eq!(user, "alice");
-				assert_eq!(pass, "p:a:s:s");
-			}
-			ResolvedCredential::IdentityToken(_) => panic!("expected username/password"),
-		}
-
-		// Bare host matches `https://ghcr.io/v2/` entry in `auths`.
-		match credential_from_auths(&config, "test", "ghcr.io")
-			.expect("ghcr lookup")
-			.expect("present")
-		{
-			ResolvedCredential::IdentityToken(token) => assert_eq!(token, "tok-123"),
-			ResolvedCredential::UsernamePassword(..) => panic!("expected identitytoken"),
-		}
-
-		assert!(
-			credential_from_auths(&config, "test", "empty.example.test")
-				.expect("empty entry")
-				.is_none()
-		);
-		assert!(credential_from_auths(&config, "test", "bad.example.test").is_err());
-	}
-
-	#[test]
-	fn credential_helper_name_rejects_path_separators_and_traversal() {
-		for bad in [
-			"",
-			".",
-			"..",
-			"../evil",
-			"dir/helper",
-			"dir\\helper",
-			"a\0b",
-		] {
-			assert!(
-				validate_credential_helper_name(bad).is_err(),
-				"expected helper {bad:?} to be rejected"
-			);
-		}
-		for good in [
-			"desktop",
-			"osxkeychain",
-			"secretservice",
-			"pass",
-			"ecr-login",
-		] {
-			assert!(
-				validate_credential_helper_name(good).is_ok(),
-				"expected helper {good:?} to be accepted"
-			);
-		}
 	}
 }

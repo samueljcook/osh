@@ -1,8 +1,8 @@
-//! Route and endpoint declarations shared by the React and Preact Vorma
-//! examples and linked directly into `vorma-renderer-example-build`.
+//! Route and endpoint declarations shared by the React and Effect UI
+//! Vorma examples and linked directly into `vorma-renderer-example-build`.
 
 use http::header;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use vorma::{
 	ApiEndpoint, ApiEndpointCtx, ApiEndpointResult, App, Continue, HeadEl, NoDeclaredError, Render,
 	RequestMatch, RequestRejected, Respond, TaskMiddleware, TaskMiddlewareCtx, TerminalOutcome,
@@ -13,6 +13,7 @@ vorma::view_pattern!(pub struct RootParams = "/");
 vorma::view_pattern!(pub struct HomeParams = "/_index");
 vorma::view_pattern!(pub struct AboutParams = "/about");
 vorma::api_pattern!(pub struct PingParams = "/api/ping");
+vorma::api_pattern!(pub struct NoteParams = "/api/note");
 
 /// Server output for the root layout route (`/`).
 #[derive(Serialize, TsGen)]
@@ -24,6 +25,18 @@ pub struct RootOutput {
 #[derive(Serialize, TsGen)]
 pub struct PingOutput {
 	pub status: String,
+}
+
+/// Request input for `POST /api/note`.
+#[derive(Deserialize, TsGen)]
+pub struct NoteInput {
+	pub text: String,
+}
+
+/// Server output for `POST /api/note`.
+#[derive(Serialize, TsGen)]
+pub struct NoteOutput {
+	pub saved: String,
 }
 
 async fn apply_page_csp(
@@ -74,12 +87,22 @@ async fn handle_ping(
 	.into())
 }
 
+async fn handle_note(
+	ctx: ApiEndpointCtx<(), NoteParams, NoteInput>,
+) -> Result<ApiEndpointResult<NoteOutput>, TerminalOutcome<NoDeclaredError>> {
+	Ok(Respond::new(NoteOutput {
+		saved: ctx.input.text,
+	})
+	.into())
+}
+
 /// Declares the example Vorma application without starting any I/O.
 pub fn declare_app() -> App<()> {
 	App::builder("dist")
 		.max_request_body_size(64 * 1024)
 		.middleware(TaskMiddleware::new(apply_page_csp))
 		.endpoint(ApiEndpoint::get_query(handle_ping))
+		.endpoint(ApiEndpoint::post_mutation(handle_note))
 		.views([
 			ViewLoader::new(load_root).set_client_view("client/views/root.tsx"),
 			ViewLoader::new(load_home).set_client_view("client/views/home.tsx"),

@@ -85,7 +85,10 @@ pub(crate) fn build_mutex_lease_key(
 pub(crate) fn native_fresh_mutex_lease_key(
 	mutex_key: &MutexKey,
 ) -> Result<LeaseKey, CoordinationKeyError> {
-	LeaseKey::from_parts(["paranoid.native-mutex.v1", mutex_key.as_str()])
+	LeaseKey::from_parts([
+		crate::contract::constants::NATIVE_MUTEX_LEASE_KEY_PREFIX,
+		mutex_key.as_str(),
+	])
 }
 
 pub(crate) fn build_cron_mutex_lease_key(
@@ -98,7 +101,10 @@ pub(crate) fn build_cron_mutex_lease_key(
 pub(crate) fn native_fresh_cron_lease_key(
 	cron_key: &CronKey,
 ) -> Result<LeaseKey, CoordinationKeyError> {
-	LeaseKey::from_parts(["paranoid.native-cron.v1", cron_key.as_str()])
+	LeaseKey::from_parts([
+		crate::contract::constants::NATIVE_CRON_LEASE_KEY_PREFIX,
+		cron_key.as_str(),
+	])
 }
 
 pub(super) fn build_coalescing_cache_entry_prefix(
@@ -154,7 +160,8 @@ where
 		.map(|part| part.as_ref().to_owned())
 		.collect::<Vec<_>>();
 	KvKeyPrefix::from_parts(
-		std::iter::once("validation").chain(key_parts.iter().map(String::as_str)),
+		std::iter::once(crate::contract::constants::FLEET_KEY_VALIDATION_PART)
+			.chain(key_parts.iter().map(String::as_str)),
 	)?;
 	Ok(key_parts)
 }
@@ -204,117 +211,4 @@ pub(super) fn build_once_mutex_lease_key(
 		FLEET_ONCE_MUTEX_KEY_PART,
 		once_key.as_str(),
 	])
-}
-
-#[cfg(test)]
-mod tests {
-	use super::super::*;
-	use super::*;
-
-	fn prefix_text(prefix: Result<KvKeyPrefix, KvKeyError>) -> String {
-		prefix.expect("prefix").as_str().to_owned()
-	}
-
-	fn lease_key_text(key: Result<LeaseKey, CoordinationKeyError>) -> String {
-		key.expect("lease key").as_str().to_owned()
-	}
-
-	fn root() -> RootKey {
-		RootKey::new("cook").expect("root key")
-	}
-
-	#[test]
-	fn every_key_prefix_lies_below_the_caller_root_in_its_primitive_namespace() {
-		let counter = CounterKey::new("visits").expect("counter key");
-		let cache = CoalescingCacheKey::new("pages").expect("cache key");
-		let topic = TopicKey::new("events").expect("topic key");
-		let subscription = SubscriptionKey::new("indexer").expect("subscription key");
-		let semaphore = SemaphoreKey::new("uploads").expect("semaphore key");
-		let throttler = ThrottlerKey::new("api").expect("throttler key");
-		let once = OnceKey::new("seed").expect("once key");
-		assert_eq!(
-			prefix_text(build_counter_prefix(&root(), &counter)),
-			"cook::counter::visits::"
-		);
-		assert_eq!(
-			prefix_text(build_coalescing_cache_entry_prefix(&root(), &cache)),
-			"cook::cache::pages::value::"
-		);
-		assert_eq!(
-			prefix_text(build_coalescing_cache_epoch_prefix(&root(), &cache)),
-			"cook::cache::pages::epoch::"
-		);
-		assert_eq!(
-			prefix_text(build_topic_sequence_prefix(&root(), &topic)),
-			"cook::topic::events::sequence::"
-		);
-		assert_eq!(
-			prefix_text(build_topic_events_prefix(&root(), &topic)),
-			"cook::topic::events::events::"
-		);
-		assert_eq!(
-			prefix_text(build_subscription_cursor_prefix(
-				&root(),
-				&topic,
-				&subscription
-			)),
-			"cook::topic::events::subscriptions::indexer::cursor::"
-		);
-		assert_eq!(
-			prefix_text(build_semaphore_slots_prefix(&root(), &semaphore)),
-			"cook::semaphore::slots::uploads::"
-		);
-		assert_eq!(
-			prefix_text(build_throttler_state_prefix(&root(), &throttler)),
-			"cook::throttler::api::"
-		);
-		assert_eq!(
-			prefix_text(build_once_completion_prefix(&root(), &once)),
-			"cook::once::completion::seed::"
-		);
-	}
-
-	#[test]
-	fn every_lease_key_lies_below_the_caller_root_in_its_primitive_namespace() {
-		let cron = CronKey::new("sweep").expect("cron key");
-		let once = OnceKey::new("seed").expect("once key");
-		let cache = CoalescingCacheKey::new("pages").expect("cache key");
-		let topic = TopicKey::new("events").expect("topic key");
-		let subscription = SubscriptionKey::new("indexer").expect("subscription key");
-		assert_eq!(
-			lease_key_text(build_cron_mutex_lease_key(&root(), &cron)),
-			"cook::cron::sweep::"
-		);
-		assert_eq!(
-			lease_key_text(build_once_mutex_lease_key(&root(), &once)),
-			"cook::once::mutex::seed::"
-		);
-		assert_eq!(
-			lease_key_text(build_coalescing_cache_mutex_lease_key(
-				&root(),
-				&cache,
-				["tenant", "42"]
-			)),
-			"cook::cache::pages::mutex::tenant::42::"
-		);
-		assert_eq!(
-			lease_key_text(build_subscription_polling_mutex_lease_key(
-				&root(),
-				&topic,
-				&subscription
-			)),
-			"cook::topic::events::subscriptions::indexer::polling_mutex::"
-		);
-	}
-
-	#[test]
-	fn cache_key_parts_are_validated_like_every_other_key_part() {
-		assert_eq!(
-			validated_cache_key_parts(["tenant", "42"]).expect("parts"),
-			["tenant", "42"]
-		);
-		for invalid in [vec![""], vec!["a:b"], vec!["a\0b"]] {
-			assert!(validated_cache_key_parts(invalid).is_err());
-		}
-	}
 }

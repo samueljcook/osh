@@ -45,6 +45,39 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+pub(crate) mod contract;
+
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub mod __internal {
+	#[allow(unused_imports)]
+	pub mod contract {
+		pub use crate::contract::*;
+	}
+
+	#[cfg(all(feature = "process-lock", unix))]
+	pub mod local_locks {
+		pub use crate::processes::local_locks::internal_hooks::{
+			open_lock_file_in_parent, validate_lock_path,
+		};
+	}
+
+	#[cfg(feature = "crypto")]
+	pub mod crypto_envelope {
+		pub use crate::crypto::encryption::envelope::{
+			AES_GCM_SIV_NONCE_OFFSET, CASCADE_TAG_OVERHEAD_LEN, HEADER_LEN,
+			LayerAssociatedDataInput, MAGIC, MAX_PADDED_PAYLOAD_LEN, MIN_PADDED_PAYLOAD_LEN,
+			SALT_LEN, SALT_OFFSET, SUITE_V2, TRUE_LENGTH_FIELD_LEN, VERSION, XCHACHA_NONCE_OFFSET,
+			build_base_header, build_header, build_layer_associated_data,
+			encrypt_with_key_and_fill, padded_payload_len_for_plaintext_len,
+		};
+
+		pub fn keyset_latest_key(keyset: &crate::crypto::keysets::Keyset) -> &crate::crypto::Key32 {
+			keyset.latest_key()
+		}
+	}
+}
+
 #[cfg(feature = "email")]
 pub mod email;
 

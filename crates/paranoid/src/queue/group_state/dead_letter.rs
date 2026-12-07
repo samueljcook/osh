@@ -60,13 +60,27 @@ impl BoundQueueGroup<'_, '_, '_> {
 				"dead letter move requires the exact prepared failed job",
 			));
 		}
+		let mut missing = self.missing_job_delete_identities(snapshot, &before)?;
+		let target_dead_letter_identity = RecordIdentity::new(
+			self.namespaces.fields.dead_letters.clone(),
+			RecordKey::new(target.dead_letter_id.as_bytes().to_vec()),
+		);
+		if snapshot.held(&target_dead_letter_identity).is_err() {
+			missing.insert(target_dead_letter_identity);
+		}
+		let original = self.original_binding(failed.job().id)?;
+		if snapshot.held(original.identity()).is_err() {
+			missing.insert(original.identity().clone());
+		}
+		if !missing.is_empty() {
+			return Ok(QueueGroupPreparation::RequiresReacquisition(missing));
+		}
 		if self
 			.read_dead_letter(snapshot, target.dead_letter_id)?
 			.is_some()
 		{
 			return Err(QueueGroupError::IdentityCollision);
 		}
-		let original = self.original_binding(failed.job().id)?;
 		let map = original
 			.decode_record(original.identity(), snapshot.held(original.identity())?)
 			.map_err(|error| at_record(original.identity().clone(), error))?;
@@ -249,6 +263,31 @@ impl BoundQueueGroup<'_, '_, '_> {
 			else {
 				return Ok(QueueGroupPreparation::Unchanged);
 			};
+			let mut missing = std::collections::BTreeSet::new();
+			let target_job_identity = self.job_identity(target.job_id);
+			if snapshot.held(&target_job_identity).is_err() {
+				missing.insert(target_job_identity);
+			}
+			if self.writes_separate_payload(target.job_id)? {
+				let payload_identity = self.payload_identity(target.job_id);
+				if snapshot.held(&payload_identity).is_err() {
+					missing.insert(payload_identity);
+				}
+			}
+			let original = self.original_binding(dead_letter.dead_letter().original_job_id)?;
+			if snapshot.held(original.identity()).is_err() {
+				missing.insert(original.identity().clone());
+			}
+			if let Some(dedupe_key) = dead_letter.dead_letter().dedupe_key.as_ref() {
+				let dedupe_identity =
+					self.active_dedupe_identity(&dead_letter.dead_letter().task_name, dedupe_key)?;
+				if snapshot.held(&dedupe_identity).is_err() {
+					missing.insert(dedupe_identity);
+				}
+			}
+			if !missing.is_empty() {
+				return Ok(QueueGroupPreparation::RequiresReacquisition(missing));
+			}
 			if self.read_job(snapshot, target.job_id)?.is_some() {
 				return Err(QueueGroupError::IdentityCollision);
 			}

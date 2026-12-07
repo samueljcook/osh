@@ -1,6 +1,6 @@
 {
 	"name": "@vorma/client",
-	"version": "0.86.0-pre.10",
+	"version": "0.86.0-pre.11",
 	"private": true,
 	"release": {
 		"family": "vorma",
@@ -8,9 +8,9 @@
 		"readme": true
 	},
 	"scripts": {
-		"build": "tsc --build tsconfig.json && node finish-build.ts"
+		"build": "tsc --build tsconfig.json"
 	},
-	"description": "Browser runtime and JSX renderer adapters for Vorma applications.",
+	"description": "Browser runtime and renderer adapters for Vorma applications.",
 	"type": "module",
 	"license": "MIT OR Apache-2.0",
 	"author": "Samuel J. Cook",
@@ -22,48 +22,67 @@
 	"files": [
 		"dist/",
 		"src/",
-		"!**/*.tsbuildinfo",
-		"!src/**/tsconfig.json"
+		"!**/*.tsbuildinfo"
 	],
 	"exports": {
 		".": {
 			"types": "./dist/index.d.ts",
-			"import": "./dist/index.js"
+			"import": "./dist/index.js",
+			"default": "./dist/index.js"
 		},
 		"./adapter": {
 			"types": "./dist/adapter/index.d.ts",
-			"import": "./dist/adapter/index.js"
+			"import": "./dist/adapter/index.js",
+			"default": "./dist/adapter/index.js"
 		},
-		"./preact": {
-			"types": "./dist/preact/index.d.ts",
-			"import": "./dist/preact/index.js"
+		"./effect-ui": {
+			"types": "./dist/effect-ui/index.d.ts",
+			"import": "./dist/effect-ui/index.js",
+			"default": "./dist/effect-ui/index.js"
+		},
+		"./effect-ui/testing": {
+			"types": "./dist/effect-ui/testing/index.d.ts",
+			"import": "./dist/effect-ui/testing/index.js",
+			"default": "./dist/effect-ui/testing/index.js"
 		},
 		"./react": {
 			"types": "./dist/react/index.d.ts",
-			"import": "./dist/react/index.js"
+			"import": "./dist/react/index.js",
+			"default": "./dist/react/index.js"
+		},
+		"./react/testing": {
+			"types": "./dist/react/testing/index.d.ts",
+			"import": "./dist/react/testing/index.js",
+			"default": "./dist/react/testing/index.js"
+		},
+		"./testing": {
+			"types": "./dist/testing/index.d.ts",
+			"import": "./dist/testing/index.js",
+			"default": "./dist/testing/index.js"
 		},
 		"./protocol": {
 			"types": "./dist/protocol/index.d.ts",
-			"import": "./dist/protocol/index.js"
+			"import": "./dist/protocol/index.js",
+			"default": "./dist/protocol/index.js"
 		}
 	},
 	"dependencies": {
 		"primitives-ts": "workspace:*"
 	},
 	"peerDependencies": {
-		"@types/react": ">=18.0.0",
-		"effect": ">=4.0.0",
-		"preact": ">=11.0.0",
-		"react": ">=18.0.0"
+		"@effect/atom-react": ">=4.2.0",
+		"@types/react": ">=19.0.0",
+		"effect": ">=4.2.0",
+		"react": ">=19.0.0"
 	},
 	"peerDependenciesMeta": {
+		"@effect/atom-react": {
+			"optional": true
+		},
 		"@types/react": {
 			"optional": true
 		},
 		"effect": {
-			"optional": true
-		},
-		"preact": {
 			"optional": true
 		},
 		"react": {
@@ -71,14 +90,13 @@
 		}
 	},
 	"devDependencies": {
+		"@effect/atom-react": "^4.2.0",
 		"@sjcx/repo-tooling": "workspace:*",
-		"@types/react": "^19.2.18",
-		"@types/react-dom": "^19.2.5",
-		"effect": "^4.0.0",
-		"preact": "11.1.0",
-		"react": "19.2.8",
-		"react-dom": "19.2.8",
-		"rolldown": "^1.2.6",
+		"@types/react": "^19.3.3",
+		"@types/react-dom": "^19.3.0",
+		"effect": "^4.2.0",
+		"react": "19.3.1",
+		"react-dom": "19.3.1",
 		"typescript": "^7.0.2"
 	},
 	"sideEffects": false

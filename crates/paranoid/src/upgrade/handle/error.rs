@@ -62,8 +62,6 @@ pub enum PgUpgradeStartErrorKind {
 	V10RetirementUnfinished,
 	/// The installation did not import v10, so it has no v10 installation to retire.
 	NotImportedFromV10,
-	/// The installation already retired v10.
-	V10AlreadyRetired,
 }
 
 /// The class of an upgrade target that Paranoid could not derive from this runtime's
@@ -74,9 +72,6 @@ pub enum PgUpgradeTargetSelectionErrorKind {
 	/// This runtime's declarations do not form a valid target for a scope.
 	/// `scope_selection_error` describes the cause.
 	Scopes,
-	/// This runtime's code for a declared scope cannot form a target for the installed
-	/// policy. `scope` names the scope.
-	ScopeCode,
 	/// Paranoid could not form a target for its own storage. This is a defect in Paranoid.
 	Internal,
 }
@@ -202,43 +197,34 @@ impl PgUpgradeStartError {
 	/// Whether a transaction's own `COMMIT` failed, which means that its changes may or may not
 	/// have been committed.
 	pub fn commit_outcome_is_unknown(&self) -> bool {
-		self.classifications().1
-	}
-
-	fn classifications(&self) -> (bool, bool) {
 		match self.source.as_ref() {
 			NativeRuntimeUpgradeStartError::Services(source) => match source.as_ref() {
-				NativeRuntimeUpgradeServicesError::Requests(source) => (
-					source.involves_database_failure(),
-					source.commit_outcome_is_unknown(),
-				),
-				NativeRuntimeUpgradeServicesError::Participants(source) => (
-					source.involves_database_failure(),
-					source.commit_outcome_is_unknown(),
-				),
+				NativeRuntimeUpgradeServicesError::Requests(source) => {
+					source.commit_outcome_is_unknown()
+				}
+				NativeRuntimeUpgradeServicesError::Participants(source) => {
+					source.commit_outcome_is_unknown()
+				}
 			},
-			NativeRuntimeUpgradeStartError::Driver(source) => driver_classifications(source),
-			NativeRuntimeUpgradeStartError::Read(source) => (
-				source.involves_database_failure(),
-				source.commit_outcome_is_unknown(),
-			),
+			NativeRuntimeUpgradeStartError::Driver(source) => {
+				driver_commit_outcome_is_unknown(source)
+			}
+			NativeRuntimeUpgradeStartError::Read(source) => source.commit_outcome_is_unknown(),
 			NativeRuntimeUpgradeStartError::QueueTaskIndex(source)
 			| NativeRuntimeUpgradeStartError::QueueListIndex(source)
-			| NativeRuntimeUpgradeStartError::RecordExpiryIndex(source) => (
-				source.involves_database_failure(),
-				source.commit_outcome_is_unknown(),
-			),
-			NativeRuntimeUpgradeStartError::QueueRecovery(source) => (
-				TransactionFailure::involves_database_failure(source.as_ref()),
-				TransactionFailure::commit_outcome_is_unknown(source.as_ref()),
-			),
+			| NativeRuntimeUpgradeStartError::RecordExpiryIndex(source) => {
+				source.commit_outcome_is_unknown()
+			}
+			NativeRuntimeUpgradeStartError::QueueRecovery(source) => {
+				TransactionFailure::commit_outcome_is_unknown(source.as_ref())
+			}
 			NativeRuntimeUpgradeStartError::Code(_)
 			| NativeRuntimeUpgradeStartError::Selection(_)
 			| NativeRuntimeUpgradeStartError::Intent(_)
 			| NativeRuntimeUpgradeStartError::Unfinished
 			| NativeRuntimeUpgradeStartError::V10RetirementUnfinished
 			| NativeRuntimeUpgradeStartError::NotImportedFromV10
-			| NativeRuntimeUpgradeStartError::Scopes(_) => (false, false),
+			| NativeRuntimeUpgradeStartError::Scopes(_) => false,
 		}
 	}
 }
@@ -498,7 +484,7 @@ impl<'a> PgUpgradeFailure<'a> {
 	/// Whether a transaction's own `COMMIT` failed in this failure or a wrapped one, which means
 	/// that its changes may or may not have been committed.
 	pub fn commit_outcome_is_unknown(&self) -> bool {
-		driver_classifications(self.0).1
+		driver_commit_outcome_is_unknown(self.0)
 	}
 }
 
@@ -558,42 +544,30 @@ fn driver_database_error(source: &NativeUpgradeDriverError) -> Option<&DatabaseE
 	}
 }
 
-fn driver_classifications(source: &NativeUpgradeDriverError) -> (bool, bool) {
+fn driver_commit_outcome_is_unknown(source: &NativeUpgradeDriverError) -> bool {
 	match source {
-		NativeUpgradeDriverError::Admission(source) => (
-			source.involves_database_failure(),
-			source.commit_outcome_is_unknown(),
-		),
-		NativeUpgradeDriverError::Request(source) => (
-			source.involves_database_failure(),
-			source.commit_outcome_is_unknown(),
-		),
-		NativeUpgradeDriverError::Step(source) => (
-			source.involves_database_failure(),
-			source.commit_outcome_is_unknown(),
-		),
-		NativeUpgradeDriverError::ExpiredParticipantDeletion(source) => (
-			source.involves_database_failure(),
-			source.commit_outcome_is_unknown(),
-		),
+		NativeUpgradeDriverError::Admission(source) => source.commit_outcome_is_unknown(),
+		NativeUpgradeDriverError::Request(source) => source.commit_outcome_is_unknown(),
+		NativeUpgradeDriverError::Step(source) => source.commit_outcome_is_unknown(),
+		NativeUpgradeDriverError::ExpiredParticipantDeletion(source) => {
+			source.commit_outcome_is_unknown()
+		}
 		NativeUpgradeDriverError::UncertainMutation { origin, source } => {
-			let preceding = source
-				.as_deref()
-				.map_or((false, false), driver_classifications);
-			(
-				origin.ending().error().is_some() || preceding.0,
-				origin.ending().commit_attempted() || preceding.1,
-			)
+			origin.ending().commit_attempted()
+				|| source
+					.as_deref()
+					.is_some_and(driver_commit_outcome_is_unknown)
 		}
 		NativeUpgradeDriverError::MaxConsecutiveTransientFailuresReached { source }
-		| NativeUpgradeDriverError::RepeatedContext { source } => driver_classifications(source),
+		| NativeUpgradeDriverError::RepeatedContext { source } => {
+			driver_commit_outcome_is_unknown(source)
+		}
 		NativeUpgradeDriverError::FollowingFailure {
 			primary_error,
 			following_error,
 		} => {
-			let first = driver_classifications(primary_error);
-			let next = driver_classifications(following_error);
-			(first.0 || next.0, first.1 || next.1)
+			driver_commit_outcome_is_unknown(primary_error)
+				|| driver_commit_outcome_is_unknown(following_error)
 		}
 		NativeUpgradeDriverError::Ownership(_)
 		| NativeUpgradeDriverError::Ending(_)
@@ -603,6 +577,6 @@ fn driver_classifications(source: &NativeUpgradeDriverError) -> (bool, bool) {
 		| NativeUpgradeDriverError::TargetChanged
 		| NativeUpgradeDriverError::Prerequisites { .. }
 		| NativeUpgradeDriverError::NoProcedure
-		| NativeUpgradeDriverError::LocalClockDomain => (false, false),
+		| NativeUpgradeDriverError::LocalClockDomain => false,
 	}
 }

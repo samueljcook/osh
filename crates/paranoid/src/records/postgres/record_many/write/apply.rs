@@ -9,8 +9,10 @@ use crate::db::{AuditedSql, AuditedSqlBuilder, PgQualifiedTableName};
 use crate::records::{EncodedRecord, RecordMetadata};
 use std::collections::BTreeSet;
 
-const APPLY_LABEL: &str = "db.state_storage.record_many.apply";
-const CLEANUP_LABEL: &str = "db.state_storage.record_many.cleanup";
+use crate::contract::constants::{
+	DB_STATE_STORAGE_RECORD_MANY_APPLY_LABEL as APPLY_LABEL,
+	DB_STATE_STORAGE_RECORD_MANY_CLEANUP_LABEL as CLEANUP_LABEL,
+};
 pub type Row = (i64, Bytea, Bytea);
 pub(super) struct Prepared {
 	sql: AuditedSql,

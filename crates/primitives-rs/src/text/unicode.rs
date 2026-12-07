@@ -140,7 +140,7 @@ pub enum TransformError {
 impl fmt::Display for UnicodeVersion {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		formatter.write_str(match self {
-			Self::V18_0_0 => "18.0.0",
+			Self::V18_0_0 => crate::contract::UNICODE_VERSION_18_0_0,
 		})
 	}
 }
@@ -150,7 +150,7 @@ impl FromStr for UnicodeVersion {
 
 	fn from_str(value: &str) -> Result<Self, Self::Err> {
 		match value {
-			"18.0.0" => Ok(Self::V18_0_0),
+			crate::contract::UNICODE_VERSION_18_0_0 => Ok(Self::V18_0_0),
 			_ => Err(UnsupportedUnicodeVersion),
 		}
 	}

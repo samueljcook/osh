@@ -1,16 +1,18 @@
-import {
-	fillRandomBytes,
-	type RandomBytesError,
-} from "../../random/secure-bytes/index.ts";
-import type { Result } from "../../results/index.ts";
-import { createErrorResult, createSuccessResult } from "../../results/index.ts";
+import * as Result from "effect/Result";
+import { fillRandomBytes } from "../../random/secure-bytes/index.ts";
 import { generateRandomTextIdWithSource } from "./generation.ts";
+import type {
+	RandomTextIdAlphabet,
+	RandomTextIdAlphabetError,
+	RandomTextIdError,
+	RandomTextIdOptions,
+} from "./generation.ts";
 
-declare const RANDOM_ID_ALPHABET: unique symbol;
-
-/** An alphabet of 2–128 distinct ASCII characters, produced by parsing or a named constant. */
-export type RandomTextIdAlphabet = string & {
-	readonly [RANDOM_ID_ALPHABET]: true;
+export type {
+	RandomTextIdAlphabet,
+	RandomTextIdAlphabetError,
+	RandomTextIdError,
+	RandomTextIdOptions,
 };
 
 /** Explicit alphabet choices; custom alphabets use parseRandomTextIdAlphabet. */
@@ -24,22 +26,6 @@ export const RANDOM_TEXT_ID_ALPHABETS = {
 		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" as RandomTextIdAlphabet,
 } as const;
 
-/** A malformed random-ID alphabet. */
-export type RandomTextIdAlphabetError =
-	| { readonly kind: "invalid-alphabet-length" }
-	| {
-			readonly kind:
-				| "non-ascii-alphabet"
-				| "duplicate-alphabet-character";
-			readonly index: number;
-	  };
-
-/** A malformed identifier length or alphabet, or a secure-randomness failure. */
-export type RandomTextIdError =
-	| { readonly kind: "invalid-length" }
-	| RandomTextIdAlphabetError
-	| RandomBytesError;
-
 /**
  * Parses distinct ASCII characters without normalization or case conversion.
  * Explicit whitespace and control characters are allowed. Duplicate characters
@@ -47,33 +33,26 @@ export type RandomTextIdError =
  */
 export function parseRandomTextIdAlphabet(
 	symbols: string,
-): Result<RandomTextIdAlphabet, RandomTextIdAlphabetError> {
+): Result.Result<RandomTextIdAlphabet, RandomTextIdAlphabetError> {
 	if (symbols.length < 2 || symbols.length > 128) {
-		return createErrorResult({ kind: "invalid-alphabet-length" });
+		return Result.fail({ kind: "invalid-alphabet-length" });
 	}
 	const seen = new Set<number>();
 	for (let index = 0; index < symbols.length; index += 1) {
 		const code = symbols.charCodeAt(index);
 		if (code > 127) {
-			return createErrorResult({ kind: "non-ascii-alphabet", index });
+			return Result.fail({ kind: "non-ascii-alphabet", index });
 		}
 		if (seen.has(code)) {
-			return createErrorResult({
+			return Result.fail({
 				kind: "duplicate-alphabet-character",
 				index,
 			});
 		}
 		seen.add(code);
 	}
-	return createSuccessResult(symbols as RandomTextIdAlphabet);
+	return Result.succeed(symbols as RandomTextIdAlphabet);
 }
-
-/** Explicit alphabet and character count for a random text identifier. */
-export type RandomTextIdOptions = {
-	readonly alphabet: RandomTextIdAlphabet;
-	/** A positive safe integer. ASCII character and byte counts are equal. */
-	readonly length: number;
-};
 
 /**
  * Generates exactly length characters with unbiased secure sampling. The result
@@ -86,13 +65,13 @@ export type RandomTextIdOptions = {
  */
 export function generateRandomTextId(
 	options: RandomTextIdOptions,
-): Result<string, RandomTextIdError> {
+): Result.Result<string, RandomTextIdError> {
 	const alphabet = parseRandomTextIdAlphabet(options.alphabet);
-	if (alphabet.kind === "error") {
+	if (Result.isFailure(alphabet)) {
 		return alphabet;
 	}
 	return generateRandomTextIdWithSource(
-		{ alphabet: alphabet.value, length: options.length },
+		{ alphabet: alphabet.success, length: options.length },
 		fillRandomBytes,
 	);
 }

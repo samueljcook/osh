@@ -76,7 +76,7 @@ impl Address {
 			addressing_key,
 			key_derivation::Context {
 				salt: b"",
-				purpose: b"primitives-rs/keyed-content-address/v1",
+				purpose: crate::contract::CRYPTO_KEYED_CONTENT_ADDRESS_V1_PURPOSE,
 				fields: &[input.context, input.content],
 			},
 			&mut bytes[1..],

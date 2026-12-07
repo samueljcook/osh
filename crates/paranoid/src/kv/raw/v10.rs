@@ -1,6 +1,5 @@
-pub(crate) const KV_SCHEMA_COMPONENT: &str = "kv";
+pub(crate) use crate::contract::constants::{KV_SCHEMA_COMPONENT, KV_SCHEMA_FINGERPRINT};
 const KV_SCHEMA_VERSION: i32 = 1;
-const KV_SCHEMA_FINGERPRINT: &str = "paranoid.kv.v1";
 mod operation_names;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -22,4 +21,4 @@ pub(crate) use schema::{
 	validate_recorded_kv_schema_in_current_transaction,
 };
 
-pub(crate) use sql::slot::{append_source_slot_candidate, append_source_slot_seed};
+pub(crate) use sql::{append_source_slot_candidate, append_source_slot_seed};

@@ -2,6 +2,7 @@ use super::{
 	LocalEnvVault, VaultEditSession, VaultError, VaultLimits,
 	record::{AuthenticatedVault, CheckedVault, RawStoredVault, json_limits},
 };
+use crate::contract::{IGNORE_CONTENT, IGNORE_FILE, LOCK_FILE, VAULT_FILE};
 use primitives_rs::fs::{
 	CreateDirOptions, Dir, Durability, PermissionChangeOptions, Permissions, RelativePath,
 	UnixMode, WriteError, WriteMode, WriteOptions,
@@ -11,10 +12,6 @@ use primitives_rs::processes::local_locks::{LockOptions, ProcessLock};
 use primitives_rs::serialization::json::{self as json, JsonFormat, SerializeOptions};
 use std::io;
 
-const VAULT_FILE: &str = "vault.json";
-const LOCK_FILE: &str = "vault.lock";
-const IGNORE_FILE: &str = ".gitignore";
-const IGNORE_CONTENT: &[u8] = b"*\n";
 const PERMISSION_OPTIONS: PermissionChangeOptions = PermissionChangeOptions { synchronize: true };
 
 const fn write_options(mode: WriteMode) -> WriteOptions {
@@ -31,10 +28,27 @@ impl LocalEnvVault {
 			.root_dir
 			.open_dir(&self.relative_vault_path)
 			.map_err(map_missing)?;
-		dir.restrict_permissions_to_owner(PERMISSION_OPTIONS)?;
+		dir.verify_owner_only_permissions()?;
 		Ok(dir)
 	}
-	pub(super) fn lock_dir(&self) -> Result<(Dir, ProcessLock), VaultError> {
+	pub(super) fn lock_existing_dir(&self) -> Result<(Dir, ProcessLock), VaultError> {
+		let dir = self.open_dir()?;
+		// Verify that a vault file exists before touching the lock file so editing a missing
+		// vault never creates lock files in an empty or absent directory.
+		drop(
+			dir.open_file(&relative_path(VAULT_FILE))
+				.map_err(map_missing)?,
+		);
+		let lock = ProcessLock::try_acquire(
+			&dir,
+			&relative_path(LOCK_FILE),
+			LockOptions {
+				permissions: Permissions::Unix(UnixMode::OWNER_READ_WRITE),
+			},
+		)?;
+		Ok((dir, lock))
+	}
+	pub(super) fn create_and_lock_dir(&self) -> Result<(Dir, ProcessLock), VaultError> {
 		let dir = self.root_dir.create_dir_all(
 			&self.relative_vault_path,
 			CreateDirOptions {
@@ -61,8 +75,6 @@ impl LocalEnvVault {
 	}
 	pub(super) fn read_record(&self, dir: &Dir) -> Result<CheckedVault, VaultError> {
 		let path = relative_path(VAULT_FILE);
-		dir.restrict_file_permissions_to_owner(&path, PERMISSION_OPTIONS)
-			.map_err(map_missing)?;
 		let bytes = dir
 			.read_secret_file(
 				&path,

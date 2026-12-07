@@ -206,9 +206,9 @@ mod transaction_sql;
 pub(crate) use audited_sql::AuditedSqlBuilder;
 pub use audited_sql::{AuditedSql, AuditedSqlArgument};
 pub(crate) use catalog::{
-	MigrationObjectIdentifierInput, PG_COLUMN_METADATA_SQL, PG_SINGLE_COLUMN_INDEX_EXISTS_SQL,
-	PG_USABLE_SINGLE_COLUMN_UNIQUE_INDEX_EXISTS_SQL, TIMESTAMPTZ_OPERATOR_CLASS,
-	builtin_btree_index_conditions, migration_object_identifier,
+	IndexCreationMode, MigrationObjectIdentifierInput, PG_COLUMN_METADATA_SQL,
+	PG_SINGLE_COLUMN_INDEX_EXISTS_SQL, PG_USABLE_SINGLE_COLUMN_UNIQUE_INDEX_EXISTS_SQL,
+	TIMESTAMPTZ_OPERATOR_CLASS, builtin_btree_index_conditions, migration_object_identifier,
 };
 pub use database::{Database, WriteDatabase};
 pub(crate) use error::{

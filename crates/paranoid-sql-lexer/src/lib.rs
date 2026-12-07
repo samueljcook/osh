@@ -1,35 +1,58 @@
 //! PostgreSQL lexical rules for Paranoid's SQL macro, queries, and transaction checks.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
+#![deny(rustdoc::broken_intra_doc_links)]
 
-#[derive(Clone, Copy)]
+/// Options that control how [`PgLexer`] classifies PostgreSQL string literals.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PgLexerOptions {
+	/// Literal scanning mode applied to ordinary single-quoted strings.
 	pub literal_mode: PgLiteralMode,
 }
 
 /// Portable templates require unambiguous literals. Execution checks inspect both ambient
 /// interpretations of ordinary strings without changing explicit escape-string semantics.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PgLiteralMode {
+	/// Rejects backslashes in ordinary strings so the SQL does not depend on
+	/// `standard_conforming_strings`.
 	Portable,
-	Execution { ordinary_backslash_escapes: bool },
+	/// Scans ordinary strings under one concrete `standard_conforming_strings` setting.
+	Execution {
+		/// When true, backslashes escape the next byte inside ordinary single-quoted strings.
+		ordinary_backslash_escapes: bool,
+	},
 }
 
+/// One lexical slice emitted by [`PgLexer`].
 #[derive(Debug, Eq, PartialEq)]
 pub enum PgLexeme<'sql> {
+	/// Unprotected SQL code outside comments, string constants, and quoted identifiers.
 	Code(&'sql str),
+	/// A comment, string constant, dollar-quoted string, or quoted identifier.
 	Protected(&'sql str),
 }
 
+/// Lexical rejection returned by [`PgLexer`] when input SQL is malformed or ambiguous.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PgLexError {
+	/// A single-quoted string literal ended before its closing quote.
 	UnterminatedStringLiteral,
+	/// An ordinary string literal contained a backslash in portable mode.
 	OrdinaryStringBackslash,
+	/// An `E'...'` escape string contained `\'`, which depends on `backslash_quote`.
 	EscapeStringBackslashQuote,
+	/// A double-quoted identifier ended before its closing quote.
 	UnterminatedQuotedIdentifier,
+	/// Block-comment nesting exceeded the scanner limit.
 	TooManyNestedBlockComments,
+	/// A `/* ... */` block comment ended before all nested levels closed.
 	UnterminatedBlockComment,
+	/// A dollar-quoted string ended before its matching closing tag.
 	UnterminatedDollarQuotedString,
+	/// A `$` immediately followed a numeric token containing letters or underscores, such as
+	/// `1e5$`, where PostgreSQL versions disagree on tokenization.
 	AmbiguousDollarAfterNumber,
 }
 
@@ -68,6 +91,7 @@ impl CodeEnd {
 	}
 }
 
+/// Streaming PostgreSQL lexical scanner that partitions SQL into code and protected tokens.
 pub struct PgLexer<'sql> {
 	sql: &'sql str,
 	state: PgLexerState,
@@ -99,6 +123,7 @@ enum PgLexerState {
 }
 
 impl<'sql> PgLexer<'sql> {
+	/// Scans a complete SQL statement with `options`.
 	pub fn new(sql: &'sql str, options: PgLexerOptions) -> Self {
 		Self::start(sql, LexerInput::Statement(options.literal_mode))
 	}
@@ -344,7 +369,7 @@ fn continued_string_start(bytes: &[u8], mut index: usize) -> Option<usize> {
 				continuation = Continuation::AfterNewline;
 				index += 1;
 			}
-			Some(b' ' | b'\t' | 0x0b | 0x0c) => index += 1,
+			Some(&byte) if is_pg_ascii_whitespace(byte) => index += 1,
 			Some(b'-') if bytes.get(index + 1) == Some(&b'-') => {
 				index = line_comment_end(bytes, index)
 			}
@@ -431,10 +456,12 @@ fn dollar_quote_delimiter_end(bytes: &[u8], start: usize) -> Option<usize> {
 	None
 }
 
+/// Returns whether PostgreSQL lexes `byte` as a continuation byte of an unquoted SQL identifier.
 pub fn is_identifier_byte(byte: u8) -> bool {
 	byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || byte >= 0x80
 }
 
+/// Returns whether PostgreSQL lexes `byte` as the first byte of an unquoted SQL identifier.
 pub fn is_identifier_start_byte(byte: u8) -> bool {
 	byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80
 }

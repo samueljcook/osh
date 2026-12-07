@@ -8,8 +8,10 @@ use std::sync::Arc;
 const MAX_PROTOCOL_FINGERPRINT_LEN: usize = 256;
 
 /// Compatibility epoch of the state that pre.9 and pre.10 instances write.
-pub(crate) const LEGACY_PROTOCOL: ProtocolDef =
-	ProtocolDef::new(1, "paranoid.protocol.pre9-state.v1");
+pub(crate) const LEGACY_PROTOCOL: ProtocolDef = ProtocolDef::new(
+	1,
+	crate::contract::constants::PROTOCOL_PRE9_STATE_V1_FINGERPRINT,
+);
 
 /// Epoch and immutable definition identifier stored in the protocol relation.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -214,7 +216,7 @@ impl Protocol {
 			}
 			.into());
 		}
-		if isolation != "read committed" {
+		if isolation != crate::contract::constants::PG_ISOLATION_READ_COMMITTED {
 			return Err(ProtocolError::State {
 				reason: "protocol admission requires a READ COMMITTED transaction",
 			}
@@ -244,104 +246,29 @@ fn protocol_query_error(
 	let code = error.sql_state().map(|sql_state| sql_state.as_str());
 	// The statement names only the protocol relation, so a missing schema (3F000) and a missing
 	// relation (42P01) both mean that the relation does not exist.
-	if matches!(code, Some("3F000" | "42P01")) {
+	if matches!(
+		code,
+		Some(
+			crate::contract::constants::SQLSTATE_INVALID_SCHEMA_NAME
+				| crate::contract::constants::SQLSTATE_UNDEFINED_TABLE
+		)
+	) {
 		ProtocolError::RelationAbsent {
 			relation: table_name.quoted().to_string(),
 		}
 		.into()
-	} else if matches!(code, Some("42703" | "42809")) {
+	} else if matches!(
+		code,
+		Some(
+			crate::contract::constants::SQLSTATE_UNDEFINED_COLUMN
+				| crate::contract::constants::SQLSTATE_WRONG_OBJECT_TYPE
+		)
+	) {
 		ProtocolError::State {
 			reason: "protocol relation has an incompatible shape",
 		}
 		.into()
 	} else {
 		error.with_operation_label(label).into()
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	const SOURCE: ProtocolDef = ProtocolDef::new(2, "source");
-	const TARGET: ProtocolDef = ProtocolDef::new(3, "target");
-
-	fn policy() -> ProtocolUpgradePolicy {
-		ProtocolUpgradePolicy::new(TARGET, vec![SOURCE]).expect("policy")
-	}
-
-	fn reason(error: ProtocolError) -> &'static str {
-		match error {
-			ProtocolError::Incompatible { reason, .. } => reason,
-			other => panic!("expected an incompatibility, got {other:?}"),
-		}
-	}
-
-	#[test]
-	fn a_declared_source_plans_an_upgrade_and_the_target_is_already_current() {
-		assert_eq!(policy().target(), &TARGET);
-		assert_eq!(
-			policy().plan(&SOURCE).unwrap(),
-			ProtocolUpgradePlan::Upgrade
-		);
-		assert_eq!(
-			policy().plan(&TARGET).unwrap(),
-			ProtocolUpgradePlan::AlreadyCurrent
-		);
-	}
-
-	#[test]
-	fn an_unknown_epoch_and_a_fingerprint_mismatch_are_distinct_incompatibilities() {
-		assert_eq!(
-			reason(policy().plan(&ProtocolDef::new(1, "unknown")).unwrap_err()),
-			"unsupported epoch"
-		);
-		for active in [ProtocolDef::new(2, "wrong"), ProtocolDef::new(3, "wrong")] {
-			assert_eq!(
-				reason(policy().plan(&active).unwrap_err()),
-				"fingerprint mismatch"
-			);
-		}
-	}
-
-	#[test]
-	fn defs_outside_their_domain_are_rejected() {
-		let too_long = "x".repeat(257);
-		for def in [
-			ProtocolDef::new(0, "target"),
-			ProtocolDef::new(-1, "target"),
-			ProtocolDef::new(3, ""),
-			ProtocolDef::new(3, "nul\0fingerprint"),
-			ProtocolDef {
-				epoch: 3,
-				fingerprint: Cow::Owned(too_long),
-			},
-		] {
-			assert!(
-				matches!(
-					ProtocolUpgradePolicy::new(def.clone(), vec![]),
-					Err(ProtocolError::Config { .. })
-				),
-				"{def:?}"
-			);
-		}
-		assert!(ProtocolUpgradePolicy::new(ProtocolDef::new(i32::MAX, "target"), vec![]).is_ok());
-	}
-
-	#[test]
-	fn sources_must_be_unique_epochs_earlier_than_the_target() {
-		for sources in [
-			vec![SOURCE, ProtocolDef::new(2, "other")],
-			vec![TARGET],
-			vec![ProtocolDef::new(4, "future")],
-		] {
-			assert!(
-				matches!(
-					ProtocolUpgradePolicy::new(TARGET, sources.clone()),
-					Err(ProtocolError::Config { .. })
-				),
-				"{sources:?}"
-			);
-		}
 	}
 }

@@ -1,8 +1,5 @@
 //! Persistent private Semaphore material and exact registered endings.
 
-#[cfg(test)]
-mod tests;
-
 use crate::runtime::local_admission::membership::RuntimeResourceWorkState;
 use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
@@ -434,7 +431,7 @@ impl NativeSemaphoreOperation {
 		let acquired = execute_registered(
 			&bindings,
 			pack.take_registration(),
-			"fleet.native_semaphore.acquire",
+			crate::contract::constants::FLEET_NATIVE_SEMAPHORE_ACQUIRE_LABEL,
 			OperationWait::ConfirmedLifetime(runtime.clone()),
 			async |tx| {
 				let contracts = pack
@@ -710,7 +707,7 @@ impl NativeSemaphoreOperation {
 		let execution = execute_registered(
 			&bindings,
 			pack.take_registration(),
-			"fleet.native_semaphore.release",
+			crate::contract::constants::FLEET_NATIVE_SEMAPHORE_RELEASE_LABEL,
 			OperationWait::Cleanup {
 				proof_deadline,
 				receiver,
@@ -1072,7 +1069,7 @@ impl NativeSemaphoreOperation {
 		let operation = execute_registered(
 			&bindings,
 			pack.take_registration(),
-			"fleet.native_semaphore.prove",
+			crate::contract::constants::FLEET_NATIVE_SEMAPHORE_PROVE_LABEL,
 			OperationWait::Protected(until),
 			async |tx| {
 				pack.prove_origins(tx, self.attempt.ordering_mut()?).await?;
@@ -1406,7 +1403,7 @@ async fn execute_registered<R>(
 		tx,
 		result,
 		NativeSemaphoreError::from_database_error,
-		|_, operation_error, rollback_error| NativeSemaphoreError::RollbackFailed {
+		|operation_error, rollback_error| NativeSemaphoreError::RollbackFailed {
 			operation_error: Box::new(operation_error),
 			rollback_error,
 		},

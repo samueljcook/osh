@@ -74,7 +74,7 @@ pub(crate) enum NativeQueueGroupError {
 	#[error("native Queue canonical group mutation failed")]
 	GroupMutation(#[source] GroupMutationError<StateStorageError>),
 	#[error("native Queue database work failed")]
-	Database(DatabaseError),
+	Database(#[source] DatabaseError),
 	#[error("a native Queue job key is not a job identifier")]
 	InvalidJobKey,
 	#[error("a native Queue job record cannot be read")]
@@ -102,7 +102,7 @@ pub(crate) enum NativeQueueGroupError {
 	#[error("native Queue operation returned an unexpected outcome: {0}")]
 	UnexpectedOutcome(String),
 	#[error("native Queue transaction protocol failed")]
-	Protocol(ProtocolError),
+	Protocol(#[source] ProtocolError),
 	#[error("native Queue work failed and rollback also failed")]
 	RollbackFailed {
 		#[source]

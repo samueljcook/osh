@@ -232,23 +232,35 @@ impl Transaction<'_> {
 pub(super) fn read_auto_vacuum_mode(
 	connection: &rusqlite::Connection,
 ) -> rusqlite::Result<AutoVacuumMode> {
-	connection.pragma_query_value(Some("main"), "auto_vacuum", |row| {
-		match row.get::<_, i64>(0)? {
+	connection.pragma_query_value(
+		Some(crate::contract::SQLITE_MAIN_SCHEMA),
+		"auto_vacuum",
+		|row| match row.get::<_, i64>(0)? {
 			0 => Ok(AutoVacuumMode::None),
 			1 => Ok(AutoVacuumMode::Full),
 			2 => Ok(AutoVacuumMode::Incremental),
 			value => Err(rusqlite::Error::IntegralValueOutOfRange(0, value)),
-		}
-	})
+		},
+	)
 }
 
 fn read_page_stats(connection: &rusqlite::Connection) -> rusqlite::Result<PageStats> {
 	// Reading page_count establishes the snapshot before inspecting the mode.
-	let total_pages =
-		connection.pragma_query_value(Some("main"), "page_count", |row| row.get(0))?;
-	let free_pages =
-		connection.pragma_query_value(Some("main"), "freelist_count", |row| row.get(0))?;
-	let page_size = connection.pragma_query_value(Some("main"), "page_size", |row| row.get(0))?;
+	let total_pages = connection.pragma_query_value(
+		Some(crate::contract::SQLITE_MAIN_SCHEMA),
+		"page_count",
+		|row| row.get(0),
+	)?;
+	let free_pages = connection.pragma_query_value(
+		Some(crate::contract::SQLITE_MAIN_SCHEMA),
+		"freelist_count",
+		|row| row.get(0),
+	)?;
+	let page_size = connection.pragma_query_value(
+		Some(crate::contract::SQLITE_MAIN_SCHEMA),
+		"page_size",
+		|row| row.get(0),
+	)?;
 	Ok(PageStats {
 		auto_vacuum: read_auto_vacuum_mode(connection)?,
 		page_size,

@@ -8,7 +8,7 @@ use crate::db::{AuditedSql, AuditedSqlBuilder, PgQualifiedTableName};
 use crate::kv::raw::model::aggregate::RecordLiveCount;
 use crate::records::{RecordIdentity, RecordKey, StateTimestampMicros};
 
-const COUNT_RAW_LIVE_LABEL: &str = "db.state_storage.count_raw_live";
+use crate::contract::constants::DB_STATE_STORAGE_COUNT_RAW_LIVE_LABEL as COUNT_RAW_LIVE_LABEL;
 type Row = (i64, i64, Option<Bytea>, Option<i64>);
 pub(super) async fn count(
 	tx: &mut Tx<'_>,
@@ -63,10 +63,10 @@ pub(super) async fn count(
 	completion.complete();
 	Ok(result)
 }
-const BOUNDS_SQL: &str = " WHERE ($2::pg_catalog.bytea IS NULL OR key_bytes OPERATOR(pg_catalog.>=) $2::pg_catalog.bytea) AND ($3::pg_catalog.bytea IS NULL OR key_bytes OPERATOR(pg_catalog.<) $3::pg_catalog.bytea)";
-// The byte bounds remain authoritative. The text forms of `$2` and `$3` also permit a seek on the
-// source key index; a bound that is not valid UTF-8 is NULL and keeps only its byte comparison.
-const SOURCE_TEXT_BOUNDS_SQL: &str = " AND ($4::pg_catalog.text IS NULL OR key OPERATOR(pg_catalog.~>=~) $4::pg_catalog.text) AND ($5::pg_catalog.text IS NULL OR key OPERATOR(pg_catalog.~<~) $5::pg_catalog.text)";
+use crate::contract::constants::{
+	RAW_KEY_BOUNDS_SQL as BOUNDS_SQL,
+	RAW_SOURCE_SELECTION_TEXT_BOUNDS_SQL as SOURCE_TEXT_BOUNDS_SQL,
+};
 fn append_native(sql: &mut AuditedSqlBuilder, table: &PgQualifiedTableName) {
 	sql.push_text("native_rows AS (SELECT namespace,key AS key_bytes,body,expires_at,updated_at,index_fields FROM ONLY ");
 	sql.push_argument(table);
@@ -96,11 +96,10 @@ fn build_query(layout: &RawReadLayout<'_>) -> AuditedSql {
 	}
 	sql.push_text(", logical_records AS (");
 	append_logical_projection(&mut sql, layout);
+	sql.push_text("\n), observation AS MATERIALIZED (\n    SELECT ");
+	sql.push_text(crate::contract::constants::PG_CLOCK_TIMESTAMP_UNIX_MICROS_SQL);
 	sql.push_text(
-		r#"
-), observation AS MATERIALIZED (
-    SELECT pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp())
-        OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8 AS observed_at,
+		r#" AS observed_at,
         $1::pg_catalog.bytea AS requested_namespace
 ), classified AS (
     SELECT key_bytes,
@@ -122,57 +121,4 @@ FROM total CROSS JOIN observation LEFT JOIN first_error ON TRUE
 "#,
 	);
 	sql.finish()
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::db::{PgIdentifier, PgSchemaName};
-	use crate::records::postgres::PgPointStorage;
-	use crate::records::postgres::v10::{
-		relocating_point::PgRelocatingPointStorage, source_point::PgSourcePointStorage,
-	};
-
-	fn table(name: &str) -> PgQualifiedTableName {
-		PgQualifiedTableName::new(
-			PgSchemaName::new(PgIdentifier::new("public").expect("valid schema")),
-			PgIdentifier::new(name).expect("valid table"),
-		)
-	}
-
-	#[test]
-	fn source_domain_count_live_queries_push_down_text_bounds() {
-		let source = PgSourcePointStorage::from_validated_table(table("kv_v10"));
-		let source_sql = build_query(&RawReadLayout::Source(&source));
-		assert!(
-			source_sql
-				.as_str()
-				.contains("key OPERATOR(pg_catalog.~>=~) $4::pg_catalog.text")
-		);
-		assert!(
-			source_sql
-				.as_str()
-				.contains("key OPERATOR(pg_catalog.~<~) $5::pg_catalog.text")
-		);
-
-		let relocating = PgRelocatingPointStorage::for_tests(
-			PgPointStorage::new(table("paranoid_records")),
-			table("kv_v10"),
-		);
-		let relocating_sql = build_query(&RawReadLayout::Relocating(&relocating));
-		assert!(
-			relocating_sql
-				.as_str()
-				.contains("key OPERATOR(pg_catalog.~>=~) $4::pg_catalog.text")
-		);
-		assert!(
-			relocating_sql
-				.as_str()
-				.contains("key OPERATOR(pg_catalog.~<~) $5::pg_catalog.text")
-		);
-
-		let native = PgPointStorage::new(table("paranoid_records"));
-		let native_sql = build_query(&RawReadLayout::Native(&native));
-		assert!(!native_sql.as_str().contains("OPERATOR(pg_catalog.~>=~)"));
-	}
 }

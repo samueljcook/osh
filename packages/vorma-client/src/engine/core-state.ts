@@ -1,22 +1,21 @@
-import type { HistoryPosition } from "../dom/history.js";
-import type { ScrollTarget } from "../dom/scroll.js";
-import type { PageStylesheets } from "../dom/stylesheets.js";
-import type { AnyPatternMatch } from "../protocol/generated-types.js";
+import type * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
+import type { HistoryPosition } from "../dom/history.ts";
+import type { ScrollTarget } from "../dom/scroll.ts";
+import type { AnyPatternMatch } from "../protocol/generated-types.ts";
+import type { ClientOutputResources } from "./client-output-resources.ts";
+import type { NavError } from "./errors.ts";
+import type { PreparedPage } from "./prepare.ts";
 import type {
+	ActiveApiEndpointCall,
 	BuildSkew,
-	ClientState,
 	CommitReason,
 	NavResult,
 	PageError,
-} from "../protocol/results.js";
-import type { RendererNeutralViewDef } from "../protocol/views.js";
-import type {
-	DocumentAttrs,
-	HeadSections,
-	PageServerFailure,
-	RouteRecord,
-} from "../protocol/wire.js";
-import type { ClientOutputResources } from "./client-output-resources.js";
+	PendingNav,
+	RevalidationState,
+} from "./types.ts";
+import type { RendererNeutralViewDef } from "./views.ts";
 
 export type Lifecycle =
 	| "pre-boot"
@@ -44,42 +43,38 @@ export type RouteEntry = {
 
 /** A page's failure and the position of the first position that cannot render. */
 export type FrameError = {
+	/** Zero-based index of the first route position that failed. */
 	readonly positionIndex: number;
+	/** Route pattern at `positionIndex`, or `undefined` when unavailable (such as a boot failure). */
 	readonly pattern: string | undefined;
+	/** Structured page error value rendered by the active error component. */
 	readonly error: PageError;
 };
 
 /** The committed page: what the screen shows and what the public page state describes. */
-export type Frame = {
+export type Frame = Pick<
+	PreparedPage,
+	| "historyState"
+	| "entries"
+	| "error"
+	| "head"
+	| "documentAttrs"
+	| "stylesheets"
+	| "preparedAt"
+	| "readSequence"
+	| "records"
+	| "serverFailure"
+> & {
 	/** Advances with each frame, so that a late render failure can be matched to the frame that failed. */
 	readonly revision: number;
 	readonly href: string;
-	readonly historyState: unknown;
 	/** The history entry's key; undefined when the entry predates the client. */
 	readonly entryKey: string | undefined;
 	/** The history entry's position; undefined when Vorma did not write the entry. */
 	readonly entryPosition: HistoryPosition | undefined;
 	/** The history entry's index in the Navigation API's entries; undefined where the browser has no Navigation API. */
 	readonly entryNavigationIndex: number | undefined;
-	readonly entries: ReadonlyArray<RouteEntry>;
-	readonly error: FrameError | undefined;
-	readonly head: HeadSections;
-	/** The attributes of `html`, `head`, and `body` that Vorma set for this frame. */
-	readonly documentAttrs: DocumentAttrs;
-	/** The page's managed stylesheets, which a later commit of the same page applies again. */
-	readonly stylesheets: PageStylesheets;
 	readonly commitReason: CommitReason;
-	/**
-	 * The time at which the page's preparation completed, after its read, its
-	 * modules, and its client loaders. Revalidation on window focus measures the
-	 * page's age from it.
-	 */
-	readonly preparedAt: number;
-	/** The sequence of the read that produced the frame. */
-	readonly readSequence: number;
-	/** Route records from the server answer, retained so client loaders can re-run on historyState changes without refetching. */
-	readonly records: ReadonlyArray<RouteRecord>;
-	readonly serverFailure: PageServerFailure | undefined;
 	/** Explicitly declared client-only search parameter keys active on this frame. */
 	readonly clientOnlySearchParams: ReadonlySet<string>;
 	/**
@@ -91,13 +86,16 @@ export type Frame = {
 	readonly scrollIntent: ScrollTarget | undefined;
 };
 
-/** The internal state record. The public `ClientState` is derived from it. */
+/** The engine keeps the prepared read's identity when it commits the page. */
+export type CommittedFrame = Frame & PreparedPage;
+
+/** The internal state record stored in `coreStateAtom`. Public atoms derive from it. */
 export type CoreSlices = {
-	readonly nav: ClientState["nav"];
-	readonly lastNavResult: NavResult | undefined;
-	readonly revalidation: ClientState["revalidation"];
-	readonly prefetches: ClientState["prefetches"];
-	readonly apiEndpointCalls: ClientState["apiEndpointCalls"];
+	readonly nav: PendingNav | undefined;
+	readonly lastNavResult: Exit.Exit<NavResult, NavError> | undefined;
+	readonly revalidation: RevalidationState;
+	readonly prefetches: ReadonlyArray<{ readonly href: string }>;
+	readonly apiEndpointCalls: ReadonlyArray<ActiveApiEndpointCall>;
 	readonly workIndicatorVisible: boolean;
 	readonly buildSkew: BuildSkew | undefined;
 };
@@ -108,8 +106,14 @@ export type CoreState = CoreSlices &
 				readonly lifecycle: "pre-boot" | "booting";
 				readonly frame: undefined;
 		  }
-		| { readonly lifecycle: "ready" | "boot-failed"; readonly frame: Frame }
-		| { readonly lifecycle: "disposed"; readonly frame: Frame | undefined }
+		| {
+				readonly lifecycle: "ready" | "boot-failed";
+				readonly frame: CommittedFrame;
+		  }
+		| {
+				readonly lifecycle: "disposed";
+				readonly frame: CommittedFrame | undefined;
+		  }
 	);
 
 export const INITIAL_CORE_STATE: CoreState = {
@@ -119,7 +123,7 @@ export const INITIAL_CORE_STATE: CoreState = {
 	lastNavResult: undefined,
 	revalidation: {
 		phase: "idle",
-		lastResult: undefined,
+		lastResult: Option.none(),
 	},
 	prefetches: [],
 	apiEndpointCalls: [],

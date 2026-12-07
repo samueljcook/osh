@@ -1,4 +1,5 @@
 use super::{EncodeError, Event, encode_event};
+use crate::contract::{SSE_CACHE_CONTROL, SSE_KEEPALIVE_FRAME, SSE_MEDIA_TYPE};
 use bytes::Bytes;
 use http::{
 	Response,
@@ -215,7 +216,9 @@ impl<E> HttpBody for Body<E> {
 			} else {
 				delivery.keepalive = None;
 			}
-			return Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b":\n\n")))));
+			return Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(
+				SSE_KEEPALIVE_FRAME,
+			)))));
 		}
 		Poll::Pending
 	}
@@ -244,7 +247,7 @@ where
 		|| options.keepalive_interval.is_some_and(|interval| {
 			interval.is_zero()
 				|| Instant::now().checked_add(interval).is_none()
-				|| options.max_frame_size.get() < 3
+				|| options.max_frame_size.get() < SSE_KEEPALIVE_FRAME.len()
 		}) {
 		return Err(ServerOptionsError);
 	}
@@ -280,9 +283,9 @@ where
 	let mut response = Response::new(body);
 	response
 		.headers_mut()
-		.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+		.insert(CONTENT_TYPE, HeaderValue::from_static(SSE_MEDIA_TYPE));
 	response
 		.headers_mut()
-		.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+		.insert(CACHE_CONTROL, HeaderValue::from_static(SSE_CACHE_CONTROL));
 	Ok(response)
 }

@@ -24,30 +24,14 @@ use super::super::{
 use crate::db::{DatabaseOperationKind, Tx, owned_portable_query_as};
 use crate::queue::{QueueInitialSourcePoliciesFields, QueueInitialSourceSelection};
 
-const DATABASE_ENCODING_LABEL: &str = "db.native_installation.read_database_encoding";
-const DATABASE_ENCODING_SQL: &str = "SELECT pg_catalog.getdatabaseencoding()::pg_catalog.text";
-
-/// The database encodings in which Paranoid can import and read v10 tables.
-///
-/// The v10 KV, Fleet state, and lease tables store keys as `text` with the collation "C" or
-/// "POSIX", which orders keys by the bytes that the database stores. Moving the v10 records
-/// pages through the keys in that order and requires their UTF-8 bytes to increase, and
-/// Paranoid connects with `client_encoding = 'UTF8'`. Only `UTF8` and `SQL_ASCII` satisfy both
-/// requirements:
-///
-/// - In `UTF8`, the stored bytes are validated UTF-8 bytes.
-/// - In `SQL_ASCII`, PostgreSQL stores the bytes that each client sends without character-set
-///   conversion, and `pg_catalog.convert_to(key, 'UTF8')` copies those raw bytes without UTF-8
-///   validation. Rust `str::from_utf8` validates decoded keys, so a key with bytes that are not
-///   valid UTF-8 fails key decoding with an error.
-///
-/// `LATIN1` orders characters U+0000 through U+00FF by code point, which matches UTF-8 order on
-/// that subset, but `client_encoding = 'UTF8'` causes PostgreSQL to abort statements with
-/// SQLSTATE `22P05` when any parameter contains a character above U+00FF. Other single-byte
-/// encodings, such as `WIN1252`, also store characters in an order that differs from UTF-8:
-/// `WIN1252` stores `€` as `0x80` and `é` as `0xE9`, so `WIN1252` orders `€` before `é`, whereas
-/// UTF-8 orders `é` (`C3 A9`) before `€` (`E2 82 AC`).
-const UTF8_ORDERED_ENCODINGS: [&str; 2] = ["UTF8", "SQL_ASCII"];
+use crate::contract::constants::{
+	DB_NATIVE_INSTALLATION_DISCOVER_RECORDED_SOURCE_DESCRIPTOR_LABEL,
+	DB_NATIVE_INSTALLATION_OPEN_RECORDED_IMPORTED_LABEL,
+	DB_NATIVE_INSTALLATION_PREPARE_IMPORTED_LABEL,
+	DB_NATIVE_INSTALLATION_READ_DATABASE_ENCODING_LABEL as DATABASE_ENCODING_LABEL,
+	PG_DATABASE_ENCODING_SQL as DATABASE_ENCODING_SQL,
+	PG_UTF8_ORDERED_ENCODINGS as UTF8_ORDERED_ENCODINGS,
+};
 
 /// Fails unless the database's encoding is one of [`UTF8_ORDERED_ENCODINGS`]. A database's
 /// encoding never changes, so one check in each import and in each opening of an installation
@@ -133,7 +117,7 @@ impl PgRecordedImportedInstallation {
 		let queue_imports = options.queue_source.defs();
 		let descriptor = run_transaction_write(
 			control_pool,
-			"db.native_installation.prepare_imported",
+			DB_NATIVE_INSTALLATION_PREPARE_IMPORTED_LABEL,
 			async |tx| {
 				acquire_transaction_lock(tx).await?;
 				super::super::create_absent_schemas(tx, &bindings).await?;
@@ -193,7 +177,6 @@ impl PgRecordedImportedInstallation {
 						queue_layout: descriptor.layout().queue_layout(),
 						queue_imports,
 					},
-					bindings.queue(),
 					options.fleet_scalar_code,
 				)?;
 				let binding = declaration.bind(
@@ -269,7 +252,7 @@ impl PgRecordedImportedInstallation {
 		let reader = InstallationControlReader::new(bindings.control.identity().clone());
 		let (source, installation_id) = run_transaction_read(
 			control_pool,
-			"db.native_installation.discover_recorded_source_descriptor",
+			DB_NATIVE_INSTALLATION_DISCOVER_RECORDED_SOURCE_DESCRIPTOR_LABEL,
 			async |tx| {
 				let snapshot = bindings.control.read_pinned_shared(tx).await?;
 				let (state, _) =
@@ -284,7 +267,7 @@ impl PgRecordedImportedInstallation {
 		let reader = InstallationControlReader::new(bindings.control.identity().clone());
 		let (control_component, phase) = run_transaction_read(
 			control_pool,
-			"db.native_installation.open_recorded_imported",
+			DB_NATIVE_INSTALLATION_OPEN_RECORDED_IMPORTED_LABEL,
 			async |tx| {
 				let gate = source.gate().pin_shared(tx).await?;
 				let snapshot = bindings.control.read_pinned_shared(tx).await?;
@@ -379,16 +362,5 @@ impl fmt::Debug for PgRecordedImportedInstallation {
 			.debug_struct("PgRecordedImportedInstallation")
 			.field("observed_phase", &self.phase)
 			.finish_non_exhaustive()
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::UTF8_ORDERED_ENCODINGS;
-
-	#[test]
-	fn utf8_ordered_encodings_accept_only_utf8_and_sql_ascii() {
-		assert_eq!(UTF8_ORDERED_ENCODINGS, ["UTF8", "SQL_ASCII"]);
-		assert!(!UTF8_ORDERED_ENCODINGS.contains(&"LATIN1"));
 	}
 }

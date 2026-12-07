@@ -132,9 +132,15 @@ impl<'a, T, C, P> PgDocument<'a, T, C, P> {
 	) -> Result<RecordMetadata, PgDocumentError<C, P, Infallible>> {
 		let identity = self.identity(key);
 		let operation = match change {
-			DocumentMetadataChange::Touch => "db.native_document.touch",
-			DocumentMetadataChange::SetTtl(_) => "db.native_document.set_ttl",
-			DocumentMetadataChange::Expire => "db.native_document.expire",
+			DocumentMetadataChange::Touch => {
+				crate::contract::constants::DB_NATIVE_DOCUMENT_TOUCH_LABEL
+			}
+			DocumentMetadataChange::SetTtl(_) => {
+				crate::contract::constants::DB_NATIVE_DOCUMENT_SET_TTL_LABEL
+			}
+			DocumentMetadataChange::Expire => {
+				crate::contract::constants::DB_NATIVE_DOCUMENT_EXPIRE_LABEL
+			}
 		};
 		run_transaction_write(database, operation, async |tx| {
 			self.admission
@@ -182,7 +188,7 @@ impl<'a, T, C, P> PgDocument<'a, T, C, P> {
 		let identity = self.identity(key);
 		run_transaction_read(
 			database,
-			"db.native_document.get_header_observation",
+			crate::contract::constants::DB_NATIVE_DOCUMENT_GET_HEADER_OBSERVATION_LABEL,
 			async |tx| {
 				self.admission
 					.execute_read_with_contracts(tx, async |contracts, tx| {
@@ -226,28 +232,32 @@ impl<'a, T, C, P> PgDocument<'a, T, C, P> {
 		ttl: Ttl,
 	) -> Result<DocumentConditionalWriteResult, PgDocumentError<C, P, Infallible>> {
 		let identity = self.identity(key);
-		run_transaction_write(database, "db.native_document.set_if_absent", async |tx| {
-			self.admission
-				.execute_write_with_contracts(tx, async |contracts, tx| {
-					let producer = contracts
-						.bind_document_producer(&self.declaration)
-						.map_err(NativeOperationError::Admission)?;
-					let result = async {
-						let lock = self
-							.storage
-							.lock_header(tx, &identity, self.conflict_attempts)
-							.await
-							.map_err(NativeDocumentError::Storage)?;
-						state::set_scoped_document_if_absent(lock, &producer, value, ttl)
-							.await
-							.map_err(NativeDocumentError::Mutation)
-					}
-					.await;
-					Ok(result)
-				})
-				.await
-				.map_err(NativeDocumentError::from_operation)?
-		})
+		run_transaction_write(
+			database,
+			crate::contract::constants::DB_NATIVE_DOCUMENT_SET_IF_ABSENT_LABEL,
+			async |tx| {
+				self.admission
+					.execute_write_with_contracts(tx, async |contracts, tx| {
+						let producer = contracts
+							.bind_document_producer(&self.declaration)
+							.map_err(NativeOperationError::Admission)?;
+						let result = async {
+							let lock = self
+								.storage
+								.lock_header(tx, &identity, self.conflict_attempts)
+								.await
+								.map_err(NativeDocumentError::Storage)?;
+							state::set_scoped_document_if_absent(lock, &producer, value, ttl)
+								.await
+								.map_err(NativeDocumentError::Mutation)
+						}
+						.await;
+						Ok(result)
+					})
+					.await
+					.map_err(NativeDocumentError::from_operation)?
+			},
+		)
 		.await
 		.map_err(|source| {
 			PgDocumentError::new(error::PgDocumentErrorFields {
@@ -272,26 +282,30 @@ impl<'a, T, C, P> PgDocument<'a, T, C, P> {
 		key: &RecordKey,
 	) -> Result<bool, PgDocumentError<C, P, Infallible>> {
 		let identity = self.identity(key);
-		run_transaction_write(database, "db.native_document.delete", async |tx| {
-			self.admission
-				.execute_write_with_contracts(tx, async |contracts, tx| {
-					let _producer = contracts
-						.bind_document_producer(&self.declaration)
-						.map_err(NativeOperationError::Admission)?;
-					let result = async {
-						let lock = self
-							.storage
-							.lock_header(tx, &identity, self.conflict_attempts)
-							.await
-							.map_err(NativeDocumentError::Storage)?;
-						lock.delete().await.map_err(NativeDocumentError::Storage)
-					}
-					.await;
-					Ok(result)
-				})
-				.await
-				.map_err(NativeDocumentError::from_operation)?
-		})
+		run_transaction_write(
+			database,
+			crate::contract::constants::DB_NATIVE_DOCUMENT_DELETE_LABEL,
+			async |tx| {
+				self.admission
+					.execute_write_with_contracts(tx, async |contracts, tx| {
+						let _producer = contracts
+							.bind_document_producer(&self.declaration)
+							.map_err(NativeOperationError::Admission)?;
+						let result = async {
+							let lock = self
+								.storage
+								.lock_header(tx, &identity, self.conflict_attempts)
+								.await
+								.map_err(NativeDocumentError::Storage)?;
+							lock.delete().await.map_err(NativeDocumentError::Storage)
+						}
+						.await;
+						Ok(result)
+					})
+					.await
+					.map_err(NativeDocumentError::from_operation)?
+			},
+		)
 		.await
 		.map_err(|source| {
 			PgDocumentError::new(error::PgDocumentErrorFields {
@@ -312,27 +326,31 @@ impl<'a, T, C, P> PgDocument<'a, T, C, P> {
 		key: &RecordKey,
 	) -> Result<Option<DocumentRead<T>>, PgDocumentError<C, P, Infallible>> {
 		let identity = self.identity(key);
-		run_transaction_read(database, "db.native_document.get", async |tx| {
-			self.admission
-				.execute_read_with_contracts(tx, async |contracts, tx| {
-					let reader = contracts
-						.bind_document_reader(&self.declaration)
-						.map_err(NativeOperationError::Admission)?;
-					let result = async {
-						let snapshot = self
-							.storage
-							.read(tx, &identity)
-							.await
-							.map_err(NativeDocumentError::Storage)?;
-						state::decode_scoped_document(&snapshot, &reader)
-							.map_err(NativeDocumentError::Read)
-					}
-					.await;
-					result.map_err(NativeOperationError::Operation)
-				})
-				.await
-				.map_err(NativeDocumentError::from_operation)
-		})
+		run_transaction_read(
+			database,
+			crate::contract::constants::DB_NATIVE_DOCUMENT_GET_LABEL,
+			async |tx| {
+				self.admission
+					.execute_read_with_contracts(tx, async |contracts, tx| {
+						let reader = contracts
+							.bind_document_reader(&self.declaration)
+							.map_err(NativeOperationError::Admission)?;
+						let result = async {
+							let snapshot = self
+								.storage
+								.read(tx, &identity)
+								.await
+								.map_err(NativeDocumentError::Storage)?;
+							state::decode_scoped_document(&snapshot, &reader)
+								.map_err(NativeDocumentError::Read)
+						}
+						.await;
+						result.map_err(NativeOperationError::Operation)
+					})
+					.await
+					.map_err(NativeDocumentError::from_operation)
+			},
+		)
 		.await
 		.map_err(|source| {
 			PgDocumentError::new(error::PgDocumentErrorFields {
@@ -359,28 +377,32 @@ impl<'a, T, C, P> PgDocument<'a, T, C, P> {
 		ttl: Ttl,
 	) -> Result<DocumentMutationOutcome, PgDocumentError<C, P, Infallible>> {
 		let identity = self.identity(key);
-		run_transaction_write(database, "db.native_document.set", async |tx| {
-			self.admission
-				.execute_write_with_contracts(tx, async |contracts, tx| {
-					let producer = contracts
-						.bind_document_producer(&self.declaration)
-						.map_err(NativeOperationError::Admission)?;
-					let result = async {
-						let lock = self
-							.storage
-							.lock_header(tx, &identity, self.conflict_attempts)
-							.await
-							.map_err(NativeDocumentError::Storage)?;
-						state::set_scoped_document(lock, &producer, value, ttl)
-							.await
-							.map_err(NativeDocumentError::Mutation)
-					}
-					.await;
-					Ok(result)
-				})
-				.await
-				.map_err(NativeDocumentError::from_operation)?
-		})
+		run_transaction_write(
+			database,
+			crate::contract::constants::DB_NATIVE_DOCUMENT_SET_LABEL,
+			async |tx| {
+				self.admission
+					.execute_write_with_contracts(tx, async |contracts, tx| {
+						let producer = contracts
+							.bind_document_producer(&self.declaration)
+							.map_err(NativeOperationError::Admission)?;
+						let result = async {
+							let lock = self
+								.storage
+								.lock_header(tx, &identity, self.conflict_attempts)
+								.await
+								.map_err(NativeDocumentError::Storage)?;
+							state::set_scoped_document(lock, &producer, value, ttl)
+								.await
+								.map_err(NativeDocumentError::Mutation)
+						}
+						.await;
+						Ok(result)
+					})
+					.await
+					.map_err(NativeDocumentError::from_operation)?
+			},
+		)
 		.await
 		.map_err(|source| {
 			PgDocumentError::new(error::PgDocumentErrorFields {
@@ -407,31 +429,40 @@ impl<'a, T, C, P> PgDocument<'a, T, C, P> {
 		) -> Result<DocumentMutation<T>, F>,
 	) -> Result<DocumentMutationResult<T>, PgDocumentError<C, P, F>> {
 		let identity = self.identity(key);
-		run_transaction_write(database, "db.native_document.mutate", async |tx| {
-			self.admission
-				.execute_write_with_contracts(tx, async |contracts, tx| {
-					let reader = contracts
-						.bind_document_reader(&self.declaration)
-						.map_err(NativeOperationError::Admission)?;
-					let producer = contracts
-						.bind_document_producer(&self.declaration)
-						.map_err(NativeOperationError::Admission)?;
-					let result = async {
-						let lock = self
-							.storage
-							.lock(tx, &identity, self.conflict_attempts)
-							.await
-							.map_err(NativeDocumentError::Storage)?;
-						state::mutate_scoped_document(lock, &reader, &producer, decide_mutation_fn)
+		run_transaction_write(
+			database,
+			crate::contract::constants::DB_NATIVE_DOCUMENT_MUTATE_LABEL,
+			async |tx| {
+				self.admission
+					.execute_write_with_contracts(tx, async |contracts, tx| {
+						let reader = contracts
+							.bind_document_reader(&self.declaration)
+							.map_err(NativeOperationError::Admission)?;
+						let producer = contracts
+							.bind_document_producer(&self.declaration)
+							.map_err(NativeOperationError::Admission)?;
+						let result = async {
+							let lock = self
+								.storage
+								.lock(tx, &identity, self.conflict_attempts)
+								.await
+								.map_err(NativeDocumentError::Storage)?;
+							state::mutate_scoped_document(
+								lock,
+								&reader,
+								&producer,
+								decide_mutation_fn,
+							)
 							.await
 							.map_err(NativeDocumentError::Mutation)
-					}
-					.await;
-					Ok(result)
-				})
-				.await
-				.map_err(NativeDocumentError::from_operation)?
-		})
+						}
+						.await;
+						Ok(result)
+					})
+					.await
+					.map_err(NativeDocumentError::from_operation)?
+			},
+		)
 		.await
 		.map_err(|source| {
 			PgDocumentError::new(error::PgDocumentErrorFields {
@@ -467,7 +498,7 @@ impl<'a, T, C, P> PgDocument<'a, T, C, P> {
 		let identity = self.identity(key);
 		run_transaction_write(
 			database,
-			"db.native_document.mutate_live_or_init",
+			crate::contract::constants::DB_NATIVE_DOCUMENT_MUTATE_LIVE_OR_INIT_LABEL,
 			async |tx| {
 				self.admission
 					.execute_write_with_contracts(tx, async |contracts, tx| {

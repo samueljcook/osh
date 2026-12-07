@@ -19,10 +19,11 @@ use crate::db::{
 	Database, DatabaseError, TransactionFailure, WriteDatabase, run_transaction_read,
 	run_transaction_write,
 };
+use crate::records::postgres::v10::PgV10PointSourceStorage;
 use crate::records::postgres::v10::relocating_point::{
-	PgRelocatingPointStorage, RelocatingPointBinding, RelocatingPointError,
+	RelocatingPointBinding, RelocatingPointError,
 };
-use crate::records::postgres::v10::source_point::{PgSourcePointStorage, SourcePointError};
+use crate::records::postgres::v10::source_point::SourcePointError;
 use crate::records::postgres::{PgPointStorage, StateStorageError};
 use crate::records::{
 	PointRecordLock, PointRecordRead, RecordIdentity, RecordKey, RecordNamespace,
@@ -41,8 +42,7 @@ use crate::kv::{
 	KeyError, KeyLifetime, StateTimestampMicros, Ttl,
 };
 
-const RAW_KV_COMPONENT: &str = "paranoid.raw-kv";
-const RAW_KV_SEMANTICS: &str = "paranoid.raw-kv.v1";
+use crate::contract::constants::{RAW_KV_COMPONENT, RAW_KV_SEMANTICS_V1 as RAW_KV_SEMANTICS};
 
 /// Actual opaque-byte transitions. The primitive has no application representation registry.
 pub(crate) struct RawKvComponent;
@@ -179,21 +179,12 @@ impl RawKvComponent {
 pub(crate) struct NativeRawKvBindings {
 	pub(crate) component: CoreRawComponent,
 	pub(crate) storage: PgPointStorage,
-	pub(crate) source: Option<NativeRawKvSourceStorage>,
+	pub(crate) source: Option<PgV10PointSourceStorage>,
 	pub(crate) admission: Arc<PgNativeAdmission>,
 	pub(crate) conflict_attempts: NonZeroU32,
 	pub(crate) namespace: RecordNamespace,
 }
 
-/// Both source modes derive from one exact catalog-validated source/native relation pair.
-/// It supplies physical mappings, without admission, phase selection, or application codecs.
-pub(crate) struct NativeRawKvSourceStorage {
-	source: PgSourcePointStorage,
-	relocation: PgRelocatingPointStorage,
-}
-pub(crate) struct NativeRawKvSourceStorageFields {
-	pub(crate) relocation: PgRelocatingPointStorage,
-}
 /// The v10 location of the core namespace is absent or does not match the installation.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum RawSourceRouteError {
@@ -229,38 +220,22 @@ impl NativeRawKvBindings {
 	/// The core namespace's v10 storage on a route that still uses it. Paranoid first checks
 	/// that the storage matches the installation's recorded v10 location and the runtime's
 	/// native container.
-	pub(super) fn source_storage(&self) -> Result<&NativeRawKvSourceStorage, RawSourceRouteError> {
+	pub(super) fn source_storage(&self) -> Result<&PgV10PointSourceStorage, RawSourceRouteError> {
 		let source = self
 			.source
 			.as_ref()
 			.ok_or(RawSourceRouteError::SourceMappingAbsent)?;
 		self.admission
-			.verify_raw_source_storage(&source.relocation, &self.namespace)
+			.verify_raw_source_storage(source.relocation(), &self.namespace)
 			.map_err(RawSourceRouteError::Admission)?;
 		if !source
-			.relocation
+			.relocation()
 			.native_storage()
 			.shares_container(&self.storage)
 		{
 			return Err(RawSourceRouteError::StorageMappingMismatch);
 		}
 		Ok(source)
-	}
-}
-
-impl NativeRawKvSourceStorage {
-	pub(super) fn source(&self) -> &PgSourcePointStorage {
-		&self.source
-	}
-	pub(crate) fn relocation(&self) -> &PgRelocatingPointStorage {
-		&self.relocation
-	}
-
-	pub(crate) fn new(fields: NativeRawKvSourceStorageFields) -> Self {
-		Self {
-			source: fields.relocation.source_point_storage(),
-			relocation: fields.relocation,
-		}
 	}
 }
 
@@ -375,7 +350,7 @@ impl PgNativeRawKvStore {
 	fn source<C>(
 		&self,
 		key: &RecordKey,
-	) -> Result<(&NativeRawKvSourceStorage, RelocatingPointBinding), NativeRawKvError<C>> {
+	) -> Result<(&PgV10PointSourceStorage, RelocatingPointBinding), NativeRawKvError<C>> {
 		let source = self
 			.bindings
 			.source_storage()
@@ -397,7 +372,7 @@ impl PgNativeRawKvStore {
 		self.read(
 			database,
 			key,
-			"kv.native_store.get_bytes",
+			crate::contract::constants::KV_NATIVE_STORE_GET_BYTES_LABEL,
 			RawKvComponent::get_bytes,
 			RawKvComponent::get_relocated_bytes,
 		)
@@ -413,7 +388,7 @@ impl PgNativeRawKvStore {
 		self.read_header(
 			database,
 			key,
-			"kv.native_store.lifetime",
+			crate::contract::constants::KV_NATIVE_STORE_LIFETIME_LABEL,
 			RawKvComponent::lifetime,
 		)
 		.await
@@ -446,12 +421,13 @@ impl PgNativeRawKvStore {
 							}
 							InstallationStorageRoute::SourceCoexistence => {
 								let (source, binding) = self.source(key)?;
-								let snapshot = source.source.read(tx, binding.source_key()).await?;
+								let snapshot =
+									source.source().read(tx, binding.source_key()).await?;
 								Ok(read_fn(contract.transitions(), &snapshot))
 							}
 							InstallationStorageRoute::SourceRelocation => {
 								let (source, binding) = self.source(key)?;
-								let snapshot = source.relocation.read(tx, &binding).await?;
+								let snapshot = source.relocation().read(tx, &binding).await?;
 								Ok(read_relocated_fn(contract.transitions(), &snapshot))
 							}
 						}
@@ -491,13 +467,16 @@ impl PgNativeRawKvStore {
 							}
 							InstallationStorageRoute::SourceCoexistence => {
 								let (source, binding) = self.source(key)?;
-								let snapshot =
-									source.source.read_header(tx, binding.source_key()).await?;
+								let snapshot = source
+									.source()
+									.read_header(tx, binding.source_key())
+									.await?;
 								Ok(read_fn(contract.transitions(), &snapshot))
 							}
 							InstallationStorageRoute::SourceRelocation => {
 								let (source, binding) = self.source(key)?;
-								let snapshot = source.relocation.read_header(tx, &binding).await?;
+								let snapshot =
+									source.relocation().read_header(tx, &binding).await?;
 								Ok(read_fn(contract.transitions(), &snapshot))
 							}
 						}
@@ -522,61 +501,65 @@ impl PgNativeRawKvStore {
 		F: for<'current> FnOnce(AtomicMutationCurrent<'current>) -> Result<AtomicMutation, C>,
 	{
 		let identity = RecordIdentity::new(self.bindings.namespace.clone(), key.clone());
-		run_transaction_write(database, "kv.native_store.mutate", async |tx| {
-			let bindings = Arc::clone(&self.bindings);
-			self.bindings
-				.admission
-				.execute_write_with_contracts(tx, async move |contracts, tx| {
-					let declaration = bindings.component.declaration();
-					let contract = contracts
-						.bind(&declaration)
-						.map_err(NativeOperationError::Admission)?;
-					let result = async {
-						match contracts.storage_route() {
-							InstallationStorageRoute::NativeFresh
-							| InstallationStorageRoute::NativeImported => {
-								let lock = bindings
-									.storage
-									.lock(tx, &identity, bindings.conflict_attempts)
-									.await?;
-								contract
-									.transitions()
-									.mutate(lock, decide_mutation_fn)
-									.await
-									.map_err(mutation_error)
-							}
-							InstallationStorageRoute::SourceCoexistence => {
-								let (source, binding) = self.source(key)?;
-								let lock = source
-									.source
-									.lock(tx, binding.source_key(), bindings.conflict_attempts)
-									.await?;
-								contract
-									.transitions()
-									.mutate(lock, decide_mutation_fn)
-									.await
-									.map_err(mutation_error)
-							}
-							InstallationStorageRoute::SourceRelocation => {
-								let (source, binding) = self.source(key)?;
-								let lock = source
-									.relocation
-									.lock(tx, &binding, bindings.conflict_attempts)
-									.await?;
-								contract
-									.transitions()
-									.mutate_relocated(lock, decide_mutation_fn)
-									.await
-									.map_err(mutation_error)
+		run_transaction_write(
+			database,
+			crate::contract::constants::KV_NATIVE_STORE_MUTATE_LABEL,
+			async |tx| {
+				let bindings = Arc::clone(&self.bindings);
+				self.bindings
+					.admission
+					.execute_write_with_contracts(tx, async move |contracts, tx| {
+						let declaration = bindings.component.declaration();
+						let contract = contracts
+							.bind(&declaration)
+							.map_err(NativeOperationError::Admission)?;
+						let result = async {
+							match contracts.storage_route() {
+								InstallationStorageRoute::NativeFresh
+								| InstallationStorageRoute::NativeImported => {
+									let lock = bindings
+										.storage
+										.lock(tx, &identity, bindings.conflict_attempts)
+										.await?;
+									contract
+										.transitions()
+										.mutate(lock, decide_mutation_fn)
+										.await
+										.map_err(mutation_error)
+								}
+								InstallationStorageRoute::SourceCoexistence => {
+									let (source, binding) = self.source(key)?;
+									let lock = source
+										.source()
+										.lock(tx, binding.source_key(), bindings.conflict_attempts)
+										.await?;
+									contract
+										.transitions()
+										.mutate(lock, decide_mutation_fn)
+										.await
+										.map_err(mutation_error)
+								}
+								InstallationStorageRoute::SourceRelocation => {
+									let (source, binding) = self.source(key)?;
+									let lock = source
+										.relocation()
+										.lock(tx, &binding, bindings.conflict_attempts)
+										.await?;
+									contract
+										.transitions()
+										.mutate_relocated(lock, decide_mutation_fn)
+										.await
+										.map_err(mutation_error)
+								}
 							}
 						}
-					}
-					.await;
-					Ok(result)
-				})
-				.await
-				.map_err(NativeRawKvError::from_operation)?
-		})
+						.await;
+						Ok(result)
+					})
+					.await
+					.map_err(NativeRawKvError::from_operation)?
+			},
+		)
 		.await
 	}
 
@@ -591,61 +574,65 @@ impl PgNativeRawKvStore {
 		F: for<'current> FnOnce(AtomicLiveMutationCurrent<'current>) -> Result<AtomicMutation, C>,
 	{
 		let identity = RecordIdentity::new(self.bindings.namespace.clone(), key.clone());
-		run_transaction_write(database, "kv.native_store.mutate_live", async |tx| {
-			let bindings = Arc::clone(&self.bindings);
-			self.bindings
-				.admission
-				.execute_write_with_contracts(tx, async move |contracts, tx| {
-					let declaration = bindings.component.declaration();
-					let contract = contracts
-						.bind(&declaration)
-						.map_err(NativeOperationError::Admission)?;
-					let result = async {
-						match contracts.storage_route() {
-							InstallationStorageRoute::NativeFresh
-							| InstallationStorageRoute::NativeImported => {
-								let lock = bindings
-									.storage
-									.lock(tx, &identity, bindings.conflict_attempts)
-									.await?;
-								contract
-									.transitions()
-									.mutate_live(lock, decide_mutation_fn)
-									.await
-									.map_err(mutation_error)
-							}
-							InstallationStorageRoute::SourceCoexistence => {
-								let (source, binding) = self.source(key)?;
-								let lock = source
-									.source
-									.lock(tx, binding.source_key(), bindings.conflict_attempts)
-									.await?;
-								contract
-									.transitions()
-									.mutate_live(lock, decide_mutation_fn)
-									.await
-									.map_err(mutation_error)
-							}
-							InstallationStorageRoute::SourceRelocation => {
-								let (source, binding) = self.source(key)?;
-								let lock = source
-									.relocation
-									.lock(tx, &binding, bindings.conflict_attempts)
-									.await?;
-								contract
-									.transitions()
-									.mutate_live_relocated(lock, decide_mutation_fn)
-									.await
-									.map_err(mutation_error)
+		run_transaction_write(
+			database,
+			crate::contract::constants::KV_NATIVE_STORE_MUTATE_LIVE_LABEL,
+			async |tx| {
+				let bindings = Arc::clone(&self.bindings);
+				self.bindings
+					.admission
+					.execute_write_with_contracts(tx, async move |contracts, tx| {
+						let declaration = bindings.component.declaration();
+						let contract = contracts
+							.bind(&declaration)
+							.map_err(NativeOperationError::Admission)?;
+						let result = async {
+							match contracts.storage_route() {
+								InstallationStorageRoute::NativeFresh
+								| InstallationStorageRoute::NativeImported => {
+									let lock = bindings
+										.storage
+										.lock(tx, &identity, bindings.conflict_attempts)
+										.await?;
+									contract
+										.transitions()
+										.mutate_live(lock, decide_mutation_fn)
+										.await
+										.map_err(mutation_error)
+								}
+								InstallationStorageRoute::SourceCoexistence => {
+									let (source, binding) = self.source(key)?;
+									let lock = source
+										.source()
+										.lock(tx, binding.source_key(), bindings.conflict_attempts)
+										.await?;
+									contract
+										.transitions()
+										.mutate_live(lock, decide_mutation_fn)
+										.await
+										.map_err(mutation_error)
+								}
+								InstallationStorageRoute::SourceRelocation => {
+									let (source, binding) = self.source(key)?;
+									let lock = source
+										.relocation()
+										.lock(tx, &binding, bindings.conflict_attempts)
+										.await?;
+									contract
+										.transitions()
+										.mutate_live_relocated(lock, decide_mutation_fn)
+										.await
+										.map_err(mutation_error)
+								}
 							}
 						}
-					}
-					.await;
-					Ok(result)
-				})
-				.await
-				.map_err(NativeRawKvError::from_operation)?
-		})
+						.await;
+						Ok(result)
+					})
+					.await
+					.map_err(NativeRawKvError::from_operation)?
+			},
+		)
 		.await
 	}
 
@@ -713,7 +700,7 @@ impl PgNativeRawKvStore {
 							InstallationStorageRoute::SourceCoexistence => {
 								let (source, binding) = self.source(key)?;
 								let lock = source
-									.source
+									.source()
 									.lock_header(
 										tx,
 										binding.source_key(),
@@ -729,7 +716,7 @@ impl PgNativeRawKvStore {
 							InstallationStorageRoute::SourceRelocation => {
 								let (source, binding) = self.source(key)?;
 								let lock = source
-									.relocation
+									.relocation()
 									.lock_header(tx, &binding, bindings.conflict_attempts)
 									.await?;
 								contract
@@ -760,9 +747,9 @@ pub(in crate::kv) enum MetadataTransition {
 impl MetadataTransition {
 	pub(crate) fn operation(self) -> &'static str {
 		match self {
-			Self::Touch => "kv.native_store.touch",
-			Self::SetTtl(_) => "kv.native_store.set_ttl",
-			Self::Expire => "kv.native_store.expire",
+			Self::Touch => crate::contract::constants::KV_NATIVE_STORE_TOUCH_LABEL,
+			Self::SetTtl(_) => crate::contract::constants::KV_NATIVE_STORE_SET_TTL_LABEL,
+			Self::Expire => crate::contract::constants::KV_NATIVE_STORE_EXPIRE_LABEL,
 		}
 	}
 }

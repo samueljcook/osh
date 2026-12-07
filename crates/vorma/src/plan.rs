@@ -5,69 +5,28 @@
 //! its own patterns.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use http::Method;
 use primitives_rs::path_matcher::{
-	FlatMatcher, FlatPattern, FlatPatternLanguage, FlatPatternOptions, NestedMatcher,
-	NestedPattern, NestedPatternLanguage, NestedPatternOptions, Pattern, PatternComparison,
-	Segment, compare_matching_patterns, patterns_can_match_one_path,
+	FlatMatcher, FlatPattern, NestedMatcher, NestedPattern, Pattern, PatternComparison, Segment,
+	compare_matching_patterns, patterns_can_match_one_path,
 };
+use vorma_path_wire::contract::{INDEX_SEGMENT, SPLAT_SEGMENT, VIEW_PAYLOAD_QUERY_KEY};
 use vorma_path_wire::{
-	DYNAMIC_PARAM_PREFIX, INDEX_SEGMENT, PathWireError, SPLAT_SEGMENT, canonicalize_pattern,
-	decode_path_segment,
+	PathWireError, compile_api_pattern, compile_view_pattern, decode_path_segment,
+	view_ancestor_chains,
 };
 
-use crate::build_output::{BuildOutputError, BuildSnapshot, ClientModule};
+use crate::build_output::{BuildOutputError, BuildSnapshot, ClientModule, RuntimeMode};
 use crate::declarations::{
 	ApiEndpoint, ApiEndpointInputKind, ApiEndpointKind, FormInputLimits, MiddlewarePatternFilter,
 	ServerViewLoader, TaskMiddleware, ViewLoader, ViewLoaderKind,
 };
 use crate::pattern::DecodedMatch;
-use crate::search::{SearchShape, VIEW_PAYLOAD_QUERY_KEY};
-
-fn create_nested_language() -> NestedPatternLanguage {
-	NestedPatternLanguage::new(NestedPatternOptions {
-		dynamic_param_prefix: DYNAMIC_PARAM_PREFIX,
-		splat_segment_identifier: SPLAT_SEGMENT,
-		explicit_index_segment_identifier: INDEX_SEGMENT.to_owned(),
-	})
-	.expect("Vorma's nested pattern language is valid")
-}
-
-fn create_flat_language() -> FlatPatternLanguage {
-	FlatPatternLanguage::new(FlatPatternOptions {
-		dynamic_param_prefix: DYNAMIC_PARAM_PREFIX,
-		splat_segment_identifier: SPLAT_SEGMENT,
-	})
-	.expect("Vorma's flat pattern language is valid")
-}
-
-/// Compiles an authored flat pattern after encoding it into matcher wire
-/// spelling.
-fn compile_flat_pattern(
-	language: &FlatPatternLanguage,
-	pattern: &str,
-) -> Result<FlatPattern, String> {
-	let wire = canonicalize_pattern(pattern).map_err(|error| error.to_string())?;
-	language
-		.compile_pattern(&wire)
-		.map_err(|error| error.to_string())
-}
-
-/// Compiles an authored nested pattern after encoding it into matcher wire
-/// spelling.
-fn compile_nested_pattern(
-	language: &NestedPatternLanguage,
-	pattern: &str,
-) -> Result<NestedPattern, String> {
-	let wire = canonicalize_pattern(pattern).map_err(|error| error.to_string())?;
-	language
-		.compile_pattern(&wire)
-		.map_err(|error| error.to_string())
-}
+use crate::search::SearchShape;
 
 /// The application's declarations, shared by every plan.
 pub(crate) struct Declarations<State> {
@@ -76,56 +35,10 @@ pub(crate) struct Declarations<State> {
 	pub(crate) api_endpoints: Vec<ApiEndpoint<State>>,
 }
 
-impl<State> Declarations<State> {
-	/// The problems of the search shapes or client-only query params that declare
-	/// the query parameter key reserved by deployment skew protection.
-	pub(crate) fn find_skew_protection_search_problems(
-		&self,
-		reserved_query_key: &str,
-	) -> Vec<String> {
-		let view_loaders = self.view_loaders.iter().filter_map(|declaration| {
-			let ViewLoaderKind::ServerLoader(server) = &declaration.kind else {
-				return None;
-			};
-			let search = (server.derive_search_shape_fn)().ok()??;
-			Some((declaration.describe(), search))
-		});
-		let api_endpoints = self.api_endpoints.iter().filter_map(|declaration| {
-			let reads_search = (declaration.determine_input_kind_fn)(&declaration.method).ok()?
-				== ApiEndpointInputKind::Search;
-			let search = reads_search
-				.then(|| (declaration.derive_search_shape_fn)().ok())
-				.flatten()?;
-			Some((declaration.describe(), search))
-		});
-		let mut problems: Vec<String> = view_loaders
-			.chain(api_endpoints)
-			.filter(|(_, search)| search.has_top_level_field(reserved_query_key))
-			.map(|(location, _)| {
-				format!(
-					"{location}: its search input declares the field {reserved_query_key:?}, which deployment skew protection reserves"
-				)
-			})
-			.collect();
-		for declaration in &self.view_loaders {
-			if declaration
-				.client_only_search_params
-				.iter()
-				.any(|key| key == reserved_query_key)
-			{
-				problems.push(format!(
-					"{}: its client_only_search_params declares {reserved_query_key:?}, which deployment skew protection reserves",
-					declaration.describe()
-				));
-			}
-		}
-		problems
-	}
-}
-
 /// A view loader with its server handler metadata and search shape.
 pub(crate) struct ViewLoaderNode<State> {
-	pub(crate) declaration: ViewLoader<State>,
+	pub(crate) pattern: &'static str,
+	location: &'static std::panic::Location<'static>,
 	pub(crate) server: ServerViewLoader<State>,
 	pub(crate) search: Option<SearchShape>,
 }
@@ -136,7 +49,7 @@ pub(crate) struct ViewLoaderNode<State> {
 /// renders its child in its place.
 pub(crate) struct ViewNode<State> {
 	/// The authored identity exposed to application and browser code.
-	pub(crate) pattern: String,
+	pub(crate) pattern: &'static str,
 	pub(crate) compiled_pattern: NestedPattern,
 	pub(crate) kind: ViewKind<State>,
 	/// The loaders at and above this position with search fields that compose
@@ -179,6 +92,7 @@ impl<State> ViewKind<State> {
 }
 
 pub(crate) struct ApiEndpointNode<State> {
+	pub(crate) compiled_pattern: FlatPattern,
 	pub(crate) declaration: ApiEndpoint<State>,
 	pub(crate) input: ApiEndpointInputPlan,
 }
@@ -244,7 +158,7 @@ pub(crate) struct Plan<State> {
 	pub(crate) snapshot: Arc<BuildSnapshot>,
 	view_nodes: Vec<ViewNode<State>>,
 	view_matcher: NestedMatcher<usize>,
-	view_by_authored_pattern: HashMap<String, usize>,
+	view_by_authored_pattern: HashMap<&'static str, usize>,
 	api_endpoint_nodes: Vec<ApiEndpointNode<State>>,
 	api_endpoint_matchers: HashMap<Method, FlatMatcher<usize>>,
 	api_endpoint_by_method_and_pattern: HashMap<(Method, &'static str), usize>,
@@ -253,8 +167,14 @@ pub(crate) struct Plan<State> {
 
 /// The plan for the current build, shared by the handler and the loaded app.
 /// In development, a new build gets a new plan when the handler first sees it.
-pub(crate) struct CurrentPlan<State> {
-	state: Mutex<PlanState<State>>,
+pub(crate) struct CurrentPlan<State>(PlanSource<State>);
+
+enum PlanSource<State> {
+	Production(Arc<Plan<State>>),
+	Development {
+		declarations: Declarations<State>,
+		state: Mutex<PlanState<State>>,
+	},
 }
 
 enum PlanState<State> {
@@ -311,27 +231,37 @@ impl<State> PlanState<State> {
 }
 
 impl<State: Send + Sync + 'static> CurrentPlan<State> {
-	pub(crate) fn new(plan: Arc<Plan<State>>) -> Self {
-		Self {
-			state: Mutex::new(PlanState::Ready { plan }),
-		}
+	pub(crate) fn new(plan: Arc<Plan<State>>, declarations: Declarations<State>) -> Self {
+		Self(match plan.snapshot.metadata.runtime_mode {
+			RuntimeMode::Prod => PlanSource::Production(plan),
+			RuntimeMode::Dev => PlanSource::Development {
+				declarations,
+				state: Mutex::new(PlanState::Ready { plan }),
+			},
+		})
 	}
 
 	/// Returns the most recent valid plan without failing on a rejected
 	/// development build. In production the loaded plan is immutable.
 	pub(crate) fn read_latest_valid_plan(&self) -> Arc<Plan<State>> {
-		Arc::clone(
-			self.state
-				.lock()
-				.unwrap_or_else(PoisonError::into_inner)
-				.plan(),
-		)
+		match &self.0 {
+			PlanSource::Production(plan) => Arc::clone(plan),
+			PlanSource::Development { state, .. } => {
+				Arc::clone(state.lock().unwrap_or_else(PoisonError::into_inner).plan())
+			}
+		}
 	}
 
 	/// The plan of the latest build that a request read, or the reason that
 	/// Vorma rejects that build.
 	pub(crate) fn read_serving_plan(&self) -> Result<Arc<Plan<State>>, UnavailableBuildError> {
-		match &*self.state.lock().unwrap_or_else(PoisonError::into_inner) {
+		let state = match &self.0 {
+			PlanSource::Production(plan) => return Ok(Arc::clone(plan)),
+			PlanSource::Development { state, .. } => {
+				state.lock().unwrap_or_else(PoisonError::into_inner)
+			}
+		};
+		match &*state {
 			PlanState::Ready { plan } => Ok(Arc::clone(plan)),
 			PlanState::Rejected {
 				rejection: BuildRejection::Build(error),
@@ -348,42 +278,52 @@ impl<State: Send + Sync + 'static> CurrentPlan<State> {
 		}
 	}
 
-	/// Records that the latest build's metadata cannot be read.
-	pub(crate) fn reject_build(&self, error: Arc<BuildOutputError>) {
-		let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-		*state = PlanState::Rejected {
-			plan: Arc::clone(state.plan()),
-			rejection: BuildRejection::Build(error),
-		};
-	}
-
 	/// The plan for `snapshot`: the current plan when it was compiled from
 	/// that snapshot, and otherwise a new plan, which becomes the current one.
 	/// A snapshot that cannot form a plan is reported to the log once, and
 	/// later calls with the same snapshot return the same error.
 	pub(crate) fn update(
 		&self,
-		declarations: &Declarations<State>,
-		snapshot: Arc<BuildSnapshot>,
-	) -> Result<Arc<Plan<State>>, Arc<PlanError>> {
-		let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+		build: Result<Arc<BuildSnapshot>, Arc<BuildOutputError>>,
+	) -> Option<Arc<Plan<State>>> {
+		let (mut state, declarations) = match &self.0 {
+			PlanSource::Production(plan) => return Some(Arc::clone(plan)),
+			PlanSource::Development {
+				state,
+				declarations,
+			} => (
+				state.lock().unwrap_or_else(PoisonError::into_inner),
+				declarations,
+			),
+		};
+		let snapshot = match build {
+			Ok(snapshot) => snapshot,
+			Err(error) => {
+				*state = PlanState::Rejected {
+					plan: Arc::clone(state.plan()),
+					rejection: BuildRejection::Build(error),
+				};
+				return None;
+			}
+		};
 		if Arc::ptr_eq(&state.plan().snapshot, &snapshot) {
 			let plan = Arc::clone(state.plan());
-			*state = PlanState::Ready {
-				plan: Arc::clone(&plan),
-			};
-			return Ok(plan);
+			if matches!(*state, PlanState::Rejected { .. }) {
+				*state = PlanState::Ready {
+					plan: Arc::clone(&plan),
+				};
+			}
+			return Some(plan);
 		}
 		if let PlanState::Rejected {
 			rejection: BuildRejection::Plan {
-				snapshot: failed,
-				error,
+				snapshot: failed, ..
 			},
 			..
 		} = &*state
 			&& Arc::ptr_eq(failed, &snapshot)
 		{
-			return Err(Arc::clone(error));
+			return None;
 		}
 		match Plan::compile(declarations, Arc::clone(&snapshot)) {
 			Ok(plan) => {
@@ -391,19 +331,16 @@ impl<State: Send + Sync + 'static> CurrentPlan<State> {
 				*state = PlanState::Ready {
 					plan: Arc::clone(&plan),
 				};
-				Ok(plan)
+				Some(plan)
 			}
 			Err(error) => {
 				tracing::error!(error = %error, "Vorma could not plan the new build");
 				let error = Arc::new(error);
 				*state = PlanState::Rejected {
 					plan: Arc::clone(state.plan()),
-					rejection: BuildRejection::Plan {
-						snapshot,
-						error: Arc::clone(&error),
-					},
+					rejection: BuildRejection::Plan { snapshot, error },
 				};
-				Err(error)
+				None
 			}
 		}
 	}
@@ -441,281 +378,378 @@ fn is_api_endpoint_method(method: &Method) -> bool {
 	.contains(method)
 }
 
+struct MiddlewareFilterCheck<'a> {
+	middleware_index: usize,
+	authored: &'a str,
+	is_subtree: bool,
+	compiled: Vec<FlatPattern>,
+}
+
+fn compile_endpoints<State>(
+	declarations: &[ApiEndpoint<State>],
+	problems: &mut Vec<String>,
+) -> Vec<ApiEndpointNode<State>> {
+	let mut endpoints = Vec::new();
+	for declaration in declarations {
+		let describe_declaration = || declaration.describe();
+		if !is_api_endpoint_method(&declaration.method) {
+			problems.push(format!(
+				"{}: {} is not an endpoint method",
+				describe_declaration(),
+				declaration.method
+			));
+			continue;
+		}
+		if declaration.kind == ApiEndpointKind::Mutation && declaration.method == Method::GET {
+			problems.push(format!(
+				"{}: a mutation endpoint cannot use GET because GET must be safe",
+				describe_declaration()
+			));
+			continue;
+		}
+		if declaration.kind == ApiEndpointKind::Query && declaration.allow_cross_origin {
+			problems.push(format!(
+				"{}: allow_cross_origin applies only to a mutation endpoint",
+				describe_declaration()
+			));
+		}
+		let input_kind = match (declaration.determine_input_kind_fn)(&declaration.method) {
+			Ok(input_kind) => input_kind,
+			Err(problem) => {
+				problems.push(format!("{}: {problem}", describe_declaration()));
+				continue;
+			}
+		};
+		if input_kind != ApiEndpointInputKind::FormData && declaration.form_input_limits.is_some() {
+			problems.push(format!(
+				"{}: set_form_input_limits applies only to an endpoint with FormInput input, and this endpoint has no form input",
+				describe_declaration()
+			));
+		}
+		let input = match input_kind {
+			ApiEndpointInputKind::None => ApiEndpointInputPlan::None,
+			ApiEndpointInputKind::Json => ApiEndpointInputPlan::Json,
+			ApiEndpointInputKind::Search => match (declaration.derive_search_shape_fn)() {
+				Ok(search) => ApiEndpointInputPlan::Search(search),
+				Err(error) => {
+					problems.push(format!(
+						"{}: its search input {error}",
+						describe_declaration()
+					));
+					continue;
+				}
+			},
+			ApiEndpointInputKind::FormData => match &declaration.form_input_limits {
+				Some(limits) => ApiEndpointInputPlan::FormData(limits.clone()),
+				None => {
+					problems.push(format!(
+						"{}: an endpoint with FormInput input must state its form limits with set_form_input_limits",
+						describe_declaration()
+					));
+					continue;
+				}
+			},
+		};
+		match compile_api_pattern(declaration.pattern) {
+			Ok(compiled_pattern) => endpoints.push(ApiEndpointNode {
+				compiled_pattern,
+				declaration: declaration.clone(),
+				input,
+			}),
+			Err(error) => problems.push(format!("{}: {error}", describe_declaration())),
+		}
+	}
+	endpoints
+}
+
+fn compile_middlewares<'a, State>(
+	declarations: &'a [TaskMiddleware<State>],
+	problems: &mut Vec<String>,
+) -> (Vec<MiddlewareNode<State>>, Vec<MiddlewareFilterCheck<'a>>) {
+	let splat_suffix = format!("/{SPLAT_SEGMENT}");
+	let mut middleware = Vec::new();
+	let mut middleware_patterns = Vec::new();
+	for (middleware_index, declaration) in declarations.iter().enumerate() {
+		let paths = match &declaration.patterns {
+			None => Some(MiddlewarePaths::Every),
+			Some(filters) => {
+				let mut registered: Vec<(String, FlatPattern)> = Vec::new();
+				for filter in filters {
+					match filter {
+						MiddlewarePatternFilter::Exact(pattern) => {
+							match compile_api_pattern(pattern) {
+								Ok(compiled) => {
+									middleware_patterns.push(MiddlewareFilterCheck {
+										middleware_index,
+										authored: pattern.as_str(),
+										is_subtree: false,
+										compiled: vec![compiled.clone()],
+									});
+									registered.push((pattern.clone(), compiled));
+								}
+								Err(error) => problems.push(format!(
+									"{}, pattern {pattern:?}: {error}",
+									declaration.describe()
+								)),
+							}
+						}
+						MiddlewarePatternFilter::Subtree(prefix) => {
+							if prefix.ends_with(&splat_suffix) {
+								problems.push(format!(
+									"{}, subtree {prefix:?}: pass the subtree prefix without a trailing `{splat_suffix}` (set_subtrees already covers both the prefix and its descendants)",
+									declaration.describe()
+								));
+								continue;
+							}
+							let normalized = if prefix.len() > 1 && prefix.ends_with('/') {
+								prefix.trim_end_matches('/')
+							} else {
+								prefix.as_str()
+							};
+							let descendant = if normalized == "/" {
+								splat_suffix.clone()
+							} else {
+								format!("{normalized}{splat_suffix}")
+							};
+							match (
+								compile_api_pattern(normalized),
+								compile_api_pattern(&descendant),
+							) {
+								(Ok(root_compiled), Ok(descendant_compiled)) => {
+									middleware_patterns.push(MiddlewareFilterCheck {
+										middleware_index,
+										authored: prefix.as_str(),
+										is_subtree: true,
+										compiled: vec![
+											root_compiled.clone(),
+											descendant_compiled.clone(),
+										],
+									});
+									registered.push((normalized.to_owned(), root_compiled));
+									registered.push((descendant, descendant_compiled));
+								}
+								(root_result, descendant_result) => {
+									if let Err(error) = root_result {
+										problems.push(format!(
+											"{}, subtree {prefix:?}: {error}",
+											declaration.describe()
+										));
+									} else if let Err(error) = descendant_result {
+										problems.push(format!(
+											"{}, subtree {prefix:?}: {error}",
+											declaration.describe()
+										));
+									}
+								}
+							}
+						}
+					}
+				}
+				match FlatMatcher::new(
+					registered
+						.iter()
+						.map(|(_, compiled)| (compiled.clone(), ())),
+				) {
+					Ok(matcher) => Some(MiddlewarePaths::Matching(matcher)),
+					Err(error) => {
+						for duplicate in &error.duplicates {
+							problems.push(format!(
+								"{}, pattern {:?}: it matches the same paths as the pattern {:?} that the middleware lists before it",
+								declaration.describe(),
+								registered[duplicate.later_index].0,
+								registered[duplicate.earlier_index].0
+							));
+						}
+						None
+					}
+				}
+			}
+		};
+		if let Some(methods) = &declaration.methods {
+			for method in methods {
+				if *method == Method::HEAD {
+					problems.push(format!(
+						"{}: a HEAD request selects middleware as the GET request for its URL, so list GET instead of HEAD",
+						declaration.describe()
+					));
+				} else if !is_api_endpoint_method(method) {
+					problems.push(format!(
+						"{}: Vorma does not handle {method} requests, so middleware never runs for them",
+						declaration.describe()
+					));
+				}
+			}
+		}
+		if let Some(paths) = paths {
+			let label = declaration
+				.patterns
+				.as_deref()
+				.unwrap_or_default()
+				.iter()
+				.map(MiddlewarePatternFilter::label)
+				.collect::<Vec<_>>()
+				.join(" ");
+			middleware.push(MiddlewareNode {
+				pattern: Arc::from(label),
+				declaration: declaration.clone(),
+				paths,
+			});
+		}
+	}
+	(middleware, middleware_patterns)
+}
+
+fn check_unused_middlewares<State>(
+	declarations: &[TaskMiddleware<State>],
+	middleware_patterns: &[MiddlewareFilterCheck<'_>],
+	view_nodes: &[ViewNode<State>],
+	endpoints: &[ApiEndpointNode<State>],
+	problems: &mut Vec<String>,
+) {
+	let mut selects_nothing: Vec<bool> = declarations
+		.iter()
+		.map(|declaration| {
+			declaration.patterns.as_ref().is_some_and(Vec::is_empty)
+				|| declaration.methods.as_ref().is_some_and(Vec::is_empty)
+		})
+		.collect();
+	for (index, declaration) in declarations.iter().enumerate() {
+		if declaration.allow_unused || selects_nothing[index] {
+			continue;
+		}
+		if let Some(methods) = &declaration.methods
+			&& !methods.is_empty()
+			&& !has_target_for_methods(declaration, view_nodes, endpoints)
+		{
+			let method_names: Vec<_> = methods.iter().map(Method::as_str).collect();
+			let pages = if methods.contains(&Method::GET) {
+				"and no page exists"
+			} else {
+				"and pages are selected only by GET"
+			};
+			problems.push(format!(
+				"{}: no API endpoint has one of this middleware's methods ({}) {pages}, so the middleware never runs",
+				declaration.describe(),
+				method_names.join(", ")
+			));
+			selects_nothing[index] = true;
+		}
+	}
+	for check in middleware_patterns {
+		let declaration = &declarations[check.middleware_index];
+		// Middleware with methods that select no target is reported once above.
+		if declaration.allow_unused || selects_nothing[check.middleware_index] {
+			continue;
+		}
+		let matches_any = check.compiled.iter().any(|filter| {
+			is_filter_applicable(declaration, filter.as_pattern(), view_nodes, endpoints)
+		});
+		if !matches_any {
+			if check.is_subtree {
+				problems.push(format!(
+					"{}, subtree {:?}: no page and no API endpoint that this middleware's methods select matches any path in this subtree, so the middleware never runs for it",
+					declaration.describe(),
+					check.authored
+				));
+			} else {
+				problems.push(format!(
+					"{}, pattern {:?}: no page and no API endpoint that this middleware's methods select matches any path of this pattern, so the middleware never runs for it",
+					declaration.describe(),
+					check.authored
+				));
+			}
+		}
+	}
+}
+
+fn check_get_endpoint_view_ties<State>(
+	view_nodes: &[ViewNode<State>],
+	endpoints: &[ApiEndpointNode<State>],
+	problems: &mut Vec<String>,
+) {
+	let mut get_endpoints = endpoints
+		.iter()
+		.filter(|node| node.declaration.method == Method::GET)
+		.peekable();
+	if get_endpoints.peek().is_none() {
+		return;
+	}
+	let mut views_by_match = HashMap::new();
+	for view in view_nodes {
+		views_by_match
+			.entry(view.compiled_pattern.as_pattern().match_tie_key())
+			.or_insert_with(Vec::new)
+			.push(view.pattern);
+	}
+	for node in get_endpoints {
+		if let Some(patterns) =
+			views_by_match.get(&node.compiled_pattern.as_pattern().match_tie_key())
+		{
+			for pattern in patterns {
+				problems.push(format!(
+					"{}: this endpoint and the view pattern {pattern:?} can match the same path, and neither pattern is more specific than the other",
+					node.declaration.describe()
+				));
+			}
+		}
+	}
+}
+
+struct CompiledPlanParts<State> {
+	view_nodes: Vec<ViewNode<State>>,
+	view_matcher: NestedMatcher<usize>,
+	view_by_authored_pattern: HashMap<&'static str, usize>,
+	api_endpoint_nodes: Vec<ApiEndpointNode<State>>,
+	api_endpoint_matchers: HashMap<Method, FlatMatcher<usize>>,
+	api_endpoint_by_method_and_pattern: HashMap<(Method, &'static str), usize>,
+	middleware: Vec<MiddlewareNode<State>>,
+}
+
 impl<State> Plan<State> {
 	pub(crate) fn compile(
 		declarations: &Declarations<State>,
 		snapshot: Arc<BuildSnapshot>,
 	) -> Result<Self, PlanError> {
-		let nested = create_nested_language();
-		let flat = create_flat_language();
+		let parts = Self::compile_parts(declarations, &snapshot.metadata.client_views)?;
+		Ok(Self {
+			snapshot,
+			view_nodes: parts.view_nodes,
+			view_matcher: parts.view_matcher,
+			view_by_authored_pattern: parts.view_by_authored_pattern,
+			api_endpoint_nodes: parts.api_endpoint_nodes,
+			api_endpoint_matchers: parts.api_endpoint_matchers,
+			api_endpoint_by_method_and_pattern: parts.api_endpoint_by_method_and_pattern,
+			middleware: parts.middleware,
+		})
+	}
+
+	/// Runs all plan validation checks against `client_views` without requiring a
+	/// full [`BuildSnapshot`].
+	pub(crate) fn check_declarations(
+		declarations: &Declarations<State>,
+		client_views: &std::collections::BTreeMap<String, ClientModule>,
+	) -> Result<(), PlanError> {
+		Self::compile_parts(declarations, client_views).map(|_| ())
+	}
+
+	fn compile_parts(
+		declarations: &Declarations<State>,
+		client_views: &std::collections::BTreeMap<String, ClientModule>,
+	) -> Result<CompiledPlanParts<State>, PlanError> {
 		let mut problems = Vec::new();
+		let mut view_nodes =
+			build_view_nodes(&declarations.view_loaders, client_views, &mut problems);
+		let endpoints = compile_endpoints(&declarations.api_endpoints, &mut problems);
+		let (middleware, middleware_patterns) =
+			compile_middlewares(&declarations.task_middlewares, &mut problems);
 
-		let mut loaders: Vec<(NestedPattern, Arc<ViewLoaderNode<State>>)> = Vec::new();
-		let mut client_only_views: Vec<(NestedPattern, &ViewLoader<State>)> = Vec::new();
-		for declaration in &declarations.view_loaders {
-			let registered = compile_nested_pattern(&nested, declaration.pattern);
-			match &declaration.kind {
-				ViewLoaderKind::ServerLoader(server) => {
-					let search = (server.derive_search_shape_fn)();
-					match (registered, search) {
-						(Ok(registered), Ok(search)) => loaders.push((
-							registered,
-							Arc::new(ViewLoaderNode {
-								declaration: declaration.clone(),
-								server: server.clone(),
-								search,
-							}),
-						)),
-						(registered, search) => {
-							if let Err(error) = registered {
-								problems.push(format!("{}: {error}", declaration.describe()));
-							}
-							if let Err(error) = search {
-								problems.push(format!(
-									"{}: its search input {error}",
-									declaration.describe()
-								));
-							}
-						}
-					}
-				}
-				ViewLoaderKind::ClientOnly => match registered {
-					Ok(registered) => client_only_views.push((registered, declaration)),
-					Err(error) => problems.push(format!("{}: {error}", declaration.describe())),
-				},
-			}
-		}
-
-		let mut endpoints: Vec<(FlatPattern, ApiEndpointNode<State>)> = Vec::new();
-		for declaration in &declarations.api_endpoints {
-			let describe_declaration = || declaration.describe();
-			if !is_api_endpoint_method(&declaration.method) {
-				problems.push(format!(
-					"{}: {} is not an endpoint method",
-					describe_declaration(),
-					declaration.method
-				));
-				continue;
-			}
-			if declaration.kind == ApiEndpointKind::Mutation && declaration.method == Method::GET {
-				problems.push(format!(
-					"{}: a mutation endpoint cannot use GET because GET must be safe",
-					describe_declaration()
-				));
-				continue;
-			}
-			if declaration.kind == ApiEndpointKind::Query && declaration.allow_cross_origin {
-				problems.push(format!(
-					"{}: allow_cross_origin applies only to a mutation endpoint",
-					describe_declaration()
-				));
-			}
-			let input_kind = match (declaration.determine_input_kind_fn)(&declaration.method) {
-				Ok(input_kind) => input_kind,
-				Err(problem) => {
-					problems.push(format!("{}: {problem}", describe_declaration()));
-					continue;
-				}
-			};
-			if input_kind != ApiEndpointInputKind::FormData
-				&& declaration.form_input_limits.is_some()
-			{
-				problems.push(format!(
-					"{}: set_form_input_limits applies only to an endpoint with FormInput input, and this endpoint has no form input",
-					describe_declaration()
-				));
-			}
-			let input = match input_kind {
-				ApiEndpointInputKind::None => ApiEndpointInputPlan::None,
-				ApiEndpointInputKind::Json => ApiEndpointInputPlan::Json,
-				ApiEndpointInputKind::Search => match (declaration.derive_search_shape_fn)() {
-					Ok(search) => ApiEndpointInputPlan::Search(search),
-					Err(error) => {
-						problems.push(format!(
-							"{}: its search input {error}",
-							describe_declaration()
-						));
-						continue;
-					}
-				},
-				ApiEndpointInputKind::FormData => match &declaration.form_input_limits {
-					Some(limits) => ApiEndpointInputPlan::FormData(limits.clone()),
-					None => {
-						problems.push(format!(
-							"{}: an endpoint with FormInput input must state its form limits with set_form_input_limits",
-							describe_declaration()
-						));
-						continue;
-					}
-				},
-			};
-			match compile_flat_pattern(&flat, declaration.pattern) {
-				Ok(registered) => endpoints.push((
-					registered,
-					ApiEndpointNode {
-						declaration: declaration.clone(),
-						input,
-					},
-				)),
-				Err(error) => problems.push(format!("{}: {error}", describe_declaration())),
-			}
-		}
-
-		struct MiddlewareFilterCheck<'a, State> {
-			declaration: &'a TaskMiddleware<State>,
-			authored: &'a str,
-			is_subtree: bool,
-			compiled: Vec<FlatPattern>,
-		}
-
-		let mut middleware = Vec::new();
-		let mut middleware_patterns: Vec<MiddlewareFilterCheck<'_, State>> = Vec::new();
-		for declaration in &declarations.task_middlewares {
-			let paths = match &declaration.patterns {
-				None => Some(MiddlewarePaths::Every),
-				Some(filters) => {
-					let mut registered: Vec<(String, FlatPattern)> = Vec::new();
-					for filter in filters {
-						match filter {
-							MiddlewarePatternFilter::Exact(pattern) => {
-								match compile_flat_pattern(&flat, pattern) {
-									Ok(compiled) => {
-										middleware_patterns.push(MiddlewareFilterCheck {
-											declaration,
-											authored: pattern.as_str(),
-											is_subtree: false,
-											compiled: vec![compiled.clone()],
-										});
-										registered.push((pattern.clone(), compiled));
-									}
-									Err(error) => problems.push(format!(
-										"{}, pattern {pattern:?}: {error}",
-										declaration.describe()
-									)),
-								}
-							}
-							MiddlewarePatternFilter::Subtree(prefix) => {
-								if prefix.ends_with("/*") {
-									problems.push(format!(
-										"{}, subtree {prefix:?}: pass the subtree prefix without a trailing `/*` (set_subtrees already covers both the prefix and its descendants)",
-										declaration.describe()
-									));
-									continue;
-								}
-								let normalized = if prefix.len() > 1 && prefix.ends_with('/') {
-									prefix.trim_end_matches('/')
-								} else {
-									prefix.as_str()
-								};
-								let descendant = if normalized == "/" {
-									"/*".to_owned()
-								} else {
-									format!("{normalized}/*")
-								};
-								match (
-									compile_flat_pattern(&flat, normalized),
-									compile_flat_pattern(&flat, &descendant),
-								) {
-									(Ok(root_compiled), Ok(descendant_compiled)) => {
-										middleware_patterns.push(MiddlewareFilterCheck {
-											declaration,
-											authored: prefix.as_str(),
-											is_subtree: true,
-											compiled: vec![
-												root_compiled.clone(),
-												descendant_compiled.clone(),
-											],
-										});
-										registered.push((normalized.to_owned(), root_compiled));
-										registered.push((descendant, descendant_compiled));
-									}
-									(root_result, descendant_result) => {
-										if let Err(error) = root_result {
-											problems.push(format!(
-												"{}, subtree {prefix:?}: {error}",
-												declaration.describe()
-											));
-										} else if let Err(error) = descendant_result {
-											problems.push(format!(
-												"{}, subtree {prefix:?}: {error}",
-												declaration.describe()
-											));
-										}
-									}
-								}
-							}
-						}
-					}
-					let matcher = FlatMatcher::new(
-						registered
-							.iter()
-							.map(|(_, compiled)| (compiled.clone(), ())),
-					);
-					match matcher {
-						Ok(matcher) => Some(MiddlewarePaths::Matching(matcher)),
-						Err(error) => {
-							for duplicate in &error.duplicates {
-								problems.push(format!(
-									"{}, pattern {:?}: it matches the same paths as the pattern {:?} that the middleware lists before it",
-									declaration.describe(),
-									registered[duplicate.later_index].0,
-									registered[duplicate.earlier_index].0
-								));
-							}
-							None
-						}
-					}
-				}
-			};
-			match &declaration.methods {
-				None => {}
-				Some(methods) => {
-					for method in methods {
-						if *method == Method::HEAD {
-							problems.push(format!(
-								"{}: a HEAD request selects middleware as the GET request for its URL, so list GET instead of HEAD",
-								declaration.describe()
-							));
-						} else if !is_api_endpoint_method(method) {
-							problems.push(format!(
-								"{}: Vorma does not handle {method} requests, so middleware never runs for them",
-								declaration.describe()
-							));
-						}
-					}
-				}
-			}
-			if let Some(paths) = paths {
-				let label = declaration
-					.patterns
-					.as_deref()
-					.unwrap_or_default()
-					.iter()
-					.map(MiddlewarePatternFilter::label)
-					.collect::<Vec<_>>()
-					.join(" ");
-				middleware.push(MiddlewareNode {
-					pattern: Arc::from(label),
-					declaration: declaration.clone(),
-					paths,
-				});
-			}
-		}
-
-		check_duplicate_loaders(&loaders, &client_only_views, &mut problems);
-
-		let view_nodes = build_view_nodes(
-			loaders,
-			&client_only_views,
-			&snapshot,
-			&nested,
-			&mut problems,
-		);
+		let chains = view_ancestor_chains(view_nodes.iter().map(|node| &node.compiled_pattern));
+		link_search_owners(&mut view_nodes, &chains);
 		check_map_search_owners(&view_nodes, &mut problems);
-		check_client_only_search_params(&view_nodes, &mut problems);
+		check_client_only_search_params(&view_nodes, &chains, &mut problems);
 		let view_registrations: Vec<_> = view_nodes
 			.iter()
-			.map(|node| (node.pattern.as_str(), node.compiled_pattern.as_pattern()))
+			.map(|node| (node.pattern, node.compiled_pattern.as_pattern()))
 			.collect();
 		for conflict in find_param_conflicts(&view_registrations) {
 			problems.push(format!("view patterns: {conflict}"));
@@ -735,77 +769,17 @@ impl<State> Plan<State> {
 				));
 			}
 		});
-		let mut selecting_nothing: Vec<_> = declarations
-			.task_middlewares
-			.iter()
-			.filter(|declaration| {
-				declaration.patterns.as_ref().is_some_and(Vec::is_empty)
-					|| declaration.methods.as_ref().is_some_and(Vec::is_empty)
-			})
-			.collect();
-		for declaration in &declarations.task_middlewares {
-			if declaration.allow_unused {
-				continue;
-			}
-			if selecting_nothing
-				.iter()
-				.any(|selected| std::ptr::eq(*selected, declaration))
-			{
-				continue;
-			}
-			if let Some(methods) = &declaration.methods
-				&& !methods.is_empty()
-				&& !has_target_for_methods(declaration, &view_nodes, &endpoints)
-			{
-				let method_names: Vec<_> = methods.iter().map(Method::as_str).collect();
-				let pages = if methods.contains(&Method::GET) {
-					"and no page exists"
-				} else {
-					"and pages are selected only by GET"
-				};
-				problems.push(format!(
-					"{}: no API endpoint has one of this middleware's methods ({}) {pages}, so the middleware never runs",
-					declaration.describe(),
-					method_names.join(", ")
-				));
-				selecting_nothing.push(declaration);
-			}
-		}
-		for check in &middleware_patterns {
-			let declaration = check.declaration;
-			if declaration.allow_unused {
-				continue;
-			}
-			// Middleware with methods that select no target is reported once above.
-			if selecting_nothing
-				.iter()
-				.any(|reported| std::ptr::eq(*reported, declaration))
-			{
-				continue;
-			}
-			let matches_any = check.compiled.iter().any(|filter| {
-				is_filter_applicable(declaration, filter.as_pattern(), &view_nodes, &endpoints)
-			});
-			if !matches_any {
-				if check.is_subtree {
-					problems.push(format!(
-						"{}, subtree {:?}: no page and no API endpoint that this middleware's methods select matches any path in this subtree, so the middleware never runs for it",
-						declaration.describe(),
-						check.authored
-					));
-				} else {
-					problems.push(format!(
-						"{}, pattern {:?}: no page and no API endpoint that this middleware's methods select matches any path of this pattern, so the middleware never runs for it",
-						declaration.describe(),
-						check.authored
-					));
-				}
-			}
-		}
+		check_unused_middlewares(
+			&declarations.task_middlewares,
+			&middleware_patterns,
+			&view_nodes,
+			&endpoints,
+			&mut problems,
+		);
 		let mut registrations_by_method: Vec<(Method, Vec<(FlatPattern, usize)>)> = Vec::new();
-		for (index, (registered, node)) in endpoints.iter().enumerate() {
+		for (index, node) in endpoints.iter().enumerate() {
 			let method = &node.declaration.method;
-			let registration = (registered.clone(), index);
+			let registration = (node.compiled_pattern.clone(), index);
 			match registrations_by_method
 				.iter_mut()
 				.find(|(existing, _)| existing == method)
@@ -821,8 +795,8 @@ impl<State> Plan<State> {
 					registrations.iter().map(|(_, index)| *index).collect();
 				let matcher = FlatMatcher::new(registrations).map_err(|error| {
 					for duplicate in &error.duplicates {
-						let later = &endpoints[endpoint_indexes[duplicate.later_index]].1;
-						let earlier = &endpoints[endpoint_indexes[duplicate.earlier_index]].1;
+						let later = &endpoints[endpoint_indexes[duplicate.later_index]];
+						let earlier = &endpoints[endpoint_indexes[duplicate.earlier_index]];
 						problems.push(format!(
 							"{}: another API endpoint has the same method and the pattern {:?}, which matches the same paths",
 							later.declaration.describe(),
@@ -833,30 +807,7 @@ impl<State> Plan<State> {
 				(method, matcher)
 			})
 			.collect();
-		let mut get_endpoints = endpoints
-			.iter()
-			.filter(|(_, node)| node.declaration.method == Method::GET)
-			.peekable();
-		if get_endpoints.peek().is_some() {
-			let mut views_by_match = HashMap::new();
-			for view in &view_nodes {
-				views_by_match
-					.entry(view.compiled_pattern.as_pattern().match_tie_key())
-					.or_insert_with(Vec::new)
-					.push(view.pattern.as_str());
-			}
-			for (registered, node) in get_endpoints {
-				if let Some(patterns) = views_by_match.get(&registered.as_pattern().match_tie_key())
-				{
-					for pattern in patterns {
-						problems.push(format!(
-							"{}: this endpoint and the view pattern {pattern:?} can match the same path, and neither pattern is more specific than the other",
-							node.declaration.describe()
-						));
-					}
-				}
-			}
-		}
+		check_get_endpoint_view_ties(&view_nodes, &endpoints, &mut problems);
 		if !problems.is_empty() {
 			return Err(PlanError { problems });
 		}
@@ -873,13 +824,12 @@ impl<State> Plan<State> {
 				(method, matcher)
 			})
 			.collect();
-		let api_endpoint_nodes: Vec<_> = endpoints.into_iter().map(|(_, node)| node).collect();
-		Ok(Self {
-			snapshot,
+		let api_endpoint_nodes = endpoints;
+		Ok(CompiledPlanParts {
 			view_by_authored_pattern: view_nodes
 				.iter()
 				.enumerate()
-				.map(|(index, node)| (node.pattern.clone(), index))
+				.map(|(index, node)| (node.pattern, index))
 				.collect(),
 			view_nodes,
 			view_matcher,
@@ -991,7 +941,7 @@ impl<State> Plan<State> {
 			if pattern == "/" { "" } else { pattern }
 		);
 		self.view_by_authored_pattern
-			.get(&index_pattern)
+			.get(index_pattern.as_str())
 			.or_else(|| self.view_by_authored_pattern.get(pattern))
 			.map(|index| &self.view_nodes[*index])
 	}
@@ -1003,12 +953,12 @@ impl<State> Plan<State> {
 fn has_target_for_methods<State>(
 	middleware: &TaskMiddleware<State>,
 	view_nodes: &[ViewNode<State>],
-	endpoints: &[(FlatPattern, ApiEndpointNode<State>)],
+	endpoints: &[ApiEndpointNode<State>],
 ) -> bool {
 	(middleware.selects_method(&Method::GET) && !view_nodes.is_empty())
 		|| endpoints
 			.iter()
-			.any(|(_, node)| middleware.selects_method(&node.declaration.method))
+			.any(|node| middleware.selects_method(&node.declaration.method))
 }
 
 /// Whether a request that reaches the middleware can match `filter`. Every
@@ -1019,7 +969,7 @@ fn is_filter_applicable<State>(
 	middleware: &TaskMiddleware<State>,
 	filter: &Pattern,
 	view_nodes: &[ViewNode<State>],
-	endpoints: &[(FlatPattern, ApiEndpointNode<State>)],
+	endpoints: &[ApiEndpointNode<State>],
 ) -> bool {
 	let selects = |method: &Method| middleware.selects_method(method);
 	let overlaps = |target: &Pattern| {
@@ -1032,8 +982,8 @@ fn is_filter_applicable<State>(
 		&& view_nodes
 			.iter()
 			.any(|node| overlaps(node.compiled_pattern.as_pattern())))
-		|| endpoints.iter().any(|(registered, node)| {
-			selects(&node.declaration.method) && overlaps(registered.as_pattern())
+		|| endpoints.iter().any(|node| {
+			selects(&node.declaration.method) && overlaps(node.compiled_pattern.as_pattern())
 		})
 }
 
@@ -1052,119 +1002,88 @@ fn decode_match(
 	Ok(DecodedMatch::new(decoded_params, decoded_splat))
 }
 
-/// Reports each loader with the registered pattern of an earlier loader.
-/// The nested matcher cannot report them, because the view positions merge
-/// loaders by registered pattern before Vorma builds the matcher.
-fn check_duplicate_loaders<State>(
-	loaders: &[(NestedPattern, Arc<ViewLoaderNode<State>>)],
-	client_only_views: &[(NestedPattern, &ViewLoader<State>)],
-	problems: &mut Vec<String>,
-) {
-	let mut seen = std::collections::HashSet::new();
-	for (registered, node) in loaders {
-		if !seen.insert(registered.as_pattern().as_str()) {
-			problems.push(format!(
-				"{}: another view loader has the same pattern",
-				node.declaration.describe()
-			));
-		}
-	}
-	for (registered, declaration) in client_only_views {
-		if !seen.insert(registered.as_pattern().as_str()) {
-			problems.push(format!(
-				"{}: another view declaration has the same pattern",
-				declaration.describe()
-			));
-		}
-	}
-}
-
-/// View positions from the loaders and the build's client views, keyed by
-/// registered pattern in first-registration order, with each position's
-/// search owners. A client view joins the loader with its registered
-/// pattern. Two client views with one registered pattern are a problem.
-fn normalize_client_only_search_params(params: &[String]) -> Vec<String> {
-	let mut normalized = params.to_vec();
-	normalized.sort();
-	normalized.dedup();
-	normalized
-}
-
+/// Joins the application’s view declarations with their built browser modules.
 fn build_view_nodes<State>(
-	loaders: Vec<(NestedPattern, Arc<ViewLoaderNode<State>>)>,
-	client_only_views: &[(NestedPattern, &ViewLoader<State>)],
-	snapshot: &BuildSnapshot,
-	nested: &NestedPatternLanguage,
+	declarations: &[ViewLoader<State>],
+	client_views: &std::collections::BTreeMap<String, ClientModule>,
 	problems: &mut Vec<String>,
 ) -> Vec<ViewNode<State>> {
-	let mut nodes: Vec<ViewNode<State>> = Vec::new();
-	let mut by_registered: HashMap<String, usize> = HashMap::new();
-	let mut client_only_params_by_registered: HashMap<&str, &[String]> = HashMap::new();
-	for (registered, declaration) in client_only_views {
-		client_only_params_by_registered
-			.entry(registered.as_pattern().as_str())
-			.or_insert(declaration.client_only_search_params.as_slice());
-	}
-	for (registered, loader) in loaders {
-		// `check_duplicate_loaders` reports a second loader of a pattern. The
-		// first loader makes the pattern's position.
-		if by_registered.contains_key(registered.as_pattern().as_str()) {
-			continue;
-		}
-		by_registered.insert(registered.as_pattern().as_str().to_owned(), nodes.len());
-		let client_only_search_params =
-			normalize_client_only_search_params(&loader.declaration.client_only_search_params);
-		nodes.push(ViewNode {
-			pattern: loader.declaration.pattern.to_owned(),
-			compiled_pattern: registered,
-			kind: ViewKind::Loader(loader),
-			search_owners: Vec::new(),
-			client_only_search_params,
-		});
-	}
-	for (pattern, module) in &snapshot.metadata.client_views {
-		let registered = match compile_nested_pattern(nested, pattern) {
-			Ok(registered) => registered,
+	let mut nodes = Vec::with_capacity(declarations.len());
+	let mut registered = HashSet::new();
+	let mut modules: std::collections::BTreeMap<_, _> = client_views
+		.iter()
+		.map(|(pattern, module)| (pattern.as_str(), module))
+		.collect();
+	for declaration in declarations {
+		let module = modules.remove(declaration.pattern);
+		let compiled_pattern = match compile_view_pattern(declaration.pattern) {
+			Ok(pattern) => pattern,
 			Err(error) => {
-				problems.push(format!("the build's client view {pattern:?}: {error}"));
+				problems.push(format!("{}: {error}", declaration.describe()));
 				continue;
 			}
 		};
-		let Some(&index) = by_registered.get(registered.as_pattern().as_str()) else {
-			let registered_key = registered.as_pattern().as_str().to_owned();
-			let client_only_search_params = client_only_params_by_registered
-				.get(registered_key.as_str())
-				.map(|params| normalize_client_only_search_params(params))
-				.unwrap_or_default();
-			by_registered.insert(registered_key, nodes.len());
-			nodes.push(ViewNode {
-				pattern: pattern.clone(),
-				compiled_pattern: registered,
-				kind: ViewKind::ClientView(module.clone()),
-				search_owners: Vec::new(),
-				client_only_search_params,
-			});
+		if !registered.insert(compiled_pattern.as_pattern().as_str().to_owned()) {
+			let kind = match &declaration.kind {
+				ViewLoaderKind::ServerLoader { .. } => "loader",
+				ViewLoaderKind::ClientOnly(_) => "declaration",
+			};
+			problems.push(format!(
+				"{}: another view {kind} has the same pattern",
+				declaration.describe()
+			));
 			continue;
-		};
-		let node = &mut nodes[index];
-		match &node.kind {
-			ViewKind::Loader(loader) => {
-				node.kind = ViewKind::LoaderAndClientView {
-					loader: Arc::clone(loader),
-					client_view_module: module.clone(),
-				};
-				node.pattern = pattern.clone();
-			}
-			ViewKind::ClientView(_) | ViewKind::LoaderAndClientView { .. } => {
-				problems.push(format!(
-					"the build's client view {pattern:?} has the registered pattern {:?} of the client view {:?}, so both match the same paths",
-					registered.as_pattern().as_str(),
-					node.pattern
-				));
-			}
 		}
+		if declaration.client_view_file().is_some() && module.is_none() {
+			problems.push(format!(
+				"{}: the build has no module for its declared client view",
+				declaration.describe()
+			));
+		}
+		let kind = match &declaration.kind {
+			ViewLoaderKind::ServerLoader { server, .. } => {
+				let search = match (server.derive_search_shape_fn)() {
+					Ok(search) => search,
+					Err(error) => {
+						problems.push(format!(
+							"{}: its search input {error}",
+							declaration.describe()
+						));
+						continue;
+					}
+				};
+				let loader = Arc::new(ViewLoaderNode {
+					pattern: declaration.pattern,
+					location: declaration.location,
+					server: server.clone(),
+					search,
+				});
+				match module {
+					Some(module) => ViewKind::LoaderAndClientView {
+						loader,
+						client_view_module: module.clone(),
+					},
+					None => ViewKind::Loader(loader),
+				}
+			}
+			ViewLoaderKind::ClientOnly(_) => match module {
+				Some(module) => ViewKind::ClientView(module.clone()),
+				None => continue,
+			},
+		};
+		nodes.push(ViewNode {
+			pattern: declaration.pattern,
+			compiled_pattern,
+			kind,
+			search_owners: Vec::new(),
+			client_only_search_params: declaration.client_only_search_params.clone(),
+		});
 	}
-	link_search_owners(&mut nodes);
+	for pattern in modules.keys() {
+		problems.push(format!(
+			"the build's client view {pattern:?} has no matching Rust view declaration"
+		));
+	}
 	nodes
 }
 
@@ -1173,8 +1092,11 @@ fn build_view_nodes<State>(
 /// transport key (`vorma-json`), and must not collide with any server loader
 /// search parameter (or wildcard map search owner) on any page containing that
 /// view.
-fn check_client_only_search_params<State>(nodes: &[ViewNode<State>], problems: &mut Vec<String>) {
-	let mut branches: HashMap<&[Segment], (&str, &[String])> = HashMap::new();
+fn check_client_only_search_params<State>(
+	nodes: &[ViewNode<State>],
+	chains: &[Vec<usize>],
+	problems: &mut Vec<String>,
+) {
 	for node in nodes {
 		for key in &node.client_only_search_params {
 			if key.is_empty() {
@@ -1189,34 +1111,16 @@ fn check_client_only_search_params<State>(nodes: &[ViewNode<State>], problems: &
 				));
 			}
 		}
-		let segments = node.compiled_pattern.as_pattern().segments();
-		if !node.client_only_search_params.is_empty()
-			&& !matches!(segments.last(), Some(Segment::Index | Segment::Splat))
-		{
-			branches.insert(
-				segments,
-				(node.pattern.as_str(), &node.client_only_search_params),
-			);
-		}
 	}
-	let mut reported = std::collections::HashSet::new();
-	for node in nodes {
-		let segments = node.compiled_pattern.as_pattern().segments();
-		let terminal = matches!(segments.last(), Some(Segment::Index | Segment::Splat));
-		let depth = segments.len() - usize::from(terminal);
-		let mut effective: Vec<(&str, &str)> = Vec::new();
-		for end in 0..=depth {
-			if let Some(&(owner_pattern, keys)) = branches.get(&segments[..end]) {
-				for key in keys {
-					effective.push((owner_pattern, key.as_str()));
-				}
-			}
-		}
-		if terminal {
-			for key in &node.client_only_search_params {
-				effective.push((node.pattern.as_str(), key.as_str()));
-			}
-		}
+	let mut reported = HashSet::new();
+	for (node, chain) in nodes.iter().zip(chains) {
+		let effective = chain.iter().flat_map(|&index| {
+			let owner = &nodes[index];
+			owner
+				.client_only_search_params
+				.iter()
+				.map(|key| (owner.pattern, key.as_str()))
+		});
 		for (owner_pattern, key) in effective {
 			if key.is_empty() || key == VIEW_PAYLOAD_QUERY_KEY {
 				continue;
@@ -1224,18 +1128,18 @@ fn check_client_only_search_params<State>(nodes: &[ViewNode<State>], problems: &
 			for search_owner in &node.search_owners {
 				let collides = match &search_owner.search {
 					Some(SearchShape::Record { .. }) => true,
-					Some(search) => search.has_top_level_field(key),
+					Some(search) => search.declares_query_key(key),
 					None => false,
 				};
 				if collides
 					&& reported.insert((
 						owner_pattern.to_owned(),
 						key.to_owned(),
-						search_owner.declaration.pattern.to_owned(),
+						search_owner.pattern.to_owned(),
 					)) {
 					problems.push(format!(
 						"view {owner_pattern:?}: client_only_search_params declares {key:?}, which collides with the server search input of view loader {:?} on page {:?}",
-						search_owner.declaration.pattern, node.pattern
+						search_owner.pattern, node.pattern
 					));
 				}
 			}
@@ -1269,9 +1173,9 @@ fn check_map_search_owners<State>(nodes: &[ViewNode<State>], problems: &mut Vec<
 					continue;
 				}
 				problems.push(format!(
-					"{}: its search input is a map, which reads every key of a query, and the view loader {:?} reads search input for the same page {:?}; make the map a named field of a struct, so that each loader reads only its own keys",
-					map_owner.declaration.describe(),
-					other.declaration.pattern,
+					"{} view_loaders {:?}: its search input is a map, which reads every key of a query, and the view loader {:?} reads search input for the same page {:?}; make the map a named field of a struct, so that each loader reads only its own keys",
+					map_owner.location, map_owner.pattern,
+					other.pattern,
 					node.pattern
 				));
 			}
@@ -1281,30 +1185,21 @@ fn check_map_search_owners<State>(nodes: &[ViewNode<State>], problems: &mut Vec<
 
 /// Collects each view's search loaders in ancestor order. An index or splat
 /// can contribute to its own page after the loaders of its parent branches.
-fn link_search_owners<State>(nodes: &mut [ViewNode<State>]) {
-	let mut branches = HashMap::new();
-	for node in nodes.iter() {
-		let segments = node.compiled_pattern.as_pattern().segments();
-		if let Some(loader) = node.kind.loader()
-			&& loader.search.is_some()
-			&& !matches!(segments.last(), Some(Segment::Index | Segment::Splat))
-		{
-			branches.insert(segments.to_vec(), Arc::clone(loader));
-		}
-	}
-	for node in nodes {
-		let segments = node.compiled_pattern.as_pattern().segments();
-		let terminal = matches!(segments.last(), Some(Segment::Index | Segment::Splat));
-		let depth = segments.len() - usize::from(terminal);
-		node.search_owners = (0..=depth)
-			.filter_map(|end| branches.get(&segments[..end]).cloned())
+fn link_search_owners<State>(nodes: &mut [ViewNode<State>], chains: &[Vec<usize>]) {
+	let owners: Vec<_> = nodes
+		.iter()
+		.map(|node| {
+			node.kind
+				.loader()
+				.filter(|loader| loader.search.is_some())
+				.cloned()
+		})
+		.collect();
+	for (node, chain) in nodes.iter_mut().zip(chains) {
+		node.search_owners = chain
+			.iter()
+			.filter_map(|&index| owners[index].clone())
 			.collect();
-		if terminal
-			&& let Some(loader) = node.kind.loader()
-			&& loader.search.is_some()
-		{
-			node.search_owners.push(Arc::clone(loader));
-		}
 	}
 }
 
@@ -1321,12 +1216,8 @@ fn find_param_conflicts(registrations: &[(&str, &Pattern)]) -> Vec<String> {
 		dynamic: Option<(String, Box<Branch>)>,
 	}
 	let mut root = Branch::default();
-	let mut seen = std::collections::HashSet::new();
 	let mut conflicts = Vec::new();
 	for (authored, pattern) in registrations {
-		if !seen.insert(pattern.as_str().to_owned()) {
-			continue;
-		}
 		let mut branch = &mut root;
 		for segment in pattern.segments() {
 			match segment {

@@ -129,9 +129,7 @@ impl fmt::Debug for UpgradeCandidatePolicies {
 }
 
 /// Codec and working-state requirements of the actual selected administrative policy.
-pub(in crate::upgrade) struct AdministrativePolicyRequirements {
-	require_capabilities_fn: fn(&ParticipantCapabilities) -> Result<(), ParticipantStateError>,
-}
+pub(in crate::upgrade) struct AdministrativePolicyRequirements;
 impl AdministrativePolicyRequirements {
 	fn from_bound(
 		bound: &BoundComponentContract<'_, '_, ParticipationSemantics>,
@@ -142,15 +140,13 @@ impl AdministrativePolicyRequirements {
 		participant.require_bound_writer(&participant_schema)?;
 		let control_schema = bound.bind_schema(control.schema())?;
 		control.require_bound_writer(&control_schema)?;
-		Ok(Self {
-			require_capabilities_fn: bound.transitions().require_capabilities_fn,
-		})
+		Ok(Self)
 	}
 	fn require_participant_state(
 		&self,
 		capabilities: &ParticipantCapabilities,
 	) -> Result<(), ParticipantStateError> {
-		(self.require_capabilities_fn)(capabilities)
+		ParticipationSemantics.require_capabilities(capabilities)
 	}
 }
 

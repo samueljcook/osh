@@ -1,7 +1,7 @@
 //! Queue payload conversion progress under the installed writer barrier.
 
 use super::{
-	PgUpgradeStatus, UpgradeSourceOrigin, UpgradeWork, UpgradeWorkCheckpointContext,
+	PgUpgradeStatus, ScanProgress, UpgradeSourceOrigin, UpgradeWork, UpgradeWorkCheckpointContext,
 	UpgradeWorkError, UpgradeWorkGenerationChange,
 };
 use crate::contract::ComponentPolicy;
@@ -10,22 +10,15 @@ use crate::queue::{
 	QueueJobComponent,
 	upgrade::{QueueJobPayloadStage, QueueJobUpgradeError, policy_stage, writer_stage},
 };
-use crate::records::RecordKey;
 use crate::upgrade::policy::InstallationUpgradeCandidate;
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(in crate::upgrade) enum QueueJobScanProgress {
-	Scanning { after_key: Option<RecordKey> },
-	Scanned { last_key: Option<RecordKey> },
-}
 
 pub(in crate::upgrade) struct QueueJobConversionCheckpoint {
 	pub(super) invariant: ComponentPolicy,
-	pub(super) progress: QueueJobScanProgress,
+	pub(super) progress: ScanProgress,
 }
 
 impl QueueJobConversionCheckpoint {
-	pub(crate) fn progress(&self) -> &QueueJobScanProgress {
+	pub(crate) fn progress(&self) -> &ScanProgress {
 		&self.progress
 	}
 	pub(crate) fn invariant(&self) -> &ComponentPolicy {
@@ -122,7 +115,7 @@ impl UpgradeWork {
 		self.building_progress_mut()?.queue_job_checkpoint =
 			Some(Box::new(QueueJobConversionCheckpoint {
 				invariant: stage.clone(),
-				progress: QueueJobScanProgress::Scanning { after_key: None },
+				progress: ScanProgress::Scanning { after_key: None },
 			}));
 		Ok(change)
 	}
@@ -130,7 +123,7 @@ impl UpgradeWork {
 	pub(in crate::upgrade) fn record_queue_job_scan(
 		&mut self,
 		context: QueueJobCheckpointContext<'_>,
-		progress: QueueJobScanProgress,
+		progress: ScanProgress,
 	) -> Result<(), UpgradeWorkError> {
 		self.require_checkpoint_context(
 			context.control,
@@ -145,15 +138,15 @@ impl UpgradeWork {
 		let checkpoint = self
 			.queue_job_checkpoint()
 			.ok_or(QueueJobCheckpointError::CheckpointAbsent)?;
-		let QueueJobScanProgress::Scanning {
+		let ScanProgress::Scanning {
 			after_key: previous,
 		} = &checkpoint.progress
 		else {
 			return Err(QueueJobCheckpointError::CursorDidNotAdvance.into());
 		};
 		let (next, complete) = match &progress {
-			QueueJobScanProgress::Scanning { after_key } => (after_key, false),
-			QueueJobScanProgress::Scanned { last_key } => (last_key, true),
+			ScanProgress::Scanning { after_key } => (after_key, false),
+			ScanProgress::Scanned { last_key } => (last_key, true),
 		};
 		if next < previous || (!complete && (next.is_none() || next == previous)) {
 			return Err(QueueJobCheckpointError::CursorDidNotAdvance.into());
@@ -174,7 +167,7 @@ impl UpgradeWork {
 		let checkpoint = self
 			.queue_job_checkpoint()
 			.ok_or(QueueJobCheckpointError::CheckpointAbsent)?;
-		if !matches!(checkpoint.progress, QueueJobScanProgress::Scanned { .. }) {
+		if !matches!(checkpoint.progress, ScanProgress::Scanned { .. }) {
 			return Err(QueueJobCheckpointError::ScanIncomplete.into());
 		}
 		let change = self.advance_effective_build(

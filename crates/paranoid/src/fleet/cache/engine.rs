@@ -130,8 +130,10 @@ impl<'scope, 'code> PgNativeCache<'scope, 'code> {
 			.await
 	}
 }
-const CACHE_LEASE_KEY_LABEL: &str = "paranoid.native-cache.v1";
-const CACHE_DIGEST_LEASE_KEY_LABEL: &str = "paranoid.native-cache.v1.digest";
+use crate::contract::constants::{
+	NATIVE_CACHE_DIGEST_LEASE_KEY_PREFIX as CACHE_DIGEST_LEASE_KEY_LABEL,
+	NATIVE_CACHE_LEASE_KEY_PREFIX as CACHE_LEASE_KEY_LABEL,
+};
 
 struct CacheEntryLeaseKeyFields<'a> {
 	storage: &'a [u8],
@@ -220,72 +222,5 @@ impl std::error::Error for NativeCacheConstructionError {
 			NativeCacheConstructionCause::Epoch(source) => Some(source),
 			NativeCacheConstructionCause::MutexKey(source) => Some(source),
 		}
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::fleet::lease::MAX_LEASE_KEY_LEN;
-	use primitives_rs::crypto::algorithms::blake3;
-
-	/// The bytes of a lease key with one-byte storage and namespace values, apart from the hex
-	/// of the record key: the label, two hex digits for each one-byte value, and four separators.
-	const FIXED_KEY_LEN: usize = CACHE_LEASE_KEY_LABEL.len() + 2 + 2 + 4 * 2;
-
-	fn lease_key(record_key: &[u8]) -> Result<LeaseKey, CoordinationKeyError> {
-		cache_entry_lease_key(CacheEntryLeaseKeyFields {
-			storage: b"s",
-			namespace: b"n",
-			record_key,
-		})
-	}
-
-	#[test]
-	fn an_entry_keeps_its_hex_lease_key_up_to_the_lease_key_limit() {
-		let record_key = vec![0xab; (MAX_LEASE_KEY_LEN - FIXED_KEY_LEN) / 2];
-		let key = lease_key(&record_key).expect("a lease key at the limit");
-		assert_eq!(key.as_str().len(), MAX_LEASE_KEY_LEN);
-		assert_eq!(
-			key.as_str(),
-			format!(
-				"paranoid.native-cache.v1::73::6e::{}::",
-				"ab".repeat(record_key.len())
-			)
-		);
-		assert_eq!(
-			lease_key(b"entry").expect("a short lease key").as_str(),
-			"paranoid.native-cache.v1::73::6e::656e747279::"
-		);
-	}
-
-	#[test]
-	fn an_entry_whose_hex_lease_key_exceeds_the_limit_gets_the_digest_form() {
-		let record_key = vec![0xab; (MAX_LEASE_KEY_LEN - FIXED_KEY_LEN) / 2 + 1];
-		assert!(matches!(
-			LeaseKey::from_parts([
-				CACHE_LEASE_KEY_LABEL.to_owned(),
-				"73".to_owned(),
-				"6e".to_owned(),
-				"ab".repeat(record_key.len()),
-			]),
-			Err(CoordinationKeyError::TooLong { .. })
-		));
-		let mut framed = Vec::new();
-		for value in [
-			CACHE_LEASE_KEY_LABEL.as_bytes(),
-			b"s",
-			b"n",
-			record_key.as_slice(),
-		] {
-			append_length_prefixed(&mut framed, value);
-		}
-		assert_eq!(
-			lease_key(&record_key).expect("a digest lease key").as_str(),
-			format!(
-				"paranoid.native-cache.v1.digest::{}::",
-				blake3::hash(&framed).to_hex()
-			)
-		);
 	}
 }

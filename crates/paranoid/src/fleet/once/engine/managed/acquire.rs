@@ -1,18 +1,16 @@
 //! Only actual settled no-grant acquisition permits a completion-aware retry.
 
 use std::sync::Arc;
-use tokio::time::{Instant, sleep_until};
 
 use super::error::{NativeOnceManagedCause as Cause, NativeOnceManagedError};
 use super::options::NativeOnceManagedOptions;
 use super::result::NativeOnceReleaseAccounting;
 use crate::db::WritePool;
-use crate::fleet::generate_jittered_acquire_retry_delay;
-use crate::fleet::lease::owned_driver::options::NativeLeaseAcquisitionChoice;
-use crate::fleet::lease::owned_driver::{
-	NativeLeaseOwnedStartFields, NativeOwnedLeaseClient, close::NativeLeaseCloseObserver,
-	denial::NativeLeaseOwnedStart,
+use crate::fleet::lease::owned_driver::acquire::{
+	NativeLeaseAcquireWithCheckFields, NativeLeaseCheckedAcquireError,
+	NativeLeaseCheckedAcquisition,
 };
+use crate::fleet::lease::owned_driver::{NativeOwnedLeaseClient, close::NativeLeaseCloseObserver};
 use crate::fleet::once::engine::PgNativeOnce;
 use crate::fleet::once::state::NativeOnceCompletion;
 
@@ -38,64 +36,50 @@ pub(super) async fn acquire(
 	{
 		return Ok(NativeOnceAcquisition::AlreadyDone { completion });
 	}
-	let mut retry_interval = match fields.options.acquisition {
-		NativeLeaseAcquisitionChoice::Waiting(policy) => policy.acquire_retry_interval,
-		NativeLeaseAcquisitionChoice::TryOnce => std::time::Duration::ZERO,
-	};
-	loop {
-		let last_denial = match fields
-			.once
-			.lease()
-			.start_owned(NativeLeaseOwnedStartFields {
-				options: fields.options.lease.clone(),
-				delivery_deadline: None,
-			})
-			.await
-		{
-			Ok(NativeLeaseOwnedStart::Acquired(client)) => {
-				return Ok(NativeOnceAcquisition::Acquired(client));
-			}
-			Ok(NativeLeaseOwnedStart::Denied(denial)) => Some(denial.close_observer()),
-			Err(failure) => {
-				observe_optional(failure.observer, fields.options).await;
-				return Err(fail(Cause::Acquire(failure.source)));
-			}
-		};
-		let observed = fields.once.fetch_completion(fields.pool).await;
-		match observed {
-			Ok(Some(completion)) => {
-				observe_optional(last_denial, fields.options).await;
-				return Ok(NativeOnceAcquisition::AlreadyDone { completion });
-			}
-			Ok(None) => {}
-			Err(source) => {
-				observe_optional(last_denial, fields.options).await;
-				return Err(fail(Cause::Read(source)));
-			}
+	let (once, pool) = (fields.once, fields.pool);
+	match once
+		.lease()
+		.acquire_owned_with_check(NativeLeaseAcquireWithCheckFields {
+			options: &fields.options.lease,
+			acquisition: fields.options.acquisition,
+			deadline: None,
+			after_denial: move || once.fetch_completion(pool),
+		})
+		.await
+	{
+		Ok(NativeLeaseCheckedAcquisition::Acquired(client)) => {
+			Ok(NativeOnceAcquisition::Acquired(client))
 		}
-		let NativeLeaseAcquisitionChoice::Waiting(policy) = fields.options.acquisition else {
-			NativeOnceReleaseAccounting::observe(
-				last_denial.expect("an actual settled denial precedes the try result"),
-				&fields.options.close_wait,
-			)
-			.await;
-			return Ok(NativeOnceAcquisition::AlreadyRunning);
-		};
-		let delay = match generate_jittered_acquire_retry_delay(retry_interval) {
-			Ok(delay) => delay,
-			Err(source) => {
-				observe_optional(last_denial, fields.options).await;
-				return Err(fail(Cause::Randomness(source)));
-			}
-		};
-		let Some(retry_at) = Instant::now().checked_add(delay) else {
-			observe_optional(last_denial, fields.options).await;
-			return Err(fail(Cause::LocalClockDomain));
-		};
-		sleep_until(retry_at).await;
-		retry_interval = retry_interval
-			.saturating_mul(2)
-			.min(policy.max_acquire_retry_interval);
+		Ok(NativeLeaseCheckedAcquisition::ShortCircuited {
+			value: completion,
+			observer,
+		}) => {
+			NativeOnceReleaseAccounting::observe(observer, &fields.options.close_wait).await;
+			Ok(NativeOnceAcquisition::AlreadyDone { completion })
+		}
+		Ok(NativeLeaseCheckedAcquisition::Denied(observer)) => {
+			NativeOnceReleaseAccounting::observe(observer, &fields.options.close_wait).await;
+			Ok(NativeOnceAcquisition::AlreadyRunning)
+		}
+		Err(NativeLeaseCheckedAcquireError::Start { source, observer }) => {
+			observe_optional(observer, fields.options).await;
+			Err(fail(Cause::Acquire(source)))
+		}
+		Err(NativeLeaseCheckedAcquireError::AfterDenial { source, observer }) => {
+			NativeOnceReleaseAccounting::observe(observer, &fields.options.close_wait).await;
+			Err(fail(Cause::Read(source)))
+		}
+		Err(NativeLeaseCheckedAcquireError::Randomness { source, observer }) => {
+			observe_optional(observer, fields.options).await;
+			Err(fail(Cause::Randomness(source)))
+		}
+		Err(NativeLeaseCheckedAcquireError::LocalClockDomain { observer }) => {
+			observe_optional(observer, fields.options).await;
+			Err(fail(Cause::LocalClockDomain))
+		}
+		Err(NativeLeaseCheckedAcquireError::Deadline { .. }) => {
+			unreachable!("once acquisition supplies no deadline")
+		}
 	}
 }
 async fn observe_optional(

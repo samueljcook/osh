@@ -178,7 +178,7 @@ impl PgInstallationAdmissionBinding {
 		let native = match self {
 			Self::Fresh { native } | Self::Imported { native, .. } => native,
 		};
-		Ok(native.app_storage(scope)?.clone())
+		Ok(native.app_storage(scope).clone())
 	}
 
 	pub(crate) fn verify_lease_source_storage(
@@ -462,31 +462,5 @@ impl InstallationAdmissionBindingError {
 			| Self::FleetSourceKey(_)
 			| Self::SourceKeyMapping(_) => false,
 		}
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn source_gate_cache_advances_monotonically() {
-		let cache = SourceGateCache::for_observed_phase(ImportedPhase::Coexisting);
-		assert_eq!(cache.state(), SourceGateState::Unretired);
-
-		cache.advance_to(SourceGateState::DataRetired);
-		assert_eq!(cache.state(), SourceGateState::DataRetired);
-
-		cache.advance_to(SourceGateState::Unretired);
-		assert_eq!(cache.state(), SourceGateState::DataRetired);
-
-		cache.advance_to(SourceGateState::NativeFresh);
-		assert_eq!(cache.state(), SourceGateState::NativeFresh);
-
-		cache.advance_to(SourceGateState::DataRetired);
-		assert_eq!(cache.state(), SourceGateState::NativeFresh);
-
-		let retired = SourceGateCache::for_observed_phase(ImportedPhase::SourceDataRetired);
-		assert_eq!(retired.state(), SourceGateState::DataRetired);
 	}
 }

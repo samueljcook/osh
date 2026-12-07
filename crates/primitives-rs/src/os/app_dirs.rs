@@ -25,6 +25,8 @@
 //! called; the returned paths do not change when the environment later changes.
 //! [`BaseDirs::new`] accepts explicit locations for portable installations,
 //! profiles, and deterministic verification without changing process environment.
+//! When the `fs` feature is also enabled, applications can pass a discovered path
+//! to `primitives_rs::fs::Dir::open`.
 //!
 //! ```no_run
 //! use primitives_rs::os::app_dirs::{AppDirName, BaseDirs};
@@ -32,7 +34,6 @@
 //! let bases = BaseDirs::discover()?;
 //! let app = bases.for_app(&AppDirName::new("org.example.editor")?);
 //! let config_path = app.config_dir().ok_or("config dir unavailable")?;
-//! let config = primitives_rs::fs::Dir::open(config_path)?;
 //! // File operations use the selected directory and the application's permissions policy.
 //! for candidate_dir in app.config_search_dirs() {
 //!     // The application can inspect these locations in preference order.
@@ -176,8 +177,14 @@ impl BaseDirs {
 	pub fn discover() -> Result<Self, InvalidDirPath> {
 		#[cfg(target_os = "linux")]
 		let (system_config_dirs, system_data_dirs) = (
-			xdg_search_dirs("XDG_CONFIG_DIRS", "/etc/xdg"),
-			xdg_search_dirs("XDG_DATA_DIRS", "/usr/local/share:/usr/share"),
+			xdg_search_dirs(
+				crate::contract::XDG_CONFIG_DIRS_ENV_VAR,
+				crate::contract::XDG_DEFAULT_CONFIG_DIRS,
+			),
+			xdg_search_dirs(
+				crate::contract::XDG_DATA_DIRS_ENV_VAR,
+				crate::contract::XDG_DEFAULT_DATA_DIRS,
+			),
 		);
 		#[cfg(not(target_os = "linux"))]
 		let (system_config_dirs, system_data_dirs) = (Vec::new(), Vec::new());

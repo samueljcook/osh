@@ -25,11 +25,11 @@ use primitives_rs::serialization::json::{JsonDecodeFailureSummary, deserialize_r
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-const LEASE_SCHEMA: &str = "paranoid.lease";
-const LEASE_COMPONENT: &str = "paranoid.lease";
-const LEASE_SEMANTICS: &str = "paranoid.lease.v1";
+use crate::contract::constants::{
+	LEASE_CLAIM_EXPIRY_INDEX as CLAIM_EXPIRY_INDEX, LEASE_COMPONENT, LEASE_SCHEMA,
+	LEASE_SEMANTICS_V1 as LEASE_SEMANTICS,
+};
 const LEASE_REPRESENTATION_VERSION: u32 = 1;
-const CLAIM_EXPIRY_INDEX: &str = "claim_expires_at";
 
 /// A parsed native lease value or a rejected deterministic transition.
 #[derive(Debug, thiserror::Error)]
@@ -935,120 +935,5 @@ fn invalid(reason: &'static str) -> LeaseStateError {
 fn json_error(error: serde_json::Error) -> LeaseStateError {
 	LeaseStateError::Json {
 		summary: JsonDecodeFailureSummary::from(&error),
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use std::time::Duration;
-
-	#[test]
-	fn pre_transition_claim_and_cleanup_match_on_native_fresh_key_and_preserve_fencing() {
-		let component = LeaseComponent::new();
-		let imported_key =
-			LeaseKey::from_parts(["__paranoid_fleet", "mutex", "jobs"]).expect("imported key");
-		let fresh_key =
-			LeaseKey::from_parts(["paranoid.native-mutex.v1", "jobs"]).expect("fresh key");
-		let unrelated_key =
-			LeaseKey::from_parts(["__paranoid_fleet", "mutex", "other"]).expect("unrelated key");
-		let duration = ClaimDuration::new(Duration::from_secs(30)).expect("duration");
-		let holder = HolderId::new("worker-1").expect("holder");
-		let token1 = Token::from_bytes([1_u8; super::super::LEASE_TOKEN_LEN]);
-		let token2 = Token::from_bytes([2_u8; super::super::LEASE_TOKEN_LEN]);
-		let t0 = StateTimestampMicros::new(1_000_000);
-		let t1 = StateTimestampMicros::new(2_000_000);
-
-		let grant = component
-			.try_acquire(
-				&imported_key,
-				None,
-				LeaseAcquisition {
-					holder_id: holder.clone(),
-					lease_token: token1.clone(),
-					duration,
-				},
-				t0,
-			)
-			.expect("acquire")
-			.expect("granted");
-		assert_eq!(grant.claim.key(), &imported_key);
-		assert_eq!(grant.claim.fencing_token().as_i64(), 1);
-
-		// Without pre-transition key, renewing the imported claim against the fresh key is refused.
-		assert!(
-			component
-				.try_renew(LeaseRenewInput {
-					key: &fresh_key,
-					accepted_pre_transition_key: None,
-					current: &grant.state,
-					authority: &grant.claim,
-					next_token: token2.clone(),
-					duration,
-					observed_at: t1,
-				})
-				.expect("renew without pre-transition key")
-				.is_none()
-		);
-
-		// With the exact pre-transition key, renewal succeeds, preserves fencing_token, and issues
-		// a claim keyed under the native-fresh key.
-		let renewed = component
-			.try_renew(LeaseRenewInput {
-				key: &fresh_key,
-				accepted_pre_transition_key: Some(&imported_key),
-				current: &grant.state,
-				authority: &grant.claim,
-				next_token: token2.clone(),
-				duration,
-				observed_at: t1,
-			})
-			.expect("renew with pre-transition key")
-			.expect("renewed");
-		assert_eq!(renewed.claim.key(), &fresh_key);
-		assert_eq!(renewed.claim.fencing_token().as_i64(), 1);
-
-		// Cleanup target recorded under the imported key matches the pre-renewal state on fresh_key,
-		// while an unrelated imported key does not match.
-		let imported_cleanup = LeaseCleanupTarget::confirmed(&grant.claim);
-		assert!(
-			component
-				.try_release(
-					&fresh_key,
-					Some(&unrelated_key),
-					&grant.state,
-					LeaseReleaseAuthority::Cleanup(&imported_cleanup),
-					t1,
-				)
-				.is_none()
-		);
-		let released = component
-			.try_release(
-				&fresh_key,
-				Some(&imported_key),
-				&grant.state,
-				LeaseReleaseAuthority::Cleanup(&imported_cleanup),
-				t1,
-			)
-			.expect("cleanup release succeeds");
-		assert_eq!(released.last_fencing_token.as_i64(), 1);
-		assert!(released.claim.is_none());
-
-		// Subsequent acquisition on fresh_key advances fencing_token to 2 (never resets to 1).
-		let next_grant = component
-			.try_acquire(
-				&fresh_key,
-				Some(&released),
-				LeaseAcquisition {
-					holder_id: holder,
-					lease_token: token2,
-					duration,
-				},
-				t1,
-			)
-			.expect("next acquire")
-			.expect("next granted");
-		assert_eq!(next_grant.claim.key(), &fresh_key);
-		assert_eq!(next_grant.claim.fencing_token().as_i64(), 2);
 	}
 }

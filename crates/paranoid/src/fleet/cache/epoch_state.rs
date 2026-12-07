@@ -13,9 +13,10 @@ use crate::fleet::scalar_codec::{
 	initial_native_schema_policy, native_schema,
 };
 
-const COMPONENT: &str = "paranoid.cache-epoch";
-const SCHEMA: &str = "paranoid.cache-epoch";
-const SEMANTICS: &str = "paranoid.cache-epoch.v1";
+use crate::contract::constants::{
+	CACHE_EPOCH_COMPONENT as COMPONENT, CACHE_EPOCH_SCHEMA as SCHEMA,
+	CACHE_EPOCH_SEMANTICS_V1 as SEMANTICS,
+};
 
 pub(crate) struct CacheEpochComponent {
 	schema: StateSchema<i64, ValueError>,

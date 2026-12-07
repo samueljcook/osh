@@ -5,6 +5,7 @@
 
 use crate::crypto::{Key32, OutputLengthError, VerificationError};
 use cshake::digest::{ExtendableOutput, Update, XofReader};
+use std::num::NonZeroUsize;
 use subtle::{Choice, ConstantTimeEq};
 use zeroize::Zeroizing;
 
@@ -45,17 +46,29 @@ impl Authenticator {
 
 	/// Consumes the message and fills the output with a length-bound KMAC tag.
 	///
-	/// An invalid output length leaves the output unchanged.
+	/// Rejects zero-length and over-limit outputs and leaves the output unchanged on error.
 	pub fn finalize_into(self, output: &mut [u8]) -> Result<(), OutputLengthError> {
-		let mut reader = self.finalize_reader(output.len())?;
+		let output_len = NonZeroUsize::new(output.len()).ok_or(OutputLengthError {
+			actual: 0,
+			max: MAX_OUTPUT_LEN,
+		})?;
+		let mut reader = self.finalize_reader(output_len)?;
 		reader.read(output);
 		Ok(())
 	}
 
-	/// Consumes the message and verifies a length-bound KMAC tag in constant time.
-	pub fn verify(self, expected_tag: &[u8]) -> Result<(), VerificationError> {
+	/// Consumes the message and verifies a length-bound KMAC tag of `expected_len` bytes in
+	/// constant time.
+	pub fn verify(
+		self,
+		expected_tag: &[u8],
+		expected_len: NonZeroUsize,
+	) -> Result<(), VerificationError> {
+		if expected_tag.len() != expected_len.get() {
+			return Err(VerificationError);
+		}
 		let mut reader = self
-			.finalize_reader(expected_tag.len())
+			.finalize_reader(expected_len)
 			.map_err(|_| VerificationError)?;
 		let mut block = Zeroizing::new([0_u8; 64]);
 		let mut equal = Choice::from(1);
@@ -72,8 +85,9 @@ impl Authenticator {
 
 	pub(crate) fn finalize_reader(
 		mut self,
-		output_len: usize,
+		output_len: NonZeroUsize,
 	) -> Result<cshake::CShake256Reader, OutputLengthError> {
+		let output_len = output_len.get();
 		let Some(bits) = u64::try_from(output_len)
 			.ok()
 			.and_then(|len| len.checked_mul(8))

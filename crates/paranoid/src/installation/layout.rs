@@ -7,8 +7,9 @@
 //! - `paranoid_core`: participants, counters, the component schema ledger, leases, and raw
 //!   bytes, each in its own namespace;
 //! - `paranoid_queue`: Queue jobs, active deduplication, dead letters, dead-letter originals,
-//!   and pauses, with the indexes `paranoid_queue_due`, `paranoid_queue_due_task`, `paranoid_queue_running`,
-//!   `paranoid_queue_finished`, and `paranoid_queue_dead_letters`;
+//!   and pauses, with the indexes `paranoid_queue_due`, `paranoid_queue_due_task`,
+//!   `paranoid_queue_task_key`, `paranoid_queue_running`, `paranoid_queue_finished`, and
+//!   `paranoid_queue_dead_letters`;
 //! - `paranoid_fleet`: Once completions, cache epochs, Topic sequences, and subscription
 //!   cursors;
 //! - `paranoid_app`: every application scope, each in its own namespace.
@@ -38,44 +39,45 @@ pub(crate) struct PgStorageLayout {
 impl PgStorageLayout {
 	/// Derives every table, namespace, and index in `schema`. This performs no database work.
 	pub(crate) fn new(schema: &PgSchemaName) -> Self {
+		use crate::contract::constants as c;
 		let table = |name: &str| {
 			PgPointStorage::new(PgQualifiedTableName::new(schema.clone(), identifier(name)))
 		};
-		let core = table("paranoid_core");
+		let core = table(c::TABLE_PARANOID_CORE);
 		let in_core = |name: &[u8]| PgNativeNamespaceBinding::new(core.clone(), namespace(name));
 		let bindings = PgNativeStorageBindings::new(PgNativeStorageBindingsFields {
 			control: PgControlStorage::new(
-				table("paranoid_control"),
+				table(c::TABLE_PARANOID_CONTROL),
 				RecordIdentity::new(
-					namespace(b"installation"),
-					RecordKey::new(b"control".to_vec()),
+					namespace(c::NAMESPACE_INSTALLATION),
+					RecordKey::new(c::CONTROL_RECORD_KEY.to_vec()),
 				),
 			),
-			participants: in_core(b"participants"),
-			counters: in_core(b"counters"),
-			component_schemas: in_core(b"component_schemas"),
-			leases: in_core(b"leases"),
-			raw_kv: in_core(b"raw"),
+			participants: in_core(c::NAMESPACE_PARTICIPANTS),
+			counters: in_core(c::NAMESPACE_COUNTERS),
+			component_schemas: in_core(c::NAMESPACE_COMPONENT_SCHEMAS),
+			leases: in_core(c::NAMESPACE_LEASES),
+			raw_kv: in_core(c::NAMESPACE_RAW_KV),
 			queue: PgNativeQueueStorageFields {
-				storage: table("paranoid_queue"),
-				jobs: namespace(b"jobs"),
-				active_dedupe: namespace(b"active_dedupe"),
-				dead_letters: namespace(b"dead_letters"),
-				dead_letter_originals: namespace(b"dead_letter_originals"),
-				pauses: namespace(b"pauses"),
-				due_jobs_index: identifier("paranoid_queue_due"),
-				running_jobs_index: identifier("paranoid_queue_running"),
-				finished_jobs_index: identifier("paranoid_queue_finished"),
-				dead_letters_index: identifier("paranoid_queue_dead_letters"),
+				storage: table(c::TABLE_PARANOID_QUEUE),
+				jobs: namespace(c::NAMESPACE_QUEUE_JOBS),
+				active_dedupe: namespace(c::NAMESPACE_QUEUE_ACTIVE_DEDUPE),
+				dead_letters: namespace(c::NAMESPACE_QUEUE_DEAD_LETTERS),
+				dead_letter_originals: namespace(c::NAMESPACE_QUEUE_DEAD_LETTER_ORIGINALS),
+				pauses: namespace(c::NAMESPACE_QUEUE_PAUSES),
+				due_jobs_index: identifier(c::INDEX_PARANOID_QUEUE_DUE),
+				running_jobs_index: identifier(c::INDEX_PARANOID_QUEUE_RUNNING),
+				finished_jobs_index: identifier(c::INDEX_PARANOID_QUEUE_FINISHED),
+				dead_letters_index: identifier(c::INDEX_PARANOID_QUEUE_DEAD_LETTERS),
 			},
 			fleet_scalar: PgNativeFleetScalarStorageFields {
-				storage: table("paranoid_fleet"),
-				once_completion: namespace(b"once_completion"),
-				cache_epoch: namespace(b"cache_epoch"),
-				topic_sequence: namespace(b"topic_sequence"),
-				subscription_cursor: namespace(b"subscription_cursor"),
+				storage: table(c::TABLE_PARANOID_FLEET),
+				once_completion: namespace(c::NAMESPACE_FLEET_ONCE_COMPLETION),
+				cache_epoch: namespace(c::NAMESPACE_FLEET_CACHE_EPOCH),
+				topic_sequence: namespace(c::NAMESPACE_FLEET_TOPIC_SEQUENCE),
+				subscription_cursor: namespace(c::NAMESPACE_FLEET_SUBSCRIPTION_CURSOR),
 			},
-			app: table("paranoid_app"),
+			app: table(c::TABLE_PARANOID_APP),
 		})
 		.expect("the derived layout has distinct tables, namespaces, and index names");
 		Self { bindings }

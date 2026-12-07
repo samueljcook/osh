@@ -123,9 +123,12 @@ impl From<StateRepresentationFormat> for FormatWire {
 #[serde(deny_unknown_fields)]
 struct CatalogWire<'a> {
 	components: Vec<ComponentSupportWire>,
-	/// Published `paranoid 0.0.1-pre.8` processes write an empty `queue_tasks` array in every
-	/// `paranoid.runtime-participation` record and require that field when they read participant
-	/// records during rolling coexistence.
+	/// Published `paranoid 0.0.1-pre.2` through `0.0.1-pre.12` processes write an empty
+	/// `queue_tasks` array in every `paranoid.runtime-participation` record. Releases
+	/// `0.0.1-pre.2` through `0.0.1-pre.8` require that field on decode, whereas `0.0.1-pre.10`
+	/// through `0.0.1-pre.12` accept its absence via `#[serde(default)]`. Retiring this field
+	/// without breaking rolling coexistence requires stopping serialization in one release and
+	/// deleting the field only after no release that writes it remains deployed.
 	#[serde(default)]
 	queue_tasks: [(); 0],
 	document_roles: Vec<DocumentRoleSupportWire<'a>>,
@@ -364,37 +367,12 @@ enum ActiveUseWire<'a> {
 	},
 	Document {
 		scope: ScopeIdentityWire<'a>,
-		role: DocumentRoleWire,
+		role: DocumentRole,
 	},
 	Raw {
 		scope: ScopeIdentityWire<'a>,
 		role: RawRole,
 	},
-}
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum DocumentRoleWire {
-	Reader,
-	Producer,
-	Maintenance,
-}
-impl From<DocumentRole> for DocumentRoleWire {
-	fn from(role: DocumentRole) -> Self {
-		match role {
-			DocumentRole::Reader => Self::Reader,
-			DocumentRole::Producer => Self::Producer,
-			DocumentRole::Maintenance => Self::Maintenance,
-		}
-	}
-}
-impl From<DocumentRoleWire> for DocumentRole {
-	fn from(role: DocumentRoleWire) -> Self {
-		match role {
-			DocumentRoleWire::Reader => Self::Reader,
-			DocumentRoleWire::Producer => Self::Producer,
-			DocumentRoleWire::Maintenance => Self::Maintenance,
-		}
-	}
 }
 impl<'a> ActiveUseWire<'a> {
 	fn from_reference(reference: &'a ParticipantUseReference) -> Self {
@@ -416,7 +394,7 @@ impl<'a> ActiveUseWire<'a> {
 			},
 			ParticipantUseReference::Document { scope, role } => Self::Document {
 				scope: ScopeIdentityWire::from_identity(scope),
-				role: (*role).into(),
+				role: *role,
 			},
 			ParticipantUseReference::Raw { scope, role } => Self::Raw {
 				scope: ScopeIdentityWire::from_identity(scope),
@@ -443,7 +421,7 @@ impl<'a> ActiveUseWire<'a> {
 			},
 			Self::Document { scope, role } => ParticipantUseReference::Document {
 				scope: scope.into_identity()?,
-				role: role.into(),
+				role,
 			},
 			Self::Raw { scope, role } => ParticipantUseReference::Raw {
 				scope: scope.into_identity()?,

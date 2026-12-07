@@ -34,7 +34,7 @@ use super::{
 
 mod wire;
 
-const SCHEMA: &str = "paranoid.throttler.outcome";
+use crate::contract::constants::THROTTLER_OUTCOME_SCHEMA as SCHEMA;
 const NATIVE_REPRESENTATION_VERSION: u32 = 1;
 
 /// A non-authoritative random locator; only the anchor's private predicates authenticate use.

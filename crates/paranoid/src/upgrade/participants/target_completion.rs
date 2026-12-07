@@ -189,7 +189,7 @@ impl PgNativeUpgradeParticipants {
 		let registration = request.invocation.prepare_transaction()?;
 		let result = run_registered_transaction_write(
 			&self.config.control_pool,
-			"db.native_upgrade_participants.complete_target",
+			crate::contract::constants::DB_NATIVE_UPGRADE_PARTICIPANTS_COMPLETE_TARGET_LABEL,
 			registration,
 			async |tx| {
 				request.invocation.require_transaction(tx)?;
@@ -288,38 +288,12 @@ impl PgNativeUpgradeParticipants {
 			let phase = pinned_gate.as_ref().map(PinnedV10SourceGate::phase);
 			(pinned_gate, phase, physical)
 		} else {
-			let pin_until = deadline_after_positive_wait(
-				self.config.control_pin_wait_timeout,
-				NativeUpgradeParticipantsError::InvalidControlPinWaitTimeout,
-			)?;
-			let interruption = tx.statement_interruption_marker();
-			let (source_phase, physical) =
-				tokio::time::timeout_at(tokio_instant(pin_until), async {
-					let phase = self
-						.config
-						.installation_binding
-						.pin_source_if_present(tx)
-						.await?;
-					let physical = self
-						.config
-						.control_storage
-						.lock_exclusive_for_participant_work(tx, self.config.conflict_attempts)
-						.await?;
-					Ok::<_, NativeUpgradeParticipantsError>((phase, physical))
-				})
-				.await
-				.map_err(|_| {
-					interruption.mark_interrupted();
-					NativeUpgradeParticipantsError::ControlPinWaitElapsed
-				})??;
+			let (source_phase, physical) = self.pin_and_lock_exclusive(tx).await?;
 			(None, source_phase, physical)
 		};
 		let (decoded, route, parsed_backend) =
 			self.decode_control_with_registration(physical.snapshot(), source_phase)?;
-		let origin = match route {
-			InstallationStorageRoute::NativeFresh => UpgradeSourceOrigin::Fresh,
-			_ => UpgradeSourceOrigin::Imported,
-		};
+		let origin = UpgradeSourceOrigin::from_route(route);
 		let current = decoded.into_state();
 		let candidate = request.resolved.candidate();
 		candidate.require_control_target(

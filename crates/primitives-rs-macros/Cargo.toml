@@ -1,21 +1,20 @@
 [package]
 name = "primitives-rs-macros"
-version = "0.0.1-pre.12"
+version = "0.0.1-pre.13"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/samueljcook/osh"
 description = "Procedural derive macros for Rust-to-TypeScript type generation"
 publish = false
-include = ["/Cargo.toml", "/LICENSE", "/src/**/*.rs"]
+include = ["/Cargo.toml", "/LICENSE", "/src/**/*.rs", "!**/tests/**"]
 
 [lib]
 proc-macro = true
 
 [dependencies]
-primitives-rs-macros-core = { path = "../primitives-rs-macros-core", version = "0.0.1-pre.12" }
+primitives-rs-macros-core = { path = "../primitives-rs-macros-core", version = "0.0.1-pre.13" }
 quote = "1"
-syn = "2"
 
 [package.metadata.release]
 family = "primitives"

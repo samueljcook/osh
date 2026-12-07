@@ -28,7 +28,10 @@ impl PgAppStorageBindings {
 	}
 
 	pub(super) fn frame_fingerprint(&self, hasher: &mut blake3::Hasher) {
-		frame_fingerprint_input(hasher, b"application-storage.v2");
+		frame_fingerprint_input(
+			hasher,
+			crate::contract::constants::APP_STORAGE_FINGERPRINT_DOMAIN,
+		);
 		frame_fingerprint_input(hasher, self.storage.table().schema().as_str().as_bytes());
 		frame_fingerprint_input(hasher, self.storage.table().table().as_str().as_bytes());
 	}
@@ -36,11 +39,8 @@ impl PgAppStorageBindings {
 
 impl PgNativeStorageBindings {
 	/// Resolves a scope's table; callers still require scoped admission.
-	pub(crate) fn app_storage(
-		&self,
-		scope: &ScopeIdentity,
-	) -> Result<&PgPointStorage, NativeInstallationError> {
-		Ok(self.app_storage.resolve(scope))
+	pub(crate) fn app_storage(&self, scope: &ScopeIdentity) -> &PgPointStorage {
+		self.app_storage.resolve(scope)
 	}
 
 	/// Every scope shares the application table, so scope namespaces must be unique across
@@ -59,7 +59,7 @@ impl PgNativeStorageBindings {
 			}
 		}
 		for (index, policy) in scopes.iter().enumerate() {
-			let storage = self.app_storage(policy.identity())?;
+			let storage = self.app_storage(policy.identity());
 			for role in self.roles() {
 				if storage.shares_container(role.storage)
 					&& policy.identity().namespace() == role.namespace

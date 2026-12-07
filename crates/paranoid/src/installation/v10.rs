@@ -34,7 +34,7 @@ pub(crate) use source_location::BOOTSTRAP_PROTOCOL_TABLE_NAME;
 pub use source_location::{PgV10Location, PgV10LocationFields};
 
 const SOURCE_BINDING_VERSION: u32 = 1;
-const SOURCE_BINDING_DOMAIN: &[u8] = b"paranoid.pg-v10-bootstrap-binding";
+use crate::contract::constants::V10_SOURCE_BINDING_DOMAIN as SOURCE_BINDING_DOMAIN;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum SourceRoleKind {

@@ -55,6 +55,8 @@ pub(crate) struct NativeQueueBindings {
 	pub(crate) attempt_budget: PgRecordGroupAttemptBudget,
 }
 
+const NATIVE_BATCH_DELETE_SIZE: usize = 64;
+
 enum BatchDeleteDispatch {
 	Deleted(u32),
 	FallbackPerItem,
@@ -63,6 +65,30 @@ enum BatchDeleteDispatch {
 fn deduplicate_job_ids(ids: &[JobId]) -> Vec<JobId> {
 	let mut seen = BTreeSet::new();
 	ids.iter().copied().filter(|id| seen.insert(*id)).collect()
+}
+
+fn merge_id_ordered_page<T>(
+	source: Option<Vec<T>>,
+	native: Vec<T>,
+	limit: usize,
+	id: impl Fn(&T) -> JobId,
+) -> (Vec<T>, Option<JobId>) {
+	let items = match source {
+		None => native,
+		Some(source_items) => {
+			let mut merged = std::collections::BTreeMap::new();
+			for item in source_items.into_iter().chain(native) {
+				merged.insert(id(&item).as_bytes().to_vec(), item);
+			}
+			merged.into_values().take(limit).collect()
+		}
+	};
+	let next_after = if items.len() == limit {
+		items.last().map(id)
+	} else {
+		None
+	};
+	(items, next_after)
 }
 
 #[derive(Clone, Copy)]
@@ -283,6 +309,7 @@ impl PgNativeQueueGroup {
 		pool: &crate::db::WritePool,
 		interval: std::time::Duration,
 		limit: u32,
+		database_operation_timeout: std::time::Duration,
 	) -> Result<(), super::RecoverStaleClaimsError> {
 		let mut completed = self.inner.automatic_recovery.lock().await;
 		if completed
@@ -291,7 +318,8 @@ impl PgNativeQueueGroup {
 		{
 			return Ok(());
 		}
-		self.recover_stale_claims(pool, limit).await?;
+		self.recover_stale_claims(pool, limit, Some(database_operation_timeout))
+			.await?;
 		*completed = Some(AutomaticRecoveryCompletion {
 			finished_at: tokio::time::Instant::now(),
 			batch_limit: limit,
@@ -361,16 +389,15 @@ impl PgNativeQueueGroup {
 		retention_micros: i64,
 	) -> Result<u32, NativeQueueGroupError> {
 		use crate::records::{GroupMutationError, RecordMutationGroup};
-		const BATCH_SIZE: usize = 64;
 		let unique_ids = deduplicate_job_ids(job_ids);
 		if unique_ids.is_empty() {
 			return Ok(0);
 		}
 		let mut deleted_total = 0_u32;
-		for chunk in unique_ids.chunks(BATCH_SIZE) {
+		for chunk in unique_ids.chunks(NATIVE_BATCH_DELETE_SIZE) {
 			let outcome = run_transaction_write(
 				pool,
-				"queue.native_group.delete_finished_jobs_batch",
+				crate::contract::constants::QUEUE_NATIVE_GROUP_DELETE_FINISHED_JOBS_BATCH_LABEL,
 				async |tx| {
 					self.inner
 						.bindings
@@ -543,16 +570,15 @@ impl PgNativeQueueGroup {
 			PgRecordGroupAttempt, PgRecordGroupAttemptBudget,
 		};
 		use std::num::{NonZeroU32, NonZeroUsize};
-		const BATCH_SIZE: usize = 64;
 		let unique_ids = deduplicate_job_ids(dead_letter_ids);
 		if unique_ids.is_empty() {
 			return Ok(0);
 		}
 		let mut deleted_total = 0_u32;
-		for chunk in unique_ids.chunks(BATCH_SIZE) {
+		for chunk in unique_ids.chunks(NATIVE_BATCH_DELETE_SIZE) {
 			let outcome = run_transaction_write(
 				pool,
-				"queue.native_group.delete_expired_dead_letters_batch",
+				crate::contract::constants::QUEUE_NATIVE_GROUP_DELETE_EXPIRED_DEAD_LETTERS_BATCH_LABEL,
 				async |tx| {
 					self.inner
 						.bindings
@@ -1084,7 +1110,7 @@ impl PgNativeQueueGroup {
 	) -> Result<super::QueueRecoveryPolicy, NativeQueueGroupError> {
 		crate::db::run_transaction_read(
 			database,
-			"queue.native_group.installed_recovery_policy",
+			crate::contract::constants::QUEUE_NATIVE_GROUP_INSTALLED_RECOVERY_POLICY_LABEL,
 			async |tx| {
 				self.inner
 					.bindings
@@ -1121,63 +1147,68 @@ impl PgNativeQueueGroup {
 		database: impl crate::db::Database,
 		job_id: JobId,
 	) -> Result<Option<super::Job>, NativeQueueGroupError> {
-		crate::db::run_transaction_read(database, "queue.native_group.fetch_job", async |tx| {
-			self.inner
-				.bindings
-				.admission
-				.execute_read_with_contracts(tx, async |contracts, tx| {
-					let route = contracts.storage_route();
-					match route {
-						InstallationStorageRoute::NativeFresh
-						| InstallationStorageRoute::NativeImported => {}
-						InstallationStorageRoute::SourceCoexistence => {
-							let tables = self
-								.inner
-								.coexistence_tables(&contracts)
-								.map_err(|error| *error)?;
-							return coexistence::coexistence_fetch(tx, &tables, job_id)
-								.await
-								.map_err(NativeOperationError::Operation);
-						}
-						InstallationStorageRoute::SourceRelocation => {
-							let tables = self
-								.inner
-								.relocation_tables(&contracts)
-								.map_err(|error| *error)?;
-							if let Some(job) = coexistence::coexistence_fetch(tx, &tables, job_id)
-								.await
-								.map_err(NativeOperationError::Operation)?
-							{
-								return Ok(Some(job));
+		crate::db::run_transaction_read(
+			database,
+			crate::contract::constants::QUEUE_NATIVE_GROUP_FETCH_JOB_LABEL,
+			async |tx| {
+				self.inner
+					.bindings
+					.admission
+					.execute_read_with_contracts(tx, async |contracts, tx| {
+						let route = contracts.storage_route();
+						match route {
+							InstallationStorageRoute::NativeFresh
+							| InstallationStorageRoute::NativeImported => {}
+							InstallationStorageRoute::SourceCoexistence => {
+								let tables = self
+									.inner
+									.coexistence_tables(&contracts)
+									.map_err(|error| *error)?;
+								return coexistence::coexistence_fetch(tx, &tables, job_id)
+									.await
+									.map_err(NativeOperationError::Operation);
+							}
+							InstallationStorageRoute::SourceRelocation => {
+								let tables = self
+									.inner
+									.relocation_tables(&contracts)
+									.map_err(|error| *error)?;
+								if let Some(job) =
+									coexistence::coexistence_fetch(tx, &tables, job_id)
+										.await
+										.map_err(NativeOperationError::Operation)?
+								{
+									return Ok(Some(job));
+								}
 							}
 						}
-					}
-					let fail = |error| NativeOperationError::Operation(error);
-					let declaration = self.inner.bindings.jobs.declaration();
-					let contract = contracts
-						.bind(&declaration)
-						.map_err(NativeOperationError::Admission)?;
-					let identity = RecordIdentity::new(
-						self.inner.bindings.storage.jobs().clone(),
-						RecordKey::new(job_id.as_bytes().to_vec()),
-					);
-					let binding = self
-						.inner
-						.bindings
-						.jobs
-						.bind_schema(&contract, job_id)
-						.map_err(|error| {
-							fail(NativeQueueGroupError::PolicyBinding(
-								QueueGroupError::JobBinding(error),
-							))
-						})?;
-					let storage = self.inner.bindings.storage.storage();
-					let snapshots = if binding.separate_payload_key_prefix().is_some() {
-						let keys = [
-							identity.key().clone(),
-							super::state::QueueJobSchemaBinding::payload_record_key(job_id),
-						];
-						storage
+						let fail = |error| NativeOperationError::Operation(error);
+						let declaration = self.inner.bindings.jobs.declaration();
+						let contract = contracts
+							.bind(&declaration)
+							.map_err(NativeOperationError::Admission)?;
+						let identity = RecordIdentity::new(
+							self.inner.bindings.storage.jobs().clone(),
+							RecordKey::new(job_id.as_bytes().to_vec()),
+						);
+						let binding = self
+							.inner
+							.bindings
+							.jobs
+							.bind_schema(&contract, job_id)
+							.map_err(|error| {
+								fail(NativeQueueGroupError::PolicyBinding(
+									QueueGroupError::JobBinding(error),
+								))
+							})?;
+						let storage = self.inner.bindings.storage.storage();
+						let snapshots =
+							if binding.separate_payload_key_prefix().is_some() {
+								let keys = [
+									identity.key().clone(),
+									super::state::QueueJobSchemaBinding::payload_record_key(job_id),
+								];
+								storage
 							.read_many(
 								tx,
 								crate::records::postgres::record_many::RecordManyReadFields {
@@ -1188,31 +1219,31 @@ impl PgNativeQueueGroup {
 							.await
 							.map_err(|error| fail(NativeQueueGroupError::RecordBatchRead(error)))?
 							.records
-					} else {
-						vec![
-							storage
-								.read(tx, &identity)
-								.await
-								.map_err(|error| fail(NativeQueueGroupError::Storage(error)))?,
-						]
-					};
-					let Some(record) = snapshots[0].record() else {
-						return Ok(None);
-					};
-					let state = binding
-						.inspect_stored_record(record)
-						.map_err(|error| fail(NativeQueueGroupError::JobRecord(error)))?;
-					binding
-						.public_job(
-							&state,
-							snapshots.get(1).and_then(|snapshot| snapshot.record()),
-						)
-						.map(Some)
-						.map_err(|error| fail(NativeQueueGroupError::JobRecord(error)))
-				})
-				.await
-				.map_err(NativeQueueGroupError::from_operation)
-		})
+							} else {
+								vec![
+									storage.read(tx, &identity).await.map_err(|error| {
+										fail(NativeQueueGroupError::Storage(error))
+									})?,
+								]
+							};
+						let Some(record) = snapshots[0].record() else {
+							return Ok(None);
+						};
+						let state = binding
+							.inspect_stored_record(record)
+							.map_err(|error| fail(NativeQueueGroupError::JobRecord(error)))?;
+						binding
+							.public_job(
+								&state,
+								snapshots.get(1).and_then(|snapshot| snapshot.record()),
+							)
+							.map(Some)
+							.map_err(|error| fail(NativeQueueGroupError::JobRecord(error)))
+					})
+					.await
+					.map_err(NativeQueueGroupError::from_operation)
+			},
+		)
 		.await
 	}
 
@@ -1228,7 +1259,7 @@ impl PgNativeQueueGroup {
 	) -> Result<NativeDeadLetterPage, NativeQueueGroupError> {
 		crate::db::run_transaction_read(
 			database,
-			"queue.native_group.list_dead_letters",
+			crate::contract::constants::QUEUE_NATIVE_GROUP_LIST_DEAD_LETTERS_LABEL,
 			async |tx| {
 				self.inner
 					.bindings
@@ -1305,25 +1336,12 @@ impl PgNativeQueueGroup {
 							page_dead_letters.push(state.dead_letter().clone());
 						}
 						let limit = usize::try_from(limit.get()).expect("a u32 limit fits usize");
-						let page_dead_letters = match source_page {
-							None => page_dead_letters,
-							Some(source_page) => {
-								let mut merged = std::collections::BTreeMap::new();
-								for dead_letter in source_page
-									.dead_letters
-									.into_iter()
-									.chain(page_dead_letters)
-								{
-									merged.insert(dead_letter.id.as_bytes().to_vec(), dead_letter);
-								}
-								merged.into_values().take(limit).collect()
-							}
-						};
-						let next_after = if page_dead_letters.len() == limit {
-							page_dead_letters.last().map(|dead_letter| dead_letter.id)
-						} else {
-							None
-						};
+						let (page_dead_letters, next_after) = merge_id_ordered_page(
+							source_page.map(|page| page.dead_letters),
+							page_dead_letters,
+							limit,
+							|dead_letter| dead_letter.id,
+						);
 						Ok(NativeDeadLetterPage {
 							dead_letters: page_dead_letters,
 							next_after,
@@ -1354,113 +1372,108 @@ impl PgNativeQueueGroup {
 		let after = request
 			.after
 			.map(|id| RecordKey::new(id.as_bytes().to_vec()));
-		crate::db::run_transaction_read(database, "queue.native_group.list_jobs", async |tx| {
-			self.inner
-				.bindings
-				.admission
-				.execute_read_with_contracts(tx, async |contracts, tx| {
-					let source_page = match contracts.storage_route() {
-						InstallationStorageRoute::NativeFresh
-						| InstallationStorageRoute::NativeImported => None,
-						InstallationStorageRoute::SourceCoexistence => {
-							let tables = self
-								.inner
-								.coexistence_tables(&contracts)
-								.map_err(|error| *error)?;
-							return coexistence::coexistence_list(tx, &tables, &request)
-								.await
-								.map_err(NativeOperationError::Operation);
-						}
-						InstallationStorageRoute::SourceRelocation => {
-							let tables = self
-								.inner
-								.relocation_tables(&contracts)
-								.map_err(|error| *error)?;
-							Some(
-								coexistence::coexistence_list(tx, &tables, &request)
-									.await
-									.map_err(NativeOperationError::Operation)?,
-							)
-						}
-					};
-					let declaration = self.inner.bindings.jobs.declaration();
-					let contract = contracts
-						.bind(&declaration)
-						.map_err(NativeOperationError::Admission)?;
-					let fail = |error| NativeOperationError::Operation(error);
-					let records = self
-						.inner
-						.bindings
-						.storage
-						.storage()
-						.list_queue_job_records(
-							tx,
-							crate::queue::postgres::due::QueueJobListRequest {
-								jobs: self.inner.bindings.storage.jobs(),
-								statuses: &statuses,
-								task_name: request.task_name.map(super::TaskName::as_str),
-								after: after.as_ref(),
-								limit: request.limit,
-								separate_payload_key_prefix: self
+		crate::db::run_transaction_read(
+			database,
+			crate::contract::constants::QUEUE_NATIVE_GROUP_LIST_JOBS_LABEL,
+			async |tx| {
+				self.inner
+					.bindings
+					.admission
+					.execute_read_with_contracts(tx, async |contracts, tx| {
+						let source_page = match contracts.storage_route() {
+							InstallationStorageRoute::NativeFresh
+							| InstallationStorageRoute::NativeImported => None,
+							InstallationStorageRoute::SourceCoexistence => {
+								let tables = self
 									.inner
-									.bindings
-									.jobs
-									.separate_payload_key_prefix(&contract)
-									.map_err(|error| {
-										fail(NativeQueueGroupError::PolicyBinding(
-											QueueGroupError::JobBinding(error),
-										))
-									})?,
-							},
-						)
-						.await
-						.map_err(|error| fail(NativeQueueGroupError::Storage(error)))?;
-					let mut jobs = Vec::with_capacity(records.len());
-					for row in &records {
-						let key = &row.key;
-						let record = &row.job;
-						let job_id = JobId::from_bytes(key.as_bytes())
-							.map_err(|_| fail(NativeQueueGroupError::InvalidJobKey))?;
-						let binding = self
+									.coexistence_tables(&contracts)
+									.map_err(|error| *error)?;
+								return coexistence::coexistence_list(tx, &tables, &request)
+									.await
+									.map_err(NativeOperationError::Operation);
+							}
+							InstallationStorageRoute::SourceRelocation => {
+								let tables = self
+									.inner
+									.relocation_tables(&contracts)
+									.map_err(|error| *error)?;
+								Some(
+									coexistence::coexistence_list(tx, &tables, &request)
+										.await
+										.map_err(NativeOperationError::Operation)?,
+								)
+							}
+						};
+						let declaration = self.inner.bindings.jobs.declaration();
+						let contract = contracts
+							.bind(&declaration)
+							.map_err(NativeOperationError::Admission)?;
+						let fail = |error| NativeOperationError::Operation(error);
+						let records = self
 							.inner
 							.bindings
-							.jobs
-							.bind_schema(&contract, job_id)
-							.map_err(|error| {
+							.storage
+							.storage()
+							.list_queue_job_records(
+								tx,
+								crate::queue::postgres::due::QueueJobListRequest {
+									jobs: self.inner.bindings.storage.jobs(),
+									statuses: &statuses,
+									task_name: request.task_name.map(super::TaskName::as_str),
+									after: after.as_ref(),
+									limit: request.limit,
+									separate_payload_key_prefix: self
+										.inner
+										.bindings
+										.jobs
+										.separate_payload_key_prefix(&contract)
+										.map_err(|error| {
+											fail(NativeQueueGroupError::PolicyBinding(
+												QueueGroupError::JobBinding(error),
+											))
+										})?,
+								},
+							)
+							.await
+							.map_err(|error| fail(NativeQueueGroupError::Storage(error)))?;
+						let mut jobs = Vec::with_capacity(records.len());
+						for row in &records {
+							let key = &row.key;
+							let record = &row.job;
+							let job_id = JobId::from_bytes(key.as_bytes())
+								.map_err(|_| fail(NativeQueueGroupError::InvalidJobKey))?;
+							let binding = self
+								.inner
+								.bindings
+								.jobs
+								.bind_schema(&contract, job_id)
+								.map_err(|error| {
 								fail(NativeQueueGroupError::PolicyBinding(
 									QueueGroupError::JobBinding(error),
 								))
 							})?;
-						let state = binding
-							.inspect_stored_record(record)
-							.map_err(|error| fail(NativeQueueGroupError::JobRecord(error)))?;
-						jobs.push(
-							binding
-								.public_job(&state, row.payload.as_ref())
-								.map_err(|error| fail(NativeQueueGroupError::JobRecord(error)))?,
-						);
-					}
-					let limit = usize::try_from(request.limit).expect("a u32 limit fits usize");
-					let jobs = match source_page {
-						None => jobs,
-						Some(source_page) => {
-							let mut merged = std::collections::BTreeMap::new();
-							for job in source_page.jobs.into_iter().chain(jobs) {
-								merged.insert(job.id.as_bytes().to_vec(), job);
-							}
-							merged.into_values().take(limit).collect()
+							let state = binding
+								.inspect_stored_record(record)
+								.map_err(|error| fail(NativeQueueGroupError::JobRecord(error)))?;
+							jobs.push(
+								binding.public_job(&state, row.payload.as_ref()).map_err(
+									|error| fail(NativeQueueGroupError::JobRecord(error)),
+								)?,
+							);
 						}
-					};
-					let next_after = if jobs.len() == limit {
-						jobs.last().map(|job| job.id)
-					} else {
-						None
-					};
-					Ok(NativeJobPage { jobs, next_after })
-				})
-				.await
-				.map_err(NativeQueueGroupError::from_operation)
-		})
+						let limit = usize::try_from(request.limit).expect("a u32 limit fits usize");
+						let (jobs, next_after) = merge_id_ordered_page(
+							source_page.map(|page| page.jobs),
+							jobs,
+							limit,
+							|job| job.id,
+						);
+						Ok(NativeJobPage { jobs, next_after })
+					})
+					.await
+					.map_err(NativeQueueGroupError::from_operation)
+			},
+		)
 		.await
 	}
 

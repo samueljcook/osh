@@ -1,10 +1,10 @@
 //! URL search parameters: the search shape of a view pattern or a GET endpoint.
 //!
 //! The browser client receives a view pattern's [`SearchShape`] as its
-//! `search_shape`. It writes links and GET endpoint input with the grammar
+//! `searchShape`. It writes links and GET endpoint input with the grammar
 //! below, and the server parses each request's query with the same shape. The
-//! client's implementation (`packages/vorma-client/src/protocol/search.ts`) uses the
-//! same grammar, and both are checked against one set of shared vectors.
+//! `@vorma/client` search parser uses the same grammar, and both are checked
+//! against one set of shared vectors.
 //!
 //! Dots in a key separate nesting. An array repeats its key once for each
 //! item, so an array can hold only scalars and null; an array or an object
@@ -24,17 +24,6 @@
 //! loader reads it. A search shape therefore cannot declare a top-level
 //! field with that name, and deriving the contract fails when it does. The
 //! browser client refuses to build an address that carries it.
-//!
-//! The name `dpl` belongs to Vercel's skew protection. It is reserved only
-//! while skew protection is on in the process, which is when the process has
-//! a Vercel deployment ID. Then the browser client sets `dpl` on the page
-//! reads that revalidate the current page, and not on navigations or
-//! prefetches, and it sends the deployment ID of an endpoint call in the
-//! `x-deployment-id` header instead. The server removes `dpl` from a page's
-//! query, the browser client refuses to build an address that carries it, and
-//! loading the app fails when a search contract declares a top-level field
-//! named `dpl`. While skew protection is off, `dpl` is an ordinary search
-//! name.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -46,20 +35,14 @@ use primitives_rs::tsgen::{
 use serde::Serialize;
 use serde::ser::{SerializeMap, Serializer};
 use serde_json::{Map, Number, Value};
-
-const ESCAPE_PREFIX: char = '~';
-const KEY_SEPARATOR: char = '.';
-const ESCAPED_TILDE: &str = "~0";
-const ESCAPED_KEY_SEPARATOR: &str = "~1";
-const EMPTY_KEY_SEGMENT: &str = "~2";
-const NULL_MARKER: &str = "~n";
-const EMPTY_ARRAY_MARKER: &str = "~a";
-const EMPTY_OBJECT_MARKER: &str = "~o";
-const ESCAPED_SCALAR_PREFIX: &str = "~s";
-
-/// The query key through which the browser asks for a page's navigation
-/// payload and names the build that it holds.
-pub const VIEW_PAYLOAD_QUERY_KEY: &str = "vorma-json";
+use vorma_path_wire::contract::{
+	SEARCH_EMPTY_ARRAY_MARKER as EMPTY_ARRAY_MARKER, SEARCH_EMPTY_KEY_SEGMENT as EMPTY_KEY_SEGMENT,
+	SEARCH_EMPTY_OBJECT_MARKER as EMPTY_OBJECT_MARKER, SEARCH_ESCAPE_PREFIX as ESCAPE_PREFIX,
+	SEARCH_ESCAPED_KEY_SEPARATOR as ESCAPED_KEY_SEPARATOR,
+	SEARCH_ESCAPED_SCALAR_PREFIX as ESCAPED_SCALAR_PREFIX, SEARCH_ESCAPED_TILDE as ESCAPED_TILDE,
+	SEARCH_KEY_SEPARATOR as KEY_SEPARATOR, SEARCH_NULL_MARKER as NULL_MARKER,
+	VIEW_PAYLOAD_QUERY_KEY,
+};
 
 /// The URL description of a search value: the part of the client's search
 /// shape that a serde input type can declare.
@@ -148,9 +131,17 @@ pub struct SearchField {
 }
 
 impl SearchShape {
-	/// Whether this shape is an object with a field of this name.
-	pub fn has_top_level_field(&self, name: &str) -> bool {
-		matches!(self, Self::Object { fields, .. } if fields.iter().any(|field| field.name == name))
+	/// Whether the URL query key names a declared field or one of its child
+	/// keys. Children affect presence and empty markers for composite fields.
+	pub(crate) fn declares_query_key(&self, key: &str) -> bool {
+		let Self::Object { fields, .. } = self else {
+			return false;
+		};
+		let first = key.split(KEY_SEPARATOR).next().unwrap_or(key);
+		fields.iter().any(|field| {
+			encode_key_segment(&field.name) == first
+				&& (first == key || !matches!(field.shape, Self::Scalar(_)))
+		})
 	}
 
 	fn is_nullable(&self) -> bool {
@@ -192,7 +183,6 @@ impl SearchShape {
 			Self::Array { item, .. } => {
 				let mut map = serializer.serialize_map(None)?;
 				map.serialize_entry("kind", "array")?;
-				map.serialize_entry("collection", "array")?;
 				map.serialize_entry("item", &ScalarJson::of(item, false))?;
 				map
 			}
@@ -203,7 +193,6 @@ impl SearchShape {
 			} => {
 				let mut map = serializer.serialize_map(None)?;
 				map.serialize_entry("kind", "record")?;
-				map.serialize_entry("collection", "record")?;
 				map.serialize_entry(
 					"key",
 					&ScalarJson {
@@ -340,9 +329,7 @@ fn unsupported_error(path: &str, reason: impl Into<String>) -> SearchShapeError 
 /// `Vec` of scalars is an array; and a string-keyed map is a record. An
 /// `Option` cannot hold an `Option` or a `Vec` of `Option` values because a
 /// query spells every null the same way and so cannot round-trip them. A
-/// top-level field cannot be named [`VIEW_PAYLOAD_QUERY_KEY`]. A field named
-/// after a configured deployment skew-protection query key is allowed here;
-/// loading the app rejects it while skew protection reserves that key.
+/// top-level field cannot be named [`VIEW_PAYLOAD_QUERY_KEY`].
 pub fn derive_search_shape<T: TsGen>() -> Result<SearchShape, SearchShapeError> {
 	let mut registry = TypeRegistry::default();
 	T::collect_type_defs_for(TypePhase::Deserialize, &mut registry)
@@ -655,9 +642,6 @@ struct EnteredText<'a> {
 	path: &'a str,
 }
 
-/// What the values under a key must spell, as an error message names it.
-struct Expected(&'static str);
-
 /// A query that does not spell a value of its search shape.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SearchParamsError {
@@ -758,8 +742,7 @@ impl<'a> QueryIndex<'a> {
 		}
 	}
 
-	/// Parses the query into the JSON value of a search shape, as
-	/// [`parse_search_params`] does.
+	/// Parses the query into the JSON value described by `shape`.
 	pub fn parse_search(&self, shape: &SearchShape) -> Result<Value, SearchParamsError> {
 		self.parse(
 			shape,
@@ -785,7 +768,7 @@ impl<'a> QueryIndex<'a> {
 				return if exact.len() == 1 && !self.has_children(key) {
 					Ok(Value::Null)
 				} else {
-					Err(invalid_error(path, Expected("an unambiguous null marker")))
+					Err(invalid_error(path, "an unambiguous null marker"))
 				};
 			}
 		}
@@ -819,12 +802,12 @@ impl<'a> QueryIndex<'a> {
 		if !entered.is_empty() && (entered != [EMPTY_OBJECT_MARKER] || self.has_children(key)) {
 			return Err(invalid_error(
 				key.path,
-				Expected("an unambiguous empty-object marker or child fields"),
+				"an unambiguous empty-object marker or child fields",
 			));
 		}
 		let mut object = Map::new();
 		for field in fields {
-			let segment = encode_key_segment(FieldName(&field.name));
+			let segment = encode_key_segment(&field.name);
 			let field_path = join_key(key.path, &segment);
 			let field_key = KeyPosition {
 				path: &field_path,
@@ -846,7 +829,7 @@ impl<'a> QueryIndex<'a> {
 		if entered.contains(&EMPTY_ARRAY_MARKER) {
 			return Err(invalid_error(
 				path,
-				Expected("an array without a mixed empty-array marker"),
+				"an array without a mixed empty-array marker",
 			));
 		}
 		entered
@@ -870,7 +853,7 @@ impl<'a> QueryIndex<'a> {
 		if !entered.is_empty() {
 			return Err(invalid_error(
 				path,
-				Expected("an empty-object marker or dotted map entries"),
+				"an empty-object marker or dotted map entries",
 			));
 		}
 		let mut record = Map::new();
@@ -884,7 +867,7 @@ impl<'a> QueryIndex<'a> {
 			})?;
 			if matches!(permitted_keys, PermittedStrings::OneOf(keys) if !keys.contains(&decoded_key))
 			{
-				return Err(invalid_error(path, Expected("a declared enum variant")));
+				return Err(invalid_error(path, "a declared enum variant"));
 			}
 			let entry_path = join_key(path, encoded_key);
 			let entry_key = KeyPosition {
@@ -964,17 +947,21 @@ fn parse_scalar(
 	match scalar.kind {
 		SearchScalarKind::String => match &scalar.permitted_strings {
 			PermittedStrings::OneOf(strings) if !strings.iter().any(|string| string == text) => {
-				Err(invalid_error(path, Expected("a declared enum variant")))
+				Err(invalid_error(path, "a declared enum variant"))
 			}
 			_ => Ok(Value::String(text.to_owned())),
 		},
 		// The serializer writes true and false. Forms and people also write 1
 		// and 0, and a checked checkbox without a value attribute sends on.
-		SearchScalarKind::Boolean => match text.to_lowercase().as_str() {
-			"true" | "1" | "on" => Ok(Value::Bool(true)),
-			"false" | "0" => Ok(Value::Bool(false)),
-			_ => Err(invalid_error(path, Expected("true, false, 1, 0, or on"))),
-		},
+		SearchScalarKind::Boolean => {
+			if text.eq_ignore_ascii_case("true") || text == "1" || text.eq_ignore_ascii_case("on") {
+				Ok(Value::Bool(true))
+			} else if text.eq_ignore_ascii_case("false") || text == "0" {
+				Ok(Value::Bool(false))
+			} else {
+				Err(invalid_error(path, "true, false, 1, 0, or on"))
+			}
+		}
 		SearchScalarKind::Number => parse_number(EnteredText { raw: text, path }),
 	}
 }
@@ -987,7 +974,7 @@ fn parse_number(entered: EnteredText<'_>) -> Result<Value, SearchParamsError> {
 		.then(|| text.parse::<f64>().ok())
 		.flatten()
 		.filter(|number| number.is_finite())
-		.ok_or_else(|| invalid_error(path, Expected("a finite decimal number")))?;
+		.ok_or_else(|| invalid_error(path, "a finite decimal number"))?;
 	let integer_range = i64::MIN as f64..-(i64::MIN as f64);
 	Ok(
 		if number.fract() == 0.0 && integer_range.contains(&number) {
@@ -1033,7 +1020,7 @@ fn decode_key_segment(entered: EnteredText<'_>) -> Result<String, SearchParamsEr
 			Some('0') => decoded.push(ESCAPE_PREFIX),
 			Some('1') => decoded.push(KEY_SEPARATOR),
 			_ => {
-				return Err(invalid_error(path, Expected("a well-formed key escape")));
+				return Err(invalid_error(path, "a well-formed key escape"));
 			}
 		}
 	}
@@ -1047,17 +1034,11 @@ fn decode_scalar(entered: EnteredText<'_>) -> Result<&str, SearchParamsError> {
 		return if escaped.is_empty() || escaped.starts_with(ESCAPE_PREFIX) {
 			Ok(escaped)
 		} else {
-			Err(invalid_error(
-				path,
-				Expected("a well-formed escaped scalar"),
-			))
+			Err(invalid_error(path, "a well-formed escaped scalar"))
 		};
 	}
 	if raw.starts_with(ESCAPE_PREFIX) {
-		Err(invalid_error(
-			path,
-			Expected("a scalar, not a reserved marker"),
-		))
+		Err(invalid_error(path, "a scalar, not a reserved marker"))
 	} else {
 		Ok(raw)
 	}
@@ -1069,10 +1050,10 @@ fn missing_error(path: &str) -> SearchParamsError {
 	}
 }
 
-fn invalid_error(path: &str, expected: Expected) -> SearchParamsError {
+fn invalid_error(path: &str, expected: &'static str) -> SearchParamsError {
 	SearchParamsError::Invalid {
 		path: path.to_owned(),
-		expected: expected.0,
+		expected,
 	}
 }
 
@@ -1164,7 +1145,7 @@ fn append_value(
 			let mut fields = fields.iter().collect::<Vec<_>>();
 			fields.sort_by(|(left, _), (right, _)| left.encode_utf16().cmp(right.encode_utf16()));
 			for (name, child) in fields {
-				append_value(entries, &append_key(key, FieldName(name)), child)?;
+				append_value(entries, &append_key(key, name), child)?;
 			}
 			return Ok(());
 		}
@@ -1180,12 +1161,8 @@ fn append_value(
 	Ok(())
 }
 
-/// The name of an object field, which becomes one segment of a key.
-struct FieldName<'a>(&'a str);
-
 /// The key segment that spells a field name.
-fn encode_key_segment(field_name: FieldName<'_>) -> String {
-	let name = field_name.0;
+fn encode_key_segment(name: &str) -> String {
 	if name.is_empty() {
 		EMPTY_KEY_SEGMENT.to_owned()
 	} else {
@@ -1203,7 +1180,7 @@ fn join_key(parent: &str, encoded_segment: &str) -> String {
 	}
 }
 
-fn append_key(parent: &str, field_name: FieldName<'_>) -> String {
+fn append_key(parent: &str, field_name: &str) -> String {
 	join_key(parent, &encode_key_segment(field_name))
 }
 

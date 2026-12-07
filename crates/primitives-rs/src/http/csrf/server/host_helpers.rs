@@ -107,7 +107,8 @@ fn parse_loopback_host(host: &str) -> Option<LoopbackHost> {
 
 fn normalize_mapped_ip(ip: IpAddr) -> IpAddr {
 	match ip {
-		IpAddr::V6(ip) => ipv6_mapped_ipv4(ip)
+		IpAddr::V6(ip) => ip
+			.to_ipv4_mapped()
 			.map(IpAddr::V4)
 			.unwrap_or(IpAddr::V6(ip)),
 		ip => ip,
@@ -118,11 +119,7 @@ fn ip_is_loopback(ip: IpAddr) -> bool {
 	match ip {
 		IpAddr::V4(ip) => ip.is_loopback(),
 		IpAddr::V6(ip) => {
-			ip.is_loopback() || ipv6_mapped_ipv4(ip).is_some_and(|ip| ip.is_loopback())
+			ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
 		}
 	}
-}
-
-fn ipv6_mapped_ipv4(ip: Ipv6Addr) -> Option<std::net::Ipv4Addr> {
-	ip.to_ipv4_mapped()
 }

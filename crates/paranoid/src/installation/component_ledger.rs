@@ -55,11 +55,14 @@ use crate::runtime::admission::bindings::{
 };
 use crate::runtime::admission::{NativeAdmissionError, NativeOperationError, PgNativeAdmission};
 
-const LEDGER_SCHEMA: &str = "paranoid.component-schema-ledger";
-const LEDGER_COMPONENT: &str = "paranoid.component-schema-ledger";
-const LEDGER_SEMANTICS: &str = "paranoid.component-schema-ledger.v1";
+use crate::contract::constants::{
+	COMPONENT_SCHEMA_LEDGER_COMPONENT as LEDGER_COMPONENT,
+	COMPONENT_SCHEMA_LEDGER_KEY_DOMAIN as LEDGER_KEY_DOMAIN,
+	COMPONENT_SCHEMA_LEDGER_SCHEMA as LEDGER_SCHEMA,
+	COMPONENT_SCHEMA_LEDGER_SEMANTICS as LEDGER_SEMANTICS, DB_COMPONENT_LEDGER_FETCH_LABEL,
+	DB_COMPONENT_LEDGER_MIGRATE_LABEL, DB_COMPONENT_LEDGER_VALIDATE_LABEL,
+};
 const JSON_LEDGER_REPRESENTATION_VERSION: u32 = 1;
-const LEDGER_KEY_DOMAIN: &[u8] = b"paranoid.component-schema-ledger.v1";
 
 /// The stored form of one ledger entry.
 #[derive(Deserialize, Serialize)]
@@ -321,7 +324,7 @@ impl NativeComponentLedgerBindings {
 		schema: &ComponentSchema<'_>,
 	) -> Result<ComponentSchemaMigrationResult, NativeComponentLedgerError> {
 		let steps = schema.migration_steps();
-		run_transaction_write(database, "db.component_ledger.migrate", async |tx| {
+		run_transaction_write(database, DB_COMPONENT_LEDGER_MIGRATE_LABEL, async |tx| {
 			let prepared = self
 				.admission
 				.execute_write_with_contracts(tx, async |contracts, tx| {
@@ -473,7 +476,7 @@ impl NativeComponentLedgerBindings {
 		database: impl Database,
 		schema: &ComponentSchema<'_>,
 	) -> Result<(), NativeComponentLedgerError> {
-		run_transaction_read(database, "db.component_ledger.validate", async |tx| {
+		run_transaction_read(database, DB_COMPONENT_LEDGER_VALIDATE_LABEL, async |tx| {
 			let (contracts, mut registration) = self
 				.admission
 				.execute_read_with_contracts(tx, async |contracts, tx| {
@@ -515,7 +518,7 @@ impl NativeComponentLedgerBindings {
 		database: impl Database,
 		schema: &ComponentSchema<'_>,
 	) -> Result<ComponentSchemaRegistration, NativeComponentLedgerError> {
-		run_transaction_read(database, "db.component_ledger.fetch", async |tx| {
+		run_transaction_read(database, DB_COMPONENT_LEDGER_FETCH_LABEL, async |tx| {
 			self.admission
 				.execute_read_with_contracts(tx, async |contracts, tx| {
 					self.read_registration(tx, &contracts, schema).await
@@ -597,18 +600,21 @@ fn require_supported<'a>(
 		ComponentSchemaRegistration::Recorded {
 			version: recorded,
 			fingerprint,
-		} if schema.checks_for(recorded, &fingerprint).is_some() => Ok(schema
-			.checks_for(recorded, &fingerprint)
-			.expect("the matching layout has checks")),
-		ComponentSchemaRegistration::Recorded {
-			version: recorded,
-			fingerprint,
-		} => Err(NativeComponentLedgerError::Schema(SchemaError::mismatch(
-			format!(
-				"component schema ledger for component {:?} instance {:?} records version {recorded} fingerprint {fingerprint:?}, expected version {} fingerprint {:?}",
-				version.component, version.instance_key, version.version, version.fingerprint
-			),
-		))),
+		} => {
+			if let Some(checks) = schema.checks_for(recorded, &fingerprint) {
+				Ok(checks)
+			} else {
+				Err(NativeComponentLedgerError::Schema(SchemaError::mismatch(
+					format!(
+						"component schema ledger for component {:?} instance {:?} records version {recorded} fingerprint {fingerprint:?}, expected version {} fingerprint {:?}",
+						version.component,
+						version.instance_key,
+						version.version,
+						version.fingerprint
+					),
+				)))
+			}
+		}
 		ComponentSchemaRegistration::Absent => Err(NativeComponentLedgerError::Schema(
 			SchemaError::mismatch(format!(
 				"component schema ledger has no entry for component {:?} instance {:?}",
@@ -735,7 +741,13 @@ impl TransactionFailure for NativeComponentLedgerError {
 			Self::Schema(error) => error.involves_database_failure(),
 			Self::Admission(error) => error.involves_database_failure(),
 			Self::Storage(error) => error.database_error().is_some(),
-			Self::CleanupFailed { cleanup_error, .. } => cleanup_error.database_error().is_some(),
+			Self::CleanupFailed {
+				operation_error,
+				cleanup_error,
+			} => {
+				operation_error.involves_database_failure()
+					|| cleanup_error.database_error().is_some()
+			}
 			Self::V10LedgerAbsent
 			| Self::Contract(_)
 			| Self::Read(_)

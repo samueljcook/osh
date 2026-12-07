@@ -11,7 +11,7 @@ use super::{
 	PgDocumentIndexExpectedCatalog, PgDocumentIndexPhysicalError, PgIndexKeyCapacity, scalar_facts,
 };
 
-const INSPECT_LABEL: &str = "db.state_storage.document_index.inspect";
+use crate::contract::constants::DB_STATE_STORAGE_DOCUMENT_INDEX_INSPECT_LABEL as INSPECT_LABEL;
 
 // Settings and deparsed expressions belong to this same catalog request. Built-in objects
 // have pinned identities; other expression dependencies must not substitute application code.

@@ -1,7 +1,6 @@
 {
 	"extends": "./src/tsconfig.package.json",
 	"compilerOptions": {
-		"emitDeclarationOnly": false,
 		"lib": ["ESNext"],
 		"outDir": "dist",
 		"rootDir": "src",

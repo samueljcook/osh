@@ -573,17 +573,115 @@ fn name_divergent_field(
 	}
 }
 
-/*
-The `TsGen` derive macro builds every key as `{module_path}::{TypeIdent}::serialize`
-or `{module_path}::{TypeIdent}::deserialize`, and
-`TypeDef::merge_shared_name_with` uses these two suffixes to recognize the two
-phases of one Rust type. The derive macro implementation in
-`crates/primitives-rs-macros-core/src/lib.rs` spells the suffixes as string
-literals because `concat!` accepts only literal tokens, so those literals must
-equal these constants.
-*/
-pub(crate) const SERIALIZE_PHASE_KEY_SUFFIX: &str = "::serialize";
-pub(crate) const DESERIALIZE_PHASE_KEY_SUFFIX: &str = "::deserialize";
+pub(crate) use crate::contract::{
+	TSGEN_DESERIALIZE_PHASE_KEY_SUFFIX as DESERIALIZE_PHASE_KEY_SUFFIX,
+	TSGEN_SERIALIZE_PHASE_KEY_SUFFIX as SERIALIZE_PHASE_KEY_SUFFIX,
+};
+
+/// Runtime helpers invoked by `#[derive(TsGen)]` expansions.
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub mod __internal {
+	use super::{DESERIALIZE_PHASE_KEY_SUFFIX, SERIALIZE_PHASE_KEY_SUFFIX, TypePhase, TypeRef};
+	use crate::tsgen::{Error, Result};
+
+	pub struct MergedContentMessages {
+		pub typed_map: &'static str,
+		pub null: Option<&'static str>,
+		pub optional: Option<&'static str>,
+		pub non_object: &'static str,
+		pub nullable_param: &'static str,
+	}
+
+	pub fn phase_registry_key(base: &str, phase: TypePhase) -> String {
+		let suffix = match phase {
+			TypePhase::Serialize => SERIALIZE_PHASE_KEY_SUFFIX,
+			TypePhase::Deserialize => DESERIALIZE_PHASE_KEY_SUFFIX,
+		};
+		let mut key = String::with_capacity(base.len() + suffix.len());
+		key.push_str(base);
+		key.push_str(suffix);
+		key
+	}
+
+	pub fn const_generic_export_name(base: &str, params: &[(&str, String)]) -> String {
+		let mut name = String::from(base);
+		for (param_name, value) in params {
+			name.push('_');
+			name.push_str(param_name);
+			name.push('_');
+			for byte in value.bytes() {
+				if byte.is_ascii_alphanumeric() {
+					name.push(char::from(byte));
+				} else {
+					use std::fmt::Write;
+					let _ = write!(name, "_{byte:02x}");
+				}
+			}
+		}
+		name
+	}
+
+	pub fn flatten_type_ref(type_ref: TypeRef) -> TypeRef {
+		match type_ref {
+			TypeRef::Nullable(inner) => TypeRef::Union(vec![*inner, TypeRef::Object(Vec::new())]),
+			flattened => flattened,
+		}
+	}
+
+	pub fn validate_merged_content(
+		mut template_ref: TypeRef,
+		mut concrete_ref: TypeRef,
+		messages: MergedContentMessages,
+	) -> Result<()> {
+		while let TypeRef::Documented { type_ref, .. } = template_ref {
+			template_ref = *type_ref;
+		}
+		while let TypeRef::Documented { type_ref, .. } = concrete_ref {
+			concrete_ref = *type_ref;
+		}
+		let concrete_is_nullable = matches!(&concrete_ref, TypeRef::Nullable(_));
+		let mut merged = match concrete_ref {
+			TypeRef::Nullable(inner) => *inner,
+			merged => merged,
+		};
+		while let TypeRef::Documented { type_ref, .. } = merged {
+			merged = *type_ref;
+		}
+		if matches!(&merged, TypeRef::Record(record) if record.value != TypeRef::Unknown) {
+			return Err(Error::new(messages.typed_map));
+		}
+		if let Some(message) = messages.optional
+			&& concrete_is_nullable
+		{
+			return Err(Error::new(message));
+		}
+		if matches!(&template_ref, TypeRef::Parameter(_)) && concrete_is_nullable {
+			return Err(Error::new(messages.nullable_param));
+		}
+		if merged == TypeRef::Null {
+			return Err(Error::new(messages.null.unwrap_or(messages.non_object)));
+		}
+		if matches!(
+			&merged,
+			TypeRef::Undefined
+				| TypeRef::Bool
+				| TypeRef::String
+				| TypeRef::Number
+				| TypeRef::Integer
+				| TypeRef::WideInteger { .. }
+				| TypeRef::Array(_)
+				| TypeRef::Tuple(_)
+				| TypeRef::StringLiteral(_)
+				| TypeRef::Blob
+				| TypeRef::FormData
+				| TypeRef::Nullable(_)
+		) {
+			return Err(Error::new(messages.non_object));
+		}
+		Ok(())
+	}
+}
 
 /// Splits a `TypeDef` key into the part that identifies the Rust type in
 /// both phases and the phase that its suffix names. Returns `None` when

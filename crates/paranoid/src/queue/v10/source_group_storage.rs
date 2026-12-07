@@ -417,14 +417,18 @@ impl PgQueueSourceGroupStorage {
 		check_probe_bodies(&requested, &facts, &self.native)?;
 		tx.record_database_operation(
 			DatabaseOperationKind::FetchOne,
-			"queue.source_group.observe_clock",
+			crate::contract::constants::QUEUE_SOURCE_GROUP_OBSERVE_CLOCK_LABEL,
 			Some(queries::CLOCK_AND_ISOLATION_SQL),
 		);
 		let clock = owned_portable_query_as::<(i64, String)>(queries::CLOCK_AND_ISOLATION_SQL)
 			.fetch_one(tx.inner.as_mut())
 			.await
-			.map_err(|error| error.with_operation_label("queue.source_group.observe_clock"))?;
-		if clock.1 != "read committed" {
+			.map_err(|error| {
+				error.with_operation_label(
+					crate::contract::constants::QUEUE_SOURCE_GROUP_OBSERVE_CLOCK_LABEL,
+				)
+			})?;
+		if clock.1 != crate::contract::constants::PG_ISOLATION_READ_COMMITTED {
 			return Err(QueueSourceGroupStorageError::Isolation);
 		}
 		Ok(QueueSourceGroupObservation::Observed(
@@ -447,7 +451,7 @@ impl PgQueueSourceGroupStorage {
 		}
 		tx.record_database_operation(
 			DatabaseOperationKind::FetchAll,
-			"queue.source_group.probe_set",
+			crate::contract::constants::QUEUE_SOURCE_GROUP_PROBE_SET_LABEL,
 			Some(query.as_str()),
 		);
 		let builder = owned_portable_query(query.clone()).bind_validated(keys);
@@ -456,10 +460,9 @@ impl PgQueueSourceGroupStorage {
 		} else {
 			builder
 		};
-		let returned = builder
-			.fetch_all(tx.inner.as_mut())
-			.await
-			.map_err(|e| e.with_operation_label("queue.source_group.probe_set"))?;
+		let returned = builder.fetch_all(tx.inner.as_mut()).await.map_err(|e| {
+			e.with_operation_label(crate::contract::constants::QUEUE_SOURCE_GROUP_PROBE_SET_LABEL)
+		})?;
 		let checked = checked_request_rows(returned, keys, dedupe, row_ctx(query))?;
 		checked
 			.into_iter()
@@ -478,14 +481,18 @@ impl PgQueueSourceGroupStorage {
 		}
 		tx.record_database_operation(
 			DatabaseOperationKind::FetchAll,
-			"queue.source_group.lock_role",
+			crate::contract::constants::QUEUE_SOURCE_GROUP_LOCK_ROLE_LABEL,
 			Some(query.as_str()),
 		);
 		let returned = owned_portable_query(query.clone())
 			.bind_validated(keys)
 			.fetch_all(tx.inner.as_mut())
 			.await
-			.map_err(|e| e.with_operation_label("queue.source_group.lock_role"))?;
+			.map_err(|e| {
+				e.with_operation_label(
+					crate::contract::constants::QUEUE_SOURCE_GROUP_LOCK_ROLE_LABEL,
+				)
+			})?;
 		let ctx = row_ctx(query);
 		let checked = checked_request_rows(returned, keys, None, ctx)?;
 		checked
@@ -505,7 +512,7 @@ impl PgQueueSourceGroupStorage {
 
 fn row_ctx(query: &crate::db::AuditedSql) -> super::rows::RowCtx<'_> {
 	super::rows::RowCtx {
-		operation: "queue.source_group.decode",
+		operation: crate::contract::constants::QUEUE_SOURCE_GROUP_DECODE_LABEL,
 		statement: query.as_str(),
 	}
 }

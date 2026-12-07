@@ -4,10 +4,7 @@ mod cause;
 
 use crate::db::{DatabaseError, TransactionFailure};
 use crate::fleet::RandomnessError;
-use crate::fleet::throttler::engine::{
-	NativeThrottlerCancellationReason, NativeThrottlerError, NativeThrottlerPointError,
-};
-use crate::runtime::local_admission::RuntimeAdmissionError;
+use crate::fleet::throttler::engine::{NativeThrottlerError, NativeThrottlerPointError};
 use crate::runtime::throttler::NativeRuntimeThrottlerHandleError;
 use std::{error::Error, fmt, sync::Arc};
 
@@ -51,34 +48,6 @@ pub enum PgThrottlerErrorKind {
 	Internal,
 }
 
-/// The fine classification of a cause, before it is reduced to a public kind.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FineKind {
-	ScopeCode,
-	WrongFamily,
-	Admission,
-	RegisteredAdmission,
-	LocalOwnership,
-	AcquisitionCancelled,
-	DeliveryRejected,
-	DriverClosed,
-	InvalidProbeHeartbeatPolicy,
-	InvalidRateLimitCost,
-	ProbeExtensionLost,
-	InvalidTiming,
-	OperationState,
-	ProtectedTimeout,
-	EndingPending,
-	ScopeBinding,
-	State,
-	GroupRejected,
-	Group,
-	Mutation,
-	Storage,
-	Database,
-	Protocol,
-}
-
 impl PgThrottlerError {
 	pub(super) fn construction(source: NativeRuntimeThrottlerHandleError) -> Self {
 		Self(Box::new(Cause::Construction(source)))
@@ -99,63 +68,20 @@ impl PgThrottlerError {
 		Self(Box::new(Cause::RetryInterval))
 	}
 
-	fn details(&self) -> Option<cause::Details<'_>> {
-		Some(match self.0.as_ref() {
-			Cause::Native(e) => cause::native(e),
-			Cause::Point(e) => cause::point(e),
-			Cause::Construction(NativeRuntimeThrottlerHandleError::Throttler(e)) => {
-				cause::native(e)
-			}
-			Cause::Construction(e) => cause::construction(e),
-			Cause::Randomness(_) | Cause::RetryInterval => return None,
-		})
-	}
-
 	/// The class of the failure.
 	pub fn kind(&self) -> PgThrottlerErrorKind {
-		use PgThrottlerErrorKind as Kind;
 		if matches!(self.0.as_ref(), Cause::RetryInterval) {
-			return Kind::InvalidTiming;
+			return PgThrottlerErrorKind::InvalidTiming;
 		}
 		if self.database_error().is_some() {
-			return Kind::Database;
+			return PgThrottlerErrorKind::Database;
 		}
-		let Some(details) = self.details() else {
-			return Kind::Internal;
-		};
-		let primary = details.primary.downcast_ref::<NativeThrottlerError>();
-		match details.kind {
-			FineKind::ScopeCode | FineKind::WrongFamily | FineKind::ScopeBinding => Kind::Scope,
-			FineKind::Admission | FineKind::RegisteredAdmission | FineKind::Protocol => {
-				Kind::Admission
-			}
-			FineKind::LocalOwnership => match primary {
-				Some(NativeThrottlerError::Local(
-					RuntimeAdmissionError::Stopped { .. } | RuntimeAdmissionError::LifetimeFinished,
-				)) => Kind::RuntimeStopped,
-				_ => Kind::Internal,
-			},
-			FineKind::AcquisitionCancelled => match primary {
-				Some(NativeThrottlerError::AcquisitionCancelled {
-					reason: NativeThrottlerCancellationReason::RuntimeStopped,
-				}) => Kind::RuntimeStopped,
-				_ => Kind::Internal,
-			},
-			FineKind::InvalidProbeHeartbeatPolicy => Kind::InvalidProbeHeartbeat,
-			FineKind::InvalidRateLimitCost => Kind::InvalidRateLimitCost,
-			FineKind::InvalidTiming => Kind::InvalidTiming,
-			FineKind::ProtectedTimeout => Kind::Timeout,
-			FineKind::State
-			| FineKind::GroupRejected
-			| FineKind::Group
-			| FineKind::Mutation
-			| FineKind::Storage => Kind::State,
-			FineKind::Database => Kind::Database,
-			FineKind::DeliveryRejected
-			| FineKind::DriverClosed
-			| FineKind::ProbeExtensionLost
-			| FineKind::OperationState
-			| FineKind::EndingPending => Kind::Internal,
+		match self.0.as_ref() {
+			Cause::Native(e) => cause::native_kind(e),
+			Cause::Point(e) => cause::point_kind(e),
+			Cause::Construction(e) => cause::construction_kind(e),
+			Cause::Randomness(_) => PgThrottlerErrorKind::Internal,
+			Cause::RetryInterval => PgThrottlerErrorKind::InvalidTiming,
 		}
 	}
 

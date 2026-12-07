@@ -1,13 +1,13 @@
 [package]
 name = "primitives-rs"
-version = "0.0.1-pre.12"
+version = "0.0.1-pre.13"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/samueljcook/osh"
 description = "Foundational Rust primitives for cryptography, identifiers, encoding, I/O, HTTP, SQLite, tasks, and TypeScript generation."
 publish = false
-include = ["/Cargo.toml", "/LICENSE", "/src/**/*.rs"]
+include = ["/Cargo.toml", "/LICENSE", "/src/**/*.rs", "!**/tests/**"]
 
 [features]
 app-dirs = ["dep:dirs", "dep:thiserror"]
@@ -31,7 +31,6 @@ child-process = [
 	"tokio/net",
 	"tokio/process",
 	"tokio/rt",
-	"tokio/signal",
 	"tokio/sync",
 	"tokio/time",
 ]
@@ -47,7 +46,7 @@ conditional-responses = [
 	"tokio/time",
 ]
 cookie-headers = ["dep:cookie", "dep:http"]
-cookies = ["cookie-headers", "crypto-json", "dep:serde", "serde/derive"]
+cookies = ["cookie-headers", "crypto-json", "dep:serde"]
 cross-origin-protection = ["dep:http"]
 credential-store = [
 	"byte-encoding",
@@ -81,7 +80,6 @@ crypto = [
 	"dep:subtle",
 	"dep:zeroize",
 	"secret-bytes",
-	"serde/derive",
 ]
 crypto-json = ["crypto", "dep:serde_json", "json-secret"]
 csp = ["byte-encoding", "dep:html5ever", "dep:sha2"]
@@ -93,6 +91,7 @@ csrf = [
 	"dep:tower-service",
 	"dep:url",
 	"dep:zeroize",
+	"serde/derive",
 ]
 ed25519 = ["crypto", "dep:ed25519-dalek"]
 email = ["dep:blake3", "dep:idna", "dep:lettre"]
@@ -208,7 +207,13 @@ tasks = [
 	"tokio/sync",
 	"tokio/time",
 ]
-totp = ["crypto", "dep:percent-encoding", "dep:sha1", "dep:totp-rs"]
+totp = [
+	"crypto",
+	"dep:percent-encoding",
+	"dep:sha1",
+	"dep:totp-rs",
+	"serde/derive",
+]
 tsgen = [
 	"dep:primitives-rs-macros",
 	"dep:serde",
@@ -248,7 +253,7 @@ aes-gcm-siv = { version = "0.12.1", optional = true, default-features = false, f
 	"alloc",
 	"zeroize",
 ] }
-argon2 = { version = "0.5.3", optional = true, default-features = false, features = [
+argon2 = { version = "0.6.0", optional = true, default-features = false, features = [
 	"zeroize",
 ] }
 blake3 = { version = "1.8.5", optional = true }
@@ -264,7 +269,7 @@ cipher = { version = "0.5.2", optional = true, default-features = false, feature
 cookie = { version = "0.18.3", optional = true }
 cshake = { version = "0.2.1", optional = true, features = ["zeroize"] }
 data-encoding = { version = "2.11.0", optional = true }
-dirs = { version = "6", optional = true }
+dirs = { version = "7.0.0", optional = true }
 ed25519-dalek = { version = "3.0.0", optional = true, default-features = false, features = [
 	"fast",
 	"zeroize",
@@ -275,7 +280,7 @@ form_urlencoded = { version = "1", optional = true }
 futures-util = { version = "0.3", optional = true, default-features = false, features = [
 	"std",
 ] }
-getrandom = { version = "0.3.4", optional = true }
+getrandom = { version = "0.4.3", optional = true }
 hmac = { version = "0.13.0", optional = true, features = ["zeroize"] }
 html5ever = { version = "0.40", optional = true }
 http = { version = "1", optional = true }
@@ -284,6 +289,8 @@ http-body-util = { version = "0.1", optional = true }
 httparse = { version = "1.10", optional = true }
 hyper = { version = "1", optional = true, features = ["client", "http1"] }
 hyper-util = { version = "0.1", optional = true, features = ["tokio"] }
+# Direct version-pinning dependencies: `icu_*_data` crates are listed here to pin the
+# compiled ICU4X Unicode 18.0.0 data tables to match `UnicodeVersion::V18_0_0`.
 icu_casemap = { version = "=2.4.0", optional = true }
 icu_casemap_data = { version = "=2.4.0", optional = true }
 icu_normalizer = { version = "=2.4.0", optional = true }
@@ -309,9 +316,9 @@ poly1305 = { version = "0.9.1", optional = true, default-features = false, featu
 polyval = { version = "0.7.3", optional = true, default-features = false, features = [
 	"zeroize",
 ] }
-primitives-rs-macros = { path = "../primitives-rs-macros", version = "0.0.1-pre.12", optional = true }
+primitives-rs-macros = { path = "../primitives-rs-macros", version = "0.0.1-pre.13", optional = true }
 rand_core = { version = "0.10.1", optional = true }
-rusqlite = { version = "0.42.0", optional = true, features = [
+rusqlite = { version = "0.43.0", optional = true, features = [
 	"bundled",
 	"hooks",
 	"modern_sqlite",
@@ -325,7 +332,7 @@ sha1 = { version = "0.11.0", optional = true, default-features = false, features
 ] }
 sha2 = { version = "0.11.1", optional = true, features = ["zeroize"] }
 sha3 = { version = "0.12.0", optional = true, features = ["zeroize"] }
-slh-dsa = { version = "=0.2.0-rc.5", optional = true, features = ["zeroize"] }
+slh-dsa = { version = "0.2.0", optional = true, features = ["zeroize"] }
 smallvec = { version = "1", optional = true }
 subtle = { version = "2.6.1", optional = true }
 tempfile = { version = "3", optional = true }
@@ -351,7 +358,7 @@ cap-std = { version = "4.0.3", optional = true }
 rustix = { version = "1.1.6", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-process-wrap = { version = "10.0.1", optional = true, default-features = false, features = [
+process-wrap = { version = "11.0.0", optional = true, default-features = false, features = [
 	"job-object",
 	"kill-on-drop",
 	"tokio1",

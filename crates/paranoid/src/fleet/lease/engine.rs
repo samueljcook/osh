@@ -288,33 +288,37 @@ impl PgNativeLease {
 		&self,
 		database: impl Database,
 	) -> Result<Option<HolderSnapshot>, NativeLeaseError> {
-		run_transaction_read(database, "fleet.native_lease.fetch_holder", async |tx| {
-			let bindings = Arc::clone(&self.bindings);
-			let lease = self.clone();
-			self.bindings
-				.admission
-				.execute_read_with_contracts(tx, async move |contracts, tx| {
-					let resolved = lease
-						.resolve_for_route(contracts.storage_route())
-						.map_err(|error| NativeOperationError::Operation(error.into()))?;
-					NativeLeaseReadBindings {
-						component: &bindings.component,
-						storage: &bindings.storage,
-						source: bindings.source.as_ref(),
-						namespace: &bindings.namespace,
-						installation: bindings.admission.installation_binding(),
-					}
-					.fetch_holder(
-						tx,
-						&contracts,
-						&resolved.key,
-						lease.storage_route(&contracts),
-					)
+		run_transaction_read(
+			database,
+			crate::contract::constants::FLEET_NATIVE_LEASE_FETCH_HOLDER_LABEL,
+			async |tx| {
+				let bindings = Arc::clone(&self.bindings);
+				let lease = self.clone();
+				self.bindings
+					.admission
+					.execute_read_with_contracts(tx, async move |contracts, tx| {
+						let resolved = lease
+							.resolve_for_route(contracts.storage_route())
+							.map_err(|error| NativeOperationError::Operation(error.into()))?;
+						NativeLeaseReadBindings {
+							component: &bindings.component,
+							storage: &bindings.storage,
+							source: bindings.source.as_ref(),
+							namespace: &bindings.namespace,
+							installation: bindings.admission.installation_binding(),
+						}
+						.fetch_holder(
+							tx,
+							&contracts,
+							&resolved.key,
+							lease.storage_route(&contracts),
+						)
+						.await
+					})
 					.await
-				})
-				.await
-				.map_err(NativeLeaseError::from_operation)
-		})
+					.map_err(NativeLeaseError::from_operation)
+			},
+		)
 		.await
 	}
 
@@ -331,7 +335,7 @@ impl PgNativeLease {
 		};
 		let tentative = run_transaction_write(
 			&self.bindings.control_pool,
-			"fleet.native_lease.try_acquire",
+			crate::contract::constants::FLEET_NATIVE_LEASE_TRY_ACQUIRE_LABEL,
 			async |tx| {
 				self.bindings
 					.admission
@@ -355,7 +359,7 @@ impl PgNativeLease {
 		let next_token = Token::generate()?;
 		let tentative = run_transaction_write(
 			&self.bindings.control_pool,
-			"fleet.native_lease.try_renew",
+			crate::contract::constants::FLEET_NATIVE_LEASE_TRY_RENEW_LABEL,
 			async |tx| {
 				self.bindings
 					.admission
@@ -376,7 +380,7 @@ impl PgNativeLease {
 	pub(crate) async fn release(&self, authority: &Claim) -> Result<bool, NativeLeaseError> {
 		run_transaction_write(
 			&self.bindings.control_pool,
-			"fleet.native_lease.release",
+			crate::contract::constants::FLEET_NATIVE_LEASE_RELEASE_LABEL,
 			async |tx| {
 				self.bindings
 					.admission

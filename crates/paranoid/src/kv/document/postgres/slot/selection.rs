@@ -12,8 +12,10 @@ use crate::db::owned_portable_query_as;
 use crate::kv::raw::postgres::delete::{acquire, records::HeaderRow};
 use crate::records::postgres::{NativePhysicalHeaderFields, decode_physical_header};
 
-const ACQUIRE_LABEL: &str = "db.state_storage.record_slot.acquire";
-const SELECT_LABEL: &str = "db.state_storage.record_slot.select";
+use crate::contract::constants::{
+	DB_STATE_STORAGE_RECORD_SLOT_ACQUIRE_LABEL as ACQUIRE_LABEL,
+	DB_STATE_STORAGE_RECORD_SLOT_SELECT_LABEL as SELECT_LABEL,
+};
 
 #[derive(Clone, Copy)]
 enum SelectionQuery {

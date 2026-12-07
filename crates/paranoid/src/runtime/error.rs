@@ -33,6 +33,9 @@ impl PgRuntimeStartError {
 			NativeRuntimeStartupError::SharedConnectionCapacity => {
 				PgRuntimeStartErrorKind::SharedConnectionCapacity
 			}
+			NativeRuntimeStartupError::InsufficientControlConnectionCapacity => {
+				PgRuntimeStartErrorKind::InsufficientControlConnectionCapacity
+			}
 			NativeRuntimeStartupError::Administration(_) => PgRuntimeStartErrorKind::Administration,
 			NativeRuntimeStartupError::SourcePreparation(_) => PgRuntimeStartErrorKind::V10Access,
 			NativeRuntimeStartupError::ScopeAddition(_) => PgRuntimeStartErrorKind::ScopeAddition,
@@ -202,6 +205,9 @@ impl Error for PgRuntimeStartError {
 pub enum PgRuntimeStartErrorKind {
 	/// The app pool and the control pool share connections. They must be separate pools.
 	SharedConnectionCapacity,
+	/// The control pool allows fewer than two connections and therefore cannot reserve a
+	/// connection for participation renewal while serving other control work.
+	InsufficientControlConnectionCapacity,
 	/// The installation's administration records do not match this runtime's code.
 	Administration,
 	/// Preparing the runtime's access to the v10 installation failed.

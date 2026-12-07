@@ -39,17 +39,17 @@ pub(crate) use catalog::{ParticipantCapabilities, ParticipantComponentSupport};
 pub(crate) use wire::ComponentSupportWire;
 use wire::{decode_state, encode_state};
 
-const PARTICIPANT_SCHEMA: &str = "paranoid.runtime-participant";
+use crate::contract::constants::{
+	PARTICIPANT_EXPIRY_INDEX as EXPIRY_INDEX, RUNTIME_PARTICIPANT_SCHEMA as PARTICIPANT_SCHEMA,
+	RUNTIME_PARTICIPATION_SEMANTICS_V1 as PARTICIPATION_SEMANTIC_CONTRACT,
+};
 const PARTICIPANT_REPRESENTATION_VERSION: u32 = 1;
 const PARTICIPANT_TOKEN_LEN: usize = 32;
-const EXPIRY_INDEX: &str = "participation_expires_at";
-pub(crate) const PARTICIPATION_COMPONENT: &str = "paranoid.runtime-participation";
-const PARTICIPATION_SEMANTIC_CONTRACT: &str = "paranoid.runtime-participation.v1";
+pub(crate) use crate::contract::constants::RUNTIME_PARTICIPATION_COMPONENT as PARTICIPATION_COMPONENT;
 /// Advertised alongside [`PARTICIPATION_SEMANTIC_CONTRACT`] so a controller finalizing a v10
 /// import into a native-fresh installation waits until every live runtime accepts that origin
 /// transition without restarting.
-pub(crate) const PARTICIPATION_NATIVE_ORIGIN_TRANSITION_SEMANTIC: &str =
-	"paranoid.runtime-participation.native-origin-transition.v1";
+pub(crate) use crate::contract::constants::RUNTIME_PARTICIPATION_NATIVE_ORIGIN_TRANSITION_V1 as PARTICIPATION_NATIVE_ORIGIN_TRANSITION_SEMANTIC;
 
 /// Secret authority for one registration, distinct from its public registration identifier.
 #[derive(Clone, Debug)]
@@ -129,7 +129,7 @@ impl ParticipantState {
 		duration: ParticipationDuration,
 		observed_at: StateTimestampMicros,
 	) -> Result<Self, ParticipantStateError> {
-		(PARTICIPATION_SEMANTICS.require_capabilities_fn)(&capabilities)?;
+		capabilities.require_active_administration()?;
 		Self::register_state(authority, capabilities, duration, observed_at)
 	}
 
@@ -193,7 +193,7 @@ impl ParticipantState {
 		observed_at: StateTimestampMicros,
 	) -> Result<(), ParticipantStateError> {
 		self.authenticate(authority, observed_at)?;
-		(PARTICIPATION_SEMANTICS.require_capabilities_fn)(&self.capabilities)?;
+		self.capabilities.require_active_administration()?;
 		self.update_expiry(duration, observed_at)
 	}
 
@@ -221,7 +221,7 @@ impl ParticipantState {
 fn withdraw_retired_source_capabilities(
 	capabilities: &mut ParticipantCapabilities,
 ) -> Result<(), ParticipantStateError> {
-	(PARTICIPATION_SEMANTICS.require_capabilities_fn)(capabilities)?;
+	capabilities.require_active_administration()?;
 	capabilities.active_uses.retain(|reference| match reference {
 		catalog::ParticipantUseReference::Component { identifier } => {
 			identifier != LeaseSourceBridge::component_identifier()
@@ -238,39 +238,45 @@ fn withdraw_retired_source_capabilities(
 	Ok(())
 }
 
-/// Fixed private-authority transition for phase-obsolete source importer references.
-type SourceUseWithdrawalFn = fn(
-	&mut ParticipantState,
-	&ParticipantAuthority,
-	StateTimestampMicros,
-) -> Result<(), ParticipantStateError>;
-
-type SourceCapabilitiesWithdrawalFn =
-	fn(&mut ParticipantCapabilities) -> Result<(), ParticipantStateError>;
-
 /// Actual deterministic participation transitions for the selected semantic contract.
-pub(crate) struct ParticipationSemantics {
-	pub(crate) require_capabilities_fn:
-		fn(&ParticipantCapabilities) -> Result<(), ParticipantStateError>,
-	pub(crate) register_fn: fn(
-		&ParticipantAuthority,
-		ParticipantCapabilities,
-		ParticipationDuration,
-		StateTimestampMicros,
-	) -> Result<ParticipantState, ParticipantStateError>,
-	pub(crate) renew_fn: fn(
-		&mut ParticipantState,
-		&ParticipantAuthority,
-		ParticipationDuration,
-		StateTimestampMicros,
-	) -> Result<(), ParticipantStateError>,
-	pub(crate) authorize_removal_fn:
-		fn(&ParticipantState, &ParticipantAuthority) -> Result<(), ParticipantStateError>,
-	source_use_withdrawal_fn: SourceUseWithdrawalFn,
-	source_capabilities_withdrawal_fn: SourceCapabilitiesWithdrawalFn,
-}
+pub(crate) struct ParticipationSemantics;
 
 impl ParticipationSemantics {
+	pub(crate) fn require_capabilities(
+		&self,
+		capabilities: &ParticipantCapabilities,
+	) -> Result<(), ParticipantStateError> {
+		capabilities.require_active_administration()
+	}
+
+	pub(crate) fn register(
+		&self,
+		authority: &ParticipantAuthority,
+		capabilities: ParticipantCapabilities,
+		duration: ParticipationDuration,
+		observed_at: StateTimestampMicros,
+	) -> Result<ParticipantState, ParticipantStateError> {
+		ParticipantState::register(authority, capabilities, duration, observed_at)
+	}
+
+	pub(crate) fn renew(
+		&self,
+		state: &mut ParticipantState,
+		authority: &ParticipantAuthority,
+		duration: ParticipationDuration,
+		observed_at: StateTimestampMicros,
+	) -> Result<(), ParticipantStateError> {
+		state.renew(authority, duration, observed_at)
+	}
+
+	pub(crate) fn authorize_removal(
+		&self,
+		state: &ParticipantState,
+		authority: &ParticipantAuthority,
+	) -> Result<(), ParticipantStateError> {
+		state.authenticate_private_authority(authority)
+	}
+
 	/// The selected catalog semantic and its actual native writer withdraw exact obsolete
 	/// source importer uses after private authentication.
 	/// The owning backend must establish DataRetired through its actual pinned route first.
@@ -284,7 +290,7 @@ impl ParticipationSemantics {
 		if writer.policy().writer().envelope != StateStorageEnvelope::NativeJson {
 			return Err(ParticipantStateError::NativeWriterRequired);
 		}
-		(self.source_use_withdrawal_fn)(state, authority, observed_at)
+		state.withdraw_retired_source_uses(authority, observed_at)
 	}
 
 	/// Normalizes only the four fixed obsolete adapter uses before initial compatibility checks.
@@ -297,18 +303,11 @@ impl ParticipationSemantics {
 		if writer.policy().writer().envelope != StateStorageEnvelope::NativeJson {
 			return Err(ParticipantStateError::NativeWriterRequired);
 		}
-		(self.source_capabilities_withdrawal_fn)(capabilities)
+		withdraw_retired_source_capabilities(capabilities)
 	}
 }
 
-const PARTICIPATION_SEMANTICS: ParticipationSemantics = ParticipationSemantics {
-	require_capabilities_fn: ParticipantCapabilities::require_active_administration,
-	register_fn: ParticipantState::register,
-	renew_fn: ParticipantState::renew,
-	authorize_removal_fn: ParticipantState::authenticate_private_authority,
-	source_use_withdrawal_fn: ParticipantState::withdraw_retired_source_uses,
-	source_capabilities_withdrawal_fn: withdraw_retired_source_capabilities,
-};
+const PARTICIPATION_SEMANTICS: ParticipationSemantics = ParticipationSemantics;
 
 impl fmt::Debug for ParticipantState {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

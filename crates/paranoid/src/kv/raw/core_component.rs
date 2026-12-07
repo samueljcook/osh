@@ -9,7 +9,7 @@ use crate::contract::{
 
 use super::engine::store::RawKvComponent;
 
-const SEMANTICS: &str = "paranoid.core-raw.v1";
+use crate::contract::constants::CORE_RAW_SEMANTICS_V1 as SEMANTICS;
 
 pub(crate) struct CoreRawComponent {
 	raw: RawKvComponent,

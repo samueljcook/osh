@@ -17,9 +17,10 @@ use crate::fleet::scalar_codec::{
 	invalid_value, json_error, native_schema, parse_integer,
 };
 
-const COMPONENT: &str = "paranoid.once-completion";
-const SCHEMA: &str = "paranoid.once-completion";
-const SEMANTICS: &str = "paranoid.once-completion.v1";
+use crate::contract::constants::{
+	ONCE_COMPLETION_COMPONENT as COMPONENT, ONCE_COMPLETION_SCHEMA as SCHEMA,
+	ONCE_COMPLETION_SEMANTICS_V1 as SEMANTICS,
+};
 
 pub(crate) struct NativeOnceCompletionFields {
 	pub(crate) finished_at: StateTimestampMicros,

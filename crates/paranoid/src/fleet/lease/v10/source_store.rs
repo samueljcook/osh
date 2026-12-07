@@ -35,10 +35,10 @@ use crate::records::{
 	RecordKey, RecordNamespace, StateTimestampMicros, StoredRecord,
 };
 
-const VALIDATE_LABEL: &str = "lease.source.validate";
-const READ_LABEL: &str = "lease.source.read";
-const LOCK_LABEL: &str = "lease.source.lock";
-const DELETE_LABEL: &str = "lease.source.delete";
+use crate::contract::constants::{
+	LEASE_SOURCE_DELETE_LABEL as DELETE_LABEL, LEASE_SOURCE_LOCK_LABEL as LOCK_LABEL,
+	LEASE_SOURCE_READ_LABEL as READ_LABEL, LEASE_SOURCE_VALIDATE_LABEL as VALIDATE_LABEL,
+};
 
 #[derive(Clone, Copy)]
 enum SourceRowSet {
@@ -774,7 +774,9 @@ fn aggregate_query(native: &crate::db::PgQualifiedTableName, config: &StoreConfi
 	append_timestamp_projection(&mut sql, "l.expires_at");
 	sql.push_text(" AS claim_expires, ");
 	append_timestamp_projection(&mut sql, "l.updated_at");
-	sql.push_text(" AS claim_updated, pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp()) OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8 AS observed_at, pg_catalog.current_setting('transaction_isolation') AS isolation FROM (SELECT 1) observation LEFT JOIN ONLY ");
+	sql.push_text(" AS claim_updated, ");
+	sql.push_text(crate::contract::constants::PG_CLOCK_TIMESTAMP_UNIX_MICROS_SQL);
+	sql.push_text(" AS observed_at, pg_catalog.current_setting('transaction_isolation') AS isolation FROM (SELECT 1) observation LEFT JOIN ONLY ");
 	sql.push_argument(native);
 	sql.push_text(
 		" n ON n.namespace OPERATOR(pg_catalog.=) $1 AND n.key OPERATOR(pg_catalog.=) $2 LEFT JOIN ONLY ",

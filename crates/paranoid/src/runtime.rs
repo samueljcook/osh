@@ -120,12 +120,12 @@ pub struct PgRuntimeFields {
 	pub app_pool: WritePool,
 	/// The pool for the runtime's own work: registration as a participant, renewal, upgrades,
 	/// cleanup, and the transactions of leases, Mutexes, Semaphores, and Throttlers. It must
-	/// not share client connection capacity with `app_pool`. The
-	/// runtime's work other than its participation holds at most all but one of the pool's
-	/// connections at once, leaving one available for renewal; a pool of one connection keeps
-	/// none free. Runtimes that share a control pool share this limit. This reserve applies to
-	/// the client pool. Shared pooler or database connection limits can still delay renewal,
-	/// so the deployment must also leave backend capacity for the runtime's control work.
+	/// not share client connection capacity with `app_pool`, and it must allow at least two
+	/// connections so that non-participation control work leaves at least one connection free for
+	/// participation renewal. Runtimes that share a control pool share this limit. This reserve
+	/// applies to the client pool. Shared pooler or database connection limits can still delay
+	/// renewal, so the deployment must also leave backend capacity for the runtime's control
+	/// work.
 	pub control_pool: WritePool,
 	/// The start of the holder label of every lease that this runtime acquires, such as the
 	/// process's host name and process ID. The label is observable and grants nothing.
@@ -218,6 +218,10 @@ impl Drop for NativeRuntimeStartupGuard {
 enum NativeRuntimeStartupError {
 	#[error("native runtime application and control pools share connection capacity")]
 	SharedConnectionCapacity,
+	#[error(
+		"native runtime control pool must allow at least two connections to reserve renewal capacity"
+	)]
+	InsufficientControlConnectionCapacity,
 	#[error("native runtime administration does not match its installation code")]
 	Administration(#[source] NativeAdministrationError),
 	#[error("native runtime phase-aware storage preparation failed")]
@@ -276,6 +280,10 @@ impl PgRuntime {
 		{
 			return Err(NativeRuntimeStartupError::SharedConnectionCapacity);
 		}
+		let reserved_control_pool = config
+			.control_pool
+			.try_clone_leaving_one_connection_free()
+			.ok_or(NativeRuntimeStartupError::InsufficientControlConnectionCapacity)?;
 		let application = config.installation.app_declarations.into_parts();
 		// An imported installation keeps the v10 Queue readers for target binding, also after
 		// its v10 data moved.
@@ -505,7 +513,7 @@ impl PgRuntime {
 				conflict_attempts: parameters::CONFLICT_ATTEMPTS,
 				// The runtime's work other than participation leaves one control connection free,
 				// so that renewal never waits for that work's connections.
-				control_pool: config.control_pool.clone_leaving_one_connection_free(),
+				control_pool: reserved_control_pool,
 				originating_runtime,
 				timing: parameters::lease_timing(),
 			}),
@@ -522,7 +530,7 @@ impl PgRuntime {
 		let runtime = startup.runtime();
 		let preflight = run_transaction_read(
 			&runtime.app_pool,
-			"db.native_runtime.admit_app",
+			crate::contract::constants::DB_NATIVE_RUNTIME_ADMIT_APP_LABEL,
 			async |tx| {
 				let counter_declaration = runtime.counters.component.declaration();
 				let raw_declaration = runtime.raw_kv.component.declaration();
@@ -704,7 +712,7 @@ impl PgRuntime {
 		crate::queue::PgQueue::new(
 			self.queue.store(),
 			self.native_lease(
-				LeaseKey::from_parts(["paranoid.native-queue-cleanup.v1"])
+				LeaseKey::from_parts([crate::contract::constants::NATIVE_QUEUE_CLEANUP_LEASE_KEY])
 					.expect("the Queue cleanup lease key is a valid lease key"),
 			),
 			self.holder_prefix.clone(),
@@ -833,6 +841,49 @@ impl PgRuntime {
 		)
 		.map_err(|error| fail(ScopeHandleCause::Admission(error)))
 	}
+	fn lookup_primitive_payload<T, C, Code, Err>(
+		&self,
+		identity: &crate::scope::ScopeIdentity,
+		extract: impl FnOnce(
+			&crate::fleet::primitive_scope::ManagedPrimitiveRegistration,
+		) -> Option<&Code>,
+		code_parts: impl FnOnce(
+			&Code,
+		) -> (
+			&crate::scope::ScopeIdentity,
+			&crate::scope::payload::managed::ManagedPayloadRegistration,
+		),
+		fail: impl Fn(ScopeHandleCause) -> Err,
+	) -> Result<
+		(
+			&Code,
+			crate::scope::payload::PayloadSchemaDeclaration<'_, '_, T, C>,
+		),
+		Err,
+	>
+	where
+		T: 'static,
+		C: 'static,
+	{
+		use crate::scope::managed::ManagedScopeRegistration;
+		use crate::scope::payload::{PayloadSchemaDeclaration, PayloadSchemaDeclarationFields};
+		let code = match self.managed_scopes.lookup(identity) {
+			Ok(ManagedScopeRegistration::Primitive(primitive)) => match extract(primitive) {
+				Some(code) => code,
+				None => return Err(fail(ScopeHandleCause::DeclarationMismatch)),
+			},
+			Ok(_) => return Err(fail(ScopeHandleCause::DeclarationMismatch)),
+			Err(_) => return Err(fail(ScopeHandleCause::NotDeclared)),
+		};
+		let (scope, payload) = code_parts(code);
+		let Some(schema) = payload.typed_schema::<T, C>() else {
+			return Err(fail(ScopeHandleCause::DeclarationMismatch));
+		};
+		let declaration =
+			PayloadSchemaDeclaration::new(PayloadSchemaDeclarationFields { scope, schema });
+		Ok((code, declaration))
+	}
+
 	/// Builds the handle of one Topic without database work. The handle uses the event codecs
 	/// that the application declared for the Topic scope when it opened the installation.
 	pub fn topic<T, C>(
@@ -844,32 +895,22 @@ impl PgRuntime {
 		C: 'static,
 	{
 		use crate::fleet::PgTopicError;
-		use crate::fleet::payload::scope::retained::RetainedPayloadCode;
 		use crate::fleet::primitive_scope::ManagedPrimitiveRegistration;
-		use crate::scope::managed::ManagedScopeRegistration;
-		use crate::scope::payload::{PayloadSchemaDeclaration, PayloadSchemaDeclarationFields};
 		let identity = fields.scope.identity();
-		let fail = |source| {
-			PgTopicError::scope_handle(PgScopeHandleError::new(PgScopeHandleErrorFields {
-				scope: identity,
-				source,
-			}))
-		};
-		let code = match self.managed_scopes.lookup(identity) {
-			Ok(ManagedScopeRegistration::Primitive(ManagedPrimitiveRegistration::TopicEvent(
-				code,
-			))) => code,
-			Ok(_) => return Err(fail(ScopeHandleCause::DeclarationMismatch)),
-			Err(_) => return Err(fail(ScopeHandleCause::NotDeclared)),
-		};
-		let RetainedPayloadCode::Schema(payload) = code.payload_code();
-		let Some(schema) = payload.typed_schema::<T, C>() else {
-			return Err(fail(ScopeHandleCause::DeclarationMismatch));
-		};
-		let payload = PayloadSchemaDeclaration::new(PayloadSchemaDeclarationFields {
-			scope: code.identity(),
-			schema,
-		});
+		let (code, payload) = self.lookup_primitive_payload::<T, C, _, _>(
+			identity,
+			|primitive| match primitive {
+				ManagedPrimitiveRegistration::TopicEvent(code) => Some(code),
+				_ => None,
+			},
+			|code| (code.identity(), code.payload_code()),
+			|source| {
+				PgTopicError::scope_handle(PgScopeHandleError::new(PgScopeHandleErrorFields {
+					scope: identity,
+					source,
+				}))
+			},
+		)?;
 		self.native_topic(crate::fleet::topic::engine::NativeTopicConstructionFields {
 			key: fields.key,
 			declaration: code.declaration(),
@@ -893,34 +934,24 @@ impl PgRuntime {
 		C: 'static,
 	{
 		use crate::fleet::PgCoalescingCacheError;
-		use crate::fleet::payload::scope::retained::RetainedPayloadCode;
 		use crate::fleet::primitive_scope::ManagedPrimitiveRegistration;
-		use crate::scope::managed::ManagedScopeRegistration;
-		use crate::scope::payload::{PayloadSchemaDeclaration, PayloadSchemaDeclarationFields};
 		let identity = fields.scope.identity();
-		let fail = |source| {
-			PgCoalescingCacheError::scope_handle(PgScopeHandleError::new(
-				PgScopeHandleErrorFields {
-					scope: identity,
-					source,
-				},
-			))
-		};
-		let code = match self.managed_scopes.lookup(identity) {
-			Ok(ManagedScopeRegistration::Primitive(ManagedPrimitiveRegistration::CacheEntry(
-				code,
-			))) => code,
-			Ok(_) => return Err(fail(ScopeHandleCause::DeclarationMismatch)),
-			Err(_) => return Err(fail(ScopeHandleCause::NotDeclared)),
-		};
-		let RetainedPayloadCode::Schema(payload) = code.payload_code();
-		let Some(schema) = payload.typed_schema::<T, C>() else {
-			return Err(fail(ScopeHandleCause::DeclarationMismatch));
-		};
-		let payload = PayloadSchemaDeclaration::new(PayloadSchemaDeclarationFields {
-			scope: code.identity(),
-			schema,
-		});
+		let (code, payload) = self.lookup_primitive_payload::<T, C, _, _>(
+			identity,
+			|primitive| match primitive {
+				ManagedPrimitiveRegistration::CacheEntry(code) => Some(code),
+				_ => None,
+			},
+			|code| (code.identity(), code.payload_code()),
+			|source| {
+				PgCoalescingCacheError::scope_handle(PgScopeHandleError::new(
+					PgScopeHandleErrorFields {
+						scope: identity,
+						source,
+					},
+				))
+			},
+		)?;
 		self.native_cache(crate::fleet::cache::engine::NativeCacheConstructionFields {
 			key: fields.key,
 			declaration: code.declaration(),
@@ -1066,6 +1097,41 @@ impl PgRuntime {
 			.map_err(crate::installation::PgComponentSchemaError::new)
 	}
 
+	fn resolve_named_lease<K>(
+		&self,
+		key: &K,
+		build_native_fresh: fn(&K) -> Result<LeaseKey, crate::fleet::CoordinationKeyError>,
+		build_imported: fn(
+			&crate::fleet::RootKey,
+			&K,
+		) -> Result<LeaseKey, crate::fleet::CoordinationKeyError>,
+	) -> Result<PgNativeLease, crate::fleet::PgLeaseKeyError> {
+		match self.admission.installation_binding().as_ref() {
+			PgInstallationAdmissionBinding::Imported {
+				source,
+				source_gate,
+				..
+			} if source_gate.state()
+				!= crate::runtime::admission::bindings::SourceGateState::NativeFresh =>
+			{
+				let imported = build_imported(source.fleet_root(), key)
+					.map_err(crate::fleet::PgLeaseKeyError::new)?;
+				let native_fresh = build_native_fresh(key).ok();
+				Ok(PgNativeLease::new_transitioning(
+					Arc::clone(&self.leases),
+					imported,
+					native_fresh,
+				))
+			}
+			PgInstallationAdmissionBinding::Imported { .. }
+			| PgInstallationAdmissionBinding::Fresh { .. } => {
+				let lease_key =
+					build_native_fresh(key).map_err(crate::fleet::PgLeaseKeyError::new)?;
+				Ok(self.native_lease(lease_key))
+			}
+		}
+	}
+
 	/// Builds the handle for one mutex; construction performs no database work. On an
 	/// installation imported from v10, the mutex uses the v10 lease key before finalization and
 	/// switches to the native-fresh lease key once `NativeFresh` finalization commits.
@@ -1073,41 +1139,11 @@ impl PgRuntime {
 		&self,
 		fields: crate::fleet::PgMutexFields,
 	) -> Result<crate::fleet::PgMutex, crate::fleet::PgLeaseKeyError> {
-		let lease = match self.admission.installation_binding().as_ref() {
-			PgInstallationAdmissionBinding::Imported {
-				source,
-				source_gate,
-				..
-			} => {
-				if source_gate.state()
-					== crate::runtime::admission::bindings::SourceGateState::NativeFresh
-				{
-					let key =
-						crate::fleet::namespace_keys::native_fresh_mutex_lease_key(&fields.key)
-							.map_err(crate::fleet::PgLeaseKeyError::new)?;
-					self.native_lease(key)
-				} else {
-					let imported = crate::fleet::namespace_keys::build_mutex_lease_key(
-						source.fleet_root(),
-						&fields.key,
-					)
-					.map_err(crate::fleet::PgLeaseKeyError::new)?;
-					let native_fresh =
-						crate::fleet::namespace_keys::native_fresh_mutex_lease_key(&fields.key)
-							.ok();
-					PgNativeLease::new_transitioning(
-						Arc::clone(&self.leases),
-						imported,
-						native_fresh,
-					)
-				}
-			}
-			PgInstallationAdmissionBinding::Fresh { .. } => {
-				let key = crate::fleet::namespace_keys::native_fresh_mutex_lease_key(&fields.key)
-					.map_err(crate::fleet::PgLeaseKeyError::new)?;
-				self.native_lease(key)
-			}
-		};
+		let lease = self.resolve_named_lease(
+			&fields.key,
+			crate::fleet::namespace_keys::native_fresh_mutex_lease_key,
+			crate::fleet::namespace_keys::build_mutex_lease_key,
+		)?;
 		Ok(crate::fleet::PgMutex::new(
 			fields,
 			lease,
@@ -1122,52 +1158,13 @@ impl PgRuntime {
 		&self,
 		fields: crate::fleet::PgCronFields,
 	) -> Result<crate::fleet::PgCron, crate::fleet::PgCronError> {
-		let lease = match self.admission.installation_binding().as_ref() {
-			PgInstallationAdmissionBinding::Imported {
-				source,
-				source_gate,
-				..
-			} => {
-				if source_gate.state()
-					== crate::runtime::admission::bindings::SourceGateState::NativeFresh
-				{
-					let key =
-						crate::fleet::namespace_keys::native_fresh_cron_lease_key(&fields.key)
-							.map_err(|error| {
-								crate::fleet::PgCronError::LeaseKey(
-									crate::fleet::PgLeaseKeyError::new(error),
-								)
-							})?;
-					self.native_lease(key)
-				} else {
-					let imported = crate::fleet::namespace_keys::build_cron_mutex_lease_key(
-						source.fleet_root(),
-						&fields.key,
-					)
-					.map_err(|error| {
-						crate::fleet::PgCronError::LeaseKey(crate::fleet::PgLeaseKeyError::new(
-							error,
-						))
-					})?;
-					let native_fresh =
-						crate::fleet::namespace_keys::native_fresh_cron_lease_key(&fields.key).ok();
-					PgNativeLease::new_transitioning(
-						Arc::clone(&self.leases),
-						imported,
-						native_fresh,
-					)
-				}
-			}
-			PgInstallationAdmissionBinding::Fresh { .. } => {
-				let key = crate::fleet::namespace_keys::native_fresh_cron_lease_key(&fields.key)
-					.map_err(|error| {
-						crate::fleet::PgCronError::LeaseKey(crate::fleet::PgLeaseKeyError::new(
-							error,
-						))
-					})?;
-				self.native_lease(key)
-			}
-		};
+		let lease = self
+			.resolve_named_lease(
+				&fields.key,
+				crate::fleet::namespace_keys::native_fresh_cron_lease_key,
+				crate::fleet::namespace_keys::build_cron_mutex_lease_key,
+			)
+			.map_err(crate::fleet::PgCronError::LeaseKey)?;
 		crate::fleet::PgCron::new(fields, lease, self.holder_prefix.clone())
 	}
 

@@ -66,7 +66,7 @@ impl NativeThrottlerOperation {
 		let matched = execute_registered(
 			bindings,
 			registration,
-			"fleet.native_throttler.extend_probe",
+			crate::contract::constants::FLEET_NATIVE_THROTTLER_EXTEND_PROBE_LABEL,
 			OperationWait::Probe {
 				fixed_deadline: until,
 				runtime: runtime.clone(),
@@ -214,7 +214,7 @@ impl NativeThrottlerOperation {
 		let execution = execute_registered(
 			bindings,
 			registration,
-			"fleet.native_throttler.dispatch_outcome_after_probe",
+			crate::contract::constants::FLEET_NATIVE_THROTTLER_DISPATCH_OUTCOME_AFTER_PROBE_LABEL,
 			OperationWait::Cleanup {
 				proof_deadline,
 				receiver,

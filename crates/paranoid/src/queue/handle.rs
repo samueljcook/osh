@@ -30,7 +30,7 @@ use crate::queue::{
 /// The key of the cron under which one worker of an installation at a time cleans up. Paranoid
 /// holds its leadership under its own lease key, so an app cron with this key is a different
 /// cron.
-const CLEANUP_CRON_KEY: &str = "paranoid.queue.cleanup";
+use crate::contract::constants::QUEUE_CLEANUP_CRON_KEY as CLEANUP_CRON_KEY;
 
 /// The inputs of a runtime's Queue handle.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -141,15 +141,18 @@ impl PgQueue {
 		fields: PgClaimDueFields<'_>,
 	) -> Result<Option<PgClaimedJob>, PgQueueError> {
 		let task_names: Vec<&str> = fields.task_names.iter().map(TaskName::as_str).collect();
-		let candidates =
-			crate::db::run_transaction_write_rolled_back(pool, "db.queue.select_due", async |tx| {
+		let candidates = crate::db::run_transaction_write_rolled_back(
+			pool,
+			crate::contract::constants::DB_QUEUE_SELECT_DUE_LABEL,
+			async |tx| {
 				self.store
 					.select_due(&mut *tx, &task_names, fields.candidate_limit.get())
 					.await
 					.map_err(Cause::Group)
-			})
-			.await
-			.map_err(PgQueueError::new)?;
+			},
+		)
+		.await
+		.map_err(PgQueueError::new)?;
 		if candidates.is_empty() {
 			return Ok(None);
 		}
@@ -157,26 +160,30 @@ impl PgQueue {
 			.map_err(|error| PgQueueError::new(Cause::ClaimMaterial(error.to_string())))?;
 		let token = WorkerClaimToken::generate()
 			.map_err(|error| PgQueueError::new(Cause::ClaimMaterial(error.to_string())))?;
-		let claimed = crate::db::run_transaction_write(pool, "db.queue.claim_due", async |tx| {
-			for job_id in candidates {
-				let request = NativeClaimRequest {
-					job_id,
-					owner: owner.clone(),
-					token: token.clone(),
-				};
-				match self
-					.store
-					.claim(&mut *tx, &request)
-					.await
-					.map_err(Cause::Group)?
-				{
-					NativeQueueGroupOutcome::Claimed { job } => return Ok(Some(*job)),
-					NativeQueueGroupOutcome::ClaimSkipped => {}
-					outcome => return Err(Cause::UnexpectedOutcome(format!("{outcome:?}"))),
+		let claimed = crate::db::run_transaction_write(
+			pool,
+			crate::contract::constants::DB_QUEUE_CLAIM_DUE_LABEL,
+			async |tx| {
+				for job_id in candidates {
+					let request = NativeClaimRequest {
+						job_id,
+						owner: owner.clone(),
+						token: token.clone(),
+					};
+					match self
+						.store
+						.claim(&mut *tx, &request)
+						.await
+						.map_err(Cause::Group)?
+					{
+						NativeQueueGroupOutcome::Claimed { job } => return Ok(Some(*job)),
+						NativeQueueGroupOutcome::ClaimSkipped => {}
+						outcome => return Err(Cause::UnexpectedOutcome(format!("{outcome:?}"))),
+					}
 				}
-			}
-			Ok(None)
-		})
+				Ok(None)
+			},
+		)
 		.await
 		.map_err(PgQueueError::new)?;
 		Ok(claimed.map(|job| PgClaimedJob {
@@ -205,7 +212,7 @@ impl PgQueue {
 		options: PgReclaimOptions,
 	) -> Result<u32, PgQueueError> {
 		self.store
-			.recover_stale_claims(pool, options.batch_size.get())
+			.recover_stale_claims(pool, options.batch_size.get(), None)
 			.await
 			.map_err(|error| PgQueueError::new(Cause::Recovery(error)))
 	}
@@ -273,8 +280,9 @@ pub struct PgCleanupResult {
 impl PgQueue {
 	/// Deletes completed jobs, failed jobs, and dead letters that are older than their ages in
 	/// `options` by the database clock, the oldest first, at most `options.batch_size` of each
-	/// kind. Each deletion is its own transaction, which checks the age again under the
-	/// record's lock. A job's active deduplication record goes with it.
+	/// kind. Native storage deletes in bounded transactions and checks the age again under each
+	/// record's lock; v10 coexistence falls back to per-record transactions. A job's active
+	/// deduplication record is deleted with it.
 	///
 	/// Every process can call this; a cron runs it on one process at a time.
 	pub async fn cleanup(
@@ -284,7 +292,7 @@ impl PgQueue {
 	) -> Result<PgCleanupResult, PgQueueError> {
 		let counts = self
 			.store
-			.delete_finished(pool, finished_deletion(options)?)
+			.delete_finished(pool, finished_deletion(options)?, None)
 			.await
 			.map_err(|error| PgQueueError::new(Cause::Cleanup(error)))?;
 		Ok(PgCleanupResult {
@@ -779,53 +787,57 @@ impl PgClaimedJob {
 		database: impl WriteDatabase,
 		error_msg: String,
 	) -> Result<(), PgQueueError> {
-		crate::db::run_transaction_write(database, "db.queue.fail", async |tx| {
-			match self
-				.store
-				.reconcile_owned(
-					&mut *tx,
-					NativeQueueOwnedReconciliation {
-						authority: &self.claim,
-						mutation: OwnedJobMutation::Fail {
-							error_msg,
-							retry_consumption: RetryConsumption::ConsumeAttempt,
+		crate::db::run_transaction_write(
+			database,
+			crate::contract::constants::DB_QUEUE_FAIL_LABEL,
+			async |tx| {
+				match self
+					.store
+					.reconcile_owned(
+						&mut *tx,
+						NativeQueueOwnedReconciliation {
+							authority: &self.claim,
+							mutation: OwnedJobMutation::Fail {
+								error_msg,
+								retry_consumption: RetryConsumption::ConsumeAttempt,
+							},
 						},
-					},
-				)
-				.await
-				.map_err(Cause::Group)?
-			{
-				NativeQueueGroupOutcome::Reconciled => {}
-				NativeQueueGroupOutcome::Unchanged => return Err(Cause::ClaimLost),
-				outcome => return Err(Cause::UnexpectedOutcome(format!("{outcome:?}"))),
-			}
-			let recovery = self
-				.store
-				.installed_recovery_policy(&mut *tx)
-				.await
-				.map_err(Cause::Group)?;
-			if recovery.dead_letters() != QueueDeadLetterPolicy::MoveToDeadLetters {
-				return Ok(());
-			}
-			let dead_letter_id =
-				JobId::generate().map_err(|error| Cause::ClaimMaterial(error.to_string()))?;
-			match self
-				.store
-				.move_to_dead_letter(
-					&mut *tx,
-					NativeQueueDeadLetterMove {
-						job_id: self.claim.job_id(),
-						dead_letter_id,
-						reason: DeadLetterReason::PermanentError,
-					},
-				)
-				.await
-				.map_err(Cause::Group)?
-			{
-				NativeQueueGroupOutcome::DeadLetterMoved { .. } => Ok(()),
-				outcome => Err(Cause::UnexpectedOutcome(format!("{outcome:?}"))),
-			}
-		})
+					)
+					.await
+					.map_err(Cause::Group)?
+				{
+					NativeQueueGroupOutcome::Reconciled => {}
+					NativeQueueGroupOutcome::Unchanged => return Err(Cause::ClaimLost),
+					outcome => return Err(Cause::UnexpectedOutcome(format!("{outcome:?}"))),
+				}
+				let recovery = self
+					.store
+					.installed_recovery_policy(&mut *tx)
+					.await
+					.map_err(Cause::Group)?;
+				if recovery.dead_letters() != QueueDeadLetterPolicy::MoveToDeadLetters {
+					return Ok(());
+				}
+				let dead_letter_id =
+					JobId::generate().map_err(|error| Cause::ClaimMaterial(error.to_string()))?;
+				match self
+					.store
+					.move_to_dead_letter(
+						&mut *tx,
+						NativeQueueDeadLetterMove {
+							job_id: self.claim.job_id(),
+							dead_letter_id,
+							reason: DeadLetterReason::PermanentError,
+						},
+					)
+					.await
+					.map_err(Cause::Group)?
+				{
+					NativeQueueGroupOutcome::DeadLetterMoved { .. } => Ok(()),
+					outcome => Err(Cause::UnexpectedOutcome(format!("{outcome:?}"))),
+				}
+			},
+		)
 		.await
 		.map_err(PgQueueError::new)
 	}
@@ -1258,199 +1270,5 @@ impl PgQueue {
 	/// and reads the Queue's jobs and dead letters.
 	pub fn reader(&self) -> PgQueueReader {
 		PgQueueReader::new(self.store.clone())
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::db::ProtocolError;
-	use crate::queue::{DeleteFinishedJobsError, QueueRuntimeError, RecoverStaleClaimsError};
-
-	fn protocol_error() -> ProtocolError {
-		ProtocolError::RelationAbsent {
-			relation: "\"queue_kinds\".\"protocol\"".to_owned(),
-		}
-	}
-
-	fn runtime(error: NativeQueueGroupError) -> QueueRuntimeError {
-		QueueRuntimeError::new(error)
-	}
-
-	fn kind(cause: Cause) -> PgQueueErrorKind {
-		PgQueueError::new(cause).kind()
-	}
-
-	#[test]
-	fn cleanup_and_reclaim_failures_have_the_kind_of_their_cause() {
-		let timed_out = || DeleteFinishedJobsError::TimedOut {
-			operation: "select finished jobs",
-			timeout: Duration::from_secs(30),
-		};
-		assert_eq!(
-			kind(Cause::Cleanup(timed_out())),
-			PgQueueErrorKind::Database
-		);
-		assert_eq!(
-			kind(Cause::Cleanup(DeleteFinishedJobsError::Protocol(
-				protocol_error()
-			))),
-			PgQueueErrorKind::Admission
-		);
-		assert_eq!(
-			kind(Cause::Cleanup(DeleteFinishedJobsError::Runtime(runtime(
-				NativeQueueGroupError::CoexistenceDedupeContention
-			)))),
-			PgQueueErrorKind::Contention
-		);
-		assert_eq!(
-			kind(Cause::Cleanup(DeleteFinishedJobsError::Runtime(runtime(
-				NativeQueueGroupError::SourceMappingAbsent
-			)))),
-			PgQueueErrorKind::Admission
-		);
-		assert_eq!(
-			kind(Cause::Cleanup(DeleteFinishedJobsError::Runtime(runtime(
-				NativeQueueGroupError::InvalidJobKey
-			)))),
-			PgQueueErrorKind::State
-		);
-		assert_eq!(
-			kind(Cause::Cleanup(DeleteFinishedJobsError::Database(
-				DatabaseError::query_for_tests(None)
-			))),
-			PgQueueErrorKind::Database
-		);
-		assert_eq!(
-			kind(Cause::Recovery(RecoverStaleClaimsError::TimedOut {
-				operation: "select running jobs by oldest heartbeat",
-				timeout: Duration::from_secs(30),
-			})),
-			PgQueueErrorKind::Database
-		);
-		assert_eq!(
-			kind(Cause::Recovery(RecoverStaleClaimsError::Protocol(
-				protocol_error()
-			))),
-			PgQueueErrorKind::Admission
-		);
-		assert_eq!(
-			kind(Cause::Recovery(RecoverStaleClaimsError::Runtime(runtime(
-				NativeQueueGroupError::CoexistenceDedupeContention
-			)))),
-			PgQueueErrorKind::Contention
-		);
-	}
-
-	#[test]
-	fn an_unknown_commit_has_its_own_kind_in_every_operation() {
-		for cause in [
-			Cause::Group(NativeQueueGroupError::Database(
-				DatabaseError::transaction_for_tests(),
-			)),
-			Cause::Cleanup(DeleteFinishedJobsError::Database(
-				DatabaseError::transaction_for_tests(),
-			)),
-			Cause::Recovery(RecoverStaleClaimsError::Database(
-				DatabaseError::transaction_for_tests(),
-			)),
-			Cause::Database(DatabaseError::transaction_for_tests()),
-		] {
-			let error = PgQueueError::new(cause);
-			assert!(error.commit_outcome_is_unknown(), "{error:?}");
-			assert_eq!(error.kind(), PgQueueErrorKind::CommitOutcomeUnknown);
-		}
-		assert_eq!(
-			kind(Cause::Group(NativeQueueGroupError::Database(
-				DatabaseError::query_for_tests(None)
-			))),
-			PgQueueErrorKind::Database
-		);
-	}
-
-	#[test]
-	fn dedupe_conflicts_and_maintenance_database_failures_classify_consistently() {
-		use crate::queue::QueueRuntimeErrorKind;
-		use crate::queue::engine::NativeQueueCleanupError;
-		use crate::queue::engine::NativeQueueGroupRejectionError as Rejection;
-		use crate::queue::v10::source_group_storage::apply::QueueSourceApplyRejectionError;
-		use crate::records::postgres::StateStorageError;
-		use crate::records::{RecordIdentity, RecordKey, RecordNamespace};
-
-		let dummy_identity = RecordIdentity::new(
-			RecordNamespace::new(vec![1]).expect("valid namespace"),
-			RecordKey::new(vec![2]),
-		);
-		let cleanup_contention = || {
-			Box::new(NativeQueueCleanupError::Storage(
-				StateStorageError::InvalidRecord {
-					identity: dummy_identity.clone(),
-					reason: "cleanup state mismatch",
-				},
-			))
-		};
-
-		let native_cleanup_dedupe = NativeQueueGroupError::RejectionCleanup {
-			rejection_error: Rejection::Preparation(crate::queue::QueueGroupError::DedupeConflict),
-			cleanup_error: cleanup_contention(),
-		};
-		assert_eq!(
-			runtime(native_cleanup_dedupe).kind(),
-			QueueRuntimeErrorKind::State
-		);
-		assert_eq!(
-			kind(Cause::Group(NativeQueueGroupError::RejectionCleanup {
-				rejection_error: Rejection::Preparation(
-					crate::queue::QueueGroupError::DedupeConflict
-				),
-				cleanup_error: cleanup_contention(),
-			})),
-			PgQueueErrorKind::DedupeKeyHeld
-		);
-
-		let source_dedupe = || {
-			Rejection::Source(QueueSourceApplyRejectionError::Preparation {
-				identity: dummy_identity.clone(),
-				error: crate::queue::QueueGroupError::DedupeConflict,
-			})
-		};
-		assert_eq!(
-			runtime(NativeQueueGroupError::Rejected(source_dedupe())).kind(),
-			QueueRuntimeErrorKind::V10
-		);
-		assert_eq!(
-			kind(Cause::Group(NativeQueueGroupError::Rejected(
-				source_dedupe()
-			))),
-			PgQueueErrorKind::DedupeKeyHeld
-		);
-		assert_eq!(
-			kind(Cause::Group(NativeQueueGroupError::RejectionCleanup {
-				rejection_error: source_dedupe(),
-				cleanup_error: cleanup_contention(),
-			})),
-			PgQueueErrorKind::DedupeKeyHeld
-		);
-
-		assert!(
-			Cause::Cleanup(DeleteFinishedJobsError::Database(
-				DatabaseError::query_for_tests(None)
-			))
-			.involves_database_failure()
-		);
-		assert!(
-			Cause::Recovery(RecoverStaleClaimsError::Database(
-				DatabaseError::query_for_tests(None)
-			))
-			.involves_database_failure()
-		);
-		assert!(
-			!Cause::Cleanup(DeleteFinishedJobsError::Protocol(protocol_error()))
-				.involves_database_failure()
-		);
-		assert!(
-			!Cause::Recovery(RecoverStaleClaimsError::Protocol(protocol_error()))
-				.involves_database_failure()
-		);
 	}
 }

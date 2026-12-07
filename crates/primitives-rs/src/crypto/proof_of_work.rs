@@ -12,7 +12,7 @@
 
 use crate::crypto::{algorithms::sha256, hash};
 
-const DOMAIN: &[u8] = b"primitives-rs/sha256-work/v2";
+const DOMAIN: &[u8] = crate::contract::CRYPTO_SHA256_WORK_V2_DOMAIN;
 
 /// A fixed challenge and explicit SHA-256 work requirement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -18,18 +18,35 @@ use serde::de::DeserializeOwned;
 
 use crate::ctx::{ApiEndpointCtx, HandlerFacts, RequestFacts, TaskMiddlewareCtx, ViewLoaderCtx};
 use crate::form::{FormBody, FormInput};
-use crate::inputs::json_objects::JsonObjectPositions;
+use crate::json_objects::JsonObjectPositions;
 use crate::outcome::{
 	ApiEndpointTypes, HandlerLabel, Outcome, RedirectingApiEndpoint, from_api_endpoint_result,
 	from_task_middleware_result, from_view_loader_result, invalid_input_outcome,
 	invalid_server_result_outcome,
 };
-use crate::pattern::{ApiPatternParams, DecodedMatch, ViewPatternParams, ViewPatternSearch};
+use crate::pattern::{
+	ApiPatternParams, DecodedMatch, ParamDecodeError, ViewPatternParams, ViewPatternSearch,
+};
 use crate::result::{ApiEndpointResult, Continue, Render, RequestRejected, TerminalOutcome};
 use crate::search::{SearchShape, SearchShapeError, derive_search_shape};
 use primitives_rs::http::form_data::{
 	FormContentType, FormDecodeConfig, FormDecodeError, decode_form_data,
 };
+
+fn map_param_decode_error<Params>(
+	result: Result<Params, ParamDecodeError>,
+	label: &HandlerLabel,
+	on_invalid: impl FnOnce() -> Outcome,
+) -> Result<Params, Box<Outcome>> {
+	match result {
+		Ok(params) => Ok(params),
+		Err(ParamDecodeError::Invalid { .. }) => Err(Box::new(on_invalid())),
+		Err(error) => Err(Box::new(invalid_server_result_outcome(
+			label,
+			&error.to_string(),
+		))),
+	}
+}
 
 /// One handler invocation's request-scoped inputs.
 pub(crate) struct Invocation<State, Input> {
@@ -90,6 +107,15 @@ fn is_search_input_valid<Input: DeserializeOwned>(value: serde_json::Value) -> b
 }
 
 impl<State> ViewLoader<State> {
+	pub(crate) fn client_view_file(&self) -> Option<&std::path::Path> {
+		match &self.kind {
+			ViewLoaderKind::ServerLoader {
+				client_view_file, ..
+			} => client_view_file.as_deref(),
+			ViewLoaderKind::ClientOnly(file) => Some(file),
+		}
+	}
+
 	/// How messages identify the loader: its location, list, and pattern.
 	pub(crate) fn describe(&self) -> String {
 		format!("{} view_loaders {:?}", self.location, self.pattern)
@@ -137,16 +163,25 @@ impl<State> Clone for ServerViewLoader<State> {
 /// Whether a view declaration runs a server loader or declares only a client view.
 pub(crate) enum ViewLoaderKind<State> {
 	/// A view position with a Rust server loader (and an optional client view file).
-	ServerLoader(ServerViewLoader<State>),
+	ServerLoader {
+		server: ServerViewLoader<State>,
+		client_view_file: Option<PathBuf>,
+	},
 	/// A client-only view position with no server loader and a required client view file.
-	ClientOnly,
+	ClientOnly(PathBuf),
 }
 
 impl<State> Clone for ViewLoaderKind<State> {
 	fn clone(&self) -> Self {
 		match self {
-			Self::ServerLoader(server) => Self::ServerLoader(server.clone()),
-			Self::ClientOnly => Self::ClientOnly,
+			Self::ServerLoader {
+				server,
+				client_view_file,
+			} => Self::ServerLoader {
+				server: server.clone(),
+				client_view_file: client_view_file.clone(),
+			},
+			Self::ClientOnly(file) => Self::ClientOnly(file.clone()),
 		}
 	}
 }
@@ -167,7 +202,6 @@ pub struct ViewLoader<State> {
 	/// Where the application declared the view.
 	pub(crate) location: &'static Location<'static>,
 	pub(crate) pattern: &'static str,
-	pub(crate) client_view_file: Option<PathBuf>,
 	pub(crate) client_only_search_params: Vec<String>,
 	pub(crate) kind: ViewLoaderKind<State>,
 }
@@ -177,7 +211,6 @@ impl<State> Clone for ViewLoader<State> {
 		Self {
 			location: self.location,
 			pattern: self.pattern,
-			client_view_file: self.client_view_file.clone(),
 			client_only_search_params: self.client_only_search_params.clone(),
 			kind: self.kind.clone(),
 		}
@@ -207,10 +240,7 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 	/// reads only the keys below that name, so it has no such limit.
 	/// The contract cannot declare a top-level field named `vorma-json`, which
 	/// belongs to Vorma's wire protocol, and loading the app fails when it
-	/// does. While Vercel skew protection is on, it cannot declare one named
-	/// `dpl` either because Vercel reserves that name, and loading the app
-	/// fails then as well. While skew protection is off, `dpl` is an ordinary
-	/// search name.
+	/// does.
 	/// Its output is the view's data: `()` means none. Its declared
 	/// errors are the public errors that the browser's error components
 	/// receive.
@@ -259,14 +289,13 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 				// execution captures a panic, including one before the first await.
 				async move {
 					let label = invocation.label;
-					let params = match Params::from_decoded_match(invocation.decoded_match) {
+					let params = match map_param_decode_error(
+						Params::from_decoded_match(invocation.decoded_match),
+						&label,
+						invalid_input_outcome,
+					) {
 						Ok(params) => params,
-						Err(crate::pattern::ParamDecodeError::Invalid { .. }) => {
-							return invalid_input_outcome();
-						}
-						Err(error) => {
-							return invalid_server_result_outcome(&label, &error.to_string());
-						}
+						Err(outcome) => return *outcome,
 					};
 					let Ok(input) = serde_json::from_value::<Input>(invocation.input) else {
 						return invalid_input_outcome();
@@ -291,14 +320,16 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 		Self {
 			location: Location::caller(),
 			pattern,
-			client_view_file: None,
 			client_only_search_params: Vec::new(),
-			kind: ViewLoaderKind::ServerLoader(ServerViewLoader {
-				derive_search_shape_fn: derive_view_search_shape::<Input>,
-				is_search_input_valid_fn: is_search_input_valid::<Input>,
-				collect_types_fn: collect_types::<Input, Output, DeclaredError>,
-				invoke_handler_fn: Arc::new(invoke_handler),
-			}),
+			kind: ViewLoaderKind::ServerLoader {
+				client_view_file: None,
+				server: ServerViewLoader {
+					derive_search_shape_fn: derive_view_search_shape::<Input>,
+					is_search_input_valid_fn: is_search_input_valid::<Input>,
+					collect_types_fn: collect_types::<Input, Output, DeclaredError>,
+					invoke_handler_fn: Arc::new(invoke_handler),
+				},
+			},
 		}
 	}
 
@@ -321,11 +352,15 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 
 	/// Associates a browser client view module file with this route declaration.
 	///
-	/// The `vorma-build` crate resolves relative paths against the application's
-	/// configured build directory root and bundles the file as an entry module
-	/// for this route pattern without scanning view files with globs.
+	/// The builder resolves relative paths against its configured project root
+	/// and bundles the file for this route.
 	pub fn set_client_view(mut self, file: impl Into<PathBuf>) -> Self {
-		self.client_view_file = Some(file.into());
+		match &mut self.kind {
+			ViewLoaderKind::ServerLoader {
+				client_view_file, ..
+			} => *client_view_file = Some(file.into()),
+			ViewLoaderKind::ClientOnly(client_view_file) => *client_view_file = file.into(),
+		}
 		self
 	}
 
@@ -334,15 +369,16 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 	///
 	/// Declared keys apply to this view and any descendant view rendered under
 	/// it. Keys must be non-empty, must not name Vorma's reserved transport
-	/// parameters (`vorma-json`, or `dpl` while skew protection is enabled), and
-	/// must not collide with any server loader search parameter on a route chain
-	/// that contains this view.
+	/// parameter (`vorma-json`), and must not collide with any server loader
+	/// search parameter on a route chain that contains this view.
 	pub fn set_client_only_search_params<Keys, Key>(mut self, keys: Keys) -> Self
 	where
 		Keys: IntoIterator<Item = Key>,
 		Key: Into<String>,
 	{
 		self.client_only_search_params = keys.into_iter().map(Into::into).collect();
+		self.client_only_search_params.sort();
+		self.client_only_search_params.dedup();
 		self
 	}
 
@@ -356,37 +392,13 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 		Self {
 			location: Location::caller(),
 			pattern: Params::PATTERN,
-			client_view_file: Some(file.into()),
 			client_only_search_params: Vec::new(),
-			kind: ViewLoaderKind::ClientOnly,
+			kind: ViewLoaderKind::ClientOnly(file.into()),
 		}
 	}
 }
 
-/// How the browser treats an endpoint call. After a successful mutation,
-/// Vorma refreshes the current page's data.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ApiEndpointKind {
-	/// A call that reads.
-	Query,
-	/// A call that changes something.
-	Mutation,
-}
-
-/// Where an endpoint's input arrives.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ApiEndpointInputKind {
-	/// The endpoint reads no input and Vorma does not read the body.
-	None,
-	/// A `GET` endpoint reads the URL's search parameters.
-	Search,
-	/// The body is a JSON value.
-	Json,
-	/// The body is a form.
-	FormData,
-}
+pub use vorma_path_wire::contract::{ApiEndpointInputKind, ApiEndpointKind};
 
 /// An endpoint's raw input, read according to its input kind.
 #[doc(hidden)]
@@ -580,13 +592,8 @@ fn is_length_limit_error(error: &(dyn std::error::Error + 'static)) -> bool {
 /// endpoint opts out with [`ApiEndpoint::allow_cross_origin`]. A mutation
 /// endpoint cannot use `GET`.
 ///
-/// A `GET`
-/// endpoint's search shape cannot declare a top-level field named
-/// `vorma-json`, which belongs to Vorma's wire protocol, and loading the app
-/// fails when it does. While Vercel skew protection is on, it cannot declare
-/// one named `dpl` either because Vercel reserves that name, and loading the
-/// app fails then as well. While skew protection is off, `dpl` is an ordinary
-/// search name.
+/// A `GET` endpoint's search fields must leave `vorma-json` free. The app
+/// checks this when it loads.
 pub trait ApiEndpointInput: TsGen + Sized + Send + 'static {
 	/// Where this input arrives for an endpoint with this method.
 	#[doc(hidden)]
@@ -779,12 +786,13 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 			let json_objects = Arc::clone(&json_objects);
 			async move {
 				let label = invocation.label;
-				let params = match Params::from_decoded_match(invocation.decoded_match) {
+				let params = match map_param_decode_error(
+					Params::from_decoded_match(invocation.decoded_match),
+					&label,
+					|| input_failure_outcome(&label, InputError::Invalid),
+				) {
 					Ok(params) => params,
-					Err(crate::pattern::ParamDecodeError::Invalid { .. }) => {
-						return input_failure_outcome(&label, InputError::Invalid);
-					}
-					Err(error) => return invalid_server_result_outcome(&label, &error.to_string()),
+					Err(outcome) => return *outcome,
 				};
 				// The input type's own decoding then reads the same bytes so that it keeps
 				// rejecting what it rejects, such as a repeated field.

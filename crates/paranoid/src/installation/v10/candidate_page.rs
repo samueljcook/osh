@@ -21,7 +21,7 @@ pub(crate) use types::{
 	SourceCandidatePageRequest, SourceCandidateRole, SourceCandidateSelection,
 };
 
-const READ_CANDIDATE_PAGE_LABEL: &str = "db.v10_source_binding.read_candidate_page";
+use crate::contract::constants::DB_V10_SOURCE_BINDING_READ_CANDIDATE_PAGE_LABEL as READ_CANDIDATE_PAGE_LABEL;
 
 /// Immutable descriptor and fixed role queries. Construction performs no source IO or admission.
 pub(crate) struct PgV10SourceCandidateStorage {

@@ -14,7 +14,6 @@ use crate::installation::control_state::InstallationControlState;
 use crate::installation::creation::NativeInstallationError;
 use crate::records::RecordIdentity;
 use crate::records::postgres::scan::{RecordMaximumValuedKey, RecordPageError};
-use crate::runtime::admission::bindings::InstallationStorageRoute;
 use crate::runtime::admission::upgrade::NativeUpgradeInvocation;
 use crate::runtime::targets::ResolvedNativeRuntimeTarget;
 use crate::scope::managed::{
@@ -33,7 +32,7 @@ use crate::upgrade::policy::assessment::{
 	ParticipantPolicyAssessment, ParticipantPolicyAssessmentFields,
 };
 use crate::upgrade::policy::control_replacement::EffectiveControlReplacement;
-use crate::upgrade::work::{PgUpgradeStatus, UpgradeSourceOrigin, UpgradeWork, UpgradeWorkError};
+use crate::upgrade::work::{PgUpgradeStatus, UpgradeWork, UpgradeWorkError};
 
 use super::{
 	NativeUpgradeParticipantsError, ParticipantInspectionBudget, ParticipantInspectionCoverage,
@@ -190,7 +189,7 @@ impl PgNativeUpgradeParticipants {
 		let registration = request.invocation.prepare_transaction()?;
 		run_registered_transaction_write(
 			&self.config.control_pool,
-			"db.native_upgrade_participants.install_additive_scope",
+			crate::contract::constants::DB_NATIVE_UPGRADE_PARTICIPANTS_INSTALL_ADDITIVE_SCOPE_LABEL,
 			registration,
 			async |tx| {
 				request.invocation.require_transaction(tx)?;
@@ -224,39 +223,13 @@ impl PgNativeUpgradeParticipants {
 		deadline: Deadline,
 	) -> Result<ScopeAdditionResult, NativeUpgradeParticipantsError> {
 		require_before_deadline(deadline, ScopeAdditionError::InstallationWaitElapsed)?;
-		let pin_deadline = deadline_after_positive_wait(
-			self.config.control_pin_wait_timeout,
-			NativeUpgradeParticipantsError::InvalidControlPinWaitTimeout,
-		)?;
-		let interruption = tx.statement_interruption_marker();
-		let (source_phase, mut physical) =
-			tokio::time::timeout_at(tokio_instant(pin_deadline), async {
-				let phase = self
-					.config
-					.installation_binding
-					.pin_source_if_present(tx)
-					.await?;
-				let physical = self
-					.config
-					.control_storage
-					.lock_exclusive_for_participant_work(tx, self.config.conflict_attempts)
-					.await?;
-				Ok::<_, NativeUpgradeParticipantsError>((phase, physical))
-			})
-			.await
-			.map_err(|_| {
-				interruption.mark_interrupted();
-				NativeUpgradeParticipantsError::ControlPinWaitElapsed
-			})??;
-		let (decoded, route, parsed_backend) =
-			self.decode_control_with_registration(physical.snapshot(), source_phase)?;
-		let origin = match route {
-			InstallationStorageRoute::NativeFresh => UpgradeSourceOrigin::Fresh,
-			InstallationStorageRoute::SourceCoexistence
-			| InstallationStorageRoute::SourceRelocation
-			| InstallationStorageRoute::NativeImported => UpgradeSourceOrigin::Imported,
-		};
-		let current = decoded.into_state();
+		let super::LockedExclusiveControl {
+			mut physical,
+			current,
+			route,
+			parsed_backend,
+			origin,
+		} = self.lock_exclusive_control(tx).await?;
 		let candidate = request.resolved.candidate();
 		candidate.require_control_target(
 			&current,
@@ -491,7 +464,9 @@ impl PgNativeUpgradeParticipants {
 		let mut tx = self
 			.config
 			.control_pool
-			.begin_labeled_transaction("db.native_upgrade_participants.install_declared_scopes")
+			.begin_labeled_transaction(
+				crate::contract::constants::DB_NATIVE_UPGRADE_PARTICIPANTS_INSTALL_DECLARED_SCOPES_LABEL,
+			)
 			.await
 			.map_err(NativeUpgradeParticipantsError::Begin)?;
 		let outcome = async {
@@ -516,11 +491,11 @@ impl PgNativeUpgradeParticipants {
 		}
 		.await;
 		crate::db::finish_pool_owned_write_transaction_and_preserve_rollback_error(
-			"db.native_upgrade_participants.install_declared_scopes",
+			crate::contract::constants::DB_NATIVE_UPGRADE_PARTICIPANTS_INSTALL_DECLARED_SCOPES_LABEL,
 			tx,
 			outcome,
 			NativeUpgradeParticipantsError::Commit,
-			|_, operation, rollback| NativeUpgradeParticipantsError::RollbackFailed {
+			|operation, rollback| NativeUpgradeParticipantsError::RollbackFailed {
 				operation_error: Box::new(operation),
 				rollback_error: rollback,
 			},
@@ -537,7 +512,9 @@ impl PgNativeUpgradeParticipants {
 		let mut tx = self
 			.config
 			.control_pool
-			.begin_labeled_transaction("db.native_upgrade_participants.find_absent_declared_scopes")
+			.begin_labeled_transaction(
+				crate::contract::constants::DB_NATIVE_UPGRADE_PARTICIPANTS_FIND_ABSENT_DECLARED_SCOPES_LABEL,
+			)
 			.await
 			.map_err(NativeUpgradeParticipantsError::Begin)?;
 		let outcome = async {
@@ -567,11 +544,11 @@ impl PgNativeUpgradeParticipants {
 		}
 		.await;
 		crate::db::finish_pool_owned_write_transaction_and_preserve_rollback_error(
-			"db.native_upgrade_participants.find_absent_declared_scopes",
+			crate::contract::constants::DB_NATIVE_UPGRADE_PARTICIPANTS_FIND_ABSENT_DECLARED_SCOPES_LABEL,
 			tx,
 			outcome,
 			NativeUpgradeParticipantsError::Commit,
-			|_, operation, rollback| NativeUpgradeParticipantsError::RollbackFailed {
+			|operation, rollback| NativeUpgradeParticipantsError::RollbackFailed {
 				operation_error: Box::new(operation),
 				rollback_error: rollback,
 			},
@@ -585,33 +562,12 @@ impl PgNativeUpgradeParticipants {
 		request: &DeclaredScopeAdditionRequest<'_>,
 		deadline: Deadline,
 	) -> Result<DeclaredScopeAdditionResult, NativeUpgradeParticipantsError> {
-		let pin_deadline = deadline_after_positive_wait(
-			self.config.control_pin_wait_timeout,
-			NativeUpgradeParticipantsError::InvalidControlPinWaitTimeout,
-		)?;
-		let interruption = tx.statement_interruption_marker();
-		let (source_phase, mut physical) =
-			tokio::time::timeout_at(tokio_instant(pin_deadline), async {
-				let phase = self
-					.config
-					.installation_binding
-					.pin_source_if_present(tx)
-					.await?;
-				let physical = self
-					.config
-					.control_storage
-					.lock_exclusive_for_participant_work(tx, self.config.conflict_attempts)
-					.await?;
-				Ok::<_, NativeUpgradeParticipantsError>((phase, physical))
-			})
-			.await
-			.map_err(|_| {
-				interruption.mark_interrupted();
-				NativeUpgradeParticipantsError::ControlPinWaitElapsed
-			})??;
-		let (decoded, _route, parsed_backend) =
-			self.decode_control_with_registration(physical.snapshot(), source_phase)?;
-		let current = decoded.into_state();
+		let super::LockedExclusiveControl {
+			mut physical,
+			current,
+			parsed_backend,
+			..
+		} = self.lock_exclusive_control(tx).await?;
 		self.config
 			.installation_binding
 			.check_scope_policies(current.scope_policies())?;

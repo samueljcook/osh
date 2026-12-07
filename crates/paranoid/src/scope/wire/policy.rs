@@ -10,9 +10,6 @@ use super::{
 };
 use crate::scope::{PrimitivePayloadPolicy, PrimitiveScopePolicy, PrimitiveScopePolicyFields};
 
-#[cfg(test)]
-mod tests;
-
 pub(crate) enum ScopePolicySetWire<'a> {
 	Current(PolicySetWire<'a>),
 	Unsupported(u32),

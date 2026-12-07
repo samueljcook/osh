@@ -14,6 +14,34 @@ pub struct PermissionChangeOptions {
 }
 
 impl Dir {
+	/// Verifies effective-user ownership and that this directory has no group,
+	/// other, or special permission bits (`mode & 0o7077 == 0`), without
+	/// modifying permissions or synchronizing the handle.
+	///
+	/// The check uses this directory's open handle, including after a rename.
+	/// Other platforms return `Unsupported`.
+	pub fn verify_owner_only_permissions(&self) -> io::Result<()> {
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::MetadataExt;
+			let file = super::dir::open_dir_for_io(&self.inner)?;
+			let metadata = file.metadata()?;
+			if metadata.uid() != rustix::process::geteuid().as_raw()
+				|| metadata.mode() & 0o7077 != 0
+			{
+				return Err(io::Error::new(
+					io::ErrorKind::PermissionDenied,
+					"directory must belong to the effective user and have only owner permissions",
+				));
+			}
+			Ok(())
+		}
+		#[cfg(not(unix))]
+		{
+			Err(unsupported_private_permissions())
+		}
+	}
+
 	/// Requires effective-user ownership and applies dir mode `0700`.
 	///
 	/// The operation uses this dir's open handle, including after a rename.

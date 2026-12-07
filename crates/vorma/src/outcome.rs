@@ -239,12 +239,14 @@ pub(crate) enum HandlerKind {
 	ApiEndpoint,
 }
 
+use vorma_path_wire::contract::{SPAN_API_ENDPOINT, SPAN_TASK_MIDDLEWARE, SPAN_VIEW_LOADER};
+
 impl HandlerKind {
 	pub(crate) fn span_name(self) -> &'static str {
 		match self {
-			Self::TaskMiddleware => "vorma.task_middleware",
-			Self::ViewLoader => "vorma.view_loader",
-			Self::ApiEndpoint => "vorma.api_endpoint",
+			Self::TaskMiddleware => SPAN_TASK_MIDDLEWARE,
+			Self::ViewLoader => SPAN_VIEW_LOADER,
+			Self::ApiEndpoint => SPAN_API_ENDPOINT,
 		}
 	}
 }

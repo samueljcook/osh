@@ -1,45 +1,40 @@
+import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Result from "effect/Result";
+import * as Scope from "effect/Scope";
 import { getErrorMsg } from "primitives-ts/error-msgs";
-import { resolveRedirectUrl } from "primitives-ts/http/redirects";
-import { callWithResult } from "primitives-ts/results";
 import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
+import type { DocumentLoad } from "../dom/history.ts";
 import {
 	loadDocument,
-	moveHistory,
 	readBrowserHistoryEntry,
 	recallScroll,
 	rememberScroll,
-	writeBrowserHistoryEntry,
-	type BrowserHistoryEntry,
-	type DocumentLoad,
-} from "../dom/history.js";
-import { createRandomId } from "../dom/random-id.js";
-import {
-	applyScroll,
-	readScrollPosition,
-	type ScrollTarget,
-} from "../dom/scroll.js";
+} from "../dom/history.ts";
+import type { ScrollTarget } from "../dom/scroll.ts";
+import { applyScroll, readScrollPosition } from "../dom/scroll.ts";
 import {
 	listStylesheetBundles,
 	prepareStylesheets,
-} from "../dom/stylesheets.js";
-import type { ClientState, NavResult, NavSource } from "../protocol/results.js";
-import type { BeforePageCommitCtx } from "../protocol/views.js";
-import { reportBuildSkew } from "./build-skew.js";
-import { getActiveCandidate, transitionNav } from "./candidate-slot.js";
-import { retainClientOutputs } from "./client-output-resources.js";
-import { commitFrame, type HistoryEntryWrite } from "./commit.js";
-import type { Frame } from "./core-state.js";
+} from "../dom/stylesheets.ts";
+import { getActiveCandidate, transitionNav } from "./candidate-slot.ts";
+import { retainClientOutputs } from "./client-output-resources.ts";
+import type { HistoryEntryWrite } from "./commit.ts";
+import { commitFrame } from "./commit.ts";
+import type { CommittedFrame } from "./core-state.ts";
 import type {
-	ArrivedEntryLocation,
 	Candidate,
 	CandidateRole,
 	ClientCtx,
-	DepartedEntryLocation,
+	NavExit,
 	NavIntent,
 	NavMachine,
-} from "./ctx.js";
-import { reloadDocument } from "./document-reload.js";
-import { reportFailure } from "./events.js";
+	UnsettledTraversal,
+} from "./ctx.ts";
+import { NavError, RevalidationError } from "./errors.ts";
+import { markNavErrorReported, reportFailure } from "./events.ts";
 import {
 	abandonAttempt,
 	deriveRevalidationSlice,
@@ -48,37 +43,54 @@ import {
 	retireDemand,
 	satisfyDemand,
 	transferAttempt,
-} from "./freshness.js";
+} from "./freshness.ts";
+import type { ReturnInitiation } from "./nav-history.ts";
+import {
+	checkReturnedToDepartedEntry,
+	initiateReturnToDepartedEntry,
+} from "./nav-history.ts";
 import {
 	checkHasBeforeLeaveHooks,
 	previewPage,
 	runBeforeLeaveHooks,
 	runPageCommit,
-} from "./page-commit.js";
+} from "./page-commit.ts";
 import {
-	retirePreparationsAndOutputs,
+	holdExistingPrefetch,
+	recordBuildSkewAndRetire,
 	takePrefetchForNav,
-} from "./prefetch.js";
+} from "./prefetch.ts";
+import type {
+	Preparation,
+	PreparationOutcome,
+	PreparedPage,
+} from "./prepare.ts";
+import { rerunClientLoaders, startPreparation } from "./prepare.ts";
 import {
-	rerunClientLoaders,
-	startPreparation,
-	type Preparation,
-	type PreparationOutcome,
-	type PreparedPage,
-} from "./prepare.js";
-import { findRetainedOutputs, retainOutputs } from "./retained-outputs.js";
+	findRetainedOutputs,
+	retainCommittedFrameOutputs,
+} from "./retained-outputs.ts";
 import {
 	applyFreshness,
 	cancelActiveRevalidation,
 	maybeStartAttempt,
-	restartActiveRevalidation,
-} from "./revalidation.js";
-import { patchState, updateState } from "./state.js";
+	reloadDocument,
+} from "./revalidation.ts";
+import {
+	addSyncFinalizer,
+	awaitExitDeferred,
+	checkScopeClosed,
+	closeScope,
+} from "./runtime.ts";
+import { getCoreState, patchState, updateState } from "./state.ts";
 import {
 	checkJavascriptUrl,
 	checkNavigableOrigin,
 	readDestination,
-} from "./targets.js";
+	resolveHttpRedirectUrl,
+} from "./targets.ts";
+import type { ClientState, NavResult, NavSource, PendingNav } from "./types.ts";
+import type { BeforePageCommitCtx } from "./views.ts";
 
 /*
 Navigation machine: at most one navigation candidate occupies the slot, a new
@@ -97,7 +109,7 @@ export type NavInput = NavIntent & {
 };
 
 type CandidateEnd =
-	| { readonly kind: "committed"; readonly frame: Frame }
+	| { readonly kind: "committed"; readonly frame: CommittedFrame }
 	| { readonly kind: "superseded" }
 	| { readonly kind: "cancelled" }
 	| {
@@ -167,6 +179,36 @@ function selectRedirectedRole(role: CandidateRole): CandidateRole {
 	}
 }
 
+function readUnsettledTraversal(
+	candidate: Candidate | undefined,
+): UnsettledTraversal | undefined {
+	if (candidate === undefined) {
+		return undefined;
+	}
+	if (
+		candidate.role.kind === "traversal" ||
+		candidate.role.kind === "redirected-traversal"
+	) {
+		return {
+			departed: candidate.role.departed,
+			arrived: candidate.role.arrived,
+		};
+	}
+	return candidate.unsettledTraversal;
+}
+
+function readActiveUnsettledTraversal(
+	machine: NavMachine,
+): UnsettledTraversal | undefined {
+	if (machine.kind === "running") {
+		return readUnsettledTraversal(machine.candidate);
+	}
+	if (machine.kind === "leaving-document") {
+		return machine.unsettledTraversal;
+	}
+	return undefined;
+}
+
 // Starting candidates
 
 function createCandidate(
@@ -174,24 +216,41 @@ function createCandidate(
 	input: {
 		readonly role: CandidateRole;
 		readonly intent: NavIntent;
-		readonly observers: Array<(result: NavResult) => void>;
+		readonly waiter: Deferred.Deferred<NavExit> | undefined;
 		readonly preparation: Preparation | undefined;
+		readonly unsettledTraversal: UnsettledTraversal | undefined;
 	},
 ): Candidate {
 	const candidate: Candidate = {
-		scope: ctx.scope.createChild(),
+		scope: Scope.forkUnsafe(ctx.scope, "sequential"),
 		role: input.role,
 		intent: input.intent,
 		generation: ctx.generation,
+		unsettledTraversal: input.unsettledTraversal,
 		preparation:
 			input.preparation === undefined
 				? { kind: "vacant" }
 				: { kind: "owned", preparation: input.preparation },
-		completion: { kind: "pending", observers: input.observers },
+		completion: { kind: "pending", waiter: input.waiter },
 	};
-	candidate.scope.addCleanup(() => {
-		takePreparation(candidate)?.scope.dispose();
+	addSyncFinalizer(candidate.scope, () => {
+		const preparation = takePreparation(candidate);
+		if (preparation !== undefined) {
+			closeScope(preparation.scope);
+		}
 	});
+	// Hold any existing prefetch for this destination across pre-flight
+	// `beforeLeave` guards so that releasing link hover intent on click does
+	// not discard a ready prefetch before navigation takes ownership of it.
+	if (input.preparation === undefined) {
+		const releaseExistingPrefetch = holdExistingPrefetch(
+			ctx,
+			readDestination(new URL(input.intent.href)),
+		);
+		if (releaseExistingPrefetch !== undefined) {
+			addSyncFinalizer(candidate.scope, releaseExistingPrefetch);
+		}
+	}
 	return candidate;
 }
 
@@ -201,6 +260,18 @@ function deriveNavSlice(input: {
 	readonly current: ClientState["nav"];
 }): ClientState["nav"] {
 	const { machine, current } = input;
+	if (machine.kind === "leaving-document") {
+		const leaving = machine.nav;
+		if (
+			current !== undefined &&
+			current.href === leaving.href &&
+			current.source === leaving.source &&
+			current.skipWorkIndicator === leaving.skipWorkIndicator
+		) {
+			return current;
+		}
+		return leaving;
+	}
 	if (machine.kind !== "running") {
 		return undefined;
 	}
@@ -230,7 +301,7 @@ function activateCandidate(ctx: ClientCtx, candidate: Candidate): void {
 		candidate,
 	});
 	if (ctx.navMachine.kind === "disposed") {
-		endCandidate(candidate, { kind: "client-disposed" });
+		endCandidate(candidate, Exit.interrupt());
 		return;
 	}
 	cancelActiveRevalidation(ctx);
@@ -245,53 +316,59 @@ function activateCandidate(ctx: ClientCtx, candidate: Candidate): void {
 	if (previous !== undefined) {
 		endSuperseded(previous);
 	}
-	void startCandidate(ctx, candidate);
+	startCandidate(ctx, candidate);
 }
 
 /** Closes a candidate that a successor replaced. Its callers receive `superseded`. */
 function endSuperseded(candidate: Candidate): void {
-	endCandidate(candidate, { kind: "superseded" });
+	endCandidate(candidate, Exit.succeed({ kind: "superseded" }));
 }
 
-function endCandidate(candidate: Candidate, result: NavResult): void {
+function endCandidate(candidate: Candidate, exit: NavExit): void {
 	const completion = candidate.completion;
 	if (completion.kind === "ended") {
 		return;
 	}
-	const accepted =
-		completion.kind === "accepted" ? completion.result : result;
-	candidate.completion = { kind: "ended", result: accepted };
-	candidate.scope.dispose();
-	settleObservers(completion.observers, accepted);
+	const accepted = completion.kind === "accepted" ? completion.exit : exit;
+	candidate.completion = { kind: "ended", exit: accepted };
+	closeScope(candidate.scope);
+	if (completion.waiter !== undefined) {
+		Deferred.doneUnsafe(completion.waiter, Effect.succeed(accepted));
+	}
 }
 
-function acceptCandidate(candidate: Candidate, result: NavResult): void {
+function acceptCandidate(candidate: Candidate, exit: NavExit): void {
 	const completion = candidate.completion;
 	if (completion.kind !== "pending") {
 		return;
 	}
 	candidate.completion = {
 		kind: "accepted",
-		result,
-		observers: completion.observers,
+		exit,
+		waiter: completion.waiter,
 	};
 }
 
-function settleObservers(
-	observers: Array<(result: NavResult) => void>,
-	result: NavResult,
-): void {
-	const pending = observers.splice(0);
-	for (const observer of pending) {
-		observer(result);
-	}
-}
-
 /** Closes the occupant of the navigation slot when nothing replaces it. */
-function vacateSlot(ctx: ClientCtx): void {
+function vacateSlot(
+	ctx: ClientCtx,
+	leaving?: {
+		readonly nav: PendingNav;
+		readonly unsettledTraversal: UnsettledTraversal;
+	},
+): void {
 	const occupant = getActiveCandidate(ctx);
-	ctx.navMachine = transitionNav(ctx.navMachine, { kind: "vacate" });
-	if (occupant === undefined) {
+	const hadPendingNav =
+		occupant !== undefined || ctx.navMachine.kind === "leaving-document";
+	ctx.navMachine =
+		leaving !== undefined
+			? transitionNav(ctx.navMachine, {
+					kind: "leave-document",
+					nav: leaving.nav,
+					unsettledTraversal: leaving.unsettledTraversal,
+				})
+			: transitionNav(ctx.navMachine, { kind: "vacate" });
+	if (!hadPendingNav && leaving === undefined) {
 		return;
 	}
 	const attempt = getFreshnessAttempt(ctx.freshness);
@@ -311,7 +388,9 @@ function vacateSlot(ctx: ClientCtx): void {
 			? state
 			: { ...state, nav: nextNav, revalidation: nextRevalidation };
 	});
-	endSuperseded(occupant);
+	if (occupant !== undefined) {
+		endSuperseded(occupant);
+	}
 }
 
 function notifyNavStart(ctx: ClientCtx, source: NavSource): void {
@@ -362,7 +441,7 @@ function checkOnlyClientOnlySearchChanged(input: {
 }
 
 function checkLocalNavigationEligible(input: {
-	readonly frame: Frame;
+	readonly frame: CommittedFrame;
 	readonly url: URL;
 	readonly forceServerPreparation: boolean | undefined;
 }): boolean {
@@ -400,6 +479,7 @@ function decideScrollIntent(input: {
 	readonly url: URL;
 	readonly restoreScroll: ScrollTarget | undefined;
 	readonly isNewDestination: boolean;
+	readonly preserveScrollByDefault?: boolean;
 }): ScrollTarget | undefined {
 	const { intent, url } = input;
 	if (input.restoreScroll !== undefined) {
@@ -412,71 +492,109 @@ function decideScrollIntent(input: {
 				input.isNewDestination && intent.scrollToTop !== false,
 		};
 	}
+	if (input.preserveScrollByDefault) {
+		return intent.scrollToTop === true ? { x: 0, y: 0 } : undefined;
+	}
 	return intent.scrollToTop === false ? undefined : { x: 0, y: 0 };
+}
+
+function exitToNavEffect(exit: NavExit): Effect.Effect<NavResult, NavError> {
+	return Exit.match(exit, {
+		onSuccess: Effect.succeed,
+		onFailure: Effect.failCause,
+	});
 }
 
 // Navigating
 
 /**
- * Starts or joins a navigation and resolves with its result. A navigation to
- * the committed destination (or one that changes only explicitly declared
- * client-only query parameters, unless `forceServerPreparation` is true)
- * commits synchronously without a server round trip.
+ * Eagerly starts or joins a navigation and returns an Effect that awaits its
+ * outcome. A navigation to the committed destination (or one that changes only
+ * explicitly declared client-only query parameters, unless
+ * `forceServerPreparation` is true) commits synchronously without a server
+ * round trip.
  */
-export function startNav(ctx: ClientCtx, input: NavInput): Promise<NavResult> {
-	const lifecycle = ctx.state.getValue().lifecycle;
-	const frame = ctx.state.getValue().frame;
+export function startNav(
+	ctx: ClientCtx,
+	input: NavInput,
+): Effect.Effect<NavResult, NavError> {
+	const coreState = getCoreState(ctx);
+	const lifecycle = coreState.lifecycle;
+	const frame = coreState.frame;
 	if (
 		lifecycle !== "ready" ||
 		frame === undefined ||
 		ctx.navMachine.kind === "disposed"
 	) {
-		return Promise.resolve({ kind: "client-disposed" });
+		return Effect.interrupt;
 	}
-	const parsed = callWithResult(
-		() => new URL(input.href, window.location.href),
-	);
-	if (parsed.kind === "error") {
-		return Promise.resolve({
-			kind: "invalid-target",
-			msg: `The href ${JSON.stringify(input.href)} is not a URL.`,
-		});
+	const parsed = Result.try(() => new URL(input.href, window.location.href));
+	if (Result.isFailure(parsed)) {
+		const msg = `The href ${JSON.stringify(input.href)} is not a URL.`;
+		return Effect.fail(
+			new NavError({ stage: "target", msg, cause: parsed.failure }),
+		);
 	}
-	const url = parsed.value;
+	const url = parsed.success;
 	if (checkJavascriptUrl(url)) {
-		return Promise.resolve({
-			kind: "invalid-target",
-			msg: "navigate does not accept a javascript: URL.",
-		});
+		const msg = "navigate does not accept a javascript: URL.";
+		return Effect.fail(
+			new NavError({ stage: "target", msg, cause: new Error(msg) }),
+		);
 	}
 	if (!checkNavigableOrigin(url)) {
 		notifyNavStart(ctx, input.source);
-		vacateSlot(ctx);
+		const unsettledTraversal = readActiveUnsettledTraversal(ctx.navMachine);
 		const left = loadDocument(
 			input.replace
 				? { kind: "replace", href: url.href }
 				: { kind: "push", href: url.href },
 		);
+		if (Result.isSuccess(left)) {
+			if (unsettledTraversal !== undefined) {
+				vacateSlot(ctx, {
+					nav: {
+						href: url.href,
+						source: input.source,
+						skipWorkIndicator: input.skipWorkIndicator,
+					},
+					unsettledTraversal,
+				});
+			} else {
+				vacateSlot(ctx);
+				maybeStartAttempt(ctx);
+			}
+			return Effect.succeed({ kind: "document-nav", href: url.href });
+		}
+		vacateSlot(ctx);
 		maybeStartAttempt(ctx);
-		return Promise.resolve(
-			left.kind === "ok"
-				? { kind: "document-nav", href: url.href }
-				: { kind: "failure", stage: "request", cause: left.error },
+		return Effect.fail(
+			new NavError({
+				stage: "request",
+				msg:
+					getErrorMsg(left.failure) ??
+					"The document navigation failed.",
+				cause: left.failure,
+			}),
 		);
 	}
-	const cloned = callWithResult(() => structuredClone(input.historyState));
-	if (cloned.kind === "error") {
-		return Promise.resolve({
-			kind: "invalid-history-state",
-			msg:
-				getErrorMsg(cloned.error) ??
-				"The history state cannot be cloned.",
-		});
+	const cloned = Result.try(() => structuredClone(input.historyState));
+	if (Result.isFailure(cloned)) {
+		const msg =
+			getErrorMsg(cloned.failure) ??
+			"The history state cannot be cloned.";
+		return Effect.fail(
+			new NavError({
+				stage: "history-state",
+				msg,
+				cause: cloned.failure,
+			}),
+		);
 	}
 	notifyNavStart(ctx, input.source);
 	const intent: NavIntent = {
 		href: url.href,
-		historyState: cloned.value,
+		historyState: cloned.success,
 		scrollToTop: input.scrollToTop,
 		scrollToHash: input.scrollToHash,
 		skipWorkIndicator: input.skipWorkIndicator,
@@ -494,7 +612,7 @@ export function startNav(ctx: ClientCtx, input: NavInput): Promise<NavResult> {
 			forceServerPreparation: input.forceServerPreparation,
 		})
 	) {
-		return Promise.resolve(
+		return exitToNavEffect(
 			commitToCommittedDestination(ctx, {
 				url,
 				intent,
@@ -509,35 +627,43 @@ export function startNav(ctx: ClientCtx, input: NavInput): Promise<NavResult> {
 		active.role.kind === role.kind &&
 		checkSameIntent({ left: active.intent, right: intent })
 	) {
-		return new Promise((resolve) => {
-			const completion = active.completion;
-			if (completion.kind === "ended") {
-				resolve(completion.result);
-			} else {
-				completion.observers.push(resolve);
-			}
-		});
+		const completion = active.completion;
+		if (completion.kind === "ended") {
+			return exitToNavEffect(completion.exit);
+		}
+		const waiter = (completion.waiter ??= Deferred.makeUnsafe<NavExit>());
+		if (active.intent.skipWorkIndicator && !intent.skipWorkIndicator) {
+			active.intent = { ...active.intent, skipWorkIndicator: false };
+			updateState(ctx, (state) => {
+				return {
+					...state,
+					nav: deriveNavSlice({
+						machine: ctx.navMachine,
+						current: state.nav,
+					}),
+				};
+			});
+		}
+		return awaitExitDeferred(waiter);
 	}
-	return new Promise((resolve) => {
-		const taken =
-			input.read === "shared" &&
-			active !== undefined &&
-			checkSameDestination({
-				left: url,
-				right: new URL(active.intent.href),
-			})
-				? takePreparation(active)
-				: undefined;
-		activateCandidate(
-			ctx,
-			createCandidate(ctx, {
-				role,
-				intent,
-				observers: [resolve],
-				preparation: taken,
-			}),
-		);
-	});
+	const waiter = Deferred.makeUnsafe<NavExit>();
+	const taken =
+		input.read === "shared" &&
+		active !== undefined &&
+		checkSameDestination({ left: url, right: new URL(active.intent.href) })
+			? takePreparation(active)
+			: undefined;
+	activateCandidate(
+		ctx,
+		createCandidate(ctx, {
+			role,
+			intent,
+			waiter,
+			preparation: taken,
+			unsettledTraversal: readActiveUnsettledTraversal(ctx.navMachine),
+		}),
+	);
+	return awaitExitDeferred(waiter);
 }
 
 function takePreparation(candidate: Candidate): Preparation | undefined {
@@ -555,7 +681,6 @@ function checkSameIntent(input: {
 		left.href === right.href &&
 		left.scrollToTop === right.scrollToTop &&
 		left.scrollToHash === right.scrollToHash &&
-		left.skipWorkIndicator === right.skipWorkIndicator &&
 		left.forceServerPreparation === right.forceServerPreparation &&
 		compareValuesForStructuralEquality({
 			left: left.historyState,
@@ -575,18 +700,25 @@ function commitToCommittedDestination(
 		>;
 		readonly cancelRevalidation: boolean;
 	},
-): NavResult {
-	const frame = ctx.state.getValue().frame;
+): NavExit {
+	const frame = getCoreState(ctx).frame;
 	if (frame === undefined) {
-		return { kind: "client-disposed" };
+		return Exit.interrupt();
 	}
 	const { url, intent, role } = input;
 	const position = readBrowserHistoryEntry();
 	const sameEntry =
-		position.kind === "ok" &&
-		position.value.entryKey !== undefined &&
-		position.value.entryKey === frame.entryKey;
+		Result.isSuccess(position) &&
+		position.success.entryKey !== undefined &&
+		position.success.entryKey === frame.entryKey;
 	const currentUrl = new URL(frame.href);
+	const isClientOnlySearchUpdate =
+		!checkSameDestination({ left: url, right: currentUrl }) &&
+		checkOnlyClientOnlySearchChanged({
+			currentUrl,
+			nextUrl: url,
+			clientOnlyKeys: frame.clientOnlySearchParams,
+		});
 	const isUnchanged =
 		role.kind === "push" &&
 		sameEntry &&
@@ -610,15 +742,23 @@ function commitToCommittedDestination(
 		if (scrollIntent !== undefined) {
 			applyScroll(scrollIntent);
 		}
-		recordNavResult(ctx, { kind: "unchanged", href: frame.href });
+		const unchangedExit: NavExit = Exit.succeed({
+			kind: "unchanged",
+			href: frame.href,
+		});
+		recordNavResult(ctx, unchangedExit);
 		maybeStartAttempt(ctx);
-		return { kind: "unchanged", href: frame.href };
+		return unchangedExit;
 	}
 	if (role.kind !== "traversal" && frame.entryKey !== undefined) {
 		rememberScroll(frame.entryKey, readScrollPosition());
 	}
+	const committedExit: NavExit = Exit.succeed({
+		kind: "committed",
+		href: intent.href,
+	});
 	const committed = commitFrame(ctx, {
-		prepared: toPreparedPage(ctx, frame),
+		prepared: frame,
 		href: intent.href,
 		historyState: intent.historyState,
 		reason: selectCommitReason(role),
@@ -630,89 +770,54 @@ function commitToCommittedDestination(
 			restoreScroll:
 				role.kind === "traversal" ? role.restoreScroll : undefined,
 			isNewDestination: false,
+			preserveScrollByDefault: isClientOnlySearchUpdate,
 		}),
 		stateFields: {
 			nav: undefined,
-			lastNavResult: { kind: "committed", href: intent.href },
+			lastNavResult: committedExit,
 		},
 	});
-	if (committed.kind === "error") {
-		reloadDocument(ctx, committed.error.cause);
-		return {
-			kind: "failure",
-			stage: committed.error.stage,
-			cause: committed.error.cause,
-		};
+	if (Result.isFailure(committed)) {
+		reloadDocument(ctx, committed.failure.cause);
+		return Exit.fail(
+			markNavErrorReported(
+				new NavError({
+					stage: committed.failure.stage,
+					msg:
+						getErrorMsg(committed.failure.cause) ??
+						"The navigation could not commit.",
+					cause: committed.failure.cause,
+				}),
+			),
+		);
 	}
 	maybeStartAttempt(ctx);
-	return { kind: "committed", href: committed.value.href };
+	return Exit.succeed({ kind: "committed", href: committed.success.href });
 }
 
-export function toPreparedPage(ctx: ClientCtx, frame: Frame): PreparedPage {
-	return {
-		kind: "prepared",
-		destination: readDestination(new URL(frame.href)),
-		entries: frame.entries,
-		error: frame.error,
-		head: frame.head,
-		documentAttrs: frame.documentAttrs,
-		stylesheets: frame.stylesheets,
-		readSequence: frame.readSequence,
-		generation: ctx.generation,
-		preparedAt: frame.preparedAt,
-		historyState: frame.historyState,
-		records: frame.records,
-		serverFailure: frame.serverFailure,
-	};
-}
-
-function recordNavResult(ctx: ClientCtx, result: NavResult): void {
-	patchState(ctx, { lastNavResult: result });
+function recordNavResult(ctx: ClientCtx, exit: NavExit): void {
+	patchState(ctx, { lastNavResult: exit });
 }
 
 // Popstate
 
-function checkReturnedToDepartedEntry(input: {
-	readonly departed: DepartedEntryLocation;
-	readonly arrived: BrowserHistoryEntry;
-}): boolean {
-	const { departed, arrived } = input;
-	if (
-		departed.navigationIndex !== undefined &&
-		arrived.navigationIndex !== undefined
-	) {
-		return arrived.navigationIndex === departed.navigationIndex;
-	}
-	if (arrived.position !== undefined && departed.position !== undefined) {
-		return (
-			arrived.position.epoch === departed.position.epoch &&
-			arrived.position.index === departed.position.index &&
-			(departed.entryKey === undefined ||
-				arrived.entryKey === departed.entryKey)
-		);
-	}
-	if (arrived.entryKey !== undefined) {
-		return arrived.entryKey === departed.entryKey;
-	}
-	return arrived.position === undefined;
-}
-
 /** Handles the browser's Back and Forward. */
 export function handlePopstate(ctx: ClientCtx): void {
-	const frame = ctx.state.getValue().frame;
+	const coreState = getCoreState(ctx);
+	const frame = coreState.frame;
 	if (
-		ctx.state.getValue().lifecycle !== "ready" ||
+		coreState.lifecycle !== "ready" ||
 		frame === undefined ||
 		ctx.navMachine.kind === "disposed"
 	) {
 		return;
 	}
 	const position = readBrowserHistoryEntry();
-	if (position.kind === "error") {
-		reloadDocument(ctx, position.error);
+	if (Result.isFailure(position)) {
+		reloadDocument(ctx, position.failure);
 		return;
 	}
-	const arrived = position.value;
+	const arrived = position.success;
 	if (ctx.navMachine.kind === "returning-history") {
 		const returning = ctx.navMachine;
 		ctx.navMachine = transitionNav(ctx.navMachine, { kind: "vacate" });
@@ -736,7 +841,8 @@ export function handlePopstate(ctx: ClientCtx): void {
 		const occupant = getActiveCandidate(ctx);
 		if (
 			occupant?.role.kind === "traversal" ||
-			occupant?.role.kind === "redirected-traversal"
+			occupant?.role.kind === "redirected-traversal" ||
+			ctx.navMachine.kind === "leaving-document"
 		) {
 			vacateSlot(ctx);
 		}
@@ -792,10 +898,44 @@ export function handlePopstate(ctx: ClientCtx): void {
 		createCandidate(ctx, {
 			role,
 			intent,
-			observers: [],
+			waiter: undefined,
 			preparation: undefined,
+			unsettledTraversal: undefined,
 		}),
 	);
+}
+
+/**
+ * Reconciles client state when the browser restores this document from the
+ * back-forward cache (`pageshow` with `event.persisted === true`). When the
+ * restored entry matches the committed frame, the document stays untouched;
+ * when the browser left this document during an unsettled traversal and
+ * restored it at that different URL, this runs `handlePopstate` immediately.
+ */
+export function handlePageshow(
+	ctx: ClientCtx,
+	event: PageTransitionEvent,
+): void {
+	if (!event.persisted) {
+		return;
+	}
+	const coreState = getCoreState(ctx);
+	const frame = coreState.frame;
+	if (
+		coreState.lifecycle !== "ready" ||
+		frame === undefined ||
+		ctx.navMachine.kind === "disposed"
+	) {
+		return;
+	}
+	if (window.location.href !== frame.href) {
+		handlePopstate(ctx);
+		return;
+	}
+	if (ctx.navMachine.kind === "leaving-document") {
+		vacateSlot(ctx);
+		maybeStartAttempt(ctx);
+	}
 }
 
 /**
@@ -807,28 +947,19 @@ export function restartPendingNav(ctx: ClientCtx): void {
 	if (pending === undefined) {
 		return;
 	}
+	const completion = pending.completion;
+	const waiter = completion.kind === "ended" ? undefined : completion.waiter;
+	if (completion.kind !== "ended") {
+		completion.waiter = undefined;
+	}
 	const restarted = createCandidate(ctx, {
 		role: pending.role,
 		intent: pending.intent,
-		observers:
-			pending.completion.kind === "ended"
-				? []
-				: pending.completion.observers.splice(0),
+		waiter,
 		preparation: undefined,
+		unsettledTraversal: pending.unsettledTraversal,
 	});
 	activateCandidate(ctx, restarted);
-}
-
-/**
- * Restarts an active navigation or revalidation so that its commit uses the
- * modules that a development update replaced.
- */
-export function restartActiveCandidate(ctx: ClientCtx): void {
-	if (getActiveCandidate(ctx) !== undefined) {
-		restartPendingNav(ctx);
-		return;
-	}
-	restartActiveRevalidation(ctx);
 }
 
 /** Closes the active navigation candidate when the client is disposed. */
@@ -839,96 +970,121 @@ export function closeActiveCandidate(ctx: ClientCtx): void {
 	if (occupant === undefined) {
 		return;
 	}
-	endCandidate(occupant, { kind: "client-disposed" });
+	endCandidate(occupant, Exit.interrupt());
 }
 
 // Running a candidate
 
-async function startCandidate(
-	ctx: ClientCtx,
-	candidate: Candidate,
-): Promise<void> {
+function startCandidate(ctx: ClientCtx, candidate: Candidate): void {
 	if (
 		candidate.completion.kind === "ended" ||
-		candidate.scope.signal.aborted
+		checkScopeClosed(candidate.scope)
 	) {
 		return;
 	}
-	const end = await runCandidate(ctx, candidate);
-	finishCandidate(ctx, candidate, end);
+	ctx.runtime.forkInScope(candidate.scope, runCandidate(ctx, candidate), {
+		onExit: (exit) => {
+			const end: CandidateEnd = Exit.isSuccess(exit)
+				? exit.value
+				: Cause.hasInterruptsOnly(exit.cause)
+					? { kind: "superseded" }
+					: {
+							kind: "failure",
+							stage: "request",
+							cause: Cause.squash(exit.cause),
+						};
+			finishCandidate(ctx, candidate, end);
+		},
+	});
 }
 
 /** The preparation for a candidate's current URL: retained outputs, a taken prefetch, or a new read. */
-async function obtainPreparationOutcome(
+function obtainPreparationOutcome(
 	ctx: ClientCtx,
 	candidate: Candidate,
 	url: URL,
-): Promise<PreparationOutcome> {
-	if (candidate.scope.signal.aborted) {
-		return { kind: "aborted" };
-	}
-	const destination = readDestination(url);
-	if (
-		candidate.preparation.kind === "owned" &&
-		candidate.preparation.preparation.destination === destination
-	) {
-		return candidate.preparation.preparation.outcome;
-	}
-	takePreparation(candidate)?.scope.dispose();
-	const retained = findRetainedOutputs(ctx, destination);
-	const taken = takePrefetchForNav(ctx, destination);
-	const historyStateMatches =
-		retained !== undefined &&
-		compareValuesForStructuralEquality({
-			left: retained.historyState,
-			right: candidate.intent.historyState,
-		});
-	const canReuseRetainedWithRerun =
-		retained !== undefined &&
-		(historyStateMatches ||
-			retained.records.length > 0 ||
-			!retained.entries.some(
-				(entry) => entry.view?.clientLoader !== undefined,
-			));
-	if (
-		retained !== undefined &&
-		canReuseRetainedWithRerun &&
-		(taken === undefined ||
-			retained.readSequence > taken.preparation.startSequence)
-	) {
-		candidate.scope.addCleanup(retainClientOutputs(retained.entries));
-		taken?.preparation.scope.dispose();
-		const stylesheets = prepareStylesheets(
-			listStylesheetBundles(retained.stylesheets),
-			candidate.scope,
-		);
-		await stylesheets.ready;
-		if (candidate.scope.signal.aborted) {
+): Effect.Effect<PreparationOutcome> {
+	return Effect.gen(function* () {
+		if (checkScopeClosed(candidate.scope)) {
 			return { kind: "aborted" };
 		}
-		return { ...retained, stylesheets: stylesheets.stylesheets };
-	}
-	if (taken !== undefined) {
-		candidate.preparation = {
-			kind: "owned",
-			preparation: taken.preparation,
-		};
-		if (candidate.scope.signal.aborted) {
-			takePreparation(candidate)?.scope.dispose();
+		const destination = readDestination(url);
+		if (
+			candidate.preparation.kind === "owned" &&
+			candidate.preparation.preparation.destination === destination
+		) {
+			return yield* candidate.preparation.preparation.outcome;
 		}
-		return taken.preparation.outcome;
-	}
-	const preparation = startPreparation(ctx, {
-		url,
-		requestKind: "nav",
-		historyState: candidate.intent.historyState,
-		mayPrestartLoaders: true,
+		const stale = takePreparation(candidate);
+		if (stale !== undefined) {
+			closeScope(stale.scope);
+		}
+		const retained = findRetainedOutputs(ctx, destination);
+		const taken = takePrefetchForNav(ctx, destination);
+		const historyStateMatches =
+			retained !== undefined &&
+			compareValuesForStructuralEquality({
+				left: retained.historyState,
+				right: candidate.intent.historyState,
+			});
+		const canReuseRetainedWithRerun =
+			retained !== undefined &&
+			(historyStateMatches ||
+				retained.records.length > 0 ||
+				!retained.entries.some(
+					(entry) => entry.view?.clientLoader !== undefined,
+				));
+		if (
+			retained !== undefined &&
+			canReuseRetainedWithRerun &&
+			(taken === undefined ||
+				retained.readSequence > taken.preparation.startSequence)
+		) {
+			addSyncFinalizer(
+				candidate.scope,
+				retainClientOutputs(retained.entries),
+			);
+			if (taken !== undefined) {
+				closeScope(taken.preparation.scope);
+			}
+			const stylesheets = yield* Scope.provide(
+				prepareStylesheets(listStylesheetBundles(retained.stylesheets)),
+				candidate.scope,
+			);
+			yield* stylesheets.ready;
+			if (checkScopeClosed(candidate.scope)) {
+				return { kind: "aborted" };
+			}
+			return { ...retained, stylesheets: stylesheets.stylesheets };
+		}
+		if (taken !== undefined) {
+			candidate.preparation = {
+				kind: "owned",
+				preparation: taken.preparation,
+			};
+			if (checkScopeClosed(candidate.scope)) {
+				const owned = takePreparation(candidate);
+				if (owned !== undefined) {
+					closeScope(owned.scope);
+				}
+			}
+			return yield* taken.preparation.outcome;
+		}
+		const preparation = startPreparation(ctx, {
+			url,
+			requestKind: "nav",
+			historyState: candidate.intent.historyState,
+			mayPrestartLoaders: true,
+		});
+		candidate.preparation = { kind: "owned", preparation };
+		if (checkScopeClosed(candidate.scope)) {
+			const owned = takePreparation(candidate);
+			if (owned !== undefined) {
+				closeScope(owned.scope);
+			}
+		}
+		return yield* preparation.outcome;
 	});
-	candidate.preparation = { kind: "owned", preparation };
-	if (candidate.scope.signal.aborted) {
-		takePreparation(candidate)?.scope.dispose();
-	}
-	return preparation.outcome;
 }
 
 function leaveDocumentForCandidate(input: {
@@ -939,19 +1095,19 @@ function leaveDocumentForCandidate(input: {
 	const left = loadDocument(
 		selectDocumentLoad({ role: input.role, href: input.href }),
 	);
-	return left.kind === "ok"
+	return Result.isSuccess(left)
 		? { kind: "document-nav", href: input.href, buildSkew: input.buildSkew }
-		: { kind: "failure", stage: "request", cause: left.error };
+		: { kind: "failure", stage: "request", cause: left.failure };
 }
 
-async function runCandidate(
+const runCandidate = Effect.fnUntraced(function* (
 	ctx: ClientCtx,
 	candidate: Candidate,
-): Promise<CandidateEnd> {
+): Effect.fn.Return<CandidateEnd> {
 	// Pre-flight `beforeLeave` guards run before any server fetch starts.
 	// Skip awaiting when no guard is registered so preparation starts synchronously.
 	if (checkHasBeforeLeaveHooks(ctx)) {
-		const leaveDecision = await runBeforeLeaveHooks(ctx, {
+		const leaveDecision = yield* runBeforeLeaveHooks(ctx, {
 			scope: candidate.scope,
 			reason: selectCommitReason(candidate.role),
 			destinationHref: candidate.intent.href,
@@ -974,8 +1130,8 @@ async function runCandidate(
 	let redirects = 0;
 	for (;;) {
 		const url = new URL(candidate.intent.href);
-		let outcome = await obtainPreparationOutcome(ctx, candidate, url);
-		if (candidate.scope.signal.aborted) {
+		let outcome = yield* obtainPreparationOutcome(ctx, candidate, url);
+		if (checkScopeClosed(candidate.scope)) {
 			return { kind: "superseded" };
 		}
 		if (
@@ -988,19 +1144,27 @@ async function runCandidate(
 				(entry) => entry.view?.clientLoader !== undefined,
 			)
 		) {
-			outcome = await rerunClientLoaders(ctx, {
-				prepared: outcome,
+			const prepared = outcome;
+			outcome = yield* rerunClientLoaders(ctx, {
+				prepared,
 				url,
 				historyState: candidate.intent.historyState,
-				scope: candidate.scope.createChild(),
+				scope: Scope.forkUnsafe(candidate.scope, "sequential"),
 			});
-			if (candidate.scope.signal.aborted) {
+			if (checkScopeClosed(candidate.scope)) {
 				return { kind: "superseded" };
 			}
 		}
 		switch (outcome.kind) {
+			case "invalidated-prefetch": {
+				const stale = takePreparation(candidate);
+				if (stale !== undefined) {
+					closeScope(stale.scope);
+				}
+				continue;
+			}
 			case "prepared":
-				return acceptPrepared(ctx, candidate, outcome);
+				return yield* acceptPrepared(ctx, candidate, outcome);
 			case "aborted":
 				return { kind: "superseded" };
 			case "failure":
@@ -1016,47 +1180,30 @@ async function runCandidate(
 					buildSkew: false,
 				});
 			case "build-skew":
-				reportBuildSkew(ctx, outcome.skew);
-				retirePreparationsAndOutputs(ctx);
+				recordBuildSkewAndRetire(ctx, outcome.skew);
 				return leaveDocumentForCandidate({
 					role: candidate.role,
 					href: url.href,
 					buildSkew: true,
 				});
 			case "redirect": {
-				const requestUrl = new URL(outcome.baseUrl.href);
-				const fragmentStart = url.href.indexOf("#");
-				if (fragmentStart !== -1) {
-					requestUrl.hash = url.href.slice(fragmentStart);
-				}
-				const target = resolveRedirectUrl({
+				const target = resolveHttpRedirectUrl({
 					location: outcome.location,
-					requestUrl,
+					baseUrl: outcome.baseUrl,
+					fragmentSourceHref: url.href,
 				});
-				if (target.kind === "error") {
+				if (Result.isFailure(target)) {
 					return {
 						kind: "failure",
 						stage: "request",
-						cause: target.error.cause,
-					};
-				}
-				if (
-					target.value.protocol !== "http:" &&
-					target.value.protocol !== "https:"
-				) {
-					return {
-						kind: "failure",
-						stage: "request",
-						cause: new Error(
-							`A redirect named a non-HTTP target: ${target.value.href}`,
-						),
+						cause: target.failure,
 					};
 				}
 				const role = candidate.role;
-				if (!checkNavigableOrigin(target.value)) {
+				if (!checkNavigableOrigin(target.success)) {
 					return leaveDocumentForCandidate({
 						role: selectRedirectedRole(role),
-						href: target.value.href,
+						href: target.success.href,
 						buildSkew: false,
 					});
 				}
@@ -1070,11 +1217,14 @@ async function runCandidate(
 						),
 					};
 				}
-				takePreparation(candidate)?.scope.dispose();
+				const previousPreparation = takePreparation(candidate);
+				if (previousPreparation !== undefined) {
+					closeScope(previousPreparation.scope);
+				}
 				candidate.role = selectRedirectedRole(role);
 				candidate.intent = {
 					...candidate.intent,
-					href: target.value.href,
+					href: target.success.href,
 				};
 				updateState(ctx, (state) => {
 					const nextNav = deriveNavSlice({
@@ -1088,132 +1238,170 @@ async function runCandidate(
 			}
 		}
 	}
-}
+});
 
-async function acceptPrepared(
+function acceptPrepared(
 	ctx: ClientCtx,
 	candidate: Candidate,
 	prepared: PreparedPage,
-): Promise<CandidateEnd> {
-	const reason = selectCommitReason(candidate.role);
-	const url = new URL(candidate.intent.href);
-	const decision = await runPageCommit(ctx, {
-		scope: candidate.scope,
-		prepared,
-		reason,
-		next: previewPage({
+): Effect.Effect<CandidateEnd> {
+	return Effect.gen(function* () {
+		const reason = selectCommitReason(candidate.role);
+		const url = new URL(candidate.intent.href);
+		const decision = yield* runPageCommit(ctx, {
+			scope: candidate.scope,
 			prepared,
-			href: candidate.intent.href,
-			historyState: candidate.intent.historyState,
 			reason,
-		}),
-		commitNowFn: () => {
-			if (
-				candidate.scope.signal.aborted ||
-				getActiveCandidate(ctx) !== candidate ||
-				ctx.state.getValue().lifecycle !== "ready" ||
-				prepared.generation !== ctx.generation
-			) {
-				return undefined;
-			}
-			const frame = ctx.state.getValue().frame;
-			const role = candidate.role;
-			const historyEntry = selectHistoryEntryWrite(role);
-			if (historyEntry.kind === "adopt") {
-				const position = readBrowserHistoryEntry();
-				if (
-					position.kind === "ok" &&
-					readDestination(new URL(position.value.href)) !==
-						readDestination(url)
-				) {
-					return undefined;
-				}
-			} else if (frame?.entryKey !== undefined) {
-				rememberScroll(frame.entryKey, readScrollPosition());
-			}
-			const isNewDestination =
-				frame === undefined ||
-				readDestination(new URL(frame.href)) !== readDestination(url);
-			const committed = commitFrame(ctx, {
+			next: previewPage({
 				prepared,
-				beforePublishFn: () => {
-					if (getActiveCandidate(ctx) === candidate) {
-						ctx.navMachine = transitionNav(ctx.navMachine, {
-							kind: "vacate",
-						});
-					}
-				},
 				href: candidate.intent.href,
 				historyState: candidate.intent.historyState,
 				reason,
-				documentUpdate: "apply",
-				historyEntry,
-				scrollIntent: decideScrollIntent({
-					intent: candidate.intent,
-					url,
-					restoreScroll:
-						role.kind === "traversal"
-							? role.restoreScroll
-							: undefined,
-					isNewDestination,
-				}),
-				stateFields: {
-					nav: undefined,
-					lastNavResult: {
-						kind: "committed",
-						href: candidate.intent.href,
-					},
-				},
-			});
-			if (committed.kind === "ok") {
-				acceptCandidate(candidate, {
+			}),
+			commitNowFn: () => {
+				const coreState = getCoreState(ctx);
+				if (
+					checkScopeClosed(candidate.scope) ||
+					getActiveCandidate(ctx) !== candidate ||
+					coreState.lifecycle !== "ready" ||
+					prepared.generation !== ctx.generation
+				) {
+					return undefined;
+				}
+				const frame = coreState.frame;
+				const role = candidate.role;
+				const historyEntry = selectHistoryEntryWrite(role);
+				if (historyEntry.kind === "adopt") {
+					const position = readBrowserHistoryEntry();
+					if (
+						Result.isSuccess(position) &&
+						readDestination(new URL(position.success.href)) !==
+							readDestination(url)
+					) {
+						return undefined;
+					}
+				} else if (frame?.entryKey !== undefined) {
+					rememberScroll(frame.entryKey, readScrollPosition());
+				}
+				const isNewDestination =
+					frame === undefined ||
+					frame.destination !== readDestination(url);
+				const committedExit: NavExit = Exit.succeed({
 					kind: "committed",
-					href: committed.value.href,
+					href: candidate.intent.href,
 				});
-			}
-			return committed;
-		},
+				const committed = commitFrame(ctx, {
+					prepared,
+					beforePublishFn: () => {
+						if (getActiveCandidate(ctx) === candidate) {
+							ctx.navMachine = transitionNav(ctx.navMachine, {
+								kind: "vacate",
+							});
+						}
+					},
+					href: candidate.intent.href,
+					historyState: candidate.intent.historyState,
+					reason,
+					documentUpdate: "apply",
+					historyEntry,
+					scrollIntent: decideScrollIntent({
+						intent: candidate.intent,
+						url,
+						restoreScroll:
+							role.kind === "traversal"
+								? role.restoreScroll
+								: undefined,
+						isNewDestination,
+					}),
+					stateFields: {
+						nav: undefined,
+						lastNavResult: committedExit,
+					},
+				});
+				if (Result.isSuccess(committed)) {
+					acceptCandidate(
+						candidate,
+						Exit.succeed({
+							kind: "committed",
+							href: committed.success.href,
+						}),
+					);
+				}
+				return committed;
+			},
+		});
+		switch (decision.kind) {
+			case "committed":
+				return { kind: "committed", frame: decision.frame };
+			case "cancelled":
+				return { kind: "cancelled" };
+			case "superseded":
+				return { kind: "superseded" };
+			case "failure":
+				if (decision.stage === "document") {
+					if (decision.historyWritten) {
+						reloadDocument(ctx, decision.cause);
+					} else {
+						const historyEntry = selectHistoryEntryWrite(
+							candidate.role,
+						);
+						if (historyEntry.kind === "write") {
+							applyFreshness(
+								ctx,
+								retireDemand(
+									ctx.freshness,
+									Exit.fail(
+										new RevalidationError({
+											reason: "page",
+											cause: decision.cause,
+										}),
+									),
+								),
+							);
+							reportFailure(ctx, "nav", decision.cause);
+							const loaded = loadDocument({
+								kind: historyEntry.placement,
+								href: candidate.intent.href,
+							});
+							if (Result.isFailure(loaded)) {
+								reloadDocument(ctx, loaded.failure);
+							}
+						} else {
+							reloadDocument(ctx, decision.cause);
+						}
+					}
+				}
+				return {
+					kind: "failure",
+					stage: decision.stage,
+					cause: decision.cause,
+				};
+		}
 	});
-	switch (decision.kind) {
-		case "committed":
-			return { kind: "committed", frame: decision.frame };
-		case "cancelled":
-			return { kind: "cancelled" };
-		case "superseded":
-			return { kind: "superseded" };
-		case "failure":
-			if (decision.stage === "document") {
-				reloadDocument(ctx, decision.cause);
-			}
-			return {
-				kind: "failure",
-				stage: decision.stage,
-				cause: decision.cause,
-			};
-	}
 }
 
-function toNavResult(end: CandidateEnd): NavResult {
+function toNavExit(end: CandidateEnd): NavExit {
 	switch (end.kind) {
 		case "committed":
-			return { kind: "committed", href: end.frame.href };
+			return Exit.succeed({ kind: "committed", href: end.frame.href });
 		case "superseded":
-			return { kind: "superseded" };
+			return Exit.succeed({ kind: "superseded" });
 		case "cancelled":
-			return { kind: "cancelled" };
+			return Exit.succeed({ kind: "cancelled" });
 		case "document-nav":
-			return { kind: "document-nav", href: end.href };
+			return Exit.succeed({ kind: "document-nav", href: end.href });
 		case "failure":
-			return { kind: "failure", stage: end.stage, cause: end.cause };
+			return Exit.fail(
+				markNavErrorReported(
+					new NavError({
+						stage: end.stage,
+						msg: getErrorMsg(end.cause) ?? "The navigation failed.",
+						cause: end.cause,
+					}),
+				),
+			);
 	}
 }
-
-type ReturnInitiation =
-	| { readonly kind: "not-applicable" }
-	| { readonly kind: "moving" }
-	| { readonly kind: "settled" }
-	| { readonly kind: "replaced-frame"; readonly frame: Frame }
-	| { readonly kind: "failed"; readonly cause: unknown };
 
 function finishCandidate(
 	ctx: ClientCtx,
@@ -1224,20 +1412,47 @@ function finishCandidate(
 	if (completion.kind === "ended") {
 		return;
 	}
-	const result =
-		completion.kind === "accepted" ? completion.result : toNavResult(end);
-	candidate.completion = { kind: "ended", result };
-	candidate.scope.dispose();
+	const exit =
+		completion.kind === "accepted" ? completion.exit : toNavExit(end);
+	candidate.completion = { kind: "ended", exit };
+	closeScope(candidate.scope);
 	const role = candidate.role;
 	const isTraversal =
 		role.kind === "traversal" || role.kind === "redirected-traversal";
+	const unsettledTraversal = readUnsettledTraversal(candidate);
 	const shouldRecordResult =
 		end.kind === "cancelled" || end.kind === "failure";
 	const wasActive = getActiveCandidate(ctx) === candidate;
 	let returnOutcome: ReturnInitiation = { kind: "not-applicable" };
 	if (wasActive) {
-		if (end.kind === "cancelled" && isTraversal) {
-			returnOutcome = initiateReturnToDepartedEntry(ctx, role);
+		const returnTraversal =
+			end.kind === "cancelled"
+				? unsettledTraversal
+				: end.kind === "failure" &&
+					  !isTraversal &&
+					  end.stage !== "document"
+					? candidate.unsettledTraversal
+					: undefined;
+		const leavingFromUnsettledTraversal =
+			unsettledTraversal !== undefined &&
+			(end.kind === "document-nav" ||
+				(end.kind === "failure" &&
+					(isTraversal || end.stage === "document")));
+		if (returnTraversal !== undefined) {
+			returnOutcome = initiateReturnToDepartedEntry(ctx, returnTraversal);
+		} else if (leavingFromUnsettledTraversal) {
+			ctx.navMachine = transitionNav(ctx.navMachine, {
+				kind: "leave-document",
+				nav: {
+					href:
+						end.kind === "document-nav"
+							? end.href
+							: candidate.intent.href,
+					source: selectNavSource(candidate.role),
+					skipWorkIndicator: candidate.intent.skipWorkIndicator,
+				},
+				unsettledTraversal,
+			});
 		} else {
 			ctx.navMachine = transitionNav(ctx.navMachine, { kind: "vacate" });
 		}
@@ -1259,7 +1474,7 @@ function finishCandidate(
 				current: state.nav,
 			});
 			const nextLastNavResult = shouldRecordResult
-				? result
+				? exit
 				: state.lastNavResult;
 			const nextFrame =
 				returnOutcome.kind === "replaced-frame" &&
@@ -1305,103 +1520,10 @@ function finishCandidate(
 	if (end.kind === "failure" && isTraversal && end.stage !== "document") {
 		reloadDocument(ctx, end.cause);
 	}
-	settleObservers(completion.observers, result);
+	if (completion.waiter !== undefined) {
+		Deferred.doneUnsafe(completion.waiter, Effect.succeed(exit));
+	}
 	maybeStartAttempt(ctx);
-}
-
-function measureReturnDistance(
-	role: Extract<
-		CandidateRole,
-		{ readonly kind: "traversal" | "redirected-traversal" }
-	>,
-): number | undefined {
-	const { departed, arrived } = role;
-	if (
-		departed.navigationIndex !== undefined &&
-		arrived.navigationIndex !== undefined
-	) {
-		const distance = departed.navigationIndex - arrived.navigationIndex;
-		return distance === 0 ? undefined : distance;
-	}
-	if (
-		departed.position !== undefined &&
-		arrived.position !== undefined &&
-		departed.position.epoch === arrived.position.epoch &&
-		departed.position.index !== arrived.position.index
-	) {
-		return departed.position.index - arrived.position.index;
-	}
-	return undefined;
-}
-
-function checkBrowserAtArrivedEntry(arrived: ArrivedEntryLocation): boolean {
-	const current = readBrowserHistoryEntry();
-	if (current.kind !== "ok" || current.value.entryKey !== arrived.entryKey) {
-		return false;
-	}
-	if (arrived.navigationIndex !== undefined) {
-		return (
-			current.value.navigationIndex === arrived.navigationIndex &&
-			readDestination(new URL(current.value.href)) ===
-				readDestination(new URL(arrived.href))
-		);
-	}
-	return current.value.href === arrived.href;
-}
-
-function initiateReturnToDepartedEntry(
-	ctx: ClientCtx,
-	role: Extract<
-		CandidateRole,
-		{ readonly kind: "traversal" | "redirected-traversal" }
-	>,
-): ReturnInitiation {
-	const frame = ctx.state.getValue().frame;
-	const distance = measureReturnDistance(role);
-	if (distance !== undefined && checkBrowserAtArrivedEntry(role.arrived)) {
-		const returning = transitionNav(ctx.navMachine, {
-			kind: "return",
-			departed: {
-				entryKey: frame?.entryKey,
-				position: role.departed.position,
-				navigationIndex: role.departed.navigationIndex,
-			},
-		});
-		ctx.navMachine = returning;
-		const moved = moveHistory(distance);
-		if (ctx.navMachine !== returning) {
-			return { kind: "settled" };
-		}
-		if (moved.kind === "error") {
-			ctx.navMachine = transitionNav(ctx.navMachine, { kind: "vacate" });
-			return { kind: "failed", cause: moved.error };
-		}
-		ctx.navMachine = transitionNav(returning, { kind: "moved" });
-		return { kind: "moving" };
-	}
-	ctx.navMachine = transitionNav(ctx.navMachine, { kind: "vacate" });
-	if (frame === undefined) {
-		return { kind: "settled" };
-	}
-	const rewritten = writeBrowserHistoryEntry({
-		href: frame.href,
-		placement: "replace-in-new-epoch",
-		userState: frame.historyState,
-		entryKey: createRandomId(),
-	});
-	if (rewritten.kind === "error") {
-		return { kind: "failed", cause: rewritten.error };
-	}
-	const entry = rewritten.value;
-	return {
-		kind: "replaced-frame",
-		frame: {
-			...frame,
-			entryKey: entry.entryKey,
-			entryPosition: entry.position,
-			entryNavigationIndex: entry.navigationIndex,
-		},
-	};
 }
 
 function settleFreshness(
@@ -1417,11 +1539,15 @@ function settleFreshness(
 				if (attempt.phase === "running") {
 					applyFreshness(
 						ctx,
-						failAttempt(facts, {
-							kind: "failure",
-							reason: "page",
-							cause: end.frame.error.error,
-						}),
+						failAttempt(
+							facts,
+							Exit.fail(
+								new RevalidationError({
+									reason: "page",
+									cause: end.frame.error.error,
+								}),
+							),
+						),
 					);
 				}
 				return;
@@ -1430,18 +1556,10 @@ function settleFreshness(
 				ctx,
 				satisfyDemand(facts, { sequence: end.frame.readSequence }),
 			);
-			const leaf = end.frame.entries.at(-1)?.view?.staleTimeMillis;
-			if (
-				ctx.state.getValue().lifecycle === "ready" &&
-				ctx.state.getValue().frame === end.frame &&
-				candidate.generation === ctx.generation &&
-				leaf !== undefined
-			) {
-				retainOutputs(ctx, {
-					prepared: toPreparedPage(ctx, end.frame),
-					ttlMillis: leaf,
-				});
-			}
+			retainCommittedFrameOutputs(ctx, {
+				frame: end.frame,
+				generation: candidate.generation,
+			});
 			return;
 		}
 		case "superseded":
@@ -1453,28 +1571,13 @@ function settleFreshness(
 			}
 			return;
 		case "document-nav":
-			applyFreshness(ctx, retireDemand(facts, { kind: "cancelled" }));
+			applyFreshness(
+				ctx,
+				retireDemand(facts, Exit.succeed({ kind: "cancelled" })),
+			);
 			return;
 		case "cancelled":
 		case "failure":
 			return;
 	}
-}
-
-/**
- * Advances the generation: late results of older reads are discarded, reusable
- * page and query caches are retired, and any running revalidation is cancelled
- * so the caller's demand starts a fresh read.
- */
-export function advanceGeneration(ctx: ClientCtx): void {
-	ctx.generation += 1;
-	ctx.queryCache.clear();
-	ctx.sharedQueryFetches.clear();
-	retirePreparationsAndOutputs(ctx);
-	for (const run of Array.from(ctx.endpointRuns)) {
-		if (run.endsWithGeneration) {
-			run.interrupt("generation-retired");
-		}
-	}
-	cancelActiveRevalidation(ctx, { abandonRunningAttempt: true });
 }

@@ -1,27 +1,69 @@
-import type { DebounceConfigError } from "../../async-work/debounce/index.ts";
-import type { Result } from "../../results/index.ts";
-import { subscribeToBrowserEvent } from "../event-subscription.ts";
+import * as Effect from "effect/Effect";
+import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
+import type * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
+import { DOM_EVENT_VISIBILITY_CHANGE } from "../../contract.ts";
+
 /**
- * Subscribes to visibility changes on the supplied browser document, including
- * hidden and visible states. There is no initial notification. Debounced
- * delivery reports the latest event's state; removal cancels pending delivery.
- * The listener and its error handler must be synchronous. If the document's
- * `removeEventListener` throws, the returned remover finishes its cleanup and
- * then throws an AggregateError.
+ * Registers a scoped `visibilitychange` listener on `input.document` that
+ * invokes `input.onVisibilityChangeFn` synchronously with the document's
+ * current `visibilityState`. Closing the surrounding `Scope` removes the DOM
+ * listener.
  */
-export function subscribeToDocumentVisibility(input: {
+export function onDocumentVisibilityChange(input: {
 	readonly document: Document;
-	readonly timing:
-		| { readonly kind: "immediate" }
-		| { readonly kind: "debounced"; readonly delayMillis: number };
-	readonly listener: (visibilityState: DocumentVisibilityState) => void;
-	readonly onListenerErrorFn: (cause: unknown) => void;
-}): Result<() => void, DebounceConfigError> {
-	const targetDocument = input.document;
-	return subscribeToBrowserEvent({
-		...input,
-		target: targetDocument,
-		eventName: "visibilitychange",
-		readEventValueFn: () => targetDocument.visibilityState,
+	readonly onVisibilityChangeFn: (state: DocumentVisibilityState) => void;
+	readonly onErrorFn?: (cause: unknown) => void;
+}): Effect.Effect<void, never, Scope.Scope> {
+	return Effect.acquireRelease(
+		Effect.sync(() => {
+			function handleVisibilityChange(): void {
+				const state = input.document.visibilityState;
+				if (input.onErrorFn === undefined) {
+					input.onVisibilityChangeFn(state);
+					return;
+				}
+				const called = Result.try(() => {
+					input.onVisibilityChangeFn(state);
+				});
+				if (Result.isFailure(called)) {
+					input.onErrorFn(called.failure);
+				}
+			}
+			input.document.addEventListener(
+				DOM_EVENT_VISIBILITY_CHANGE,
+				handleVisibilityChange,
+			);
+			return handleVisibilityChange;
+		}),
+		(handleVisibilityChange) => {
+			return Effect.sync(() => {
+				input.document.removeEventListener(
+					DOM_EVENT_VISIBILITY_CHANGE,
+					handleVisibilityChange,
+				);
+			});
+		},
+	).pipe(Effect.asVoid);
+}
+
+/**
+ * Streams `visibilityState` values whenever `visibilitychange` fires on the
+ * supplied browser document, without an initial emission. Each emission
+ * captures `document.visibilityState` at event dispatch time. Compose
+ * `Stream.debounce` when debounced delivery is needed. Closing the stream's
+ * scope removes the DOM listener.
+ */
+export function documentVisibilityStream(input: {
+	readonly document: Document;
+}): Stream.Stream<DocumentVisibilityState> {
+	return Stream.callback<DocumentVisibilityState>((queue) => {
+		return onDocumentVisibilityChange({
+			document: input.document,
+			onVisibilityChangeFn: (state) => {
+				Queue.offerUnsafe(queue, state);
+			},
+		});
 	});
 }

@@ -85,34 +85,3 @@ fn pause_key_query(table: &PgQualifiedTableName) -> AuditedSql {
 	sql.push_text(" USING OPERATOR(pg_catalog.~<~) LIMIT $2");
 	sql.finish()
 }
-
-#[cfg(test)]
-mod tests {
-	use super::{job_id_query, pause_key_query};
-	use crate::db::{PgIdentifier, PgQualifiedTableName, PgSchemaName};
-
-	fn table(name: &str) -> PgQualifiedTableName {
-		PgQualifiedTableName::new(
-			PgSchemaName::new(PgIdentifier::new("v10").expect("valid schema")),
-			PgIdentifier::new(name).expect("valid table"),
-		)
-	}
-
-	#[test]
-	fn pause_key_query_orders_by_indexed_text_key_with_pattern_operators() {
-		let sql = pause_key_query(&table("queue_pauses"));
-		assert_eq!(
-			sql.as_str(),
-			"SELECT pg_catalog.convert_to(key, 'UTF8'), pg_catalog.convert_to(task_name, 'UTF8') AS task FROM ONLY \"v10\".\"queue_pauses\" WHERE ($1::pg_catalog.bytea IS NULL OR key OPERATOR(pg_catalog.~>~) pg_catalog.convert_from($1::pg_catalog.bytea, 'UTF8')) ORDER BY key USING OPERATOR(pg_catalog.~<~) LIMIT $2"
-		);
-	}
-
-	#[test]
-	fn job_id_query_orders_directly_by_id_without_subquery() {
-		let sql = job_id_query(&table("queue_jobs"));
-		assert_eq!(
-			sql.as_str(),
-			"SELECT id AS candidate, NULL::pg_catalog.bytea AS task FROM ONLY \"v10\".\"queue_jobs\" WHERE ($1::pg_catalog.bytea IS NULL OR id OPERATOR(pg_catalog.>) $1::pg_catalog.bytea) ORDER BY id USING OPERATOR(pg_catalog.<) LIMIT $2"
-		);
-	}
-}

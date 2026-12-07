@@ -1,13 +1,19 @@
 [package]
 name = "vorma-path-wire"
-version = "0.86.0-pre.10"
+version = "0.86.0-pre.11"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/samueljcook/osh"
-description = "Vorma's canonical segment-preserving URL-path wire codec."
+description = "Shared URL-path wire codec, protocol constants, and build and declaration wire types for Vorma crates."
 publish = false
-include = ["/Cargo.toml", "/LICENSE", "/src/**/*.rs"]
+include = ["/Cargo.toml", "/LICENSE", "/src/**/*.rs", "!**/tests/**"]
+
+[dependencies]
+primitives-rs = { path = "../primitives-rs", version = "0.0.1-pre.13", default-features = false, features = [
+	"path-matcher",
+] }
+serde = { version = "1.0.228", features = ["derive"] }
 
 [package.metadata.release]
 family = "vorma"

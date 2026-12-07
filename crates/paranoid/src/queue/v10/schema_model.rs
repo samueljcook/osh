@@ -46,11 +46,10 @@ pub enum QueueSchemaLayout {
 }
 
 /// The name that schema version 2 gives the column of a job's last failure.
-pub(in crate::queue) const SOURCE_EPOCH_LAST_ERROR_MESSAGE_COLUMN_NAME: &str = "last_error";
+pub(in crate::queue) use crate::contract::constants::QUEUE_SOURCE_EPOCH_LAST_ERROR_COLUMN as SOURCE_EPOCH_LAST_ERROR_MESSAGE_COLUMN_NAME;
 
-#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum QueueColumn {
+pub(crate) enum QueueColumn {
 	Id,
 	OriginalJobId,
 	TaskName,
@@ -77,8 +76,7 @@ pub enum QueueColumn {
 }
 
 impl QueueColumn {
-	#[doc(hidden)]
-	pub const fn name(self) -> &'static str {
+	pub(crate) const fn name(self) -> &'static str {
 		match self {
 			Self::Id => "id",
 			Self::OriginalJobId => "original_job_id",

@@ -16,6 +16,10 @@ use super::{
 	EnvironmentVariableName, Key32, Keyset, SecretBytes, VaultError, VaultLimits,
 	VaultPasswordOptions, validate_value,
 };
+use crate::contract::{
+	AUTHENTICATION_CHILD_PURPOSE, ENCRYPTION_CHILD_PURPOSE, KEYSET_PURPOSE,
+	MASTER_KEY_CONTEXT_PURPOSE, RECORD_FORMAT_VERSION, VALUE_CONTEXT_PURPOSE,
+};
 use primitives_rs::crypto::{
 	self as crypto,
 	encrypted_value::EncryptedValue,
@@ -33,7 +37,6 @@ use serde::{
 use std::{collections::BTreeMap, fmt, sync::Arc};
 use zeroize::Zeroize;
 
-const FORMAT_VERSION: u32 = 1;
 const ENCODING: ByteEncoding = ByteEncoding::Base64UrlUnpadded;
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -53,9 +56,9 @@ pub(super) struct RawVaultRecordBody {
 	pub entries: BTreeMap<String, String>,
 }
 
-/// A structurally validated vault record whose envelope fields, entry names,
-/// master-key record, MAC tag, and encrypted entry envelopes have all been
-/// parsed against the configured policy and limits.
+/// A structurally validated vault record with envelope fields, entry names,
+/// master-key record, MAC tag, and encrypted entry envelopes all parsed
+/// against the configured policy and limits.
 pub(super) struct CheckedVault {
 	record: RawStoredVault,
 	key_record: PasswordEncryptedKey,
@@ -81,17 +84,15 @@ impl VaultKeysets {
 		let mut master_key_copy = *master_key.expose_secret();
 		let root_key = Key32::from_array(master_key_copy);
 		master_key_copy.zeroize();
-		let root = crypto::keysets::derive_keyset_from_latest_first_keys(
-			[root_key],
-			"labs-rs.local-env-vault.v1",
-		)
-		.map_err(|_| VaultError::Crypto)?;
+		let root =
+			crypto::keysets::derive_keyset_from_latest_first_keys([root_key], KEYSET_PURPOSE)
+				.map_err(|_| VaultError::Crypto)?;
 		Ok(Self {
 			encryption: root
-				.derive_child_keyset("environment-values")
+				.derive_child_keyset(ENCRYPTION_CHILD_PURPOSE)
 				.map_err(|_| VaultError::Crypto)?,
 			authentication: root
-				.derive_child_keyset("record-authentication")
+				.derive_child_keyset(AUTHENTICATION_CHILD_PURPOSE)
 				.map_err(|_| VaultError::Crypto)?,
 		})
 	}
@@ -127,11 +128,11 @@ impl AuthenticatedBodyBuilder {
 			master_key,
 			password,
 			options,
-			&key_context(FORMAT_VERSION, &vault_id),
+			&key_context(RECORD_FORMAT_VERSION, &vault_id),
 		)?;
 		let encrypted_master_key = ENCODING.encode(key_record.as_bytes());
 		Ok(Self {
-			version: FORMAT_VERSION,
+			version: RECORD_FORMAT_VERSION,
 			vault_id,
 			encrypted_master_key,
 			key_record,
@@ -232,7 +233,9 @@ impl RawStoredVault {
 		options: &VaultPasswordOptions,
 		limits: VaultLimits,
 	) -> Result<CheckedVault, VaultError> {
-		if self.body.version != FORMAT_VERSION || self.body.entries.len() > limits.max_entry_count {
+		if self.body.version != RECORD_FORMAT_VERSION
+			|| self.body.entries.len() > limits.max_entry_count
+		{
 			return Err(VaultError::InvalidRecord);
 		}
 		decode_array::<16>(&self.body.vault_id)?;
@@ -403,14 +406,14 @@ impl AuthenticatedVault {
 
 fn key_context(version: u32, vault_id: &str) -> hash::Digest {
 	hash::hash_fields(hash::Fields {
-		purpose: b"labs-rs/local-env-vault/master-key/v1",
+		purpose: MASTER_KEY_CONTEXT_PURPOSE,
 		fields: &[&version.to_be_bytes(), vault_id.as_bytes()],
 	})
 }
 
 fn value_context(version: u32, vault_id: &str, name: &EnvironmentVariableName) -> hash::Digest {
 	hash::hash_fields(hash::Fields {
-		purpose: b"labs-rs/local-env-vault/value/v1",
+		purpose: VALUE_CONTEXT_PURPOSE,
 		fields: &[
 			&version.to_be_bytes(),
 			vault_id.as_bytes(),

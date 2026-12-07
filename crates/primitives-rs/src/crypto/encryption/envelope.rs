@@ -5,6 +5,10 @@
 //! Both AEADs authenticate the complete header and caller-associated data.
 //! Every operation key comes from the shared hedged derivation protocol.
 
+use crate::contract::{
+	CRYPTO_ENVELOPE_MAGIC, CRYPTO_ENVELOPE_V2_AES_GCM_SIV_PURPOSE,
+	CRYPTO_ENVELOPE_V2_KEY_COMMITMENT_PURPOSE, CRYPTO_ENVELOPE_V2_XCHACHA_PURPOSE,
+};
 pub use crate::crypto::error::{DecryptError, EncryptError};
 use crate::crypto::{
 	Key32,
@@ -26,7 +30,7 @@ pub const MAX_PLAINTEXT_LEN: usize = 1 << 20;
 pub const MAX_ASSOCIATED_DATA_LEN: usize = 1 << 20;
 
 /// Four bytes opening every envelope, identifying the format.
-pub const MAGIC: &[u8; 4] = b"ENVL";
+pub const MAGIC: &[u8; 4] = CRYPTO_ENVELOPE_MAGIC;
 /// Format version byte following [`MAGIC`].
 pub const VERSION: u8 = 2;
 /// Suite identifier for XChaCha20-Poly1305, AES-256-GCM-SIV, and a hedged key commitment.
@@ -125,7 +129,8 @@ pub(crate) fn decrypt_with_key_match(
 	decrypted.ok_or(DecryptError::DecryptionFailed)
 }
 
-pub(crate) fn encrypt_with_key_and_fill(
+/// Encrypts `input` under a purpose key using a caller-supplied random byte source.
+pub fn encrypt_with_key_and_fill(
 	input: EncryptInput<'_>,
 	key: &Key32,
 	mut random_fill_fn: impl FnMut(&mut [u8]) -> Result<(), RandomError>,
@@ -275,8 +280,8 @@ fn derive_envelope_keys(key: &Key32, salt: &[u8; SALT_LEN]) -> EnvelopeKeys {
 		)
 	};
 	EnvelopeKeys {
-		xchacha: derive(b"primitives-rs/envelope/v2/xchacha20-poly1305"),
-		aes_gcm_siv: derive(b"primitives-rs/envelope/v2/aes256-gcm-siv"),
+		xchacha: derive(CRYPTO_ENVELOPE_V2_XCHACHA_PURPOSE),
+		aes_gcm_siv: derive(CRYPTO_ENVELOPE_V2_AES_GCM_SIV_PURPOSE),
 	}
 }
 
@@ -288,7 +293,7 @@ fn key_commitment_for_base_header(
 		key,
 		key_derivation::Context {
 			salt: &base_header[SALT_OFFSET..XCHACHA_NONCE_OFFSET],
-			purpose: b"primitives-rs/envelope/v2/key-commitment",
+			purpose: CRYPTO_ENVELOPE_V2_KEY_COMMITMENT_PURPOSE,
 			fields: &[],
 		},
 	);

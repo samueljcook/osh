@@ -1,16 +1,15 @@
 import { defineRule, type ESTree } from "@oxlint/plugins";
-import { testInsideExternalDeclaration } from "./shared.ts";
+import { MESSAGE_IDS, RULE_NAMES } from "../../contract.ts";
+import {
+	getPropertyName,
+	type NamedIdentifier,
+	testInsideExternalDeclaration,
+} from "./shared.ts";
 
-export const RULE_NAME = "convertible-naming-convention";
+export const RULE_NAME = RULE_NAMES.convertibleNamingConvention;
 
-const VALUE_MSG_ID = "value_name";
-const TYPE_MSG_ID = "type_name";
-
-type NamedIdentifier =
-	| ESTree.IdentifierName
-	| ESTree.IdentifierReference
-	| ESTree.BindingIdentifier
-	| ESTree.PrivateIdentifier;
+const { valueName: VALUE_MSG_ID, typeName: TYPE_MSG_ID } =
+	MESSAGE_IDS.convertibleNamingConvention;
 
 function withoutLeadingUnderscores(name: string): string {
 	return name.replace(/^_+/, "");
@@ -19,8 +18,10 @@ function withoutLeadingUnderscores(name: string): string {
 function testConvertibleValueName(name: string): boolean {
 	const bare = withoutLeadingUnderscores(name);
 	return (
-		// A name of only underscores, such as `_`, has no words to case.
+		// A name of only underscores (such as `_`) or only `$` (such as `$` or
+		// `_$`) has no alphabetic words to case.
 		bare === "" ||
+		bare === "$" ||
 		(/^[a-z][a-zA-Z0-9]*$/.test(bare) && !/[A-Z]{2}/.test(bare)) ||
 		(/^[A-Z][a-zA-Z0-9]*$/.test(bare) && !/[A-Z]{2}/.test(bare)) ||
 		/^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(bare) ||
@@ -110,19 +111,6 @@ function findTopLevelNameKind(input: {
 		}
 	}
 	return undefined;
-}
-
-function getPropertyName(
-	key: ESTree.PropertyKey,
-	computed: boolean,
-): ESTree.IdentifierName | ESTree.PrivateIdentifier | undefined {
-	if (
-		computed ||
-		(key.type !== "Identifier" && key.type !== "PrivateIdentifier")
-	) {
-		return undefined;
-	}
-	return key;
 }
 
 export const rule = defineRule({

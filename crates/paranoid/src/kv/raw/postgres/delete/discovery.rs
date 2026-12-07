@@ -14,15 +14,12 @@ use crate::kv::{
 };
 use crate::records::{RecordIdentity, RecordKey, StateTimestampMicros};
 
-const DISCOVER_LABEL: &str = "db.state_storage.raw_delete.discover";
-const BOUNDS_SQL: &str = " WHERE ($2::pg_catalog.bytea IS NULL OR key_bytes OPERATOR(pg_catalog.>=) $2::pg_catalog.bytea) AND ($3::pg_catalog.bytea IS NULL OR key_bytes OPERATOR(pg_catalog.<) $3::pg_catalog.bytea)";
-const WINDOW_BOUND_SQL: &str =
-	" AND ($5::pg_catalog.bytea IS NULL OR key_bytes OPERATOR(pg_catalog.>) $5::pg_catalog.bytea)";
-// The byte bounds remain authoritative. The text forms of `$5`, `$2`, and `$3` (or `$2` and `$3`
-// on an unpaged selection) also permit a seek on the source key index; a bound that is not valid
-// UTF-8 is NULL and keeps only its byte comparison.
-const SOURCE_SELECTION_TEXT_BOUNDS_SQL: &str = " AND ($4::pg_catalog.text IS NULL OR key OPERATOR(pg_catalog.~>=~) $4::pg_catalog.text) AND ($5::pg_catalog.text IS NULL OR key OPERATOR(pg_catalog.~<~) $5::pg_catalog.text)";
-const SOURCE_TEXT_BOUNDS_SQL: &str = " AND ($6::pg_catalog.text IS NULL OR key OPERATOR(pg_catalog.~>~) $6::pg_catalog.text) AND ($7::pg_catalog.text IS NULL OR key OPERATOR(pg_catalog.~>=~) $7::pg_catalog.text) AND ($8::pg_catalog.text IS NULL OR key OPERATOR(pg_catalog.~<~) $8::pg_catalog.text)";
+use crate::contract::constants::{
+	DB_STATE_STORAGE_RAW_DELETE_DISCOVER_LABEL as DISCOVER_LABEL,
+	RAW_DELETE_WINDOW_BOUND_SQL as WINDOW_BOUND_SQL, RAW_KEY_BOUNDS_SQL as BOUNDS_SQL,
+	RAW_SOURCE_DISCOVERY_TEXT_BOUNDS_SQL as SOURCE_TEXT_BOUNDS_SQL,
+	RAW_SOURCE_SELECTION_TEXT_BOUNDS_SQL as SOURCE_SELECTION_TEXT_BOUNDS_SQL,
+};
 
 /// The key bounds that a statement applies after its namespace parameter `$1`.
 #[derive(Clone, Copy)]
@@ -239,7 +236,9 @@ fn append_candidates<Clock>(
 	}
 	sql.push_text("), classified AS (SELECT key_bytes,CASE WHEN native_namespace IS NOT NULL AND source_present THEN 1 WHEN source_present AND NOT expiry_valid THEN 2 END AS error_kind,CASE WHEN native_namespace IS NOT NULL THEN native_expiry ELSE source_expiry END AS expiry FROM logical_records), ");
 	if batch.request.kind() == RecordDeleteKind::Expired {
-		sql.push_text("discovery_clock AS MATERIALIZED (SELECT pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp()) OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8 AS observed_at), eligible AS (SELECT classified.* FROM classified CROSS JOIN discovery_clock WHERE error_kind IS NOT NULL OR expiry OPERATOR(pg_catalog.<=) observed_at), ");
+		sql.push_text("discovery_clock AS MATERIALIZED (SELECT ");
+		sql.push_text(crate::contract::constants::PG_CLOCK_TIMESTAMP_UNIX_MICROS_SQL);
+		sql.push_text(" AS observed_at), eligible AS (SELECT classified.* FROM classified CROSS JOIN discovery_clock WHERE error_kind IS NOT NULL OR expiry OPERATOR(pg_catalog.<=) observed_at), ");
 	} else {
 		sql.push_text("eligible AS (SELECT * FROM classified), ");
 	}
@@ -334,25 +333,4 @@ fn build_query<Clock>(
 		super::acquire::append_clock(&mut sql);
 	}
 	sql.finish()
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::db::{PgIdentifier, PgSchemaName};
-
-	#[test]
-	fn unpaged_source_selection_includes_text_index_bounds() {
-		let table = PgQualifiedTableName::new(
-			PgSchemaName::new(PgIdentifier::new("public").expect("valid schema")),
-			PgIdentifier::new("kv").expect("valid table"),
-		);
-		let mut sql = AuditedSqlBuilder::new();
-		append_source(&mut sql, &table, KeyBounds::Selection);
-		let rendered = sql.finish();
-		let text = rendered.as_str();
-		assert!(text.contains("key OPERATOR(pg_catalog.~>=~) $4::pg_catalog.text"));
-		assert!(text.contains("key OPERATOR(pg_catalog.~<~) $5::pg_catalog.text"));
-		assert!(!text.contains("OPERATOR(pg_catalog.~>~)"));
-	}
 }

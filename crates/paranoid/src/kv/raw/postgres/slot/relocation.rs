@@ -7,12 +7,14 @@ use super::super::{DatabaseOperationKind, owned_portable_query_as};
 use super::RawSlotRetryReasonError;
 use super::selection::{Opportunity, Selected};
 use super::{RawSlotStorageError, SlotOwner};
+use crate::contract::constants::{
+	DB_STATE_STORAGE_RAW_SLOT_ACQUIRE_NATIVE_SET_LABEL as ACQUIRE_NATIVE_SET_LABEL,
+	DB_STATE_STORAGE_RAW_SLOT_ACQUIRE_SOURCE_CANDIDATE_LABEL as ACQUIRE_SOURCE_CANDIDATE_LABEL,
+};
 use crate::kv::raw::model::delete::RecordDeleteContention;
 use crate::kv::raw::model::slot::prepare_raw_slot_seed;
 use crate::records::RecordKey;
 use std::collections::BTreeSet;
-const ACQUIRE_NATIVE_SET_LABEL: &str = "db.state_storage.raw_slot.acquire_native_set";
-const ACQUIRE_SOURCE_CANDIDATE_LABEL: &str = "db.state_storage.raw_slot.acquire_source_candidate";
 pub(super) async fn select(
 	owner: &mut SlotOwner<'_, '_>,
 ) -> Result<Opportunity, RawSlotStorageError> {

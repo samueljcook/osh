@@ -171,25 +171,40 @@ impl<'a> NativeFleetScalarResource<'a> {
 	}
 	pub(crate) fn record_key(&self) -> RecordKey {
 		let mut bytes = Vec::new();
-		append_length_prefixed(&mut bytes, b"paranoid.fleet.scalar-resource.v1");
+		append_length_prefixed(
+			&mut bytes,
+			crate::contract::constants::FLEET_SCALAR_RESOURCE_DOMAIN,
+		);
 		match self {
 			Self::Once(key) => {
-				append_length_prefixed(&mut bytes, b"once-completion");
+				append_length_prefixed(
+					&mut bytes,
+					crate::contract::constants::FLEET_SCALAR_ONCE_COMPLETION_FAMILY,
+				);
 				append_length_prefixed(&mut bytes, key.as_str().as_bytes());
 			}
 			Self::CacheEpoch(key) => {
-				append_length_prefixed(&mut bytes, b"cache-epoch");
+				append_length_prefixed(
+					&mut bytes,
+					crate::contract::constants::FLEET_SCALAR_CACHE_EPOCH_FAMILY,
+				);
 				append_length_prefixed(&mut bytes, key.as_str().as_bytes());
 			}
 			Self::TopicSequence(key) => {
-				append_length_prefixed(&mut bytes, b"topic-sequence");
+				append_length_prefixed(
+					&mut bytes,
+					crate::contract::constants::FLEET_SCALAR_TOPIC_SEQUENCE_FAMILY,
+				);
 				append_length_prefixed(&mut bytes, key.as_str().as_bytes());
 			}
 			Self::SubscriptionCursor {
 				topic,
 				subscription,
 			} => {
-				append_length_prefixed(&mut bytes, b"subscription-cursor");
+				append_length_prefixed(
+					&mut bytes,
+					crate::contract::constants::FLEET_SCALAR_SUBSCRIPTION_CURSOR_FAMILY,
+				);
 				append_length_prefixed(&mut bytes, topic.as_str().as_bytes());
 				append_length_prefixed(&mut bytes, subscription.as_str().as_bytes());
 			}

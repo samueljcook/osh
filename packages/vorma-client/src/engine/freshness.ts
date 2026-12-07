@@ -1,11 +1,13 @@
-import type { ClientState, RevalidationResult } from "../protocol/results.js";
+import * as Exit from "effect/Exit";
 import type {
 	AttemptExecutor,
 	FreshnessAttempt,
 	FreshnessDemand,
 	FreshnessFacts,
+	RevalidationExit,
 	Waiter,
-} from "./ctx.js";
+} from "./ctx.ts";
+import type { RevalidationState } from "./types.ts";
 
 /*
 A freshness demand requires a newer committed page and acknowledgements from
@@ -41,14 +43,16 @@ export function getFreshnessAttempt(facts: FreshnessFacts): FreshnessAttempt {
 
 function getAttemptWaiters(facts: FreshnessFacts): ReadonlyArray<Waiter> {
 	const attempt = getFreshnessAttempt(facts);
-	return attempt.phase === "running" ? attempt.waiters : [];
+	return attempt.phase === "running" || attempt.phase === "awaiting-queries"
+		? attempt.waiters
+		: [];
 }
 
 function settleWaiters(
 	waiters: ReadonlyArray<Waiter>,
-	result: RevalidationResult,
+	exit: RevalidationExit,
 ): ReadonlyArray<() => void> {
-	return waiters.map((waiter) => () => waiter(result));
+	return waiters.map((waiter) => () => waiter(exit));
 }
 
 /** Registers a demand and resets query expectations for its new epoch. */
@@ -58,10 +62,24 @@ export function registerDemand(
 		readonly sequence: number;
 		readonly waiter: Waiter | undefined;
 		readonly skipWorkIndicator: boolean;
+		readonly queryRead?: symbol;
+		readonly scoped?: boolean;
 	},
 ): FreshnessTransition {
 	const attempt = getFreshnessAttempt(facts);
 	const previous = getFreshnessDemand(facts);
+	const queryReads = new Set(
+		input.scoped === true && attempt.phase !== "failed"
+			? previous?.queryReads
+			: undefined,
+	);
+	if (input.queryRead !== undefined) {
+		queryReads.add(input.queryRead);
+	}
+	const carriedWaiters =
+		attempt.phase === "awaiting-queries"
+			? [...attempt.waiters, ...(previous?.waiters ?? [])]
+			: (previous?.waiters ?? []);
 	const demand: FreshnessDemand = {
 		// A redirect can register the sequence that it captured before its read.
 		afterSequence: Math.max(
@@ -71,17 +89,16 @@ export function registerDemand(
 		skipWorkIndicator:
 			(previous?.skipWorkIndicator ?? input.skipWorkIndicator) &&
 			input.skipWorkIndicator,
-		expectedQueries: new Set(),
-		acknowledgedQueries: new Map(),
+		queryReads,
 		page: { kind: "awaiting" },
 		waiters:
 			input.waiter === undefined
-				? (previous?.waiters ?? [])
-				: [...(previous?.waiters ?? []), input.waiter],
+				? carriedWaiters
+				: [...carriedWaiters, input.waiter],
 	};
 	return {
 		facts: {
-			epoch: facts.epoch + 1,
+			epoch: input.scoped === true ? facts.epoch : facts.epoch + 1,
 			state: {
 				kind: "outstanding",
 				demand,
@@ -147,15 +164,36 @@ function completeIfSatisfied(
 	if (facts.state.kind === "idle") {
 		return { facts, completions: [], shouldStartAttempt: false };
 	}
-	const outstanding = [...demand.expectedQueries].some((id) => {
-		const acknowledged = demand.acknowledgedQueries.get(id);
-		return (
-			acknowledged === undefined || acknowledged <= demand.afterSequence
-		);
-	});
-	if (demand.page.kind === "awaiting" || outstanding) {
+	if (demand.page.kind === "awaiting") {
 		return {
 			facts: { ...facts, state: { ...facts.state, demand } },
+			completions: [],
+			shouldStartAttempt: false,
+		};
+	}
+	if (demand.queryReads.size > 0) {
+		const nextAttempt: FreshnessAttempt =
+			facts.state.attempt.phase === "running"
+				? {
+						phase: "awaiting-queries",
+						waiters: [
+							...getAttemptWaiters(facts),
+							...demand.waiters,
+						],
+					}
+				: facts.state.attempt;
+		return {
+			facts: {
+				...facts,
+				state: {
+					kind: "outstanding",
+					demand:
+						facts.state.attempt.phase === "running"
+							? { ...demand, waiters: [] }
+							: demand,
+					attempt: nextAttempt,
+				},
+			},
 			completions: [],
 			shouldStartAttempt: false,
 		};
@@ -164,7 +202,7 @@ function completeIfSatisfied(
 		facts: { ...facts, state: { kind: "idle" } },
 		completions: settleWaiters(
 			[...getAttemptWaiters(facts), ...demand.waiters],
-			{ kind: "revalidated" },
+			Exit.succeed({ kind: "revalidated" }),
 		),
 		shouldStartAttempt: false,
 	};
@@ -209,96 +247,46 @@ export function satisfyDemand(
 	});
 }
 
-/** A qualifying query failure suspends the demand; a fresh answer acknowledges it. */
-export function acknowledgeQuery(
+/** An accepted query batch completes the demand or settles its waiters with the failure. */
+export function settleDemandQueries(
 	facts: FreshnessFacts,
-	input: {
-		readonly id: string;
-		readonly sequence: number;
-		readonly success: boolean;
-		readonly cause: unknown;
-	},
+	queryRead: symbol,
+	exit: RevalidationExit,
 ): FreshnessTransition {
-	const state = facts.state;
-	if (
-		state.kind === "idle" ||
-		!state.demand.expectedQueries.has(input.id) ||
-		input.sequence <= state.demand.afterSequence
-	) {
+	const { state } = facts;
+	if (state.kind === "idle" || !state.demand.queryReads.has(queryRead)) {
 		return { facts, completions: [], shouldStartAttempt: false };
 	}
 	const { demand } = state;
-	if (!input.success) {
-		return {
-			facts: {
-				...facts,
-				state: {
-					kind: "outstanding",
-					demand: { ...demand, waiters: [] },
-					attempt: {
-						phase: "failed",
-						coveredSequence: demand.afterSequence,
-					},
-				},
-			},
-			completions: settleWaiters(
-				[...getAttemptWaiters(facts), ...demand.waiters],
-				{ kind: "failure", reason: "query", cause: input.cause },
-			),
-			shouldStartAttempt: false,
-		};
-	}
-	return completeIfSatisfied(facts, {
-		...demand,
-		acknowledgedQueries: new Map([
-			...demand.acknowledgedQueries,
-			[input.id, input.sequence],
-		]),
-	});
-}
-
-/** Adds the watched queries that must acknowledge this epoch. */
-export function expectQueries(
-	facts: FreshnessFacts,
-	ids: ReadonlySet<string>,
-): FreshnessFacts {
-	const state = facts.state;
-	if (state.kind === "idle" || ids.size === 0) {
-		return facts;
+	if (Exit.isSuccess(exit) && exit.value.kind === "revalidated") {
+		const queryReads = new Set(demand.queryReads);
+		queryReads.delete(queryRead);
+		return completeIfSatisfied(facts, { ...demand, queryReads });
 	}
 	return {
-		...facts,
-		state: {
-			...state,
-			demand: {
-				...state.demand,
-				expectedQueries: new Set([
-					...state.demand.expectedQueries,
-					...ids,
-				]),
+		facts: {
+			...facts,
+			state: {
+				kind: "outstanding",
+				demand: { ...demand, waiters: [] },
+				attempt: {
+					phase: "failed",
+					coveredSequence: demand.afterSequence,
+				},
 			},
 		},
+		completions: settleWaiters(
+			[...getAttemptWaiters(facts), ...demand.waiters],
+			exit,
+		),
+		shouldStartAttempt: false,
 	};
-}
-
-/** Releases a query's acknowledgement obligation when watching stops. */
-export function releaseQuery(
-	facts: FreshnessFacts,
-	id: string,
-): FreshnessTransition {
-	const state = facts.state;
-	if (state.kind === "idle" || !state.demand.expectedQueries.has(id)) {
-		return { facts, completions: [], shouldStartAttempt: false };
-	}
-	const expectedQueries = new Set(state.demand.expectedQueries);
-	expectedQueries.delete(id);
-	return completeIfSatisfied(facts, { ...state.demand, expectedQueries });
 }
 
 /** Settles the running batch and permits another attempt only for a renewed demand. */
 export function failAttempt(
 	facts: FreshnessFacts,
-	result: RevalidationResult,
+	exit: RevalidationExit,
 ): FreshnessTransition {
 	const state = facts.state;
 	if (state.kind === "idle") {
@@ -306,7 +294,7 @@ export function failAttempt(
 	}
 	const { demand, attempt } = state;
 	const coveredSequence =
-		attempt.phase === "idle"
+		attempt.phase === "idle" || attempt.phase === "awaiting-queries"
 			? demand.afterSequence
 			: attempt.coveredSequence;
 	const again =
@@ -322,7 +310,7 @@ export function failAttempt(
 					: { phase: "failed", coveredSequence },
 			},
 		},
-		completions: settleWaiters(getAttemptWaiters(facts), result),
+		completions: settleWaiters(getAttemptWaiters(facts), exit),
 		shouldStartAttempt: again,
 	};
 }
@@ -362,15 +350,16 @@ export function checkStartableAttempt(facts: FreshnessFacts): boolean {
 	return (
 		state.kind === "outstanding" &&
 		state.attempt.phase !== "running" &&
+		state.attempt.phase !== "awaiting-queries" &&
 		(state.attempt.phase !== "failed" ||
 			state.demand.afterSequence > state.attempt.coveredSequence)
 	);
 }
 
-/** Retires a demand and settles every pending observation with its terminal result. */
+/** Retires a demand and settles every pending observation with its terminal exit. */
 export function retireDemand(
 	facts: FreshnessFacts,
-	result: RevalidationResult,
+	exit: RevalidationExit,
 ): FreshnessTransition {
 	return {
 		facts: { ...facts, state: { kind: "idle" } },
@@ -379,7 +368,7 @@ export function retireDemand(
 				...getAttemptWaiters(facts),
 				...(getFreshnessDemand(facts)?.waiters ?? []),
 			],
-			result,
+			exit,
 		),
 		shouldStartAttempt: false,
 	};
@@ -388,8 +377,8 @@ export function retireDemand(
 /** Projects the outstanding demand and its attempt into public client state. */
 export function deriveRevalidationSlice(input: {
 	readonly facts: FreshnessFacts;
-	readonly current: ClientState["revalidation"];
-}): ClientState["revalidation"] {
+	readonly current: RevalidationState;
+}): RevalidationState {
 	const { facts, current } = input;
 	if (facts.state.kind === "idle") {
 		return current.phase === "idle"
@@ -397,7 +386,8 @@ export function deriveRevalidationSlice(input: {
 			: { phase: "idle", lastResult: current.lastResult };
 	}
 	const phase =
-		facts.state.attempt.phase === "running"
+		facts.state.attempt.phase === "running" ||
+		facts.state.attempt.phase === "awaiting-queries"
 			? "running"
 			: checkStartableAttempt(facts)
 				? "scheduled"

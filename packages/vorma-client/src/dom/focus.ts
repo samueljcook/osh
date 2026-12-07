@@ -1,5 +1,5 @@
-import { callWithResult, type Result } from "primitives-ts/results";
-import type { ScrollOutcome } from "./scroll.js";
+import * as Result from "effect/Result";
+import type { ScrollOutcome } from "./scroll.ts";
 
 /*
 Focus after the scroll of a navigation's commit, as a browser's document
@@ -50,8 +50,8 @@ function moveStartingPoint(element: HTMLElement | SVGElement): boolean {
  */
 export function moveFocusAfterScroll(
 	outcome: ScrollOutcome,
-): Result<void, unknown> {
-	return callWithResult(() => {
+): Result.Result<void, unknown> {
+	return Result.try(() => {
 		if (outcome.kind === "none") {
 			return;
 		}

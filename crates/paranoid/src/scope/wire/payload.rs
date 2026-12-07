@@ -1,6 +1,8 @@
 //! Strict actual payload role support, with no intrinsic resource or active-use authority.
 
-use super::{RepresentationWire, ScopeIdentityWire, ScopeWireError, WIRE_VERSION, require_version};
+use super::{
+	RepresentationPolicyWire, ScopeIdentityWire, ScopeWireError, WIRE_VERSION, require_version,
+};
 use crate::scope::payload::{PayloadRole, PayloadRoleSupport};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -12,7 +14,7 @@ pub(crate) struct PayloadRoleSupportWire<'a> {
 	scope: ScopeIdentityWire<'a>,
 	schema: Cow<'a, str>,
 	role: PayloadRole,
-	representations: Vec<RepresentationWire>,
+	representations: Vec<RepresentationPolicyWire>,
 }
 impl<'a> PayloadRoleSupportWire<'a> {
 	pub(crate) fn from_support(support: &'a PayloadRoleSupport) -> Self {

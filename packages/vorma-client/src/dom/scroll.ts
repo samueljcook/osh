@@ -1,4 +1,4 @@
-import { callWithResult, type Result } from "primitives-ts/results";
+import * as Result from "effect/Result";
 
 /** A target scroll: a coordinate pair, or a hash that identifies an element to scroll into view. */
 export type ScrollTarget =
@@ -16,8 +16,8 @@ export function normalizeHash(hash: string): string {
 	if (raw.length === 0) {
 		return raw;
 	}
-	const decoded = callWithResult(() => decodeURIComponent(raw));
-	return decoded.kind === "ok" ? decoded.value : raw;
+	const decoded = Result.try(() => decodeURIComponent(raw));
+	return Result.isSuccess(decoded) ? decoded.success : raw;
 }
 
 function findHashElement(hash: string): Element | undefined {
@@ -56,8 +56,8 @@ export type ScrollOutcome =
 /** Applies the target through the browser's scroll calls, the one platform boundary here, and reports the scroll that it performed. */
 export function applyScroll(
 	target: ScrollTarget,
-): Result<ScrollOutcome, unknown> {
-	return callWithResult((): ScrollOutcome => {
+): Result.Result<ScrollOutcome, unknown> {
+	return Result.try((): ScrollOutcome => {
 		if ("hash" in target) {
 			const decoded = normalizeHash(target.hash);
 			const element = findFragmentTarget(target.hash);

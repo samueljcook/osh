@@ -21,7 +21,7 @@ use super::{
 	StateStorageError, Tx, decode_physical_record, owned_portable_query_as,
 };
 
-const READ_RAW_VALUE_PAGE_LABEL: &str = "db.state_storage.read_raw_value_page";
+use crate::contract::constants::DB_STATE_STORAGE_READ_RAW_VALUE_PAGE_LABEL as READ_RAW_VALUE_PAGE_LABEL;
 
 type PageRow = (
 	Option<Bytea>,
@@ -199,11 +199,7 @@ pub(super) fn text_bound(bytes: Option<&[u8]>) -> Option<&str> {
 	(!text.contains('\0')).then_some(text)
 }
 
-const KEY_BOUNDS_SQL: &str = r#"
-WHERE ($2::pg_catalog.bytea IS NULL OR key_bytes OPERATOR(pg_catalog.>) $2::pg_catalog.bytea)
-  AND ($4::pg_catalog.bytea IS NULL OR key_bytes OPERATOR(pg_catalog.>=) $4::pg_catalog.bytea)
-  AND ($5::pg_catalog.bytea IS NULL OR key_bytes OPERATOR(pg_catalog.<) $5::pg_catalog.bytea)
-"#;
+use crate::contract::constants::RAW_PAGE_KEY_BOUNDS_SQL as KEY_BOUNDS_SQL;
 
 #[derive(Clone, Copy)]
 enum PageProjection {
@@ -283,11 +279,10 @@ fn build_query_with_projection(
 	}
 	sql.push_text(", logical_records AS (");
 	append_logical_projection_with_projection(&mut sql, layout, projection);
+	sql.push_text("\n), observation AS MATERIALIZED (\n    SELECT ");
+	sql.push_text(crate::contract::constants::PG_CLOCK_TIMESTAMP_UNIX_MICROS_SQL);
 	sql.push_text(
-		r#"
-), observation AS MATERIALIZED (
-    SELECT pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp())
-        OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8 AS observed_at,
+		r#" AS observed_at,
         $1::pg_catalog.bytea AS requested_namespace
 )
 SELECT record.key_bytes, record.native_namespace, record.native_body, record.native_expiry,

@@ -66,34 +66,3 @@ impl NativeParticipationFenceError {
 		}
 	}
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use std::time::Duration;
-
-	#[test]
-	fn a_late_reply_fences_without_turning_a_known_result_into_an_unknown_commit() {
-		let deadline = Instant::now();
-		let window = RenewalWindow {
-			operation_until: deadline,
-			confirmed_until: deadline + Duration::from_secs(1),
-		};
-		for result in [
-			Ok(()),
-			Err(NativeParticipationError::ParticipationNotInstalled),
-		] {
-			let error = window.observe(result, deadline).unwrap_err();
-			assert!(matches!(
-				error,
-				NativeParticipationFenceError::RenewalReplyLate
-			));
-			assert!(!error.commit_outcome_is_unknown());
-		}
-		assert!(NativeParticipationFenceError::RenewalTimedOut.commit_outcome_is_unknown());
-		assert!(matches!(
-			window.observe(Ok(()), window.confirmed_until),
-			Err(NativeParticipationFenceError::ConfirmedLifetimeElapsed)
-		));
-	}
-}

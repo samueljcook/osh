@@ -49,15 +49,38 @@ use std::io::{self, Seek, Write};
 use cap_fs_ext::{FollowSymlinks, MetadataExt, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use cap_std::fs::{Dir as CapDir, OpenOptions};
 
-use crate::fs::{Dir, Permissions, RelativePath, apply_permissions};
+use crate::contract::PROCESS_LOCK_RECORD_PREFIX as RECORD_PREFIX;
+use crate::fs::{Dir, Permissions, RelativePath, apply_permissions, clear_nonblocking};
 use crate::io::bounded_reads::{ReadError, ReadOptions, read_to_end};
 
-const RECORD_PREFIX: &[u8] = b"primitives-process-lock-v1\npid=";
 // A u32 PID needs at most ten decimal digits followed by one newline.
 const MAX_RECORD_SIZE: usize = RECORD_PREFIX.len() + 11;
 
-#[cfg(all(test, unix))]
-mod tests;
+#[cfg(unix)]
+pub(crate) mod internal_hooks {
+	use std::fs::File;
+
+	use super::{Dir, LockError, LockOptions, RelativePath, open_lock_file};
+
+	/// Opens a lock file inside the parent of `path` without taking the OS lock.
+	pub fn open_lock_file_in_parent(
+		dir: &Dir,
+		path: &RelativePath,
+		policy: LockOptions,
+	) -> Result<File, LockError> {
+		let (parent, name) = dir.open_parent_dir(path)?;
+		open_lock_file(&parent, name, policy)
+	}
+
+	/// Verifies that `path` under `dir` still refers to the opened lock `file`.
+	pub fn validate_lock_path(
+		dir: &Dir,
+		path: &RelativePath,
+		file: &File,
+	) -> Result<(), LockError> {
+		super::validate_lock_path(dir, path, file)
+	}
+}
 
 /// Creation policy for a dedicated lock file.
 #[derive(Clone, Copy, Debug)]
@@ -252,20 +275,6 @@ fn open_lock_file(parent: &CapDir, name: &OsStr, policy: LockOptions) -> Result<
 	Ok(file)
 }
 
-fn clear_nonblocking(file: &File) -> io::Result<()> {
-	#[cfg(unix)]
-	{
-		use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-		let flags = fcntl_getfl(file)?;
-		if flags.contains(OFlags::NONBLOCK) {
-			fcntl_setfl(file, flags - OFlags::NONBLOCK)?;
-		}
-	}
-	#[cfg(not(unix))]
-	let _ = file;
-	Ok(())
-}
-
 fn validate_file_metadata(metadata: &cap_std::fs::Metadata) -> Result<(), LockError> {
 	if metadata.is_file() && metadata.nlink() == 1 {
 		Ok(())
@@ -327,8 +336,7 @@ fn parse_process_id(record: &[u8]) -> Option<u32> {
 }
 
 fn parse_pid_digits(digits: &[u8]) -> Option<u32> {
-	if digits.first() == Some(&b'0') || !digits.iter().all(u8::is_ascii_digit) {
-		return None;
-	}
-	std::str::from_utf8(digits).ok()?.parse().ok()
+	let text = std::str::from_utf8(digits).ok()?;
+	let pid: std::num::NonZeroU32 = crate::encoding::decimal::parse_canonical_decimal(text).ok()?;
+	Some(pid.get())
 }

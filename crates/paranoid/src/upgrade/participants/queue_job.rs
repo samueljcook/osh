@@ -4,7 +4,6 @@ use crate::upgrade::observation::{
 	NativeUpgradeObservedControl, NativeUpgradeObservedControlFields,
 };
 use crate::upgrade::participants::ParticipantInspectionFields;
-use crate::upgrade::wait::{deadline_after_positive_wait, tokio_instant};
 
 use crate::queue::{
 	QueueJobComponent,
@@ -17,10 +16,8 @@ use crate::upgrade::policy::assessment::{
 	ParticipantPolicyAssessment, ParticipantPolicyAssessmentFields,
 };
 use crate::upgrade::policy::control_replacement::EffectiveControlReplacement;
-use crate::upgrade::work::queue_checkpoint::{
-	QueueJobCheckpointContext, QueueJobCheckpointError, QueueJobScanProgress,
-};
-use crate::upgrade::work::{PgUpgradeStatus, UpgradeSourceOrigin, UpgradeWork, UpgradeWorkError};
+use crate::upgrade::work::queue_checkpoint::{QueueJobCheckpointContext, QueueJobCheckpointError};
+use crate::upgrade::work::{PgUpgradeStatus, UpgradeWork, UpgradeWorkError};
 
 use super::{
 	NativeUpgradeParticipantsError, ParticipantInspectionBudget, ParticipantInspectionCoverage,
@@ -45,8 +42,8 @@ pub(in crate::upgrade) enum QueueJobPolicyChangeKind {
 impl QueueJobPolicyChangeKind {
 	fn transaction_label(self) -> &'static str {
 		match self {
-			Self::PromoteWriter => "db.native_upgrade_participants.promote_queue_job_writer",
-			Self::FinalizeReaders => "db.native_upgrade_participants.finalize_queue_job_readers",
+			Self::PromoteWriter => crate::contract::constants::DB_NATIVE_UPGRADE_PARTICIPANTS_PROMOTE_QUEUE_JOB_WRITER_LABEL,
+			Self::FinalizeReaders => crate::contract::constants::DB_NATIVE_UPGRADE_PARTICIPANTS_FINALIZE_QUEUE_JOB_READERS_LABEL,
 		}
 	}
 }
@@ -85,8 +82,12 @@ impl PgNativeUpgradeParticipants {
 			registration,
 			async |tx| {
 				request.invocation.require_transaction(tx)?;
-				self.change_queue_job_policy_in_transaction(tx, &request)
-					.await
+				let mut completion = tx.track_state_mutation();
+				let outcome = self
+					.change_queue_job_policy_in_transaction(tx, &request)
+					.await?;
+				completion.complete();
+				Ok(outcome)
 			},
 		)
 		.await
@@ -97,39 +98,13 @@ impl PgNativeUpgradeParticipants {
 		tx: &mut WriteTx<'_>,
 		request: &QueueJobPolicyChangeRequest<'_>,
 	) -> Result<QueueJobPolicyChangeResult, NativeUpgradeParticipantsError> {
-		let deadline = deadline_after_positive_wait(
-			self.config.control_pin_wait_timeout,
-			NativeUpgradeParticipantsError::InvalidControlPinWaitTimeout,
-		)?;
-		let interruption = tx.statement_interruption_marker();
-		let (source_phase, mut physical) =
-			tokio::time::timeout_at(tokio_instant(deadline), async {
-				let source_phase = self
-					.config
-					.installation_binding
-					.pin_source_if_present(tx)
-					.await?;
-				let physical = self
-					.config
-					.control_storage
-					.lock_exclusive_for_participant_work(tx, self.config.conflict_attempts)
-					.await?;
-				Ok::<_, NativeUpgradeParticipantsError>((source_phase, physical))
-			})
-			.await
-			.map_err(|_| {
-				interruption.mark_interrupted();
-				NativeUpgradeParticipantsError::ControlPinWaitElapsed
-			})??;
-		let (decoded, route, parsed_backend) =
-			self.decode_control_with_registration(physical.snapshot(), source_phase)?;
-		let current = decoded.into_state();
-		let origin = match route {
-			InstallationStorageRoute::NativeFresh => UpgradeSourceOrigin::Fresh,
-			InstallationStorageRoute::SourceCoexistence
-			| InstallationStorageRoute::SourceRelocation
-			| InstallationStorageRoute::NativeImported => UpgradeSourceOrigin::Imported,
-		};
+		let super::LockedExclusiveControl {
+			mut physical,
+			current,
+			route,
+			parsed_backend,
+			origin,
+		} = self.lock_exclusive_control(tx).await?;
 		request.resolved.candidate().require_control_target(
 			&current,
 			&self.config.administration.declaration(),
@@ -195,7 +170,10 @@ impl PgNativeUpgradeParticipants {
 			QueueJobPolicyChangeKind::FinalizeReaders => {
 				if policy_stage(installed)? != QueueJobPayloadStage::Separating
 					|| !work.queue_job_checkpoint().is_some_and(|checkpoint| {
-						matches!(checkpoint.progress(), QueueJobScanProgress::Scanned { .. })
+						matches!(
+							checkpoint.progress(),
+							crate::upgrade::work::ScanProgress::Scanned { .. }
+						)
 					}) {
 					return Err(
 						UpgradeWorkError::from(QueueJobCheckpointError::ScanIncomplete).into(),

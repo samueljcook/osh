@@ -379,13 +379,14 @@ impl PgQueueSourceGroupStorage {
 			} = role;
 			tx.record_database_operation(
 				DatabaseOperationKind::FetchAll,
-				"queue.source_group.delete_role",
+				crate::contract::constants::QUEUE_SOURCE_GROUP_DELETE_ROLE_LABEL,
 				Some(statement.as_str()),
 			);
-			let returned = query
-				.fetch_all(tx.inner.as_mut())
-				.await
-				.map_err(|error| error.with_operation_label("queue.source_group.delete_role"))?;
+			let returned = query.fetch_all(tx.inner.as_mut()).await.map_err(|error| {
+				error.with_operation_label(
+					crate::contract::constants::QUEUE_SOURCE_GROUP_DELETE_ROLE_LABEL,
+				)
+			})?;
 			let ctx = row_ctx(&statement);
 			let mut seen = BTreeSet::new();
 			for row in returned {

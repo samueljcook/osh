@@ -5,15 +5,16 @@
 	"scripts": {
 		"gen": "cargo run --manifest-path ../build/Cargo.toml -- react gen",
 		"dev": "cargo run --manifest-path ../build/Cargo.toml -- react dev",
-		"build": "cargo run --manifest-path ../build/Cargo.toml -- react build && tsc -p client/tsconfig.json"
+		"build": "pnpm run gen && tsc -p client/tsconfig.json && cargo run --manifest-path ../build/Cargo.toml -- react build"
 	},
 	"devDependencies": {
-		"@types/react": "^19.2.18",
-		"@types/react-dom": "^19.2.5",
-		"@vorma/client": "0.86.0-pre.10",
-		"effect": "^4.0.0",
-		"react": "19.2.8",
-		"react-dom": "19.2.8",
+		"@effect/atom-react": "^4.2.0",
+		"@types/react": "^19.3.3",
+		"@types/react-dom": "^19.3.0",
+		"@vorma/client": "0.86.0-pre.11",
+		"effect": "^4.2.0",
+		"react": "19.3.1",
+		"react-dom": "19.3.1",
 		"typescript": "^7.0.2"
 	}
 }

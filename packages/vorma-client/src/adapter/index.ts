@@ -1,34 +1,37 @@
 /**
- * Public, instance-first renderer adapter interface (`@vorma/client/adapter`).
- * React, Preact, and custom browser renderers use this contract to mount a root
- * element and report when they have rendered a frame.
+ * Public renderer adapter interface (`@vorma/client/adapter`).
+ * React, Effect UI, and custom browser renderers use this contract to mount a
+ * root element and report when they have rendered a frame.
  * Applications and custom adapters that import this entry must declare `effect`
- * 4 or later.
+ * 4.2 or later.
  */
 
 export {
 	brandRendererNeutralView,
 	checkNavigableHref,
 	checkRendererNeutralView,
+	committedFrameAtom,
 	computeLinkState,
 	computeLinkStateWithCurrentPage,
-	createClientWithAdapter,
-	createLinkIntent,
+	createClientDefinitionWithAdapter,
+	encodeLinkAtomKey,
+	linkSnapshotAtomFamily,
+	projectAdapterFrame,
+	reportUnhandledNavError,
 	resolveTargetHref,
+	selectErrorComponents,
 	selectLinkStateFacts,
 	toBrowserPageError,
+	type AdapterDefinitionOptions,
 	type Frame,
 	type FrameError,
+	type LinkAtomSnapshot,
 	type LinkIntent,
 	type LinkStateFacts,
 	type RendererAdapter,
 	type RouteEntry,
 	type VormaAdapterHost,
-} from "../engine/adapter-api.js";
-export {
-	getDestinationDepth,
-	selectErrorComponents,
-} from "../engine/adapter-shared/outlet.js";
+} from "../engine/adapter-api.ts";
 export type {
 	BeforeLeaveCtx,
 	BeforeLeaveFn,
@@ -36,26 +39,21 @@ export type {
 	BeforePageCommitFn,
 	ChildErrorProps,
 	ClientLoaderCtx,
-	ClientOutputScope,
+	ClientLoaderFn,
 	RendererNeutralViewDef,
 	RendererNeutralViewProps,
 	ViewDef,
 	ViewOptions,
 	ViewProps,
-} from "../protocol/views.js";
+} from "../engine/views.ts";
 export type {
-	BootResult,
 	ClientState,
-	ClientStateChange,
 	CoreOptions,
 	NavOptions,
 	NavResult,
 	PageError,
 	PrefetchResult,
-	UrlSync,
-	UrlSyncOptions,
-	VormaClient,
-	WatchedQuery,
-	WatchedQueryState,
-	WatchQueryOptions,
-} from "../protocol/results.js";
+	SyncUrlOptions,
+	VormaClientDefinition,
+	VormaClientService,
+} from "../engine/types.ts";

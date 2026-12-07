@@ -61,8 +61,8 @@ impl FormContentType {
 			.map_err(|_| FormContentTypeError::Unsupported)?;
 		let essence =
 			MediaTypeEssence::parse(text).map_err(|_| FormContentTypeError::Unsupported)?;
-		let is_url_encoded = essence.as_str() == "application/x-www-form-urlencoded";
-		if !is_url_encoded && essence.as_str() != "multipart/form-data" {
+		let is_url_encoded = essence.as_str() == crate::contract::FORM_URLENCODED_MEDIA_TYPE;
+		if !is_url_encoded && essence.as_str() != crate::contract::FORM_MULTIPART_MEDIA_TYPE {
 			return Err(FormContentTypeError::Unsupported);
 		}
 		if !is_url_encoded && text.contains('\\') {
@@ -75,7 +75,7 @@ impl FormContentType {
 		let mut boundaries = media_type
 			.params()
 			.iter()
-			.filter(|param| param.name() == "boundary");
+			.filter(|param| param.name() == crate::contract::FORM_MULTIPART_BOUNDARY_PARAM);
 		let boundary = boundaries
 			.next()
 			.ok_or(FormContentTypeError::Invalid)?

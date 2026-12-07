@@ -1,62 +1,21 @@
-import {
-	callWithResultAsync,
-	createErrorResult,
-	createSuccessResult,
-	type Result,
-} from "primitives-ts/results";
-import {
-	checkRendererNeutralView,
-	type RendererNeutralViewDef,
-} from "../protocol/views.js";
+import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
+import type { RendererNeutralViewDef } from "./views.ts";
+import { checkRendererNeutralView } from "./views.ts";
 
 /*
 View modules load through native dynamic `import`. A view file's default
 export is one view or an array of views, and a position's pattern selects the
-member. Production modules are cached by the platform; development retains the
-namespaces that hot updates accepted on each client instance.
+member. The browser caches modules by URL.
 */
 
-type ModuleLoadError = {
+export type ModuleLoadError = {
 	readonly kind: "module-load-error";
 	readonly url: string;
 	readonly cause: unknown;
 };
 
 type ModuleNamespace = Readonly<Record<string, unknown>>;
-
-export type ModuleMode =
-	| { readonly kind: "production" }
-	| {
-			readonly kind: "development";
-			readonly modules: Map<string, ModuleNamespace>;
-	  };
-
-export type ModuleModeHost = {
-	moduleMode: ModuleMode;
-};
-
-async function importModule(
-	ctx: ModuleModeHost,
-	url: string,
-): Promise<ModuleNamespace> {
-	const current = ctx.moduleMode;
-	if (current.kind === "production") {
-		return (await import(/* @vite-ignore */ url)) as ModuleNamespace;
-	}
-	const key = new URL(url, window.location.href).href;
-	const existing = current.modules.get(key);
-	if (existing !== undefined) {
-		return existing;
-	}
-	const module = (await import(/* @vite-ignore */ url)) as ModuleNamespace;
-	if (ctx.moduleMode !== current) {
-		return module;
-	}
-	if (!current.modules.has(key)) {
-		current.modules.set(key, module);
-	}
-	return current.modules.get(key)!;
-}
 
 /** The views of a view file's default export. */
 function listViews(exported: unknown): ReadonlyArray<RendererNeutralViewDef> {
@@ -76,12 +35,12 @@ function listViews(exported: unknown): ReadonlyArray<RendererNeutralViewDef> {
 function selectView(input: {
 	readonly views: ReadonlyArray<RendererNeutralViewDef>;
 	readonly pattern: string;
-}): Result<RendererNeutralViewDef, string> {
+}): Result.Result<RendererNeutralViewDef, string> {
 	const view = input.views.find(
 		(candidate) => candidate.pattern === input.pattern,
 	);
 	if (view === undefined) {
-		return createErrorResult(
+		return Result.fail(
 			`The view module's default export has no view for ${input.pattern}`,
 		);
 	}
@@ -90,91 +49,47 @@ function selectView(input: {
 		staleTimeMillis !== undefined &&
 		!(Number.isFinite(staleTimeMillis) && staleTimeMillis > 0)
 	) {
-		return createErrorResult(
+		return Result.fail(
 			`The view for ${input.pattern} has a staleTimeMillis of ${String(staleTimeMillis)}, which is not a finite positive number of milliseconds`,
 		);
 	}
-	return createSuccessResult(view);
+	return Result.succeed(view);
 }
 
 /** Loads a position's module and selects the view that has the position's pattern. */
-export async function loadView(input: {
-	readonly ctx: ModuleModeHost;
+export function loadView(input: {
 	readonly url: string;
 	readonly pattern: string;
-}): Promise<Result<RendererNeutralViewDef, ModuleLoadError>> {
-	const imported = await callWithResultAsync(() =>
-		importModule(input.ctx, input.url),
-	);
-	if (imported.kind === "error") {
-		return createErrorResult({
-			kind: "module-load-error",
-			url: input.url,
-			cause: imported.error,
+	readonly loadModuleFn?: (url: string) => Promise<unknown>;
+}): Effect.Effect<RendererNeutralViewDef, ModuleLoadError> {
+	return Effect.gen(function* () {
+		const imported = yield* Effect.tryPromise({
+			try: () => {
+				return (
+					input.loadModuleFn !== undefined
+						? input.loadModuleFn(input.url)
+						: import(/* @vite-ignore */ input.url)
+				) as Promise<ModuleNamespace>;
+			},
+			catch: (cause): ModuleLoadError => {
+				return {
+					kind: "module-load-error",
+					url: input.url,
+					cause,
+				};
+			},
 		});
-	}
-	const view = selectView({
-		views: listViews(imported.value["default"]),
-		pattern: input.pattern,
-	});
-	return view.kind === "error"
-		? createErrorResult({
+		const view = selectView({
+			views: listViews(imported["default"]),
+			pattern: input.pattern,
+		});
+		if (Result.isFailure(view)) {
+			return yield* Effect.fail<ModuleLoadError>({
 				kind: "module-load-error",
 				url: input.url,
-				cause: view.error,
-			})
-		: view;
-}
-
-/** Retains accepted replacement namespaces for development on `ctx` and maps each replaced view to its replacement. */
-export function enableDevModules(ctx: ModuleModeHost): {
-	readonly replaceModule: (input: {
-		readonly url: string;
-		readonly module: ModuleNamespace;
-	}) => ReadonlyMap<unknown, unknown>;
-	readonly close: () => void;
-} {
-	const modules = new Map<string, ModuleNamespace>();
-	const replacements = new Map<unknown, unknown>();
-	const installed: ModuleMode = { kind: "development", modules };
-	ctx.moduleMode = installed;
-	return {
-		replaceModule(input) {
-			const url = new URL(input.url, window.location.href);
-			url.searchParams.delete("t");
-			const previous = modules.get(url.href);
-			modules.set(url.href, input.module);
-			function replace(change: {
-				readonly value: unknown;
-				readonly replacement: unknown;
-			}): void {
-				for (const [old, current] of replacements) {
-					if (current === change.value) {
-						replacements.set(old, change.replacement);
-					}
-				}
-				replacements.set(change.value, change.replacement);
-			}
-			for (const [name, value] of Object.entries(previous ?? {})) {
-				if (name !== "default") {
-					replace({ value, replacement: input.module[name] });
-				}
-			}
-			const views = listViews(input.module["default"]);
-			for (const view of listViews(previous?.["default"])) {
-				const selected = selectView({ views, pattern: view.pattern });
-				replace({
-					value: view,
-					replacement:
-						selected.kind === "ok" ? selected.value : undefined,
-				});
-			}
-			return replacements;
-		},
-		close() {
-			if (ctx.moduleMode === installed) {
-				ctx.moduleMode = { kind: "production" };
-			}
-		},
-	};
+				cause: view.failure,
+			});
+		}
+		return view.success;
+	});
 }

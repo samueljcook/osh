@@ -1,8 +1,4 @@
-import {
-	createErrorResult,
-	createSuccessResult,
-	type Result,
-} from "../results/index.ts";
+import * as Result from "effect/Result";
 import type {
 	CompiledFlatPattern,
 	CompiledNestedPattern,
@@ -23,7 +19,9 @@ its bundle can exclude the compiler.
  */
 export type FlatPatternLanguage = {
 	readonly kind: "flat";
+	/** Single non-whitespace, non-slash code point introducing a dynamic parameter segment. */
 	readonly dynamicParamPrefix: string;
+	/** Single non-whitespace, non-slash code point denoting a terminal splat segment. */
 	readonly splatSegment: string;
 };
 
@@ -33,25 +31,34 @@ export type FlatPatternLanguage = {
  */
 export type NestedPatternLanguage = {
 	readonly kind: "nested";
+	/** Single non-whitespace, non-slash code point introducing a dynamic parameter segment. */
 	readonly dynamicParamPrefix: string;
+	/** Single non-whitespace, non-slash code point denoting a terminal splat segment. */
 	readonly splatSegment: string;
+	/** Non-empty static segment spelling that marks a nested layout's explicit index route. */
 	readonly explicitIndexSegment: string;
 };
 
 type PatternLanguage = FlatPatternLanguage | NestedPatternLanguage;
 
+/** Language configuration failed because `dynamicParamPrefix` is not one non-whitespace, non-slash code point. */
 type InvalidDynamicParamPrefixError = {
 	readonly kind: "invalid-dynamic-param-prefix";
+	/** Invalid dynamic-parameter prefix supplied in the language options. */
 	readonly dynamicParamPrefix: string;
 };
 
+/** Language configuration failed because `splatSegment` is invalid or collides with `dynamicParamPrefix`. */
 type InvalidSplatSegmentError = {
 	readonly kind: "invalid-splat-segment";
+	/** Invalid splat marker supplied in the language options. */
 	readonly splatSegment: string;
 };
 
+/** Language configuration failed because `explicitIndexSegment` is empty, contains slash/whitespace, or collides with another marker. */
 type InvalidExplicitIndexSegmentError = {
 	readonly kind: "invalid-explicit-index-segment";
+	/** Invalid explicit index segment spelling supplied in the language options. */
 	readonly explicitIndexSegment: string;
 };
 
@@ -60,50 +67,70 @@ type PatternLanguageError =
 	| InvalidSplatSegmentError
 	| InvalidExplicitIndexSegmentError;
 
+/** Authored pattern is an empty string. */
 type EmptyPatternError = {
 	readonly kind: "empty-pattern";
+	/** Authored pattern text that failed validation. */
 	readonly pattern: string;
 };
 
+/** Authored pattern does not start with `/`. */
 type RelativePatternError = {
 	readonly kind: "relative-pattern";
+	/** Authored pattern text that failed validation. */
 	readonly pattern: string;
 };
 
+/** Authored pattern contains consecutive slashes producing an empty segment. */
 type RepeatedSlashPatternError = {
 	readonly kind: "repeated-slash-pattern";
+	/** Authored pattern text that failed validation. */
 	readonly pattern: string;
 };
 
+/** Authored pattern contains JavaScript whitespace. */
 type WhitespacePatternError = {
 	readonly kind: "whitespace-pattern";
+	/** Authored pattern text that failed validation. */
 	readonly pattern: string;
 };
 
+/** Dynamic segment parameter name is not a valid identifier. */
 type InvalidDynamicParamNameError = {
 	readonly kind: "invalid-dynamic-param-name";
+	/** Invalid parameter name extracted after `dynamicParamPrefix`. */
 	readonly paramName: string;
+	/** Authored pattern text that failed validation. */
 	readonly pattern: string;
 };
 
+/** Authored pattern declares the same dynamic parameter name more than once. */
 type RepeatedDynamicParamNameError = {
 	readonly kind: "repeated-dynamic-param-name";
+	/** Duplicated parameter name within the pattern. */
 	readonly paramName: string;
+	/** Authored pattern text that failed validation. */
 	readonly pattern: string;
 };
 
+/** Splat segment appears before the end of the pattern. */
 type NonterminalSplatError = {
 	readonly kind: "nonterminal-splat";
+	/** Authored pattern text that failed validation. */
 	readonly pattern: string;
 };
 
+/** Nested pattern ends with a trailing `/` after a non-root segment. */
 type NestedTrailingSlashPatternError = {
 	readonly kind: "nested-trailing-slash-pattern";
+	/** Authored pattern text that failed validation. */
 	readonly pattern: string;
 };
 
+/** Explicit index segment appears before the end of a nested pattern. */
 type NonterminalIndexError = {
 	readonly kind: "nonterminal-index";
+	/** Authored pattern text that failed validation. */
 	readonly pattern: string;
 };
 
@@ -118,6 +145,7 @@ type PatternSyntaxError =
 	| NestedTrailingSlashPatternError
 	| NonterminalIndexError;
 
+/** Validation error returned when compiling a route pattern or pattern language fails. */
 export type PatternCompileError = PatternSyntaxError | PatternLanguageError;
 
 /** A pattern compile error as a sentence fragment that names the pattern or the language setting at fault. */
@@ -162,14 +190,14 @@ const DYNAMIC_PARAM_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 export function compileFlatPattern(input: {
 	readonly pattern: string;
 	readonly language: FlatPatternLanguage;
-}): Result<CompiledFlatPattern, PatternCompileError> {
+}): Result.Result<CompiledFlatPattern, PatternCompileError> {
 	const { pattern } = input;
 	const checked = validatePatternSyntax({
 		pattern,
 		language: input.language,
 	});
-	if (checked.kind === "error") {
-		return createErrorResult(checked.error);
+	if (Result.isFailure(checked)) {
+		return Result.fail(checked.failure);
 	}
 	const hasTrailingSlash = pattern.length > 1 && pattern.endsWith("/");
 	const segments = parsePatternSegments({
@@ -179,16 +207,16 @@ export function compileFlatPattern(input: {
 			hasTrailingSlash ? pattern.slice(0, -1) : pattern,
 		),
 	});
-	if (segments.kind === "error") {
-		return createErrorResult(segments.error);
+	if (Result.isFailure(segments)) {
+		return Result.fail(segments.failure);
 	}
-	if (hasTrailingSlash && segments.value.at(-1)?.kind === "splat") {
-		return createErrorResult({ kind: "nonterminal-splat", pattern });
+	if (hasTrailingSlash && segments.success.at(-1)?.kind === "splat") {
+		return Result.fail({ kind: "nonterminal-splat", pattern });
 	}
-	return createSuccessResult({
+	return Result.succeed({
 		kind: "flat",
 		pattern,
-		segments: segments.value,
+		segments: segments.success,
 		hasTrailingSlash,
 	});
 }
@@ -202,17 +230,17 @@ export function compileFlatPattern(input: {
 export function compileNestedPattern(input: {
 	readonly pattern: string;
 	readonly language: NestedPatternLanguage;
-}): Result<CompiledNestedPattern, PatternCompileError> {
+}): Result.Result<CompiledNestedPattern, PatternCompileError> {
 	const { pattern } = input;
 	const checked = validatePatternSyntax({
 		pattern,
 		language: input.language,
 	});
-	if (checked.kind === "error") {
-		return createErrorResult(checked.error);
+	if (Result.isFailure(checked)) {
+		return Result.fail(checked.failure);
 	}
 	if (pattern.length > 1 && pattern.endsWith("/")) {
-		return createErrorResult({
+		return Result.fail({
 			kind: "nested-trailing-slash-pattern",
 			pattern,
 		});
@@ -222,13 +250,13 @@ export function compileNestedPattern(input: {
 		language: input.language,
 		values: splitSegments(pattern),
 	});
-	if (segments.kind === "error") {
-		return createErrorResult(segments.error);
+	if (Result.isFailure(segments)) {
+		return Result.fail(segments.failure);
 	}
-	return createSuccessResult({
+	return Result.succeed({
 		kind: "nested",
 		pattern,
-		segments: segments.value,
+		segments: segments.success,
 	});
 }
 
@@ -236,14 +264,14 @@ export function compileNestedPattern(input: {
 function validatePatternSyntax(input: {
 	readonly pattern: string;
 	readonly language: PatternLanguage;
-}): Result<void, PatternCompileError> {
+}): Result.Result<void, PatternCompileError> {
 	const { pattern } = input;
 	const { dynamicParamPrefix, splatSegment } = input.language;
 	if (
 		!testSingleNonWhitespaceCodePoint(dynamicParamPrefix) ||
 		dynamicParamPrefix === "/"
 	) {
-		return createErrorResult({
+		return Result.fail({
 			kind: "invalid-dynamic-param-prefix",
 			dynamicParamPrefix,
 		});
@@ -252,7 +280,7 @@ function validatePatternSyntax(input: {
 		!testSingleNonWhitespaceCodePoint(splatSegment) ||
 		splatSegment === "/"
 	) {
-		return createErrorResult({
+		return Result.fail({
 			kind: "invalid-splat-segment",
 			splatSegment,
 		});
@@ -266,25 +294,25 @@ function validatePatternSyntax(input: {
 			explicitIndexSegment === splatSegment ||
 			explicitIndexSegment.startsWith(dynamicParamPrefix)
 		) {
-			return createErrorResult({
+			return Result.fail({
 				kind: "invalid-explicit-index-segment",
 				explicitIndexSegment,
 			});
 		}
 	}
 	if (pattern === "") {
-		return createErrorResult({ kind: "empty-pattern", pattern });
+		return Result.fail({ kind: "empty-pattern", pattern });
 	}
 	if (!pattern.startsWith("/")) {
-		return createErrorResult({ kind: "relative-pattern", pattern });
+		return Result.fail({ kind: "relative-pattern", pattern });
 	}
 	if (pattern.includes("//")) {
-		return createErrorResult({ kind: "repeated-slash-pattern", pattern });
+		return Result.fail({ kind: "repeated-slash-pattern", pattern });
 	}
 	if (testForJsWhitespace(pattern)) {
-		return createErrorResult({ kind: "whitespace-pattern", pattern });
+		return Result.fail({ kind: "whitespace-pattern", pattern });
 	}
-	return createSuccessResult(undefined);
+	return Result.succeed(undefined);
 }
 
 /** The segment texts of an absolute pattern with no repeated slash; the root has none. */
@@ -296,7 +324,7 @@ function parsePatternSegments(input: {
 	readonly pattern: string;
 	readonly language: PatternLanguage;
 	readonly values: ReadonlyArray<string>;
-}): Result<ReadonlyArray<PatternSegment>, PatternSyntaxError> {
+}): Result.Result<ReadonlyArray<PatternSegment>, PatternSyntaxError> {
 	const { pattern, language, values } = input;
 	const segments: Array<PatternSegment> = [];
 	const paramNames = new Set<string>();
@@ -307,7 +335,7 @@ function parsePatternSegments(input: {
 			value === language.explicitIndexSegment
 		) {
 			if (!isTerminal) {
-				return createErrorResult({
+				return Result.fail({
 					kind: "nonterminal-index",
 					pattern,
 				});
@@ -317,7 +345,7 @@ function parsePatternSegments(input: {
 		}
 		if (value === language.splatSegment) {
 			if (!isTerminal) {
-				return createErrorResult({
+				return Result.fail({
 					kind: "nonterminal-splat",
 					pattern,
 				});
@@ -328,26 +356,26 @@ function parsePatternSegments(input: {
 		if (value.startsWith(language.dynamicParamPrefix)) {
 			const paramName = value.slice(language.dynamicParamPrefix.length);
 			if (!DYNAMIC_PARAM_NAME_PATTERN.test(paramName)) {
-				return createErrorResult({
+				return Result.fail({
 					kind: "invalid-dynamic-param-name",
 					paramName,
 					pattern,
 				});
 			}
 			if (paramNames.has(paramName)) {
-				return createErrorResult({
+				return Result.fail({
 					kind: "repeated-dynamic-param-name",
 					paramName,
 					pattern,
 				});
 			}
 			paramNames.add(paramName);
-			segments.push({ kind: "dynamic", paramName: paramName });
+			segments.push({ kind: "dynamic", paramName });
 			continue;
 		}
 		segments.push({ kind: "static", value });
 	}
-	return createSuccessResult(segments);
+	return Result.succeed(segments);
 }
 
 function testForJsWhitespace(value: string): boolean {

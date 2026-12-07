@@ -1,11 +1,4 @@
-//! The error types of the KV primitive.
-//!
-//! Each operation returns an error type that lists exactly the failures that it can produce,
-//! and operations with the same failures share one type. A database failure is the
-//! `Database` variant. A protocol state that this release cannot run under is the `Protocol`
-//! variant, so a caller can tell it apart from a database failure without inspecting one.
-//! An operation that owns its transaction keeps both an operation failure and a rollback failure
-//! in its `RollbackFailed` variant.
+//! Configuration and input validation errors for the KV primitive.
 
 use std::time::Duration;
 

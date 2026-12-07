@@ -144,51 +144,55 @@ impl<'a, T, C, P> PgDocument<'a, T, C, P> {
 		.map_err(|error| {
 			self.selection_error(query, NativeDocumentSelectionError::Selection(error))
 		})?;
-		run_transaction_read(database, "db.native_document.select", async |tx| {
-			self.admission
-				.execute_read_with_contracts(tx, async |contracts, tx| {
-					let reader = contracts
-						.bind_document_query_reader(request.query())
-						.map_err(NativeOperationError::Admission)?;
-					reader
-						.require_query(request.query())
-						.map_err(|error| NativeOperationError::Admission(error.into()))?;
-					let page = select_opaque(tx, &request).await.map_err(|error| {
-						NativeOperationError::Operation(NativeDocumentSelectionError::Selection(
-							error,
-						))
-					})?;
-					let mut entries = Vec::with_capacity(page.entries.len());
-					for entry in page.entries {
-						let (_, value) =
-							reader
-								.decode_document(entry.record.body())
-								.map_err(|error| {
-									NativeOperationError::Operation(
-										NativeDocumentSelectionError::Read {
-											identity: entry.identity.clone(),
-											error,
-										},
-									)
-								})?;
-						entries.push(DocumentSelectionEntry {
-							identity: entry.identity,
-							document: DocumentRead {
-								value,
-								metadata: entry.record.metadata(),
-							},
-							values: entry.values,
-						});
-					}
-					Ok(DocumentSelectionPage {
-						entries,
-						observed_at: page.observed_at,
-						continuation: page.continuation,
+		run_transaction_read(
+			database,
+			crate::contract::constants::DB_NATIVE_DOCUMENT_SELECT_LABEL,
+			async |tx| {
+				self.admission
+					.execute_read_with_contracts(tx, async |contracts, tx| {
+						let reader = contracts
+							.bind_document_query_reader(request.query())
+							.map_err(NativeOperationError::Admission)?;
+						reader
+							.require_query(request.query())
+							.map_err(|error| NativeOperationError::Admission(error.into()))?;
+						let page = select_opaque(tx, &request).await.map_err(|error| {
+							NativeOperationError::Operation(
+								NativeDocumentSelectionError::Selection(error),
+							)
+						})?;
+						let mut entries = Vec::with_capacity(page.entries.len());
+						for entry in page.entries {
+							let (_, value) =
+								reader
+									.decode_document(entry.record.body())
+									.map_err(|error| {
+										NativeOperationError::Operation(
+											NativeDocumentSelectionError::Read {
+												identity: entry.identity.clone(),
+												error,
+											},
+										)
+									})?;
+							entries.push(DocumentSelectionEntry {
+								identity: entry.identity,
+								document: DocumentRead {
+									value,
+									metadata: entry.record.metadata(),
+								},
+								values: entry.values,
+							});
+						}
+						Ok(DocumentSelectionPage {
+							entries,
+							observed_at: page.observed_at,
+							continuation: page.continuation,
+						})
 					})
-				})
-				.await
-				.map_err(NativeDocumentSelectionError::from_operation)
-		})
+					.await
+					.map_err(NativeDocumentSelectionError::from_operation)
+			},
+		)
 		.await
 		.map_err(|error| self.selection_error(query, error))
 	}

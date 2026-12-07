@@ -1,6 +1,9 @@
 use crate::containers::{PGBOUNCER_ADMIN_DATABASE_NAME, SUPERUSER_ROLE_NAME};
+pub(crate) use crate::contract::PGOPTIONS_REJECTION;
+use crate::contract::{CLIENT_APPLICATION_NAME, LOOPBACK_HOST};
 use crate::error::{PgTestHarnessError, PgTestHarnessPhase};
 use crate::harness::{PgTestHarnessEndpoint, PgTestHarnessPooler, PgTestHarnessRole};
+use paranoid::__internal::contract::PGOPTIONS_ENV_VAR;
 use paranoid::sqlx::postgres::{PgConnectOptions, PgSslMode};
 use paranoid::sqlx::{ConnectOptions, Connection, PgConnection};
 use secrecy::{ExposeSecret, SecretString};
@@ -8,17 +11,9 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-const CLIENT_APPLICATION_NAME: &str = "paranoid-testing";
-
-/// The reason that the harness gives when `PGOPTIONS` is set. `sqlx` reads the variable when
-/// it creates connection options and offers no way to clear it, so every connection would send
-/// its startup options. Paranoid's pool rejects the variable with the same reason.
-pub(crate) const PGOPTIONS_REJECTION: &str =
-	"the PGOPTIONS environment variable is set; sqlx would send it as startup options, so unset it";
-
 /// Whether `PGOPTIONS` is set.
 pub(crate) fn is_pgoptions_set() -> bool {
-	std::env::var_os("PGOPTIONS").is_some()
+	std::env::var_os(PGOPTIONS_ENV_VAR).is_some()
 }
 
 /// Who a connection logs in as.
@@ -57,7 +52,7 @@ pub(crate) struct HarnessClient {
 	/// which differs from the password of the roles.
 	pub(crate) superuser_password: SecretString,
 	pub(crate) pg_port: u16,
-	/// The ports of the two PgBouncer servers, in the order of [`PgTestHarnessPooler::ALL`].
+	/// The ports of the two PgBouncer servers: `[Transaction, Statement]`.
 	pub(crate) pgbouncer_ports: [u16; 2],
 	pub(crate) connect_timeout: Duration,
 	pub(crate) query_timeout: Duration,
@@ -95,7 +90,7 @@ impl HarnessClient {
 	/// The connection URL of a target. It contains the login's password.
 	pub(crate) fn connection_url(&self, target: ConnectionTarget<'_>) -> SecretString {
 		SecretString::from(format!(
-			"postgresql://{}:{}@127.0.0.1:{}/{}",
+			"postgresql://{}:{}@{LOOPBACK_HOST}:{}/{}",
 			target.login.name(),
 			self.password(target.login),
 			target.port,
@@ -147,20 +142,21 @@ impl HarnessClient {
 	pub(crate) async fn connect(
 		&self,
 		target: ConnectionTarget<'_>,
-		reason: &'static str,
+		reason: impl Into<String>,
 	) -> Result<PgConnection, PgTestHarnessError> {
 		let phase = PgTestHarnessPhase::ClientConnect;
 		if is_pgoptions_set() {
 			return Err(PgTestHarnessError::new(phase, PGOPTIONS_REJECTION));
 		}
 		let options = PgConnectOptions::new_without_pgpass()
-			.host("127.0.0.1")
+			.host(LOOPBACK_HOST)
 			.port(target.port)
 			.username(target.login.name())
 			.password(self.password(target.login))
 			.database(target.database)
 			.ssl_mode(PgSslMode::Disable)
 			.application_name(CLIENT_APPLICATION_NAME)
+			.extra_float_digits(None)
 			.disable_statement_logging();
 		match tokio::time::timeout(self.connect_timeout, PgConnection::connect_with(&options)).await
 		{
@@ -168,7 +164,7 @@ impl HarnessClient {
 			Ok(Err(error)) => Err(PgTestHarnessError::with_source(phase, reason, error)),
 			Err(_) => Err(PgTestHarnessError::new(
 				phase,
-				format!("{reason}: the client_connect_timeout elapsed"),
+				format!("{}: the client_connect_timeout elapsed", reason.into()),
 			)),
 		}
 	}

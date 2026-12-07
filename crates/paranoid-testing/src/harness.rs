@@ -3,18 +3,22 @@ use crate::client::{
 };
 use crate::config::{ParsedConfig, PgTestHarnessConfig};
 use crate::containers::{
-	ContainerCleanup, ContainerRemoval, ContainerRuntime, ContainerStartup, DATABASE_NAME,
-	Deadline, HarnessContainers, PgBouncerPorts, READ_ONLY_ROLE_NAME,
+	ContainerCleanup, ContainerLifecycle, ContainerRemoval, ContainerRuntime, ContainerStartup,
+	DATABASE_NAME, Deadline, HarnessContainers, PgBouncerPorts, READ_ONLY_ROLE_NAME,
 	RECORDED_CREATION_SETTLE_BUDGET, STATEMENT_TIMEOUT_ROLE_NAME,
 	SUBJECT_TO_ROW_SECURITY_ROLE_NAME, UNLOGGED_SESSION_SQL, WRITER_ROLE_NAME, container_name,
 	create_role_provisioning_sql, ensure_image, remove_container,
 	remove_uncertain_container_by_name, start_pg, start_pgbouncer, until,
 };
+use crate::contract::{
+	LOOPBACK_HOST, PGBOUNCER_CONFIG_KEY_DEFAULT_POOL_SIZE, PGBOUNCER_CONFIG_KEY_MAX_CLIENT_CONN,
+	PGBOUNCER_CONFIG_KEY_MAX_PREPARED_STATEMENTS, PGBOUNCER_CONFIG_KEY_POOL_MODE,
+};
 use crate::database::PgTestHarnessDatabase;
 use crate::error::{PgTestHarnessError, PgTestHarnessPhase, PgTestHarnessShutdownError};
 use crate::port::{
 	CreationTarget, HarnessRecord, IdentifierPorts, PortReservation, RecordedContainer,
-	RecordedContainers, RecordedRuntime, UnheldReservation, create_harness_identifier,
+	RecordedContainers, UnheldReservation, create_harness_identifier,
 };
 use bollard::Docker;
 use paranoid::db::{DatabaseTls, PgIdentifier, PoolConfig};
@@ -50,8 +54,8 @@ impl PgTestHarnessPooler {
 	/// The value of PgBouncer's `pool_mode` setting.
 	pub(crate) fn pool_mode(self) -> &'static str {
 		match self {
-			Self::Transaction => "transaction",
-			Self::Statement => "statement",
+			Self::Transaction => crate::contract::PGBOUNCER_TRANSACTION_POOL_MODE,
+			Self::Statement => crate::contract::PGBOUNCER_STATEMENT_POOL_MODE,
 		}
 	}
 }
@@ -171,11 +175,7 @@ pub(crate) fn create_pool_config(
 /// - The starting harness runs on Unix, shares the temporary directory, and runs as the user
 ///   who owns the file.
 /// - Both harnesses reach the container runtime at the same address; see
-///   [`PgTestHarnessConfig`] for how the harness finds the address. A file of an earlier
-///   version of the harness with no random part in its identifier names the runtime by the
-///   value of `DOCKER_HOST`, or by an empty text when that process had none; it names the
-///   runtime of a starting harness when that harness has the same `DOCKER_HOST`, or none for an
-///   empty text. The starting harness removes all three containers of such a file by name.
+///   [`PgTestHarnessConfig`] for how the harness finds the address.
 /// - The runtime removes the containers. When it does not, the file stays, and the next
 ///   harness that starts tries again.
 ///
@@ -249,18 +249,19 @@ impl HarnessResources {
 			pgbouncer_transaction,
 			pgbouncer_statement,
 		} = containers;
-		let (mut failures, statement) = tokio::join!(
+		let (mut failures, statement) = futures_util::future::join(
 			remove_container(
 				&cleanup,
 				pgbouncer_transaction,
-				CreationTarget::PgBouncerTransaction
+				CreationTarget::PgBouncerTransaction,
 			),
 			remove_container(
 				&cleanup,
 				pgbouncer_statement,
-				CreationTarget::PgBouncerStatement
+				CreationTarget::PgBouncerStatement,
 			),
-		);
+		)
+		.await;
 		failures.extend(statement);
 		failures.extend(remove_container(&cleanup, pg, CreationTarget::Postgres).await);
 		failures
@@ -346,7 +347,7 @@ impl Drop for HarnessOwnership {
 		// blocking the caller. If the thread cannot start or its async runtime cannot be built,
 		// dropping `resources` leaves the port reservations for the next harness to recover.
 		let _ = std::thread::Builder::new()
-			.name("paranoid-testing-cleanup".to_owned())
+			.name(crate::contract::CLEANUP_THREAD_NAME.to_owned())
 			.spawn(move || {
 				if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
 					.enable_all()
@@ -415,8 +416,22 @@ impl PgTestHarness {
 	/// budget. A creation that the deadline interrupts is uncertain, and its reservations stay
 	/// until a harness settles it, as [`PgTestHarness`] describes.
 	pub async fn start(config: PgTestHarnessConfig) -> Result<Self, PgTestHarnessError> {
+		Self::start_internal(config, None).await
+	}
+
+	pub(crate) async fn start_with_preferred_port(
+		config: PgTestHarnessConfig,
+		preferred_pg_port: u16,
+	) -> Result<Self, PgTestHarnessError> {
+		Self::start_internal(config, Some(preferred_pg_port)).await
+	}
+
+	async fn start_internal(
+		config: PgTestHarnessConfig,
+		preferred_pg_port: Option<u16>,
+	) -> Result<Self, PgTestHarnessError> {
 		let mut failures = Vec::new();
-		match Self::start_with_recovery(config, &mut failures).await {
+		match Self::start_with_recovery(config, preferred_pg_port, &mut failures).await {
 			Ok(mut harness) => {
 				harness.recovery_failures = failures;
 				Ok(harness)
@@ -427,6 +442,7 @@ impl PgTestHarness {
 
 	async fn start_with_recovery(
 		config: PgTestHarnessConfig,
+		preferred_pg_port: Option<u16>,
 		recovery_failures: &mut Vec<PgTestHarnessError>,
 	) -> Result<Self, PgTestHarnessError> {
 		let config = config.parse()?;
@@ -447,7 +463,7 @@ impl PgTestHarness {
 			end,
 			PgTestHarnessPhase::Environment,
 			run_reservation(PgTestHarnessPhase::PortReserve, move || {
-				let pg_port = PortReservation::reserve(attempts)?;
+				let pg_port = PortReservation::reserve_preferring(attempts, preferred_pg_port)?;
 				let earlier = pg_port.take_unheld_reservations();
 				Ok((pg_port, earlier))
 			}),
@@ -489,7 +505,7 @@ impl PgTestHarness {
 				})?;
 				let record = HarnessRecord {
 					identifier: run_id.clone(),
-					runtime: RecordedRuntime::Address(runtime_url),
+					runtime: runtime_url,
 					containers: RecordedContainers::absent(),
 				};
 				pg_port.record_harness(&record)?;
@@ -666,50 +682,55 @@ impl PgTestHarness {
 		.await?;
 		// Join both PgBouncer starts and verifications without cancelling a sibling mid-create.
 		let (transaction_result, statement_result) = futures_util::future::join(
-			async {
-				start_pgbouncer(
-					config,
-					PgBouncerPorts {
-						pg_port: client.pg_port,
-						pgbouncer_port: client.pgbouncer_port(PgTestHarnessPooler::Transaction),
-					},
-					PgTestHarnessPooler::Transaction,
-					&startup,
-					&mut containers.pgbouncer_transaction,
-				)
-				.await?;
-				until(
-					end,
-					PgTestHarnessPhase::PgBouncerVerify,
-					verify_pgbouncer(config, client, PgTestHarnessPooler::Transaction),
-				)
-				.await
-			},
-			async {
-				start_pgbouncer(
-					config,
-					PgBouncerPorts {
-						pg_port: client.pg_port,
-						pgbouncer_port: client.pgbouncer_port(PgTestHarnessPooler::Statement),
-					},
-					PgTestHarnessPooler::Statement,
-					&startup,
-					&mut containers.pgbouncer_statement,
-				)
-				.await?;
-				until(
-					end,
-					PgTestHarnessPhase::PgBouncerVerify,
-					verify_pgbouncer(config, client, PgTestHarnessPooler::Statement),
-				)
-				.await
-			},
+			start_and_verify_pgbouncer(
+				config,
+				client,
+				PgTestHarnessPooler::Transaction,
+				&startup,
+				&mut containers.pgbouncer_transaction,
+				end,
+			),
+			start_and_verify_pgbouncer(
+				config,
+				client,
+				PgTestHarnessPooler::Statement,
+				&startup,
+				&mut containers.pgbouncer_statement,
+				end,
+			),
 		)
 		.await;
 		transaction_result?;
 		statement_result?;
 		Ok(())
 	}
+}
+
+async fn start_and_verify_pgbouncer(
+	config: &ParsedConfig,
+	client: &HarnessClient,
+	pooler: PgTestHarnessPooler,
+	startup: &ContainerStartup<'_>,
+	lifecycle: &mut ContainerLifecycle,
+	end: Deadline,
+) -> Result<(), PgTestHarnessError> {
+	start_pgbouncer(
+		config,
+		PgBouncerPorts {
+			pg_port: client.pg_port,
+			pgbouncer_port: client.pgbouncer_port(pooler),
+		},
+		pooler,
+		startup,
+		lifecycle,
+	)
+	.await?;
+	until(
+		end,
+		PgTestHarnessPhase::PgBouncerVerify,
+		verify_pgbouncer(config, client, pooler),
+	)
+	.await
 }
 
 async fn provision_roles(
@@ -719,7 +740,9 @@ async fn provision_roles(
 	let mut connection = client
 		.connect(
 			client.superuser_target(DATABASE_NAME),
-			"could not connect to PostgreSQL on 127.0.0.1 after its container reported readiness; the container runtime must run the containers in the network of this process (host networking)",
+			format!(
+				"could not connect to PostgreSQL on {LOOPBACK_HOST} after its container reported readiness; the container runtime must run the containers in the network of this process (host networking)"
+			),
 		)
 		.await?;
 	let provisioned = async {
@@ -804,23 +827,23 @@ async fn inspect_pgbouncer(
 			format!("PgBouncer {}", config.expected_pgbouncer_version),
 		),
 		(
-			"pool_mode",
-			setting("pool_mode"),
+			PGBOUNCER_CONFIG_KEY_POOL_MODE,
+			setting(PGBOUNCER_CONFIG_KEY_POOL_MODE),
 			pooler.pool_mode().to_owned(),
 		),
 		(
-			"max_client_conn",
-			setting("max_client_conn"),
+			PGBOUNCER_CONFIG_KEY_MAX_CLIENT_CONN,
+			setting(PGBOUNCER_CONFIG_KEY_MAX_CLIENT_CONN),
 			config.pgbouncer_max_clients.to_string(),
 		),
 		(
-			"default_pool_size",
-			setting("default_pool_size"),
+			PGBOUNCER_CONFIG_KEY_DEFAULT_POOL_SIZE,
+			setting(PGBOUNCER_CONFIG_KEY_DEFAULT_POOL_SIZE),
 			config.pgbouncer_pool_size.to_string(),
 		),
 		(
-			"max_prepared_statements",
-			setting("max_prepared_statements"),
+			PGBOUNCER_CONFIG_KEY_MAX_PREPARED_STATEMENTS,
+			setting(PGBOUNCER_CONFIG_KEY_MAX_PREPARED_STATEMENTS),
 			config.pgbouncer_max_prepared_statements.to_string(),
 		),
 	];

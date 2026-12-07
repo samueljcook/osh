@@ -3,10 +3,8 @@
 //! The fixed owning operation binds current core/scoped policy before calling this adapter.
 //! Actual event encoding and selected sequence encoding remain its preparation obligation.
 
-use std::cmp::Ordering;
-use std::collections::BTreeSet;
-
 use crate::contract::BoundComponentContract;
+use crate::db::WriteTx;
 use crate::fleet::TopicKey;
 use crate::fleet::payload::identity::NativeFleetPayloadIdentity;
 use crate::fleet::scalar::NativeFleetScalarResource;
@@ -14,18 +12,16 @@ use crate::fleet::scalar_codec::{ScalarSchemaBinding, ScalarStateError};
 use crate::fleet::topic::event_state::{TopicEventIdentity, TopicEventIdentityFields};
 use crate::fleet::topic::state::TopicMetadataComponent;
 use crate::installation::creation::PgNativeFleetScalarStorage;
-use crate::records::{
-	EncodedRecord, RecordIdentity, RecordMutation, RecordNamespace, StateTimestampMicros,
-};
-
-use crate::db::WriteTx;
 use crate::records::postgres::PgPointStorage;
 use crate::records::postgres::attempt_boundary::{
-	GroupAttemptRejectionError, PgRecordGroupAttemptBudget, RecordAttemptProgress,
+	GroupAttemptRejectionError, PgRecordGroupAttemptBudget,
 };
 use crate::records::postgres::record_set::{
-	PgAcquiringRecordSet, PgAcquiringRecordSetAttempt, PgPlacedRecordIdentity, PgRecordSetAttempt,
-	PgRecordSetLock, PgRecordTarget, PgRecordTargetFields, RecordSetError, RecordSetRejectionError,
+	PgAcquiringRecordSet, PgPlacedRecordIdentity, PgRecordSetLock, PgRecordTarget,
+	PgRecordTargetFields,
+};
+use crate::records::{
+	EncodedRecord, RecordIdentity, RecordMutation, RecordNamespace, StateTimestampMicros,
 };
 
 mod error;
@@ -90,67 +86,10 @@ pub(in crate::fleet::topic) struct TopicPublicationLockFields<'a, 'tx, 'policy> 
 	pub(in crate::fleet::topic) budget: PgRecordGroupAttemptBudget,
 }
 
-enum TopicAcquisition<'a, 'tx> {
-	SequenceFirst(PgAcquiringRecordSet<'a, 'tx>),
-	EventFirstDiscovery {
-		set: PgAcquiringRecordSetAttempt<'a, 'tx>,
-		progress: RecordAttemptProgress<PgPlacedRecordIdentity>,
-	},
-	EventFirstComplete {
-		set: PgAcquiringRecordSetAttempt<'a, 'tx>,
-		progress: RecordAttemptProgress<PgPlacedRecordIdentity>,
-	},
-}
-impl<'a, 'tx> TopicAcquisition<'a, 'tx> {
-	fn records(&self) -> &PgAcquiringRecordSet<'a, 'tx> {
-		match self {
-			Self::SequenceFirst(set) => set,
-			Self::EventFirstDiscovery { set, .. } | Self::EventFirstComplete { set, .. } => {
-				set.records()
-			}
-		}
-	}
-	async fn reject(self) -> Result<(), RecordSetError> {
-		match self {
-			Self::SequenceFirst(set) => set.keep().await,
-			Self::EventFirstDiscovery { set, .. } | Self::EventFirstComplete { set, .. } => {
-				set.restore().await
-			}
-		}
-	}
-}
-enum TopicPublicationSet<'a, 'tx> {
-	Retained(PgRecordSetLock<'a, 'tx>),
-	Attempt(PgRecordSetAttempt<'a, 'tx>),
-}
-impl TopicPublicationSet<'_, '_> {
-	fn observed_at(&self) -> StateTimestampMicros {
-		match self {
-			Self::Retained(set) => set.observed_at(),
-			Self::Attempt(set) => set.observed_at(),
-		}
-	}
-	async fn apply(
-		self,
-		actions: Vec<(PgPlacedRecordIdentity, RecordMutation)>,
-	) -> Result<Result<(), RecordSetRejectionError>, RecordSetError> {
-		match self {
-			Self::Retained(set) => set.apply(actions).await,
-			Self::Attempt(set) => set.apply(actions).await,
-		}
-	}
-	async fn reject(self) -> Result<(), RecordSetError> {
-		match self {
-			Self::Retained(set) => set.keep().await,
-			Self::Attempt(set) => set.restore().await,
-		}
-	}
-}
-
-/// The exact pair and any superseded discovery identities remain held until consumption.
+/// The sequence and derived event identities remain locked until consumption.
 /// A success is physical preparation, not commit, a private grant or source exclusion.
 pub(in crate::fleet::topic) struct PgTopicPublicationLock<'a, 'tx> {
-	set: TopicPublicationSet<'a, 'tx>,
+	set: PgRecordSetLock<'a, 'tx>,
 	sequence: PgPlacedRecordIdentity,
 	event: PgPlacedRecordIdentity,
 	topic_event_identity: TopicEventIdentity,
@@ -160,8 +99,8 @@ pub(in crate::fleet::topic) struct TopicPublicationRecords {
 	pub(in crate::fleet::topic) event: EncodedRecord,
 }
 impl<'a, 'tx> PgTopicPublicationLock<'a, 'tx> {
-	/// Requires two identities; event-first placement also requires a discovery and full-set
-	/// attempt.
+	/// Locks the Topic sequence first, allocates the next sequence number while holding that
+	/// exclusive lock, and acquires the newly allocated Topic event record in the same set.
 	pub(in crate::fleet::topic) async fn acquire(
 		fields: TopicPublicationLockFields<'a, 'tx, '_>,
 	) -> Result<Result<Self, TopicPublicationRejectionError>, TopicPublicationStorageError> {
@@ -169,6 +108,11 @@ impl<'a, 'tx> PgTopicPublicationLock<'a, 'tx> {
 			return Ok(Err(TopicPublicationRejectionError::Budget(
 				GroupAttemptRejectionError::IdentityBudgetExhausted,
 			)));
+		}
+		if fields.sequence.fleet_scalar.storage().table() == fields.events.storage.table()
+			&& fields.sequence.fleet_scalar.topic_sequence() == fields.events.namespace
+		{
+			return Ok(Err(TopicPublicationRejectionError::OverlappingPlacement));
 		}
 		let sequence_record = RecordIdentity::new(
 			fields.sequence.fleet_scalar.topic_sequence().clone(),
@@ -179,143 +123,52 @@ impl<'a, 'tx> PgTopicPublicationLock<'a, 'tx> {
 			record: sequence_record,
 		});
 		let sequence_identity = sequence_target.identity().clone();
-		let order = fields
-			.sequence
-			.fleet_scalar
-			.storage()
-			.table()
-			.cmp(fields.events.storage.table())
-			.then_with(|| {
-				fields
-					.sequence
-					.fleet_scalar
-					.topic_sequence()
-					.cmp(fields.events.namespace)
-			});
-		if order == Ordering::Equal {
-			return Ok(Err(TopicPublicationRejectionError::OverlappingPlacement));
-		}
-		if order == Ordering::Greater && fields.budget.whole_set_attempts.get() < 2 {
-			return Ok(Err(TopicPublicationRejectionError::Budget(
-				GroupAttemptRejectionError::AttemptBudgetExhausted,
-			)));
-		}
-		let mut acquisition = if order == Ordering::Less {
-			let mut set = PgAcquiringRecordSet::begin(fields.tx);
-			set.acquire_known(vec![sequence_target], fields.budget.conflict_attempts)
-				.await?;
-			TopicAcquisition::SequenceFirst(set)
-		} else {
-			let mut set = PgAcquiringRecordSet::begin_attempt(fields.tx).await?;
-			set.acquire_known(vec![sequence_target], fields.budget.conflict_attempts)
-				.await?;
-			let progress = RecordAttemptProgress::new(
-				BTreeSet::from([sequence_identity.clone()]),
-				fields.budget,
-			)
-			.expect("the initial scalar identity fits the checked two-identity budget");
-			TopicAcquisition::EventFirstDiscovery { set, progress }
+
+		let mut set = PgAcquiringRecordSet::begin(fields.tx);
+		set.acquire_known(vec![sequence_target], fields.budget.conflict_attempts)
+			.await?;
+		let next = match fields.sequence.next(&set, &sequence_identity) {
+			Ok(next) => next,
+			Err(rejection) => return reject_acquiring(set, rejection).await,
 		};
-		loop {
-			let next = match fields
-				.sequence
-				.next(acquisition.records(), &sequence_identity)
-			{
-				Ok(next) => next,
-				Err(rejection) => return reject_acquiring(acquisition, rejection).await,
-			};
-			let topic_event_identity = TopicEventIdentity::new(TopicEventIdentityFields {
-				topic: fields.topic.clone(),
-				sequence: next,
-			})
-			.expect("actual checked Topic allocation is positive");
-			let event_target = PgRecordTarget::new(PgRecordTargetFields {
-				storage: fields.events.storage,
-				record: RecordIdentity::new(
-					fields.events.namespace.clone(),
-					NativeFleetPayloadIdentity::TopicEvent(&topic_event_identity).record_key(),
-				),
-			});
-			let event_identity = event_target.identity().clone();
-			let ready = match acquisition {
-				TopicAcquisition::SequenceFirst(mut set) => {
-					set.acquire_known(vec![event_target], fields.budget.conflict_attempts)
-						.await?;
-					TopicAcquisition::SequenceFirst(set)
-				}
-				TopicAcquisition::EventFirstComplete { set, progress }
-					if progress.identities().contains(&event_identity) =>
-				{
-					TopicAcquisition::EventFirstComplete { set, progress }
-				}
-				TopicAcquisition::EventFirstDiscovery { set, mut progress }
-				| TopicAcquisition::EventFirstComplete { set, mut progress } => {
-					let mut set = match set
-						.restore_and_advance(&mut progress, BTreeSet::from([event_identity]))
-						.await?
-					{
-						Ok(set) => set,
-						Err(rejection) => {
-							return Ok(Err(TopicPublicationRejectionError::Budget(rejection)));
-						}
-					};
-					let targets = progress
-						.identities()
-						.iter()
-						.map(|identity| {
-							PgRecordTarget::new(PgRecordTargetFields {
-								storage: if identity == &sequence_identity {
-									fields.sequence.fleet_scalar.storage()
-								} else {
-									fields.events.storage
-								},
-								record: identity.record().clone(),
-							})
-						})
-						.collect();
-					set.acquire_known(targets, fields.budget.conflict_attempts)
-						.await?;
-					acquisition = TopicAcquisition::EventFirstComplete { set, progress };
-					continue;
-				}
-			};
-			match ready.records().record(&event_identity) {
-				Ok(None) => {}
-				Ok(Some(_)) => {
-					return reject_acquiring(
-						ready,
-						TopicPublicationRejectionError::OccupiedEvent {
-							identity: Box::new(event_identity),
-						},
-					)
-					.await;
-				}
-				Err(rejection) => {
-					return reject_acquiring(
-						ready,
-						TopicPublicationRejectionError::Plan(rejection),
-					)
-					.await;
-				}
+		let topic_event_identity = TopicEventIdentity::new(TopicEventIdentityFields {
+			topic: fields.topic.clone(),
+			sequence: next,
+		})
+		.expect("actual checked Topic allocation is positive");
+		let event_target = PgRecordTarget::new(PgRecordTargetFields {
+			storage: fields.events.storage,
+			record: RecordIdentity::new(
+				fields.events.namespace.clone(),
+				NativeFleetPayloadIdentity::TopicEvent(&topic_event_identity).record_key(),
+			),
+		});
+		let event_identity = event_target.identity().clone();
+		set.acquire_allocator_derived_target(event_target, fields.budget.conflict_attempts)
+			.await?;
+		match set.record(&event_identity) {
+			Ok(None) => {}
+			Ok(Some(_)) => {
+				return reject_acquiring(
+					set,
+					TopicPublicationRejectionError::OccupiedEvent {
+						identity: Box::new(event_identity),
+					},
+				)
+				.await;
 			}
-			let set = match ready {
-				TopicAcquisition::SequenceFirst(set) => {
-					TopicPublicationSet::Retained(set.finish().await?)
-				}
-				TopicAcquisition::EventFirstComplete { set, .. } => {
-					TopicPublicationSet::Attempt(set.finish().await?)
-				}
-				TopicAcquisition::EventFirstDiscovery { .. } => {
-					unreachable!("discovery must reacquire the complete set")
-				}
-			};
-			return Ok(Ok(Self {
-				set,
-				sequence: sequence_identity,
-				event: event_identity,
-				topic_event_identity,
-			}));
+			Err(rejection) => {
+				return reject_acquiring(set, TopicPublicationRejectionError::Plan(rejection))
+					.await;
+			}
 		}
+		let set = set.finish().await?;
+		Ok(Ok(Self {
+			set,
+			sequence: sequence_identity,
+			event: event_identity,
+			topic_event_identity,
+		}))
 	}
 	pub(in crate::fleet::topic) fn topic_event_identity(&self) -> &TopicEventIdentity {
 		&self.topic_event_identity
@@ -345,19 +198,19 @@ impl<'a, 'tx> PgTopicPublicationLock<'a, 'tx> {
 	}
 	/// The caller retains its pure preparation cause and pairs any cleanup error with that cause.
 	pub(in crate::fleet::topic) async fn reject(self) -> Result<(), TopicPublicationStorageError> {
-		self.set.reject().await?;
+		self.set.keep().await?;
 		Ok(())
 	}
 }
 
 async fn reject_acquiring<'a, 'tx>(
-	acquiring: TopicAcquisition<'a, 'tx>,
+	acquiring: PgAcquiringRecordSet<'a, 'tx>,
 	rejection: TopicPublicationRejectionError,
 ) -> Result<
 	Result<PgTopicPublicationLock<'a, 'tx>, TopicPublicationRejectionError>,
 	TopicPublicationStorageError,
 > {
-	let cleanup = acquiring.reject().await;
+	let cleanup = acquiring.keep().await;
 	match cleanup {
 		Ok(()) => Ok(Err(rejection)),
 		Err(cleanup) => Err(TopicPublicationStorageError::RejectionCleanup {

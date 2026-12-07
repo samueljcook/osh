@@ -32,6 +32,10 @@ impl BoundQueueGroup<'_, '_, '_> {
 			if !older_than(finished_at, snapshot.observed_at, retention_micros) {
 				return Ok(QueueGroupPreparation::Unchanged);
 			}
+			let missing = self.missing_job_delete_identities(snapshot, &before)?;
+			if !missing.is_empty() {
+				return Ok(QueueGroupPreparation::RequiresReacquisition(missing));
+			}
 			let mut plan = PlanBuilder::new();
 			self.reconcile_dedupe(snapshot, Some((&before, origin)), None, &mut plan)?;
 			self.plan_job_delete(snapshot, &before, &mut plan)?;
@@ -102,6 +106,10 @@ impl BoundQueueGroup<'_, '_, '_> {
 					return plan.finish(snapshot, PreparedQueueGroupOutcome::JobOperator(outcome));
 				}
 				QueueJobOperatorPreparation::Delete => {
+					let missing = self.missing_job_delete_identities(snapshot, &before)?;
+					if !missing.is_empty() {
+						return Ok(QueueGroupPreparation::RequiresReacquisition(missing));
+					}
 					self.reconcile_dedupe(snapshot, Some((&before, origin)), None, &mut plan)?;
 					self.plan_job_delete(snapshot, &before, &mut plan)?;
 				}

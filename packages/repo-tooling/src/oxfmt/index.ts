@@ -1,5 +1,5 @@
 import type { OxfmtConfig } from "oxfmt";
-import { BASE_IGNORE_PATTERNS } from "../shared.ts";
+import { BASE_IGNORE_PATTERNS } from "../contract.ts";
 
 /** Shared formatter settings. Consumers must install the `oxfmt` peer as a development dependency. */
 export const baseOxfmtConfig: OxfmtConfig = {

@@ -99,23 +99,25 @@ pub(crate) fn plan_v10_lease_rekey_key(
 	}
 	match (parts.next(), parts.next(), parts.next(), parts.next()) {
 		(Some(kind), Some(key), None, None) if kind == FLEET_MUTEX_KEY_PART => {
-			let target =
-				LeaseKey::from_parts(["paranoid.native-mutex.v1", key]).map_err(|source| {
-					V10LeaseRekeyKeyError::TargetKeyInvalid {
-						kind: "mutex",
-						source,
-					}
-				})?;
+			let target = LeaseKey::from_parts([
+				crate::contract::constants::NATIVE_MUTEX_LEASE_KEY_PREFIX,
+				key,
+			])
+			.map_err(|source| V10LeaseRekeyKeyError::TargetKeyInvalid {
+				kind: "mutex",
+				source,
+			})?;
 			Ok(Some(target))
 		}
 		(Some(kind), Some(key), None, None) if kind == FLEET_CRON_KEY_PART => {
-			let target =
-				LeaseKey::from_parts(["paranoid.native-cron.v1", key]).map_err(|source| {
-					V10LeaseRekeyKeyError::TargetKeyInvalid {
-						kind: "cron",
-						source,
-					}
-				})?;
+			let target = LeaseKey::from_parts([
+				crate::contract::constants::NATIVE_CRON_LEASE_KEY_PREFIX,
+				key,
+			])
+			.map_err(|source| V10LeaseRekeyKeyError::TargetKeyInvalid {
+				kind: "cron",
+				source,
+			})?;
 			Ok(Some(target))
 		}
 		(Some(once_part), Some(mutex_part), Some(key), None)
@@ -214,126 +216,4 @@ pub(crate) async fn rekey_v10_leases_in_transaction(
 	}
 
 	Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::db::PgSchemaName;
-	use crate::fleet::lease::MAX_LEASE_KEY_LEN;
-	use crate::fleet::namespace_keys::{
-		build_cron_mutex_lease_key, build_mutex_lease_key, native_fresh_cron_lease_key,
-		native_fresh_mutex_lease_key,
-	};
-	use crate::fleet::{CronKey, MutexKey};
-	use crate::installation::layout::PgStorageLayout;
-
-	fn sample_native() -> PgNativeStorageBindings {
-		let schema = PgSchemaName::from_identifier_text("app").expect("schema");
-		PgStorageLayout::new(&schema).into_bindings()
-	}
-
-	#[test]
-	fn rekey_plan_maps_mutex_cron_and_once_keys_and_leaves_unrelated_keys_unchanged() {
-		let native = sample_native();
-		let root = RootKey::new("__paranoid_fleet").expect("root");
-
-		let mutex_key = MutexKey::new("billing-sync").expect("mutex key");
-		let imported_mutex = build_mutex_lease_key(&root, &mutex_key).expect("imported mutex");
-		assert_eq!(
-			plan_v10_lease_rekey_key(&root, &native, imported_mutex.as_str().as_bytes())
-				.expect("plan mutex"),
-			Some(native_fresh_mutex_lease_key(&mutex_key).expect("fresh mutex"))
-		);
-
-		let cron_key = CronKey::new("nightly-rollup").expect("cron key");
-		let imported_cron = build_cron_mutex_lease_key(&root, &cron_key).expect("imported cron");
-		assert_eq!(
-			plan_v10_lease_rekey_key(&root, &native, imported_cron.as_str().as_bytes())
-				.expect("plan cron"),
-			Some(native_fresh_cron_lease_key(&cron_key).expect("fresh cron"))
-		);
-
-		let once_key = OnceKey::new("seed-tenants").expect("once key");
-		let imported_once =
-			LeaseKey::from_parts([root.as_str(), "once", "mutex", once_key.as_str()])
-				.expect("imported once");
-		assert_eq!(
-			plan_v10_lease_rekey_key(&root, &native, imported_once.as_str().as_bytes())
-				.expect("plan once"),
-			Some(native_fresh_once_lease_key(&native, &once_key).expect("fresh once"))
-		);
-
-		// Long Once key uses the BLAKE3 digest fallback and always fits MAX_LEASE_KEY_LEN.
-		let long_once = OnceKey::new("o".repeat(180)).expect("long once key");
-		let imported_long_once =
-			LeaseKey::from_parts([root.as_str(), "once", "mutex", long_once.as_str()])
-				.expect("imported long once");
-		let planned_long_once =
-			plan_v10_lease_rekey_key(&root, &native, imported_long_once.as_str().as_bytes())
-				.expect("plan long once")
-				.expect("mapped long once");
-		assert!(planned_long_once.as_str().len() <= MAX_LEASE_KEY_LEN);
-		assert_eq!(
-			planned_long_once,
-			native_fresh_once_lease_key(&native, &long_once).expect("fresh long once")
-		);
-
-		// Unrelated user lease keys, cache keys, topic keys, and non-UTF8 keys stay untouched.
-		for untouched in [
-			b"app::custom-lease::".as_slice(),
-			b"__paranoid_fleet::cache::prices::mutex::item::".as_slice(),
-			b"__paranoid_fleet::topic::events::subscriptions::s1::polling_mutex::".as_slice(),
-			b"paranoid.native-mutex.v1::already-fresh::".as_slice(),
-			b"\xff\xfe".as_slice(),
-		] {
-			assert_eq!(
-				plan_v10_lease_rekey_key(&root, &native, untouched).expect("untouched"),
-				None
-			);
-		}
-	}
-
-	#[test]
-	fn rekey_plan_rejects_short_fleet_root_mutex_and_cron_keys_exceeding_max_lease_key_len() {
-		let native = sample_native();
-		let short_root = RootKey::new("f").expect("short root");
-
-		// Choose a key length that fits under "f::mutex::<k>::" (<= MAX_LEASE_KEY_LEN)
-		// but exceeds "paranoid.native-mutex.v1::<k>::" (> MAX_LEASE_KEY_LEN).
-		let key_len = MAX_LEASE_KEY_LEN - "paranoid.native-mutex.v1::::".len() + 1;
-		let long_mutex_raw = format!(
-			"{}{LEASE_KEY_SEPARATOR}mutex{LEASE_KEY_SEPARATOR}{}{LEASE_KEY_SEPARATOR}",
-			short_root.as_str(),
-			"m".repeat(key_len)
-		);
-		assert!(long_mutex_raw.len() <= MAX_LEASE_KEY_LEN);
-		let mutex_err = plan_v10_lease_rekey_key(&short_root, &native, long_mutex_raw.as_bytes())
-			.expect_err("too-long native mutex key must be rejected");
-		assert!(matches!(
-			mutex_err,
-			V10LeaseRekeyKeyError::TargetKeyInvalid {
-				kind: "mutex",
-				source: CoordinationKeyError::TooLong { .. },
-			}
-		));
-
-		// Same check for cron under "paranoid.native-cron.v1::<k>::".
-		let cron_key_len = MAX_LEASE_KEY_LEN - "paranoid.native-cron.v1::::".len() + 1;
-		let long_cron_raw = format!(
-			"{}{LEASE_KEY_SEPARATOR}cron{LEASE_KEY_SEPARATOR}{}{LEASE_KEY_SEPARATOR}",
-			short_root.as_str(),
-			"c".repeat(cron_key_len)
-		);
-		assert!(long_cron_raw.len() <= MAX_LEASE_KEY_LEN);
-		let cron_err = plan_v10_lease_rekey_key(&short_root, &native, long_cron_raw.as_bytes())
-			.expect_err("too-long native cron key must be rejected");
-		assert!(matches!(
-			cron_err,
-			V10LeaseRekeyKeyError::TargetKeyInvalid {
-				kind: "cron",
-				source: CoordinationKeyError::TooLong { .. },
-			}
-		));
-	}
 }

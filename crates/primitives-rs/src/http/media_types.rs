@@ -26,6 +26,8 @@
 
 use std::fmt;
 
+use crate::http::syntax::{is_http_token_byte, trim_leading_ows, trim_ows};
+
 /// A media type's type and subtype in ASCII lowercase, without parameters,
 /// such as `text/html`. The WHATWG MIME Sniffing Standard calls this the
 /// essence of a MIME type.
@@ -231,7 +233,9 @@ fn parse_params(text: &str) -> Result<Vec<MediaTypeParam>, MediaTypeError> {
 /// with the text that follows it.
 fn parse_param(text: &str) -> Result<(MediaTypeParam, &str), MediaTypeError> {
 	let name_end = text
-		.find(|character: char| !is_token_char(character))
+		.as_bytes()
+		.iter()
+		.position(|&byte| !is_http_token_byte(byte))
 		.unwrap_or(text.len());
 	let (name, after_name) = text.split_at(name_end);
 	let value_text = after_name
@@ -242,7 +246,9 @@ fn parse_param(text: &str) -> Result<(MediaTypeParam, &str), MediaTypeError> {
 		Some(quoted) => parse_quoted_string(quoted)?,
 		None => {
 			let value_end = value_text
-				.find(|character: char| !is_token_char(character))
+				.as_bytes()
+				.iter()
+				.position(|&byte| !is_http_token_byte(byte))
 				.unwrap_or(value_text.len());
 			if value_end == 0 {
 				return Err(MediaTypeError::InvalidParams);
@@ -282,11 +288,7 @@ fn parse_quoted_string(text: &str) -> Result<(String, &str), MediaTypeError> {
 
 /// Whether `text` is an RFC 9110 token: one or more token characters.
 fn is_token(text: &str) -> bool {
-	!text.is_empty() && text.chars().all(is_token_char)
-}
-
-fn is_token_char(character: char) -> bool {
-	character.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(character)
+	!text.is_empty() && text.bytes().all(is_http_token_byte)
 }
 
 /// Whether a character can appear unescaped in a quoted string: a tab, a
@@ -299,15 +301,6 @@ fn is_qdtext_char(character: char) -> bool {
 /// Whether a character can follow `\` in a quoted string.
 fn is_quoted_pair_char(character: char) -> bool {
 	matches!(character, '\t' | ' '..='~') || !character.is_ascii()
-}
-
-/// `text` without the spaces and tabs at its start and end.
-fn trim_ows(text: &str) -> &str {
-	text.trim_matches([' ', '\t'])
-}
-
-fn trim_leading_ows(text: &str) -> &str {
-	text.trim_start_matches([' ', '\t'])
 }
 
 /// The media types that the extension table holds where they differ from the

@@ -17,9 +17,10 @@ use crate::queue::{
 };
 use std::time::Duration;
 
-const SOURCE_COMPONENT: &str = "paranoid.queue.job.source.v10";
-const SOURCE_SEMANTICS: &str = "paranoid.queue.job.source.v10.import.v1";
-const PREPARED_SOURCE_SEMANTICS: &str = "paranoid.queue.job.source.prepared.v2.import.v1";
+use crate::contract::constants::{
+	QUEUE_PREPARED_SOURCE_SEMANTICS as PREPARED_SOURCE_SEMANTICS,
+	QUEUE_SOURCE_COMPONENT as SOURCE_COMPONENT, QUEUE_SOURCE_SEMANTICS as SOURCE_SEMANTICS,
+};
 
 /// Exact source TIMESTAMPTZ domain before native range checking; no floating-point conversion.
 pub(super) enum QueueSourceTimestamp {

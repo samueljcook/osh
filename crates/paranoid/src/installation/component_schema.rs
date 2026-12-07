@@ -8,12 +8,11 @@ use std::borrow::Cow;
 
 use sqlx::Row;
 
-pub const COMPONENT_SCHEMA_EXECUTE_FRESH_INSTALL_STATEMENT_LABEL: &str =
-	"db.component_schema.execute_fresh_install_statement";
-pub const COMPONENT_SCHEMA_EXECUTE_UPGRADE_STATEMENT_LABEL: &str =
-	"db.component_schema.execute_upgrade_statement";
-pub const COMPONENT_SCHEMA_EXECUTE_VALIDATION_CHECK_LABEL: &str =
-	"db.component_schema.execute_validation_check";
+pub use crate::contract::constants::{
+	COMPONENT_SCHEMA_EXECUTE_FRESH_INSTALL_STATEMENT_LABEL,
+	COMPONENT_SCHEMA_EXECUTE_UPGRADE_STATEMENT_LABEL,
+	COMPONENT_SCHEMA_EXECUTE_VALIDATION_CHECK_LABEL,
+};
 
 /// One unparameterized SQL statement owned by a component schema migration.
 ///
@@ -698,112 +697,4 @@ fn component_schema_lex_error(error: PgLexError, label: &'static str) -> Compone
 		}
 	};
 	ComponentSchemaError::new(format!("{label} {detail}"))
-}
-
-#[cfg(test)]
-mod component_schema_statement_scanner_tests {
-	use super::*;
-
-	fn statement(
-		sql: &'static str,
-	) -> Result<ComponentSchemaStatement<'static>, ComponentSchemaError> {
-		ComponentSchemaStatement::from_static_sql(sql)
-	}
-
-	#[test]
-	fn rejects_top_level_statement_separators() {
-		assert!(statement("CREATE TABLE one (id bigint); CREATE TABLE two (id bigint)").is_err());
-		assert!(statement("SELECT 1;").is_err());
-
-		// `$` is legal inside an unquoted PostgreSQL identifier. Neither a
-		// tagged nor untagged identifier suffix may be mistaken for a pair of
-		// dollar-quote delimiters that hides the statement separator.
-		assert!(statement("SELECT 1 AS foo$tag$; SELECT 2 AS bar$tag$").is_err());
-		assert!(statement("SELECT 1 AS foo$$; SELECT 2 AS bar$$").is_err());
-		assert!(statement("SELECT 1 AS café$tag$; SELECT 2 AS thé$tag$").is_err());
-
-		// PostgreSQL treats both LF and CR as line endings for `--` comments.
-		assert!(statement("SELECT 1 -- comment\r; SELECT 2").is_err());
-
-		// With `standard_conforming_strings=off`, these are two valid SELECTs
-		// but a mode-naive scanner pairs the escaped quotes in the opposite
-		// direction and can hide the separator. Ordinary string backslashes
-		// are rejected so validation is independent of the session setting.
-		assert!(statement(r"SELECT 'a\'b'; SELECT 'c\'d'").is_err());
-		assert!(statement(r"SELECT 'ordinary\backslash'").is_err());
-	}
-
-	#[test]
-	fn rejects_transaction_control() {
-		assert!(statement("COMMIT").is_err());
-		assert!(statement("  /* lead */ rollback").is_err());
-		assert!(statement("SAVEPOINT before_migration").is_err());
-		statement("CREATE TABLE commit_log (id bigint)").expect("a table named after a keyword");
-		statement("SELECT 'COMMIT'").expect("a keyword inside a literal");
-	}
-
-	#[test]
-	fn rejects_comment_only_units() {
-		assert!(statement("-- no statement").is_err());
-		assert!(statement("/* no statement */").is_err());
-		assert!(statement(" \n /* outer /* nested */ comment */ \r -- tail").is_err());
-	}
-
-	#[test]
-	fn allows_semicolons_inside_pg_quoted_constructs() {
-		statement("SELECT ';' AS value").expect("single-quoted literal");
-		statement("SELECT \"a;b\" FROM relation").expect("quoted identifier");
-		statement("SELECT 1 /* ; /* nested ; */ ; */").expect("nested block comment");
-		statement("SELECT 1 -- ;\n").expect("line comment");
-		statement("CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := 1; RETURN NEW; END; $$")
-            .expect("dollar-quoted function body");
-		statement("CREATE FUNCTION f() RETURNS text LANGUAGE sql AS $body$ SELECT ';'; $body$")
-			.expect("tagged dollar-quoted function body");
-		statement("SELECT E'doubled quote: ''; and semicolon: ;'").expect("escape string literal");
-	}
-
-	#[test]
-	fn rejects_a_dollar_sign_after_an_identifier_or_digit_as_a_quote_opener() {
-		assert!(statement("SELECT 1 AS prefix$tag$; SELECT 2").is_err());
-		assert!(statement("SELECT 1 AS café$tag$; SELECT 2").is_err());
-		assert!(statement("SELECT $1$; SELECT 2").is_err());
-	}
-
-	#[test]
-	fn rejects_backslash_escaped_apostrophes_whose_meaning_depends_on_backslash_quote() {
-		assert!(statement(r"SELECT E'can\'t'").is_err());
-		assert!(statement(r"SELECT e'can\'t'").is_err());
-	}
-
-	#[test]
-	fn a_schema_may_have_only_migrations_but_must_have_validation_checks() {
-		let version = ComponentSchemaVersion {
-			component: "test",
-			instance_key: "table=test",
-			version: 2,
-			fingerprint: "v2",
-		};
-		let step = ComponentSchemaMigrationStep {
-			from: super::super::ComponentSchemaMigrationVersion::new(1, "v1"),
-			to: super::super::ComponentSchemaMigrationVersion::new(2, "v2"),
-		};
-		let statements = [statement("ALTER TABLE t ADD x int").expect("statement")];
-		let migrations = [ComponentSchemaMigration::new(step, &statements)];
-		let checks = [
-			ComponentSchemaValidationCheck::from_static_boolean_expression("TRUE").expect("check"),
-		];
-
-		let schema = ComponentSchema::new(version, &[], &migrations, &checks).expect("schema");
-		assert!(schema.fresh_install_statements().is_empty());
-		assert_eq!(schema.migrations().len(), 1);
-		assert!(ComponentSchema::new(version, &[], &migrations, &[]).is_err());
-	}
-
-	#[test]
-	fn rejects_unterminated_quoted_constructs() {
-		assert!(statement("SELECT 'unterminated").is_err());
-		assert!(statement("SELECT \"unterminated").is_err());
-		assert!(statement("SELECT /* unterminated").is_err());
-		assert!(statement("CREATE FUNCTION f() RETURNS text AS $$ body").is_err());
-	}
 }

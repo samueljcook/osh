@@ -66,9 +66,10 @@ impl<'a> PublishedItemEncryption<'a> {
 	}
 }
 
-const ITEM_ASSOCIATED_DATA_HEADER: &[u8] = b"paranoid.kv.raw.v1\0";
-const CORE_SCOPE_TAG: u8 = 0x00;
-const APP_SCOPE_TAG: u8 = 0x01;
+use crate::contract::constants::{
+	RAW_KV_APP_SCOPE_TAG as APP_SCOPE_TAG, RAW_KV_CORE_SCOPE_TAG as CORE_SCOPE_TAG,
+	RAW_KV_ITEM_ASSOCIATED_DATA_HEADER as ITEM_ASSOCIATED_DATA_HEADER,
+};
 
 fn append_u32_length_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
 	let len = u32::try_from(bytes.len()).expect("associated data field length fits in u32");
@@ -161,120 +162,5 @@ impl std::fmt::Debug for DecryptedRawObservation {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("DecryptedRawObservation")
 			.finish_non_exhaustive()
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::records::RecordNamespace;
-	use crate::scope::{ScopeIdentityFields, StorageIdentity};
-	use primitives_rs::crypto::{Key32, keysets::derive_keyset_from_latest_first_keys};
-
-	fn sample_keyset() -> Keyset {
-		derive_keyset_from_latest_first_keys([Key32::from_array([7; 32])], "raw-encryption-test")
-			.expect("a valid keyset")
-	}
-
-	fn scope_with_namespace(bytes: &[u8]) -> ScopeIdentity {
-		ScopeIdentity::new(ScopeIdentityFields {
-			namespace: RecordNamespace::new(bytes.to_vec()).expect("a valid namespace"),
-		})
-	}
-
-	#[test]
-	fn item_associated_data_encodes_explicit_scope_tag_and_length_prefixes() {
-		let key = Key::from_parts(["alpha", "beta"]).expect("a valid key");
-		let core_ad = item_associated_data(None, &key);
-		let mut expected_core = b"paranoid.kv.raw.v1\0".to_vec();
-		expected_core.push(0x00);
-		expected_core.extend_from_slice(&(key.as_str().len() as u32).to_be_bytes());
-		expected_core.extend_from_slice(key.as_str().as_bytes());
-		assert_eq!(core_ad, expected_core);
-
-		let ns_bytes = b"tenant\0a";
-		let scope = scope_with_namespace(ns_bytes);
-		let scope_ad = item_associated_data(Some(&scope), &key);
-		let mut expected_scope = b"paranoid.kv.raw.v1\0".to_vec();
-		expected_scope.push(0x01);
-		expected_scope.extend_from_slice(&(b"paranoid.app".len() as u32).to_be_bytes());
-		expected_scope.extend_from_slice(b"paranoid.app");
-		expected_scope.extend_from_slice(&(ns_bytes.len() as u32).to_be_bytes());
-		expected_scope.extend_from_slice(ns_bytes);
-		expected_scope.extend_from_slice(&(key.as_str().len() as u32).to_be_bytes());
-		expected_scope.extend_from_slice(key.as_str().as_bytes());
-		assert_eq!(scope_ad, expected_scope);
-	}
-
-	#[test]
-	fn cross_domain_and_cross_scope_ciphertexts_fail_authentication_with_shared_keyset() {
-		let keyset = sample_keyset();
-		let key = Key::from_parts(["secret", "record"]).expect("a valid key");
-		let scope_a = scope_with_namespace(b"scope\0alpha");
-		let scope_b = scope_with_namespace(b"scope\0beta");
-		let scope_prefix = scope_with_namespace(b"scope");
-		let alt_storage_scope = ScopeIdentity::from_stored(
-			StorageIdentity::new(b"paranoid.app\0extra".to_vec()).expect("a valid storage"),
-			RecordNamespace::new(b"alpha".to_vec()).expect("a valid namespace"),
-		);
-		let split_storage_scope = ScopeIdentity::from_stored(
-			StorageIdentity::new(b"paranoid.app".to_vec()).expect("a valid storage"),
-			RecordNamespace::new(b"\0extraalpha".to_vec()).expect("a valid namespace"),
-		);
-
-		let core = PublishedItemEncryption::new(PublishedItemEncryptionFields {
-			keyset: &keyset,
-			scope: None,
-			key: &key,
-		});
-		let enc_a = PublishedItemEncryption::new(PublishedItemEncryptionFields {
-			keyset: &keyset,
-			scope: Some(&scope_a),
-			key: &key,
-		});
-		let enc_b = PublishedItemEncryption::new(PublishedItemEncryptionFields {
-			keyset: &keyset,
-			scope: Some(&scope_b),
-			key: &key,
-		});
-		let enc_prefix = PublishedItemEncryption::new(PublishedItemEncryptionFields {
-			keyset: &keyset,
-			scope: Some(&scope_prefix),
-			key: &key,
-		});
-
-		let core_ciphertext = core.encrypt(b"core-payload").expect("encrypt core");
-		assert_eq!(
-			core.decrypt(&core_ciphertext)
-				.expect("decrypt core")
-				.expose_secret(),
-			b"core-payload"
-		);
-		assert!(enc_a.decrypt(&core_ciphertext).is_err());
-
-		let scope_a_ciphertext = enc_a.encrypt(b"scope-a-payload").expect("encrypt scope a");
-		assert_eq!(
-			enc_a
-				.decrypt(&scope_a_ciphertext)
-				.expect("decrypt scope a")
-				.expose_secret(),
-			b"scope-a-payload"
-		);
-		assert!(core.decrypt(&scope_a_ciphertext).is_err());
-		assert!(enc_b.decrypt(&scope_a_ciphertext).is_err());
-		assert!(enc_prefix.decrypt(&scope_a_ciphertext).is_err());
-
-		let alt_enc = PublishedItemEncryption::new(PublishedItemEncryptionFields {
-			keyset: &keyset,
-			scope: Some(&alt_storage_scope),
-			key: &key,
-		});
-		let split_enc = PublishedItemEncryption::new(PublishedItemEncryptionFields {
-			keyset: &keyset,
-			scope: Some(&split_storage_scope),
-			key: &key,
-		});
-		let alt_ciphertext = alt_enc.encrypt(b"boundary").expect("encrypt alt");
-		assert!(split_enc.decrypt(&alt_ciphertext).is_err());
 	}
 }

@@ -22,7 +22,7 @@ use crate::records::{
 
 mod wire;
 
-const SEMANTICS: &str = "paranoid.cache-entry.v1";
+use crate::contract::constants::CACHE_ENTRY_SEMANTICS_V1 as SEMANTICS;
 const NATIVE_REPRESENTATION_VERSION: u32 = 1;
 
 pub(crate) struct CacheEntryIdentityFields {
@@ -104,7 +104,7 @@ pub(crate) struct CacheEntryComponent {
 }
 impl CacheEntryComponent {
 	pub(crate) fn component_identifier() -> &'static str {
-		"paranoid.cache-entry"
+		crate::contract::constants::CACHE_ENTRY_SCHEMA
 	}
 	/// Registers the actual intrinsic codecs with the explicitly selected local access.
 	pub(crate) fn new(fields: CacheEntryComponentFields) -> Self {

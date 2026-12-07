@@ -26,7 +26,7 @@ impl PgNativeRawKvStore {
 		self.read(
 			database,
 			key,
-			"kv.native_store.get_bytes_observation",
+			crate::contract::constants::KV_NATIVE_STORE_GET_BYTES_OBSERVATION_LABEL,
 			RawKvComponent::get_bytes_observation,
 			RawKvComponent::observe_relocated_bytes,
 		)
@@ -40,7 +40,7 @@ impl PgNativeRawKvStore {
 		let identity = RecordIdentity::new(self.bindings.namespace.clone(), key.clone());
 		run_transaction_write(
 			tx,
-			"kv.native_store.get_bytes_observation_with_lock",
+			crate::contract::constants::KV_NATIVE_STORE_GET_BYTES_OBSERVATION_WITH_LOCK_LABEL,
 			async |tx| {
 				self.bindings
 					.admission
@@ -60,7 +60,7 @@ impl PgNativeRawKvStore {
 								InstallationStorageRoute::SourceCoexistence => {
 									let (source, binding) = self.source(key)?;
 									let lock = source
-										.source
+										.source()
 										.lock(
 											tx,
 											binding.source_key(),
@@ -76,7 +76,7 @@ impl PgNativeRawKvStore {
 								InstallationStorageRoute::SourceRelocation => {
 									let (source, binding) = self.source(key)?;
 									let lock = source
-										.relocation
+										.relocation()
 										.lock(tx, &binding, self.bindings.conflict_attempts)
 										.await?;
 									let observation = contract
@@ -105,7 +105,7 @@ impl PgNativeRawKvStore {
 		self.read_header(
 			database,
 			key,
-			"kv.native_store.exists",
+			crate::contract::constants::KV_NATIVE_STORE_EXISTS_LABEL,
 			RawKvComponent::exists,
 		)
 		.await
@@ -171,7 +171,7 @@ impl PgNativeRawKvStore {
 							InstallationStorageRoute::SourceCoexistence => {
 								let (source, binding) = self.source(key)?;
 								let lock = source
-									.source
+									.source()
 									.lock_header(
 										tx,
 										binding.source_key(),
@@ -186,7 +186,7 @@ impl PgNativeRawKvStore {
 							InstallationStorageRoute::SourceRelocation => {
 								let (source, binding) = self.source(key)?;
 								let lock = source
-									.relocation
+									.relocation()
 									.lock_header(tx, &binding, self.bindings.conflict_attempts)
 									.await?;
 								change
@@ -217,7 +217,7 @@ impl PgNativeRawKvStore {
 		let identity = RecordIdentity::new(self.bindings.namespace.clone(), key.clone());
 		run_transaction_write(
 			database,
-			"kv.native_store.mutate_live_or_init",
+			crate::contract::constants::KV_NATIVE_STORE_MUTATE_LIVE_OR_INIT_LABEL,
 			async |tx| {
 				self.bindings
 					.admission
@@ -248,7 +248,7 @@ impl PgNativeRawKvStore {
 								InstallationStorageRoute::SourceCoexistence => {
 									let (source, binding) = self.source(key)?;
 									let lock = source
-										.source
+										.source()
 										.lock(
 											tx,
 											binding.source_key(),
@@ -268,7 +268,7 @@ impl PgNativeRawKvStore {
 								InstallationStorageRoute::SourceRelocation => {
 									let (source, binding) = self.source(key)?;
 									let lock = source
-										.relocation
+										.relocation()
 										.lock(tx, &binding, self.bindings.conflict_attempts)
 										.await?;
 									contract
@@ -318,7 +318,7 @@ struct SetBytes {
 }
 impl BlindChange for SetBytes {
 	type Output = RawWriteResult;
-	const OPERATION: &'static str = "kv.native_store.set_bytes";
+	const OPERATION: &'static str = crate::contract::constants::KV_NATIVE_STORE_SET_BYTES_LABEL;
 	fn apply<L: RecordMetadataMutationLock>(
 		self,
 		component: &RawKvComponent,
@@ -334,7 +334,8 @@ struct SetBytesIfAbsent {
 }
 impl BlindChange for SetBytesIfAbsent {
 	type Output = ConditionalRawWriteResult;
-	const OPERATION: &'static str = "kv.native_store.set_bytes_if_absent";
+	const OPERATION: &'static str =
+		crate::contract::constants::KV_NATIVE_STORE_SET_BYTES_IF_ABSENT_LABEL;
 	fn apply<L: RecordMetadataMutationLock>(
 		self,
 		component: &RawKvComponent,
@@ -348,7 +349,7 @@ impl BlindChange for SetBytesIfAbsent {
 struct DeleteLive;
 impl BlindChange for DeleteLive {
 	type Output = ();
-	const OPERATION: &'static str = "kv.native_store.delete_live";
+	const OPERATION: &'static str = crate::contract::constants::KV_NATIVE_STORE_DELETE_LIVE_LABEL;
 	fn apply<L: RecordMetadataMutationLock>(
 		self,
 		component: &RawKvComponent,

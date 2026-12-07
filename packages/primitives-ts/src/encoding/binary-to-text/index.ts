@@ -1,5 +1,4 @@
-import type { Result } from "../../results/index.ts";
-import { createErrorResult, createSuccessResult } from "../../results/index.ts";
+import * as Result from "effect/Result";
 
 /** Each encoding defines exactly one accepted spelling, including case and padding. */
 export type ByteEncoding =
@@ -18,6 +17,7 @@ export type ByteEncoding =
 /** Errors contain positions and categories, never input or decoded content. */
 export type ByteDecodeError =
 	| {
+			/** Length, padding, buffer-size, or limit failure category. */
 			readonly kind:
 				| "invalid-length"
 				| "invalid-padding"
@@ -25,7 +25,9 @@ export type ByteDecodeError =
 				| "invalid-limit";
 	  }
 	| {
+			/** Symbol or trailing-bit failure category with an offending offset. */
 			readonly kind: "invalid-symbol" | "nonzero-trailing-bits";
+			/** Zero-based code-unit index in the encoded input where decoding failed. */
 			readonly index: number;
 	  };
 
@@ -143,20 +145,22 @@ export function decodeBytes(
 		readonly encoding: ByteEncoding;
 		readonly maxDecodedSize: number;
 	},
-): Result<Uint8Array, ByteDecodeError> {
+): Result.Result<Uint8Array, ByteDecodeError> {
 	const size = getDecodeBufferSize(text, options);
-	if (size.kind === "error") {
-		return size;
+	if (Result.isFailure(size)) {
+		return Result.fail(size.failure);
 	}
-	const output = new Uint8Array(size.value);
-	const result = decodeBytesInto(text, {
+	const output = new Uint8Array(size.success);
+	const result = decodeValidatedBuffer(text, {
 		encoding: options.encoding,
+		decodedSize: size.success,
 		output,
 	});
-	if (result.kind === "error") {
-		return result;
+	if (Result.isFailure(result)) {
+		output.fill(0);
+		return Result.fail(result.failure);
 	}
-	return createSuccessResult(output.subarray(0, result.value));
+	return Result.succeed(output.subarray(0, result.success));
 }
 
 /**
@@ -167,9 +171,21 @@ export function decodeBytes(
 export function decodeBytesInto(
 	text: string,
 	options: { readonly encoding: ByteEncoding; readonly output: Uint8Array },
-): Result<number, ByteDecodeError> {
-	const result = decodeIntoBuffer(text, options);
-	if (result.kind === "error") {
+): Result.Result<number, ByteDecodeError> {
+	const size = getDecodeBufferSize(text, {
+		encoding: options.encoding,
+		maxDecodedSize: options.output.length,
+	});
+	if (Result.isFailure(size)) {
+		options.output.fill(0);
+		return size;
+	}
+	const result = decodeValidatedBuffer(text, {
+		encoding: options.encoding,
+		decodedSize: size.success,
+		output: options.output,
+	});
+	if (Result.isFailure(result)) {
 		options.output.fill(0);
 	}
 	return result;
@@ -181,16 +197,16 @@ function getDecodeBufferSize(
 		readonly encoding: ByteEncoding;
 		readonly maxDecodedSize: number;
 	},
-): Result<number, ByteDecodeError> {
+): Result.Result<number, ByteDecodeError> {
 	const limit = options.maxDecodedSize;
 	if (!Number.isSafeInteger(limit) || limit < 0) {
-		return createErrorResult({ kind: "invalid-limit" });
+		return Result.fail({ kind: "invalid-limit" });
 	}
 	if (options.encoding === "base58-bitcoin") {
 		if (text.length > Math.floor(limit * 1.38) + 1) {
-			return createErrorResult({ kind: "output-too-small" });
+			return Result.fail({ kind: "output-too-small" });
 		}
-		return createSuccessResult(Math.min(text.length, limit));
+		return Result.succeed(Math.min(text.length, limit));
 	}
 	const { bitsPerSymbol, paddingMultiple } =
 		FIXED_WIDTH_ENCODINGS[options.encoding];
@@ -201,34 +217,31 @@ function getDecodeBufferSize(
 		padding !==
 		(paddingMultiple - (symbolCount % paddingMultiple)) % paddingMultiple
 	) {
-		return createErrorResult({ kind: "invalid-padding" });
+		return Result.fail({ kind: "invalid-padding" });
 	}
 	for (let index = symbolCount; index < text.length; index++) {
 		if (text[index] !== "=") {
-			return createErrorResult({ kind: "invalid-padding" });
+			return Result.fail({ kind: "invalid-padding" });
 		}
 	}
 	const size = Math.floor((symbolCount * bitsPerSymbol) / 8);
 	if (Math.ceil((size * 8) / bitsPerSymbol) !== symbolCount) {
-		return createErrorResult({ kind: "invalid-length" });
+		return Result.fail({ kind: "invalid-length" });
 	}
 	if (size > limit) {
-		return createErrorResult({ kind: "output-too-small" });
+		return Result.fail({ kind: "output-too-small" });
 	}
-	return createSuccessResult(size);
+	return Result.succeed(size);
 }
 
-function decodeIntoBuffer(
+function decodeValidatedBuffer(
 	text: string,
-	options: { readonly encoding: ByteEncoding; readonly output: Uint8Array },
-): Result<number, ByteDecodeError> {
-	const size = getDecodeBufferSize(text, {
-		encoding: options.encoding,
-		maxDecodedSize: options.output.length,
-	});
-	if (size.kind === "error") {
-		return size;
-	}
+	options: {
+		readonly encoding: ByteEncoding;
+		readonly decodedSize: number;
+		readonly output: Uint8Array;
+	},
+): Result.Result<number, ByteDecodeError> {
 	if (options.encoding === "base58-bitcoin") {
 		return decodeBase58Into(text, options.output);
 	}
@@ -236,11 +249,11 @@ function decodeIntoBuffer(
 	let accumulator = 0;
 	let availableBits = 0;
 	let written = 0;
-	const symbolCount = Math.ceil((size.value * 8) / bitsPerSymbol);
+	const symbolCount = Math.ceil((options.decodedSize * 8) / bitsPerSymbol);
 	for (let index = 0; index < symbolCount; index++) {
 		const value = alphabet.indexOf(text[index]!);
 		if (value < 0) {
-			return createErrorResult({ kind: "invalid-symbol", index });
+			return Result.fail({ kind: "invalid-symbol", index });
 		}
 		accumulator = (accumulator << bitsPerSymbol) | value;
 		availableBits += bitsPerSymbol;
@@ -250,12 +263,12 @@ function decodeIntoBuffer(
 		}
 	}
 	if ((accumulator & ((1 << availableBits) - 1)) !== 0) {
-		return createErrorResult({
+		return Result.fail({
 			kind: "nonzero-trailing-bits",
 			index: symbolCount - 1,
 		});
 	}
-	return createSuccessResult(written);
+	return Result.succeed(written);
 }
 
 function encodeBase58(bytes: Uint8Array): string {
@@ -290,19 +303,19 @@ function encodeBase58(bytes: Uint8Array): string {
 function decodeBase58Into(
 	text: string,
 	output: Uint8Array,
-): Result<number, ByteDecodeError> {
+): Result.Result<number, ByteDecodeError> {
 	let leadingZeros = 0;
 	while (leadingZeros < text.length && text[leadingZeros] === "1") {
 		leadingZeros++;
 	}
 	if (leadingZeros > output.length) {
-		return createErrorResult({ kind: "output-too-small" });
+		return Result.fail({ kind: "output-too-small" });
 	}
 	let used = 0;
 	for (let index = leadingZeros; index < text.length; index++) {
 		let carry = BASE58_ALPHABET.indexOf(text[index]!);
 		if (carry < 0) {
-			return createErrorResult({ kind: "invalid-symbol", index });
+			return Result.fail({ kind: "invalid-symbol", index });
 		}
 		for (let byte = 0; byte < used; byte++) {
 			carry += output[byte]! * 58;
@@ -311,7 +324,7 @@ function decodeBase58Into(
 		}
 		while (carry > 0) {
 			if (used + leadingZeros === output.length) {
-				return createErrorResult({ kind: "output-too-small" });
+				return Result.fail({ kind: "output-too-small" });
 			}
 			output[used++] = carry & 255;
 			carry >>>= 8;
@@ -320,5 +333,5 @@ function decodeBase58Into(
 	output.subarray(0, used).reverse();
 	output.copyWithin(leadingZeros, 0, used);
 	output.fill(0, 0, leadingZeros);
-	return createSuccessResult(used + leadingZeros);
+	return Result.succeed(used + leadingZeros);
 }

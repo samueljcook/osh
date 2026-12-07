@@ -8,12 +8,11 @@ use queue::NativeQueueSourcePreparation;
 pub(crate) use queue::prepare_recorded_queue_source;
 
 use crate::contract::StateContractError;
-use crate::fleet::counter::engine::NativeCounterSourceStorage;
 use crate::fleet::lease::v10::source_store::{LeaseSourceStorageError, PgLeaseSourceStorage};
 use crate::fleet::lease::{LeaseSourceBridge, NativeLeaseSourceBindings};
 use crate::installation::control_state::InstallationControlError;
-use crate::kv::raw::engine::store::{NativeRawKvSourceStorage, NativeRawKvSourceStorageFields};
 use crate::queue::engine::NativeQueueSourceBindings;
+use crate::records::postgres::v10::PgV10PointSourceStorage;
 use std::sync::Arc;
 
 use super::admission::bindings::{
@@ -40,8 +39,8 @@ pub(crate) enum RuntimeSourceAdapters {
 
 /// The v10 adapter of each family that reads or moves v10 data.
 pub(crate) struct SourceAdapters {
-	pub(crate) counter: NativeCounterSourceStorage,
-	pub(super) raw_kv: NativeRawKvSourceStorage,
+	pub(crate) counter: PgV10PointSourceStorage,
+	pub(super) raw_kv: PgV10PointSourceStorage,
 	pub(crate) lease: NativeLeaseSourceBindings,
 	pub(crate) queue: Arc<NativeQueueSourceBindings>,
 	pub(super) fleet_scalar: PgRelocatingPointStorage,
@@ -68,90 +67,93 @@ impl RuntimeSourceAdapters {
 		} = fields;
 		let native = administration.native_bindings();
 		let control_component = administration.control_component();
-		run_transaction_read(pool, "db.native_runtime.prepare_storage", async |tx| {
-			let source_phase = installation.pin_source_if_present(tx).await?;
-			native.control().validate_existing(tx).await?;
-			let snapshot = native.control().read_pinned_shared(tx).await?;
-			let decoded = control_component
-				.decode_record(native.control().identity(), &snapshot)?
-				.ok_or(NativeSourcePreparationError::ControlAbsent)?;
-			let declaration = administration.declaration();
-			let policy = decoded
-				.state()
-				.component(declaration.identifier())
-				.ok_or(NativeSourcePreparationError::AdministrativePolicyAbsent)?;
-			let bound = declaration.bind(policy)?;
-			let bound_control = bound.bind_schema(control_component.schema())?;
-			control_component.require_bound_reader(&decoded, &bound_control)?;
-			administration.require_bound_policy(&bound)?;
-			let bound_backend = bound.bind_schema(administration.backend_schema().schema())?;
-			let route =
-				installation.verify_control(decoded.state(), source_phase, &bound_backend)?;
-			native
-				.participants()
-				.storage()
-				.validate_existing(tx)
+		run_transaction_read(
+			pool,
+			crate::contract::constants::DB_NATIVE_RUNTIME_PREPARE_STORAGE_LABEL,
+			async |tx| {
+				let source_phase = installation.pin_source_if_present(tx).await?;
+				native.control().validate_existing(tx).await?;
+				let snapshot = native.control().read_pinned_shared(tx).await?;
+				let decoded = control_component
+					.decode_record(native.control().identity(), &snapshot)?
+					.ok_or(NativeSourcePreparationError::ControlAbsent)?;
+				let declaration = administration.declaration();
+				let policy = decoded
+					.state()
+					.component(declaration.identifier())
+					.ok_or(NativeSourcePreparationError::AdministrativePolicyAbsent)?;
+				let bound = declaration.bind(policy)?;
+				let bound_control = bound.bind_schema(control_component.schema())?;
+				control_component.require_bound_reader(&decoded, &bound_control)?;
+				administration.require_bound_policy(&bound)?;
+				let bound_backend = bound.bind_schema(administration.backend_schema().schema())?;
+				let route =
+					installation.verify_control(decoded.state(), source_phase, &bound_backend)?;
+				native
+					.participants()
+					.storage()
+					.validate_existing(tx)
+					.await?;
+				if matches!(
+					route,
+					InstallationStorageRoute::NativeFresh
+						| InstallationStorageRoute::NativeImported
+				) {
+					return Ok(Self::Native);
+				}
+				let PgInstallationAdmissionBinding::Imported { source, .. } = installation else {
+					return Err(NativeSourcePreparationError::SourceMappingAbsent);
+				};
+				let queue = queue
+					.map(NativeQueueSourcePreparation::bind)
+					.ok_or(NativeSourcePreparationError::QueueSourceMappingAbsent)?;
+				installation.verify_queue_source_storage(
+					queue.storage.descriptor(),
+					queue.storage.native_storage(),
+				)?;
+				let fleet_scalar_placement = native.fleet_scalar();
+				let counter = PgRelocatingPointStorage::validate_existing(
+					native.counters().storage().clone(),
+					source.table(PgV10SourceRole::FleetState).clone(),
+					tx,
+				)
 				.await?;
-			if matches!(
-				route,
-				InstallationStorageRoute::NativeFresh | InstallationStorageRoute::NativeImported
-			) {
-				return Ok(Self::Native);
-			}
-			let PgInstallationAdmissionBinding::Imported { source, .. } = installation else {
-				return Err(NativeSourcePreparationError::SourceMappingAbsent);
-			};
-			let queue = queue
-				.map(NativeQueueSourcePreparation::bind)
-				.ok_or(NativeSourcePreparationError::QueueSourceMappingAbsent)?;
-			installation.verify_queue_source_storage(
-				queue.storage.descriptor(),
-				queue.storage.native_storage(),
-			)?;
-			let fleet_scalar_placement = native.fleet_scalar();
-			let counter = PgRelocatingPointStorage::validate_existing(
-				native.counters().storage().clone(),
-				source.table(PgV10SourceRole::FleetState).clone(),
-				tx,
-			)
-			.await?;
-			let fleet_scalar = counter
-				.rebind_existing_native(fleet_scalar_placement.storage().clone(), tx)
+				let fleet_scalar = counter
+					.rebind_existing_native(fleet_scalar_placement.storage().clone(), tx)
+					.await?;
+				installation.verify_fleet_scalar_source_pair(&fleet_scalar)?;
+				let raw_kv = PgRelocatingPointStorage::validate_existing(
+					native.raw_kv().storage().clone(),
+					source.table(PgV10SourceRole::RawKv).clone(),
+					tx,
+				)
 				.await?;
-			installation.verify_fleet_scalar_source_pair(&fleet_scalar)?;
-			let raw_kv = PgRelocatingPointStorage::validate_existing(
-				native.raw_kv().storage().clone(),
-				source.table(PgV10SourceRole::RawKv).clone(),
-				tx,
-			)
-			.await?;
-			let lease_source = crate::fleet::lease::StoreConfig::new_with_fencing_counter_table(
-				source.table(PgV10SourceRole::FleetClaims).clone(),
-				source.table(PgV10SourceRole::FleetFencing).clone(),
-				source.protocol().clone(),
-			);
-			let lease = PgLeaseSourceStorage::validate_existing(
-				&lease_source,
-				native.leases().storage().clone(),
-				native.leases().namespace().clone(),
-				tx,
-			)
-			.await?;
-			installation.verify_raw_source_storage(&raw_kv, native.raw_kv().namespace())?;
-			installation.verify_lease_source_storage(&lease, native.leases().namespace())?;
-			Ok(Self::Source(Box::new(SourceAdapters {
-				counter: NativeCounterSourceStorage::new(counter),
-				raw_kv: NativeRawKvSourceStorage::new(NativeRawKvSourceStorageFields {
-					relocation: raw_kv,
-				}),
-				lease: NativeLeaseSourceBindings {
-					storage: lease,
-					bridge: Arc::clone(lease_bridge),
-				},
-				queue,
-				fleet_scalar,
-			})))
-		})
+				let lease_source = crate::fleet::lease::StoreConfig::new_with_fencing_counter_table(
+					source.table(PgV10SourceRole::FleetClaims).clone(),
+					source.table(PgV10SourceRole::FleetFencing).clone(),
+					source.protocol().clone(),
+				);
+				let lease = PgLeaseSourceStorage::validate_existing(
+					&lease_source,
+					native.leases().storage().clone(),
+					native.leases().namespace().clone(),
+					tx,
+				)
+				.await?;
+				installation.verify_raw_source_storage(&raw_kv, native.raw_kv().namespace())?;
+				installation.verify_lease_source_storage(&lease, native.leases().namespace())?;
+				Ok(Self::Source(Box::new(SourceAdapters {
+					counter: PgV10PointSourceStorage::new(counter),
+					raw_kv: PgV10PointSourceStorage::new(raw_kv),
+					lease: NativeLeaseSourceBindings {
+						storage: lease,
+						bridge: Arc::clone(lease_bridge),
+					},
+					queue,
+					fleet_scalar,
+				})))
+			},
+		)
 		.await
 	}
 }

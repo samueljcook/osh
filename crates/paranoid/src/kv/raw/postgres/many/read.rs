@@ -13,7 +13,7 @@ use crate::db::{AuditedSqlBuilder, PgQualifiedTableName};
 use crate::kv::raw::model::many::RawManyReadResult;
 use crate::records::{RecordIdentity, RecordKey, StateTimestampMicros};
 
-const READ_RAW_MANY_LABEL: &str = "db.state_storage.read_raw_many";
+use crate::contract::constants::DB_STATE_STORAGE_READ_RAW_MANY_LABEL as READ_RAW_MANY_LABEL;
 type ReadRow = (
 	i64,
 	Bytea,
@@ -128,8 +128,11 @@ fn build_query(layout: &RawReadLayout<'_>) -> AuditedSql {
     SELECT input.key_bytes, input.ordinality::pg_catalog.int8 AS marker
     FROM pg_catalog.unnest($2::pg_catalog.bytea[]) WITH ORDINALITY input(key_bytes, ordinality)
 ), observation AS MATERIALIZED (
-    SELECT pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp())
-        OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8 AS observed_at,
+    SELECT "#,
+	);
+	sql.push_text(crate::contract::constants::PG_CLOCK_TIMESTAMP_UNIX_MICROS_SQL);
+	sql.push_text(
+		r#" AS observed_at,
         $1::pg_catalog.bytea AS requested_namespace
 )
 SELECT requested.marker, requested.key_bytes, record.native_namespace,

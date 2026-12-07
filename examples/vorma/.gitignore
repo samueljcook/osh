@@ -1,4 +1,5 @@
 **/client/vorma.gen.ts
+**/client/vorma.gen.ambient.d.ts
 dist/
 node_modules/
-server/target/
+target/

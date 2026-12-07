@@ -88,21 +88,25 @@ impl QueueAuxiliarySchemas {
 	pub(crate) fn new() -> Self {
 		Self {
 			active_dedupe: schema(
-				"paranoid.queue.active-dedupe",
+				crate::contract::constants::QUEUE_ACTIVE_DEDUPE_SCHEMA,
 				active_dedupe::decode,
 				active_dedupe::encode,
 			),
 			dead_letter: schema(
-				"paranoid.queue.dead-letter",
+				crate::contract::constants::QUEUE_DEAD_LETTER_SCHEMA,
 				dead_letter::decode,
 				dead_letter::encode,
 			),
 			original: schema(
-				"paranoid.queue.dead-letter-original",
+				crate::contract::constants::QUEUE_DEAD_LETTER_ORIGINAL_SCHEMA,
 				original::decode,
 				original::encode,
 			),
-			pause: schema("paranoid.queue.pause", pause::decode, pause::encode),
+			pause: schema(
+				crate::contract::constants::QUEUE_PAUSE_SCHEMA,
+				pause::decode,
+				pause::encode,
+			),
 		}
 	}
 	pub(in crate::queue) fn active_dedupe_schema(

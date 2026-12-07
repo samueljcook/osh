@@ -1,19 +1,22 @@
 //! Build metadata (`metadata.json`) assembly, `clientBuildId` hashing, and atomic publication.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 
-use primitives_rs::fs::{Dir, Durability, Permissions, RelativePath, WriteMode, WriteOptions};
+use primitives_rs::fs::WriteMode;
 use serde::Serialize;
 
 use crate::config::BuildMode;
-use crate::contract::DeclarationContractFile;
+use crate::contract::{
+	BUILD_METADATA_FORMAT_VERSION, BuildMetadataDocument, ClientModuleMetadata, DevCspMetadata,
+	RuntimeMode, is_valid_published_file_name,
+};
+use crate::declaration_contract::DeclarationContractFile;
 use crate::error::BuildError;
 use crate::public_assets::StaticPublicAssetProjection;
+use crate::publication::write_file_atomically;
 
-/// Matches `vorma::build_output::BUILD_METADATA_FORMAT_VERSION`.
-pub(crate) const BUILD_METADATA_FORMAT_VERSION: u32 = 1;
+pub(crate) type ServerBuildMetadata = BuildMetadataDocument;
 
 /// One published file under `<build_dir>/public/`.
 #[derive(Clone, Debug)]
@@ -23,69 +26,31 @@ pub(crate) struct PublishedOutputFile {
 	pub(crate) hash_hex: String,
 }
 
-/// One browser module's metadata projection in `metadata.json`.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ClientModuleMetadata {
-	pub(crate) import_url: String,
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub(crate) dep_urls: Vec<String>,
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub(crate) css_bundle_urls: Vec<String>,
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub(crate) referenced_static_public_asset_urls: Vec<String>,
-	#[serde(default, skip_serializing_if = "is_false")]
-	pub(crate) has_client_loader: bool,
-}
-
-fn is_false(value: &bool) -> bool {
-	!*value
-}
-
-/// Development-only CSP origins read by `crates/vorma`.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct DevCspMetadata {
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub(crate) module_server_origin: Option<String>,
-	pub(crate) events_origin: String,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub(crate) nonce: Option<String>,
-}
-
-/// Complete `metadata.json` document read by `crates/vorma`.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ServerBuildMetadata {
-	pub(crate) format_version: u32,
-	pub(crate) client_build_id: String,
-	pub(crate) declarations_hash: String,
-	pub(crate) runtime_mode: &'static str,
-	pub(crate) static_public_assets_serve_url_path_prefix: String,
-	pub(crate) static_public_asset_file_names: Vec<String>,
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub(crate) root_public_file_names: Vec<String>,
-	pub(crate) static_public_asset_urls: BTreeMap<String, String>,
-	pub(crate) critical_css: String,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub(crate) dev_head_html: Option<String>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub(crate) dev_body_prepend_html: Option<String>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub(crate) dev_body_html: Option<String>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub(crate) dev_csp: Option<DevCspMetadata>,
-	pub(crate) client_entry: ClientModuleMetadata,
-	pub(crate) client_views: BTreeMap<String, ClientModuleMetadata>,
-}
-
 /// Optional development HTML and CSP fields injected into `dist/dev/metadata.json`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub(crate) struct DevMetadataExtras {
 	pub(crate) dev_head_html: Option<String>,
-	pub(crate) dev_body_prepend_html: Option<String>,
 	pub(crate) dev_body_html: Option<String>,
 	pub(crate) dev_csp: Option<DevCspMetadata>,
+}
+
+/// Typed input hashed to compute `clientBuildId`.
+///
+/// Field declaration order is fixed alphabetically so the hash does not depend
+/// on `serde_json/preserve_order` feature unification across workspace crates.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BuildIdInput<'a> {
+	client_entry: &'a ClientModuleMetadata,
+	client_views: &'a BTreeMap<String, ClientModuleMetadata>,
+	critical_css: &'a str,
+	declarations_hash: &'a str,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	dev: Option<&'a DevMetadataExtras>,
+	files: &'a [(&'a str, &'a str)],
+	runtime_mode: RuntimeMode,
+	serve_prefix: &'a str,
+	version: u32,
 }
 
 /// Inputs for [`assemble_metadata`].
@@ -150,18 +115,9 @@ pub(crate) fn assemble_metadata(
 		files_by_name.insert(output.file_name.clone(), output);
 	}
 
-	for root_file in &public_assets.root_file_names {
-		validate_published_file_name(root_file)?;
-		if files_by_name.contains_key(root_file) {
-			return Err(BuildError::Publication(format!(
-				"root file conflicts with a hashed artifact: {root_file:?}"
-			)));
-		}
-	}
-
 	let runtime_mode = match mode {
-		BuildMode::Prod => "prod",
-		BuildMode::Dev => "dev",
+		BuildMode::Prod => RuntimeMode::Prod,
+		BuildMode::Dev => RuntimeMode::Dev,
 	};
 
 	let file_fingerprints: Vec<(&str, &str)> = files_by_name
@@ -169,17 +125,18 @@ pub(crate) fn assemble_metadata(
 		.map(|file| (file.url.as_str(), file.hash_hex.as_str()))
 		.collect();
 
-	let id_payload = serde_json::json!({
-		"version": 5,
-		"runtimeMode": runtime_mode,
-		"declarationsHash": contract.declarations_hash,
-		"servePrefix": serve_url_path_prefix,
-		"rootFiles": public_assets.root_file_names,
-		"criticalCss": critical_css,
-		"clientEntry": client_entry,
-		"clientViews": client_views,
-		"files": file_fingerprints,
-	});
+	let id_payload = BuildIdInput {
+		client_entry: &client_entry,
+		client_views: &client_views,
+		critical_css: &critical_css,
+		declarations_hash: &contract.declarations_hash,
+		// Each live dev runner has its own event listener and injects that origin into its document.
+		dev: (mode == BuildMode::Dev).then_some(&dev_extras),
+		files: &file_fingerprints,
+		runtime_mode,
+		serve_prefix: serve_url_path_prefix,
+		version: BUILD_METADATA_FORMAT_VERSION,
+	};
 	let id_bytes = serde_json::to_vec(&id_payload).map_err(|err| {
 		BuildError::Publication(format!("failed to serialize build ID input: {err}"))
 	})?;
@@ -192,16 +149,78 @@ pub(crate) fn assemble_metadata(
 		runtime_mode,
 		static_public_assets_serve_url_path_prefix: serve_url_path_prefix.to_owned(),
 		static_public_asset_file_names: files_by_name.keys().cloned().collect(),
-		root_public_file_names: public_assets.root_file_names.clone(),
 		static_public_asset_urls: public_assets.urls_by_key.clone(),
 		critical_css,
 		dev_head_html: dev_extras.dev_head_html,
-		dev_body_prepend_html: dev_extras.dev_body_prepend_html,
 		dev_body_html: dev_extras.dev_body_html,
 		dev_csp: dev_extras.dev_csp,
 		client_entry,
 		client_views,
 	})
+}
+
+/// Serializes `metadata.json` in canonical pretty-printed form with a trailing newline.
+pub(crate) fn serialize_metadata_pretty(
+	metadata: &ServerBuildMetadata,
+) -> Result<String, BuildError> {
+	let mut json = serde_json::to_string_pretty(metadata).map_err(|err| {
+		BuildError::Publication(format!("failed to serialize metadata.json: {err}"))
+	})?;
+	json.push('\n');
+	Ok(json)
+}
+
+/// Computes stylesheet URL replacements when only CSS bundle URLs changed
+/// between two builds and all JavaScript entry and dependency URLs remain
+/// identical. Returns `None` when any JavaScript module URL or view set changed.
+pub(crate) fn compute_css_link_replacements(
+	before: &ServerBuildMetadata,
+	after: &ServerBuildMetadata,
+) -> Option<Vec<(String, String)>> {
+	if before.client_entry.import_url != after.client_entry.import_url
+		|| before.client_entry.dep_urls != after.client_entry.dep_urls
+		|| before.client_views.len() != after.client_views.len()
+	{
+		return None;
+	}
+	let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
+	if !collect_css_url_diff(
+		&before.client_entry.css_bundle_urls,
+		&after.client_entry.css_bundle_urls,
+		&mut pairs,
+	) {
+		return None;
+	}
+	for (pattern, old_mod) in &before.client_views {
+		let new_mod = after.client_views.get(pattern)?;
+		if old_mod.import_url != new_mod.import_url || old_mod.dep_urls != new_mod.dep_urls {
+			return None;
+		}
+		if !collect_css_url_diff(
+			&old_mod.css_bundle_urls,
+			&new_mod.css_bundle_urls,
+			&mut pairs,
+		) {
+			return None;
+		}
+	}
+	Some(pairs.into_iter().collect())
+}
+
+fn collect_css_url_diff(
+	before: &[String],
+	after: &[String],
+	out: &mut BTreeSet<(String, String)>,
+) -> bool {
+	if before.len() != after.len() {
+		return false;
+	}
+	for (old_url, new_url) in before.iter().zip(after.iter()) {
+		if old_url != new_url {
+			out.insert((old_url.clone(), new_url.clone()));
+		}
+	}
+	true
 }
 
 /// Writes `metadata.json` atomically after verifying that every listed file exists in `public_dir`.
@@ -210,11 +229,7 @@ pub(crate) fn write_metadata_atomically(
 	public_dir: &Path,
 	metadata: &ServerBuildMetadata,
 ) -> Result<(), BuildError> {
-	for file_name in metadata
-		.static_public_asset_file_names
-		.iter()
-		.chain(metadata.root_public_file_names.iter())
-	{
+	for file_name in &metadata.static_public_asset_file_names {
 		let file_path = public_dir.join(file_name);
 		if !file_path.is_file() {
 			return Err(BuildError::Publication(format!(
@@ -225,49 +240,17 @@ pub(crate) fn write_metadata_atomically(
 		}
 	}
 
-	let parent = metadata_path
-		.parent()
-		.filter(|p| !p.as_os_str().is_empty())
-		.unwrap_or_else(|| Path::new("."));
-	fs::create_dir_all(parent).map_err(|err| BuildError::io(parent, err))?;
-
-	let mut json = serde_json::to_string_pretty(metadata).map_err(|err| {
-		BuildError::Publication(format!("failed to serialize metadata.json: {err}"))
-	})?;
-	json.push('\n');
-
-	let file_name = metadata_path.file_name().ok_or_else(|| {
-		BuildError::Publication(format!(
-			"metadata path must name a file: {}",
-			metadata_path.display()
-		))
-	})?;
-	let dir = Dir::open(parent).map_err(|err| BuildError::Publication(err.to_string()))?;
-	let rel =
-		RelativePath::new(file_name).map_err(|err| BuildError::Publication(err.to_string()))?;
-	dir.write_file_atomically(
-		&rel,
+	let json = serialize_metadata_pretty(metadata)?;
+	write_file_atomically(
+		metadata_path,
 		json.as_bytes(),
-		WriteOptions {
-			permissions: Permissions::PlatformDefault,
-			mode: WriteMode::Always,
-			durability: Durability::None,
-		},
+		WriteMode::Always,
+		BuildError::Publication,
 	)
-	.map_err(|err| {
-		BuildError::Publication(format!(
-			"could not atomically write {}: {err}",
-			metadata_path.display()
-		))
-	})?;
-	Ok(())
 }
 
 pub(crate) fn validate_published_file_name(file_name: &str) -> Result<(), BuildError> {
-	if file_name.is_empty()
-		|| file_name.split('/').any(|seg| {
-			seg.is_empty() || seg == "." || seg == ".." || seg.contains(['\\', ':', '\0'])
-		}) {
+	if !is_valid_published_file_name(file_name) {
 		return Err(BuildError::Publication(format!(
 			"published artifact name contains an invalid path segment: {file_name:?}"
 		)));

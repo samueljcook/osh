@@ -50,9 +50,9 @@ use crate::secret_bytes::{SecretBytes, allocate_byte_buffer};
 use super::password_record::{self, RecordFormat};
 
 const FORMAT: RecordFormat = RecordFormat {
-	prefix: b"PSVL\x02",
-	key_purpose: "primitives-rs.password-encrypted-value.v2",
-	context_purpose: b"primitives-rs/password-encrypted-value/v2",
+	prefix: crate::contract::CRYPTO_PASSWORD_ENCRYPTED_VALUE_V2_PREFIX,
+	key_purpose: crate::contract::CRYPTO_PASSWORD_ENCRYPTED_VALUE_V2_KEY_PURPOSE,
+	context_purpose: crate::contract::CRYPTO_PASSWORD_ENCRYPTED_VALUE_V2_CONTEXT_PURPOSE,
 };
 
 /// The largest supported plaintext payload, in bytes.

@@ -1,0 +1,15 @@
+{
+	"name": "vorma-effect-ui-example",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"gen": "cargo run --manifest-path ../build/Cargo.toml -- effect-ui gen",
+		"dev": "cargo run --manifest-path ../build/Cargo.toml -- effect-ui dev",
+		"build": "pnpm run gen && tsc -p client/tsconfig.json && cargo run --manifest-path ../build/Cargo.toml -- effect-ui build"
+	},
+	"devDependencies": {
+		"@vorma/client": "0.86.0-pre.11",
+		"effect": "^4.2.0",
+		"typescript": "^7.0.2"
+	}
+}

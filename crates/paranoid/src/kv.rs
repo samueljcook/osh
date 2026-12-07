@@ -134,10 +134,8 @@ pub struct AtomicMutationResult {
 
 pub(crate) mod document;
 mod error;
-mod keys;
 mod mutation;
 pub(crate) mod raw;
-mod validation;
 
 pub use error::{PageLimitError, TtlError};
 
@@ -222,4 +220,3 @@ pub use raw::state::{
 	ConditionalRawWriteResult, ObservedRawValue, RawLiveOrInitMutationResult, RawLiveOrInitValue,
 	RawValueObservation, RawWriteResult,
 };
-use validation::*;

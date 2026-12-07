@@ -333,11 +333,10 @@ impl Driver {
 				.await
 				.map(Some),
 				None => {
-					let deadline = Deadline::new_from_base(
-						tokio::time::Instant::now().into_std(),
+					let deadline = crate::upgrade::wait::deadline_after_positive_wait(
 						self.options.ending_wait_timeout(),
-					)
-					.map_err(|_| Arc::new(NativeUpgradeDriverError::LocalClockDomain))?;
+						Arc::new(NativeUpgradeDriverError::LocalClockDomain),
+					)?;
 					match tokio::time::timeout_at(
 						tokio_instant(deadline),
 						self.owner.wait_until_continuations_end(),
@@ -417,11 +416,10 @@ impl Driver {
 		}
 	}
 	async fn backoff(&self) -> Result<(), Arc<NativeUpgradeDriverError>> {
-		let until = Deadline::new_from_base(
-			tokio::time::Instant::now().into_std(),
+		let until = crate::upgrade::wait::deadline_after_positive_wait(
 			self.options.retry_interval(),
-		)
-		.map_err(|_| Arc::new(NativeUpgradeDriverError::LocalClockDomain))?;
+			Arc::new(NativeUpgradeDriverError::LocalClockDomain),
+		)?;
 		self.wait_until(until).await;
 		Ok(())
 	}
@@ -796,11 +794,10 @@ impl Driver {
 					self.count_transient(Arc::clone(&source))?;
 				}
 				if let Some(step) = step {
-					let until = Deadline::new_from_base(
-						tokio::time::Instant::now().into_std(),
+					let until = crate::upgrade::wait::deadline_after_positive_wait(
 						self.options.retry_interval(),
-					)
-					.map_err(|_| Arc::new(NativeUpgradeDriverError::LocalClockDomain))?;
+						Arc::new(NativeUpgradeDriverError::LocalClockDomain),
+					)?;
 					self.deferred.retain(|deferred| deferred.step != step);
 					self.deferred.push(DeferredStep { step, until });
 					Ok(())

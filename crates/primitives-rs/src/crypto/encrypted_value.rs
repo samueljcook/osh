@@ -6,9 +6,10 @@
 //! associated data. Rotation information identifies values that an application
 //! can rewrite under its newest key after successful decryption.
 //!
-//! Explicit JSON operations (`encrypt_json` and `decrypt_json`) use ordinary
-//! Serde JSON bytes inside the same envelope. Byte payloads can use any
-//! application-selected encoding; no serialization format is inferred.
+//! Explicit JSON operations (`encrypt_json` and `decrypt_json`, enabled by the
+//! `crypto-json` feature) use ordinary Serde JSON bytes inside the same envelope.
+//! Byte payloads can use any application-selected encoding; no serialization
+//! format is inferred.
 //! The [`envelope_len_for_plaintext_len`](super::encryption::envelope_len_for_plaintext_len)
 //! and [`max_plaintext_len_for_envelope_limit`](super::encryption::max_plaintext_len_for_envelope_limit)
 //! functions apply to the byte envelope. For JSON values, the plaintext length is
@@ -26,25 +27,6 @@
 //! let decrypted = parsed.decrypt_bytes(&keys, b"record:42")?;
 //! assert!(decrypted.key_match.is_latest());
 //! assert_eq!(decrypted.value.expose_secret(), b"value");
-//! # Ok(())
-//! # }
-//! ```
-//! A typed JSON value uses the same envelope:
-//!
-//! ```
-//! # fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! use primitives_rs::crypto::{Key32, keysets::derive_keyset_from_latest_first_keys};
-//! use primitives_rs::crypto::encrypted_value::{EncryptedValue, JsonEncryptInput};
-//! use serde::{Deserialize, Serialize};
-//! #[derive(Serialize, Deserialize)]
-//! struct Settings { theme: String }
-//! let keys = derive_keyset_from_latest_first_keys([Key32::generate()?], "settings.v1")?;
-//! let value = Settings { theme: "dark".to_owned() };
-//! let encrypted = EncryptedValue::encrypt_json(&keys, JsonEncryptInput {
-//!     value: &value, associated_data: b"account:42/schema:1",
-//! })?;
-//! let decoded = encrypted.decrypt_json(&keys, b"account:42/schema:1")?;
-//! assert_eq!(decoded.value.theme, "dark");
 //! # Ok(())
 //! # }
 //! ```

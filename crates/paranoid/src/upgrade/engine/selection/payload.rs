@@ -7,7 +7,7 @@ use crate::upgrade::policy::payload_reader::{
 use crate::upgrade::policy::payload_stage::{
 	PrimitivePayloadWriterStage, PrimitivePayloadWriterStageFields,
 };
-use crate::upgrade::work::payload_checkpoint::PayloadScanProgress;
+use crate::upgrade::work::ScanProgress;
 
 use super::{
 	NativeUpgradeScopePrerequisiteError, NativeUpgradeSelection, PgUpgradeStep,
@@ -68,9 +68,9 @@ pub(super) fn collect(
 		});
 		return;
 	}
-	if checkpoint.is_some_and(|checkpoint| {
-		matches!(checkpoint.progress(), PayloadScanProgress::Scanned { .. })
-	}) {
+	if checkpoint
+		.is_some_and(|checkpoint| matches!(checkpoint.progress(), ScanProgress::Scanned { .. }))
+	{
 		if let Err(source) =
 			PrimitivePayloadReaderCompletion::new(PrimitivePayloadReaderCompletionFields {
 				writer_stage: &stage,

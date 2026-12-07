@@ -1,15 +1,57 @@
 //! Strict complete targets and controller status/generation metadata.
 
+use std::borrow::Cow;
+
 use primitives_rs::encoding::decimal::parse_canonical_decimal;
 use primitives_rs::id::time_sortable::SORTABLE_ID_LEN;
-use primitives_rs::serialization::json::JsonDecodeFailureSummary;
+use primitives_rs::serialization::json::{JsonDecodeFailureSummary, deserialize_required_option};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::contract::policy_wire::ComponentPolicyWire;
+use crate::records::RecordKey;
 
 use super::super::policy::request::{PolicyUpgradeRequest, ScopesWire};
-use super::{CompleteUpgradeTarget, PgUpgradeStatus, SourceGoal, UpgradeWork, UpgradeWorkError};
+use super::{
+	CompleteUpgradeTarget, PgUpgradeStatus, ScanProgress, SourceGoal, UpgradeWork, UpgradeWorkError,
+};
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum ScanProgressWire<'a> {
+	Scanning {
+		#[serde(deserialize_with = "deserialize_required_option")]
+		after_key: Option<Cow<'a, [u8]>>,
+	},
+	Scanned {
+		#[serde(deserialize_with = "deserialize_required_option")]
+		last_key: Option<Cow<'a, [u8]>>,
+	},
+}
+
+impl<'a> ScanProgressWire<'a> {
+	pub(super) fn from_progress(progress: &'a ScanProgress) -> Self {
+		match progress {
+			ScanProgress::Scanning { after_key } => Self::Scanning {
+				after_key: after_key.as_ref().map(|key| Cow::Borrowed(key.as_bytes())),
+			},
+			ScanProgress::Scanned { last_key } => Self::Scanned {
+				last_key: last_key.as_ref().map(|key| Cow::Borrowed(key.as_bytes())),
+			},
+		}
+	}
+
+	pub(super) fn into_progress(self) -> ScanProgress {
+		match self {
+			Self::Scanning { after_key } => ScanProgress::Scanning {
+				after_key: after_key.map(|key| RecordKey::new(key.into_owned())),
+			},
+			Self::Scanned { last_key } => ScanProgress::Scanned {
+				last_key: last_key.map(|key| RecordKey::new(key.into_owned())),
+			},
+		}
+	}
+}
 
 mod document;
 mod payload;
@@ -21,9 +63,6 @@ use document::DocumentCheckpointWire;
 use payload::PayloadCheckpointWire;
 use v10::SourceCheckpointWire;
 use verification::DocumentVerificationWire;
-
-#[cfg(test)]
-mod tests;
 
 const TARGET_VERSION: u32 = 1;
 const WORK_VERSION: u32 = 1;
@@ -155,6 +194,11 @@ enum WorkKind {
 	InstallationUpgradeWork,
 }
 
+/// Wire representation of persisted installation upgrade work.
+/// Published `0.0.1-pre.10` through `0.0.1-pre.12` runtimes write `version: 1` when
+/// `queue_job_checkpoint` is absent and `version: 2` when `queue_job_checkpoint` is present, and
+/// live control rows retain `version: 1` records. Preserve decoding of both versions for
+/// zero-downtime rolling upgrades and existing control records.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct WorkWire<'a> {

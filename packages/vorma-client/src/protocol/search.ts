@@ -1,10 +1,6 @@
-import {
-	callWithResult,
-	createErrorResult,
-	createSuccessResult,
-	type Result,
-} from "primitives-ts/results";
-import { checkWellFormedUnicode } from "./path.js";
+import * as Result from "effect/Result";
+import { SEARCH_WIRE_PROTOCOL } from "./contract.ts";
+import { checkWellFormedUnicode } from "./path.ts";
 
 /*
 The search-parameter grammar over plain JSON values. Dots in a key separate
@@ -18,32 +14,31 @@ field of another type is missing. Empty entries of an array or a record are
 dropped.
 
 The name `vorma-json` belongs to Vorma's wire protocol: the client sets and
-strips it on page reads, and the server removes it from a page's query. The
-name `dpl` belongs to Vercel's skew protection, and it is reserved only while
-skew protection is on, which is when the server sends the client a deployment
-ID: the client then sets and strips `dpl` as well, and the server removes it. A
-top-level key with a reserved name cannot reach an application, so `buildHref`
-(`href.ts`) reports a query that carries one as an error, and the server
-rejects a search shape that declares one.
+strips it on page reads, and the server removes it from a page's query. A
+top-level key with that reserved name cannot reach an application, so `buildHref`
+(`href.ts`) reports a query that carries it as an error, and the server rejects a
+search shape that declares it.
 
 The Rust server (`crates/vorma/src/search.rs`) parses the same grammar. Each
 shape that it derives is a shape here, and the serializer spells every JSON
 value the way that the Rust parser reads it.
 */
 
-const ESCAPE_PREFIX = "~";
-const KEY_SEPARATOR = ".";
-const ESCAPED_TILDE = "~0";
-const ESCAPED_KEY_SEPARATOR = "~1";
-const EMPTY_KEY_SEGMENT = "~2";
-const NULL_MARKER = "~n";
-const EMPTY_ARRAY_MARKER = "~a";
-const EMPTY_OBJECT_MARKER = "~o";
-const ESCAPED_SCALAR_PREFIX = "~s";
+const {
+	escapePrefix: ESCAPE_PREFIX,
+	keySeparator: KEY_SEPARATOR,
+	escapedTilde: ESCAPED_TILDE,
+	escapedKeySeparator: ESCAPED_KEY_SEPARATOR,
+	emptyKeySegment: EMPTY_KEY_SEGMENT,
+	nullMarker: NULL_MARKER,
+	emptyArrayMarker: EMPTY_ARRAY_MARKER,
+	emptyObjectMarker: EMPTY_OBJECT_MARKER,
+	escapedScalarPrefix: ESCAPED_SCALAR_PREFIX,
+} = SEARCH_WIRE_PROTOCOL;
 
 type Presence = { readonly optional?: true; readonly nullable?: true };
 
-/** The URL description of a scalar: the `search_shape` form that the server sends. */
+/** The URL description of a scalar: the `searchShape` form that the server sends. */
 export type SearchScalarShape = Presence & {
 	readonly kind: "scalar";
 	readonly type: "string" | "number" | "boolean";
@@ -58,12 +53,10 @@ export type SearchShape =
 	  })
 	| (Presence & {
 			readonly kind: "array";
-			readonly collection: "array";
 			readonly item: SearchScalarShape;
 	  })
 	| (Presence & {
 			readonly kind: "record";
-			readonly collection: "record";
 			readonly key: SearchScalarShape;
 			readonly value: SearchShape;
 	  });
@@ -82,19 +75,32 @@ export type SearchSerializeError = {
 	readonly msg: string;
 };
 
-function failMissingSearchParam(path: string): Result<never, SearchParseError> {
-	return createErrorResult({ kind: "missing-search-param", path });
+function failMissingSearchParam(
+	path: string,
+): Result.Result<never, SearchParseError> {
+	return Result.fail({ kind: "missing-search-param", path });
 }
 
 function failInvalidSearchParam(input: {
 	readonly path: string;
 	readonly expected: string;
-}): Result<never, SearchParseError> {
-	return createErrorResult({
+}): Result.Result<never, SearchParseError> {
+	return Result.fail({
 		kind: "invalid-search-param",
 		path: input.path,
 		expected: input.expected,
 	});
+}
+
+/** Whether `value` is a plain object with `Object.prototype` or a null prototype. */
+export function checkPlainObject(
+	value: unknown,
+): value is Record<string, unknown> {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) {
+		return false;
+	}
+	const prototype: unknown = Object.getPrototypeOf(value);
+	return prototype === Object.prototype || prototype === null;
 }
 
 function checkRecord(
@@ -103,13 +109,13 @@ function checkRecord(
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Checks the structure of a `search_shape` that the server sent. */
+/** Checks the structure of a `searchShape` that the server sent. */
 export function readSearchShape(
 	value: unknown,
 	path = "$",
-): Result<SearchShape, string> {
+): Result.Result<SearchShape, string> {
 	if (!checkRecord(value)) {
-		return createErrorResult(`${path} must be an object`);
+		return Result.fail(`${path} must be an object`);
 	}
 	const presence: { optional?: true; nullable?: true } = {};
 	if (value["optional"] === true) {
@@ -119,24 +125,22 @@ export function readSearchShape(
 		presence.nullable = true;
 	}
 	switch (value["kind"]) {
-		case "scalar": {
-			const scalar = readScalarShape(value, path);
-			return scalar;
-		}
+		case "scalar":
+			return readScalarShape(value, path);
 		case "object": {
 			const fields = value["fields"];
 			if (!checkRecord(fields)) {
-				return createErrorResult(`${path}.fields must be an object`);
+				return Result.fail(`${path}.fields must be an object`);
 			}
 			const read: Record<string, SearchShape> = Object.create(null);
 			for (const [name, field] of Object.entries(fields)) {
 				const shape = readSearchShape(field, `${path}.fields.${name}`);
-				if (shape.kind === "error") {
-					return shape;
+				if (Result.isFailure(shape)) {
+					return Result.fail(shape.failure);
 				}
-				read[name] = shape.value;
+				read[name] = shape.success;
 			}
-			return createSuccessResult({
+			return Result.succeed({
 				kind: "object",
 				fields: read,
 				...presence,
@@ -144,52 +148,46 @@ export function readSearchShape(
 		}
 		case "array": {
 			const item = readScalarShape(value["item"], `${path}.item`);
-			if (item.kind === "error") {
-				return item;
+			if (Result.isFailure(item)) {
+				return Result.fail(item.failure);
 			}
-			return createSuccessResult({
+			return Result.succeed({
 				kind: "array",
-				collection: "array",
-				item: item.value,
+				item: item.success,
 				...presence,
 			});
 		}
 		case "record": {
 			const key = readScalarShape(value["key"], `${path}.key`);
-			if (key.kind === "error") {
-				return key;
+			if (Result.isFailure(key)) {
+				return Result.fail(key.failure);
 			}
 			const entry = readSearchShape(value["value"], `${path}.value`);
-			if (entry.kind === "error") {
-				return entry;
+			if (Result.isFailure(entry)) {
+				return Result.fail(entry.failure);
 			}
-			return createSuccessResult({
+			return Result.succeed({
 				kind: "record",
-				collection: "record",
-				key: key.value,
-				value: entry.value,
+				key: key.success,
+				value: entry.success,
 				...presence,
 			});
 		}
 		default:
-			return createErrorResult(
-				`${path}.kind must be a search shape kind`,
-			);
+			return Result.fail(`${path}.kind must be a search shape kind`);
 	}
 }
 
 function readScalarShape(
 	value: unknown,
 	path: string,
-): Result<SearchScalarShape, string> {
+): Result.Result<SearchScalarShape, string> {
 	if (!checkRecord(value) || value["kind"] !== "scalar") {
-		return createErrorResult(`${path} must be a scalar shape`);
+		return Result.fail(`${path} must be a scalar shape`);
 	}
 	const type = value["type"];
 	if (type !== "string" && type !== "number" && type !== "boolean") {
-		return createErrorResult(
-			`${path}.type must be string, number, or boolean`,
-		);
+		return Result.fail(`${path}.type must be string, number, or boolean`);
 	}
 	const values = value["values"];
 	if (
@@ -197,9 +195,9 @@ function readScalarShape(
 		(!Array.isArray(values) ||
 			!values.every((entry) => typeof entry === "string"))
 	) {
-		return createErrorResult(`${path}.values must be an array of strings`);
+		return Result.fail(`${path}.values must be an array of strings`);
 	}
-	return createSuccessResult({
+	return Result.succeed({
 		kind: "scalar",
 		type,
 		...(values === undefined
@@ -261,7 +259,7 @@ function appendKey(input: {
 export function parseSearch(input: {
 	readonly shape: SearchShape;
 	readonly params: URLSearchParams;
-}): Result<unknown, SearchParseError> {
+}): Result.Result<unknown, SearchParseError> {
 	return createQueryIndex([...input.params]).parse({
 		shape: input.shape,
 		path: "",
@@ -292,7 +290,7 @@ type ParsePosition<Shape extends SearchShape = SearchShape> = {
 type QueryIndex = {
 	readonly parse: (
 		position: ParsePosition,
-	) => Result<unknown, SearchParseError>;
+	) => Result.Result<unknown, SearchParseError>;
 };
 
 /**
@@ -392,7 +390,7 @@ function createQueryIndex(
 	}
 	function parseObject(
 		position: ParsePosition<Extract<SearchShape, { kind: "object" }>>,
-	): Result<unknown, SearchParseError> {
+	): Result.Result<unknown, SearchParseError> {
 		const { path, node } = position;
 		const entered = getEnteredValues(node);
 		if (
@@ -417,16 +415,16 @@ function createQueryIndex(
 				continue;
 			}
 			const parsed = parse(field);
-			if (parsed.kind === "error") {
-				return parsed;
+			if (Result.isFailure(parsed)) {
+				return Result.fail(parsed.failure);
 			}
-			setOwn(object, name, parsed.value);
+			setOwn(object, name, parsed.success);
 		}
-		return createSuccessResult(object);
+		return Result.succeed(object);
 	}
 	function parseArray(
 		position: ParsePosition<Extract<SearchShape, { kind: "array" }>>,
-	): Result<unknown, SearchParseError> {
+	): Result.Result<unknown, SearchParseError> {
 		const { path, node } = position;
 		const item = position.shape.item;
 		const entered = getEnteredValues(node);
@@ -434,7 +432,7 @@ function createQueryIndex(
 			entered.length === 0 ||
 			(entered.length === 1 && entered[0] === EMPTY_ARRAY_MARKER)
 		) {
-			return createSuccessResult([]);
+			return Result.succeed([]);
 		}
 		if (entered.includes(EMPTY_ARRAY_MARKER)) {
 			return failInvalidSearchParam({
@@ -445,16 +443,16 @@ function createQueryIndex(
 		const items: Array<unknown> = [];
 		for (const raw of entered) {
 			const parsed = parseScalar({ scalar: item, raw, path });
-			if (parsed.kind === "error") {
-				return parsed;
+			if (Result.isFailure(parsed)) {
+				return Result.fail(parsed.failure);
 			}
-			items.push(parsed.value);
+			items.push(parsed.success);
 		}
-		return createSuccessResult(items);
+		return Result.succeed(items);
 	}
 	function parseRecord(
 		position: ParsePosition<Extract<SearchShape, { kind: "record" }>>,
-	): Result<unknown, SearchParseError> {
+	): Result.Result<unknown, SearchParseError> {
 		const { path, node } = position;
 		const keyValues = position.shape.key.values;
 		const entered = getEnteredValues(node);
@@ -463,7 +461,7 @@ function createQueryIndex(
 			entered[0] === EMPTY_OBJECT_MARKER &&
 			!checkChildren(node)
 		) {
-			return createSuccessResult({});
+			return Result.succeed({});
 		}
 		if (entered.length > 0) {
 			return failInvalidSearchParam({
@@ -477,10 +475,10 @@ function createQueryIndex(
 				continue;
 			}
 			const key = decodeKeySegment({ encoded: segment, path });
-			if (key.kind === "error") {
-				return key;
+			if (Result.isFailure(key)) {
+				return Result.fail(key.failure);
 			}
-			if (keyValues !== undefined && !keyValues.includes(key.value)) {
+			if (keyValues !== undefined && !keyValues.includes(key.success)) {
 				return failInvalidSearchParam({
 					path,
 					expected: "a declared enum variant",
@@ -495,27 +493,29 @@ function createQueryIndex(
 				continue;
 			}
 			const parsed = parse(entry);
-			if (parsed.kind === "error") {
-				return parsed;
+			if (Result.isFailure(parsed)) {
+				return Result.fail(parsed.failure);
 			}
-			setOwn(record, key.value, parsed.value);
+			setOwn(record, key.success, parsed.success);
 		}
-		return createSuccessResult(record);
+		return Result.succeed(record);
 	}
-	function parse(position: ParsePosition): Result<unknown, SearchParseError> {
+	function parse(
+		position: ParsePosition,
+	): Result.Result<unknown, SearchParseError> {
 		const { shape, path, node } = position;
 		if (shape.nullable === true) {
 			if (!checkPresent(position)) {
-				return createSuccessResult(null);
+				return Result.succeed(null);
 			}
 			const exact = getValuesAt(node);
 			if (shape.kind === "scalar") {
 				if (exact[0] === NULL_MARKER) {
-					return createSuccessResult(null);
+					return Result.succeed(null);
 				}
 			} else if (exact.includes(NULL_MARKER)) {
 				return exact.length === 1 && !checkChildren(node)
-					? createSuccessResult(null)
+					? Result.succeed(null)
 					: failInvalidSearchParam({
 							path,
 							expected: "an unambiguous null marker",
@@ -549,33 +549,33 @@ function parseScalar(input: {
 	readonly scalar: SearchScalarShape;
 	readonly raw: string;
 	readonly path: string;
-}): Result<unknown, SearchParseError> {
+}): Result.Result<unknown, SearchParseError> {
 	const { scalar, raw, path } = input;
 	if (raw === NULL_MARKER && scalar.nullable === true) {
-		return createSuccessResult(null);
+		return Result.succeed(null);
 	}
 	const text = decodeScalar({ raw, path });
-	if (text.kind === "error") {
-		return text;
+	if (Result.isFailure(text)) {
+		return Result.fail(text.failure);
 	}
 	switch (scalar.type) {
 		case "string":
 			return scalar.values !== undefined &&
-				!scalar.values.includes(text.value)
+				!scalar.values.includes(text.success)
 				? failInvalidSearchParam({
 						path,
 						expected: "a declared enum variant",
 					})
-				: createSuccessResult(text.value);
+				: Result.succeed(text.success);
 		case "boolean": {
 			// The serializer writes true and false. Forms and people also write 1
 			// and 0, and a checked checkbox without a value attribute sends on.
-			const lower = text.value.toLowerCase();
+			const lower = text.success.toLowerCase();
 			if (lower === "true" || lower === "1" || lower === "on") {
-				return createSuccessResult(true);
+				return Result.succeed(true);
 			}
 			if (lower === "false" || lower === "0") {
-				return createSuccessResult(false);
+				return Result.succeed(false);
 			}
 			return failInvalidSearchParam({
 				path,
@@ -583,7 +583,7 @@ function parseScalar(input: {
 			});
 		}
 		case "number":
-			return parseNumber({ text: text.value, path });
+			return parseNumber({ text: text.success, path });
 	}
 }
 
@@ -592,22 +592,22 @@ const DECIMAL_NUMBER = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 function parseNumber(input: {
 	readonly text: string;
 	readonly path: string;
-}): Result<number, SearchParseError> {
+}): Result.Result<number, SearchParseError> {
 	const { text, path } = input;
 	const number = DECIMAL_NUMBER.test(text) ? Number(text) : Number.NaN;
 	// Adding zero turns negative zero into zero, as the shared vectors require.
 	return Number.isFinite(number)
-		? createSuccessResult(number + 0)
+		? Result.succeed(number + 0)
 		: failInvalidSearchParam({ path, expected: "a finite decimal number" });
 }
 
 function decodeKeySegment(input: {
 	readonly encoded: string;
 	readonly path: string;
-}): Result<string, SearchParseError> {
+}): Result.Result<string, SearchParseError> {
 	const { encoded, path } = input;
 	if (encoded === EMPTY_KEY_SEGMENT) {
-		return createSuccessResult("");
+		return Result.succeed("");
 	}
 	let decoded = "";
 	for (let index = 0; index < encoded.length; index++) {
@@ -629,19 +629,19 @@ function decodeKeySegment(input: {
 			});
 		}
 	}
-	return createSuccessResult(decoded);
+	return Result.succeed(decoded);
 }
 
 function decodeScalar(input: {
 	readonly raw: string;
 	readonly path: string;
-}): Result<string, SearchParseError> {
+}): Result.Result<string, SearchParseError> {
 	const { raw, path } = input;
 	if (raw.startsWith(ESCAPED_SCALAR_PREFIX)) {
 		const escaped = raw.slice(ESCAPED_SCALAR_PREFIX.length);
 		// The escape alone is the empty string.
 		return escaped === "" || escaped.startsWith(ESCAPE_PREFIX)
-			? createSuccessResult(escaped)
+			? Result.succeed(escaped)
 			: failInvalidSearchParam({
 					path,
 					expected: "a well-formed escaped scalar",
@@ -652,7 +652,7 @@ function decodeScalar(input: {
 				path,
 				expected: "a scalar, not a reserved marker",
 			})
-		: createSuccessResult(raw);
+		: Result.succeed(raw);
 }
 
 /**
@@ -667,9 +667,9 @@ function decodeScalar(input: {
  */
 export function serializeSearch(
 	value: unknown,
-): Result<string, SearchSerializeError> {
+): Result.Result<string, SearchSerializeError> {
 	const entries: Array<readonly [string, string]> = [];
-	const written = callWithResult(() => {
+	const written = Result.try(() => {
 		return appendValue({
 			entries,
 			key: "",
@@ -678,27 +678,27 @@ export function serializeSearch(
 			ancestors: new Set(),
 		});
 	});
-	if (written.kind === "error") {
+	if (Result.isFailure(written)) {
 		return failUnsupportedSearchValue(
 			[],
 			"Search values could not be read or serialized.",
 		);
 	}
-	if (written.value.kind === "error") {
-		return written.value;
+	if (Result.isFailure(written.success)) {
+		return Result.fail(written.success.failure);
 	}
 	const params = new URLSearchParams();
 	for (const [key, item] of entries) {
 		params.append(key, item);
 	}
-	return createSuccessResult(params.toString());
+	return Result.succeed(params.toString());
 }
 
 function failUnsupportedSearchValue(
 	path: ReadonlyArray<string | number>,
 	msg: string,
-): Result<never, SearchSerializeError> {
-	return createErrorResult({
+): Result.Result<never, SearchSerializeError> {
+	return Result.fail({
 		kind: "unsupported-search-value",
 		path: path.join("."),
 		msg,
@@ -711,16 +711,16 @@ function appendValue(input: {
 	readonly path: ReadonlyArray<string | number>;
 	readonly value: unknown;
 	readonly ancestors: Set<object>;
-}): Result<void, SearchSerializeError> {
+}): Result.Result<void, SearchSerializeError> {
 	const { entries, key, path, value, ancestors } = input;
 	if (value === null) {
 		entries.push([key, NULL_MARKER]);
-		return createSuccessResult(undefined);
+		return Result.succeed(undefined);
 	}
 	switch (typeof value) {
 		case "boolean":
 			entries.push([key, String(value)]);
-			return createSuccessResult(undefined);
+			return Result.succeed(undefined);
 		case "number":
 			if (!Number.isFinite(value)) {
 				return failUnsupportedSearchValue(
@@ -729,9 +729,9 @@ function appendValue(input: {
 				);
 			}
 			entries.push([key, String(value)]);
-			return createSuccessResult(undefined);
+			return Result.succeed(undefined);
 		case "string": {
-			if (checkWellFormedUnicode(value).kind === "error") {
+			if (Result.isFailure(checkWellFormedUnicode(value))) {
 				return failUnsupportedSearchValue(
 					path,
 					"strings must be well-formed Unicode",
@@ -744,7 +744,7 @@ function appendValue(input: {
 					? ESCAPED_SCALAR_PREFIX
 					: escapeSearchScalarText(value),
 			]);
-			return createSuccessResult(undefined);
+			return Result.succeed(undefined);
 		}
 		case "object":
 			break;
@@ -762,7 +762,7 @@ function appendValue(input: {
 		if (value.length === 0) {
 			entries.push([key, EMPTY_ARRAY_MARKER]);
 			ancestors.delete(value);
-			return createSuccessResult(undefined);
+			return Result.succeed(undefined);
 		}
 		for (const [index, item] of value.entries()) {
 			if (item === undefined) {
@@ -786,15 +786,14 @@ function appendValue(input: {
 				value: item,
 				ancestors,
 			});
-			if (written.kind === "error") {
-				return written;
+			if (Result.isFailure(written)) {
+				return Result.fail(written.failure);
 			}
 		}
 		ancestors.delete(value);
-		return createSuccessResult(undefined);
+		return Result.succeed(undefined);
 	}
-	const prototype = Object.getPrototypeOf(value);
-	if (prototype !== Object.prototype && prototype !== null) {
+	if (!checkPlainObject(value)) {
 		return failUnsupportedSearchValue(
 			path,
 			"only plain objects have a URL spelling",
@@ -806,13 +805,13 @@ function appendValue(input: {
 	if (fields.length === 0) {
 		entries.push([key, EMPTY_OBJECT_MARKER]);
 		ancestors.delete(value);
-		return createSuccessResult(undefined);
+		return Result.succeed(undefined);
 	}
 	fields.sort(([left], [right]) =>
 		left < right ? -1 : left > right ? 1 : 0,
 	);
 	for (const [name, child] of fields) {
-		if (checkWellFormedUnicode(name).kind === "error") {
+		if (Result.isFailure(checkWellFormedUnicode(name))) {
 			return failUnsupportedSearchValue(
 				[...path, name],
 				"field names must be well-formed Unicode",
@@ -828,10 +827,10 @@ function appendValue(input: {
 			value: child,
 			ancestors,
 		});
-		if (written.kind === "error") {
-			return written;
+		if (Result.isFailure(written)) {
+			return Result.fail(written.failure);
 		}
 	}
 	ancestors.delete(value);
-	return createSuccessResult(undefined);
+	return Result.succeed(undefined);
 }

@@ -1,19 +1,14 @@
-import {
-	callWithResult,
-	createErrorResult,
-	createSuccessResult,
-	type Result,
-} from "primitives-ts/results";
-import type { ClientCtx, RendererOwnership } from "./ctx.js";
+import * as Result from "effect/Result";
+import type { ClientCtx, RendererOwnership } from "./ctx.ts";
 
 function getRendererOwnership(ctx: ClientCtx): RendererOwnership {
 	return ctx.rendererOwnership;
 }
 
 function unmount(unmountFn: () => void): void {
-	const result = callWithResult(unmountFn);
-	if (result.kind === "error") {
-		console.error("The renderer could not unmount.", result.error);
+	const result = Result.try(unmountFn);
+	if (Result.isFailure(result)) {
+		console.error("The renderer could not unmount.", result.failure);
 	}
 }
 
@@ -21,32 +16,32 @@ function unmount(unmountFn: () => void): void {
 export function mountRenderer(
 	ctx: ClientCtx,
 	root: HTMLElement,
-): Result<void, unknown> {
+): Result.Result<void, unknown> {
 	if (ctx.rendererOwnership.kind !== "unmounted") {
-		return createErrorResult(
+		return Result.fail(
 			new Error("The renderer cannot mount in its ownership state."),
 		);
 	}
 	const mounting = { kind: "mounting" } as const;
 	ctx.rendererOwnership = mounting;
-	const mounted = callWithResult(() => ctx.renderer.mountRoot(root));
+	const mounted = Result.try(() => ctx.renderer.mountRoot(root));
 	const ownership = getRendererOwnership(ctx);
 	if (ownership.kind === "closing") {
 		ctx.rendererOwnership = { kind: "closed" };
-		if (mounted.kind === "ok") {
-			unmount(mounted.value);
+		if (Result.isSuccess(mounted)) {
+			unmount(mounted.success);
 		}
 		ownership.finishFn();
-		return createErrorResult(
+		return Result.fail(
 			new Error("The client was disposed while its renderer mounted."),
 		);
 	}
-	if (mounted.kind === "error") {
+	if (Result.isFailure(mounted)) {
 		ctx.rendererOwnership = { kind: "unmounted" };
-		return mounted;
+		return Result.fail(mounted.failure);
 	}
-	ctx.rendererOwnership = { kind: "mounted", unmountFn: mounted.value };
-	return createSuccessResult(undefined);
+	ctx.rendererOwnership = { kind: "mounted", unmountFn: mounted.success };
+	return Result.succeed(undefined);
 }
 
 /** Output resources remain owned until a pending mount returns and its root unmounts. */

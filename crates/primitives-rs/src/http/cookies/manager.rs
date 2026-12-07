@@ -39,6 +39,9 @@
 //! # }
 //! ```
 
+use crate::contract::{
+	COOKIE_PREFIX_DEV, COOKIE_PREFIX_HOST, COOKIE_PREFIX_SECURE, COOKIE_SCOPE_AD_DOMAIN,
+};
 pub use crate::http::cookies::headers::{
 	CookieError, MAX_COOKIE_HEADER_SIZE, MAX_SET_COOKIE_SIZE, RequestCookies,
 };
@@ -149,7 +152,7 @@ impl CookieManager {
 	/// when the manager must encrypt typed values.
 	pub fn define_cookie(&self, config: CookieConfig) -> Result<CookieDefinition, CookieError> {
 		validate_name(&config.name)?;
-		if ["__Host-", "__Dev-", "__Secure-"]
+		if [COOKIE_PREFIX_HOST, COOKIE_PREFIX_DEV, COOKIE_PREFIX_SECURE]
 			.iter()
 			.any(|prefix| has_prefix_ignoring_ascii_case(&config.name, prefix))
 		{
@@ -172,7 +175,11 @@ impl CookieManager {
 			CookieScope::HostOnly => (
 				format!(
 					"{}{}",
-					if secure { "__Host-" } else { "__Dev-" },
+					if secure {
+						COOKIE_PREFIX_HOST
+					} else {
+						COOKIE_PREFIX_DEV
+					},
 					config.name
 				),
 				"/".to_owned(),
@@ -383,11 +390,14 @@ impl CookieDefinition {
 	}
 	fn associated_data(&self) -> Vec<u8> {
 		let prefix_and_partition = [
-			u8::from(self.name.starts_with("__Host-") || self.name.starts_with("__Dev-")),
+			u8::from(
+				self.name.starts_with(COOKIE_PREFIX_HOST)
+					|| self.name.starts_with(COOKIE_PREFIX_DEV),
+			),
 			u8::from(self.transport.is_partitioned()),
 		];
 		crate::bytes::encode_length_prefixed([
-			b"primitives-rs/cookies/v1/scope".as_slice(),
+			COOKIE_SCOPE_AD_DOMAIN,
 			self.name.as_bytes(),
 			self.path.as_bytes(),
 			self.domain.as_deref().unwrap_or("").as_bytes(),

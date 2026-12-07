@@ -17,9 +17,9 @@ use crate::fleet::lease::state::{
 use crate::fleet::lease::{FencingToken, HolderId, LeaseKey, Token};
 use crate::records::{RecordMetadata, StateTimestampMicros};
 
-const LEASE_SOURCE_COMPONENT: &str = "paranoid.lease.source.v10";
-const LEASE_SOURCE_SEMANTICS: &str = "paranoid.lease.source.v10.import.v1";
-const LEASE_SOURCE_SQL_SEMANTICS: &str = "paranoid.lease.source.v10.sql.v1";
+use crate::contract::constants::{
+	LEASE_SOURCE_COMPONENT, LEASE_SOURCE_SEMANTICS, LEASE_SOURCE_SQL_SEMANTICS,
+};
 
 /// Exact source timestamp domain; adapters must use numeric microseconds, without rounding.
 /// The variant order implements numerical comparison, including the two infinities.

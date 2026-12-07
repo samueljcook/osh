@@ -306,30 +306,3 @@ impl<R: Read> Read for CooperativeReader<'_, '_, R> {
 		self.operation.read(&mut self.reader, &mut buffer[..size])
 	}
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn progress_overflow_stops_without_wrapping_or_reporting_a_false_count() {
-		let mut operation = IoOperation::new(IoOperationOptions {
-			on_progress_fn: Some(Box::new(|_| panic!("overflow must not report progress"))),
-		});
-		operation.bytes_read = u64::MAX - 1;
-		let cancellation = operation.cancellation_handle();
-		let mut source = &b"abc"[..];
-		let error = operation.read(&mut source, &mut [0; 2]).unwrap_err();
-		assert!(matches!(
-			error.get_ref().unwrap().downcast_ref::<IoControlError>(),
-			Some(IoControlError::ProgressOverflow)
-		));
-		assert_eq!(operation.bytes_read(), u64::MAX - 1);
-		assert!(matches!(
-			operation.check_cancellation(),
-			Err(IoControlError::Stopped)
-		));
-		assert_eq!(source, b"c");
-		assert_eq!(cancellation.cancel(), CancelOutcome::TooLate);
-	}
-}

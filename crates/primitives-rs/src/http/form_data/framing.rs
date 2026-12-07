@@ -205,9 +205,15 @@ fn parse_headers(bytes: &[u8]) -> Result<PartHeaders, FormDecodeError> {
 	let mut disposition = None;
 	let mut content_type = None;
 	for line in lines {
-		let slot = if line.name.eq_ignore_ascii_case("content-disposition") {
+		let slot = if line
+			.name
+			.eq_ignore_ascii_case(http::header::CONTENT_DISPOSITION.as_str())
+		{
 			&mut disposition
-		} else if line.name.eq_ignore_ascii_case("content-type") {
+		} else if line
+			.name
+			.eq_ignore_ascii_case(http::header::CONTENT_TYPE.as_str())
+		{
 			&mut content_type
 		} else {
 			continue;

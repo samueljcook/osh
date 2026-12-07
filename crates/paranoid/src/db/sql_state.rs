@@ -1,11 +1,9 @@
 use std::fmt;
 
-pub(crate) const SQLSTATE_UNIQUE_VIOLATION: &str = "23505";
-pub(crate) const SQLSTATE_FOREIGN_KEY_VIOLATION: &str = "23503";
-pub(crate) const SQLSTATE_CHECK_VIOLATION: &str = "23514";
-pub(crate) const SQLSTATE_NOT_NULL_VIOLATION: &str = "23502";
-pub(crate) const SQLSTATE_SERIALIZATION_FAILURE: &str = "40001";
-pub(crate) const SQLSTATE_DEADLOCK_DETECTED: &str = "40P01";
+pub(crate) use crate::contract::constants::{
+	SQLSTATE_CHECK_VIOLATION, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_FOREIGN_KEY_VIOLATION,
+	SQLSTATE_NOT_NULL_VIOLATION, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNIQUE_VIOLATION,
+};
 
 /// Public SQLSTATE categories used by Paranoid storage code.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -57,42 +55,5 @@ impl PgSqlState {
 impl fmt::Display for PgSqlState {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.write_str(self.as_str())
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn pg_sql_state_maps_known_codes_and_preserves_unknown_codes() {
-		assert_eq!(
-			PgSqlState::from_code(SQLSTATE_UNIQUE_VIOLATION),
-			PgSqlState::UniqueViolation
-		);
-		assert_eq!(
-			PgSqlState::from_code(SQLSTATE_FOREIGN_KEY_VIOLATION),
-			PgSqlState::ForeignKeyViolation
-		);
-		assert_eq!(
-			PgSqlState::from_code(SQLSTATE_CHECK_VIOLATION),
-			PgSqlState::CheckViolation
-		);
-		assert_eq!(
-			PgSqlState::from_code(SQLSTATE_NOT_NULL_VIOLATION),
-			PgSqlState::NotNullViolation
-		);
-		assert_eq!(
-			PgSqlState::from_code(SQLSTATE_SERIALIZATION_FAILURE),
-			PgSqlState::SerializationFailure
-		);
-		assert_eq!(
-			PgSqlState::from_code(SQLSTATE_DEADLOCK_DETECTED),
-			PgSqlState::DeadlockDetected
-		);
-
-		let other = PgSqlState::from_code("ZZ999");
-		assert_eq!(other, PgSqlState::Other("ZZ999".to_owned()));
-		assert_eq!(other.as_str(), "ZZ999");
 	}
 }

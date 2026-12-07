@@ -367,21 +367,23 @@ pub struct DeadLetterJob {
 impl JobStatus {
 	/// Returns the persisted status text.
 	pub fn as_str(self) -> &'static str {
+		use crate::contract::constants as c;
 		match self {
-			Self::Pending => "pending",
-			Self::Running => "running",
-			Self::Completed => "completed",
-			Self::Failed => "failed",
+			Self::Pending => c::QUEUE_JOB_STATUS_PENDING,
+			Self::Running => c::QUEUE_JOB_STATUS_RUNNING,
+			Self::Completed => c::QUEUE_JOB_STATUS_COMPLETED,
+			Self::Failed => c::QUEUE_JOB_STATUS_FAILED,
 		}
 	}
 
 	/// Parses this value from its stored text form.
 	pub(in crate::queue) fn parse(input: &str) -> Result<Self, PersistedRowError> {
+		use crate::contract::constants as c;
 		match input {
-			"pending" => Ok(Self::Pending),
-			"running" => Ok(Self::Running),
-			"completed" => Ok(Self::Completed),
-			"failed" => Ok(Self::Failed),
+			c::QUEUE_JOB_STATUS_PENDING => Ok(Self::Pending),
+			c::QUEUE_JOB_STATUS_RUNNING => Ok(Self::Running),
+			c::QUEUE_JOB_STATUS_COMPLETED => Ok(Self::Completed),
+			c::QUEUE_JOB_STATUS_FAILED => Ok(Self::Failed),
 			other => Err(PersistedRowError::InvalidStatus {
 				status: other.into(),
 			}),
@@ -392,21 +394,23 @@ impl JobStatus {
 impl DeadLetterReason {
 	/// Returns the persisted reason text.
 	pub fn as_str(self) -> &'static str {
+		use crate::contract::constants as c;
 		match self {
-			Self::MaxRetriesExceeded => "max_retries_exceeded",
-			Self::PermanentError => "permanent_error",
-			Self::OperatorAction => "operator_action",
-			Self::ExecutionExpired => "execution_expired",
+			Self::MaxRetriesExceeded => c::QUEUE_DEAD_LETTER_REASON_MAX_RETRIES_EXCEEDED,
+			Self::PermanentError => c::QUEUE_DEAD_LETTER_REASON_PERMANENT_ERROR,
+			Self::OperatorAction => c::QUEUE_DEAD_LETTER_REASON_OPERATOR_ACTION,
+			Self::ExecutionExpired => c::QUEUE_DEAD_LETTER_REASON_EXECUTION_EXPIRED,
 		}
 	}
 
 	/// Parses this value from its stored text form.
 	pub(in crate::queue) fn parse(input: &str) -> Result<Self, PersistedRowError> {
+		use crate::contract::constants as c;
 		match input {
-			"max_retries_exceeded" => Ok(Self::MaxRetriesExceeded),
-			"permanent_error" => Ok(Self::PermanentError),
-			"operator_action" => Ok(Self::OperatorAction),
-			"execution_expired" => Ok(Self::ExecutionExpired),
+			c::QUEUE_DEAD_LETTER_REASON_MAX_RETRIES_EXCEEDED => Ok(Self::MaxRetriesExceeded),
+			c::QUEUE_DEAD_LETTER_REASON_PERMANENT_ERROR => Ok(Self::PermanentError),
+			c::QUEUE_DEAD_LETTER_REASON_OPERATOR_ACTION => Ok(Self::OperatorAction),
+			c::QUEUE_DEAD_LETTER_REASON_EXECUTION_EXPIRED => Ok(Self::ExecutionExpired),
 			other => Err(PersistedRowError::InvalidDeadLetterReason {
 				reason: other.into(),
 			}),

@@ -112,7 +112,7 @@ impl Keyset {
 				key,
 				key_derivation::Context {
 					salt: b"",
-					purpose: b"primitives-rs/keyset/v1/child",
+					purpose: crate::contract::CRYPTO_KEYSET_V1_CHILD_PURPOSE,
 					fields: &[self.purpose.as_str().as_bytes(), purpose.as_bytes()],
 				},
 			));
@@ -203,7 +203,7 @@ fn derive_purpose_key(input_key: &Key32, purpose: &str) -> Key32 {
 		input_key,
 		key_derivation::Context {
 			salt: b"",
-			purpose: b"primitives-rs/keyset/v1/purpose",
+			purpose: crate::contract::CRYPTO_KEYSET_V1_PURPOSE_DOMAIN,
 			fields: &[purpose.as_bytes()],
 		},
 	)

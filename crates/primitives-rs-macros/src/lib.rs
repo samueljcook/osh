@@ -7,7 +7,6 @@
 #![forbid(unsafe_code)]
 
 use proc_macro::TokenStream;
-use syn::parse_macro_input;
 
 /// Derive the TypeScript generation trait for a serializable Rust type.
 ///
@@ -89,11 +88,13 @@ use syn::parse_macro_input;
 /// object, such as a struct, given that `serde` fails at run time to serialize
 /// any other content in that position. For such a variant,
 /// `primitives_rs::tsgen::TsGen::collect_type_defs_for` returns an error
-/// when the content's type, apart from `Option`, is `null`, such as `()`,
-/// or is a map with values other than `serde_json::Value` because
-/// TypeScript cannot intersect either one with the tag's object. The check
-/// reads only the content's own type expression and does not follow a named
-/// type, such as a derived unit struct, to its definition.
+/// when the content's type is optional (`Option<T>`), `null` (such as `()`),
+/// a primitive, an array, a tuple, a generic type parameter instantiated with a
+/// nullable type, or a map with values other than `serde_json::Value` because
+/// `serde` cannot write a tag into non-object content and TypeScript cannot
+/// intersect a typed map with the tag's object. The check reads only the
+/// content's own type expression and does not follow a named type, such as a
+/// derived unit struct, to its definition.
 ///
 /// # Generic types
 ///
@@ -221,8 +222,10 @@ use syn::parse_macro_input;
 /// `alias`, `other`, and `untagged` on a variant.
 #[proc_macro_derive(TsGen, attributes(serde, tsgen))]
 pub fn derive_ts_gen(input: TokenStream) -> TokenStream {
-	let input = parse_macro_input!(input as syn::DeriveInput);
-	primitives_rs_macros_core::expand_ts_gen(input, &quote::quote! { ::primitives_rs::tsgen })
-		.unwrap_or_else(syn::Error::into_compile_error)
-		.into()
+	primitives_rs_macros_core::expand_ts_gen(
+		input.into(),
+		&quote::quote! { ::primitives_rs::tsgen },
+	)
+	.unwrap_or_else(|err| err)
+	.into()
 }

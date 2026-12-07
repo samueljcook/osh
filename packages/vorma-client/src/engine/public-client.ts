@@ -1,6 +1,4 @@
-import type { NavTarget, RawTarget } from "../protocol/generated-types.js";
-import { resolveTargetHref } from "./targets.js";
-
+export type { RedirectStatus } from "../protocol/contract.ts";
 export type {
 	AnyApiEndpointCall,
 	AnyPatternMatch,
@@ -8,6 +6,7 @@ export type {
 	ApiEndpointDeclaredErrorOf,
 	ApiEndpointOutputOf,
 	ApiEndpointRequestOptions,
+	ClientServices,
 	HrefTarget,
 	MutationApiEndpointCall,
 	NavTarget,
@@ -28,74 +27,109 @@ export type {
 	ViewServerLoaderPattern,
 	ViewServerOutputOf,
 	VormaGeneratedTypes,
-} from "../protocol/generated-types.js";
+} from "../protocol/generated-types.ts";
+export {
+	buildSkewAtom,
+	clientStateAtom,
+	getLinkStateAtom,
+	getPatternMatchAtom,
+	navStateAtom,
+	pageStateAtom,
+	refreshEpochAtom,
+	revalidationStateAtom,
+	workIndicatorActiveAtom,
+	workStateAtom,
+} from "./atoms.ts";
+export {
+	back,
+	callApiEndpoint,
+	clientRuntime,
+	forward,
+	go,
+	invalidateClientData,
+	navigate,
+	observeClientEvents,
+	prefetch,
+	revalidate,
+	syncUrl,
+	toHref,
+	trackWork,
+	VormaClient,
+} from "./coordinator.ts";
+export {
+	BuildSkewError,
+	ClientBootError,
+	ClientUnavailableError,
+	DeclaredEndpointError,
+	EndpointRejectedError,
+	EndpointSupersededError,
+	EndpointTransportError,
+	InvalidEndpointInputError,
+	InvalidTargetError,
+	NavError,
+	PrefetchError,
+	QueryRedirectedError,
+	RevalidationError,
+	UndeclaredEndpointError,
+	type ApiEndpointError,
+	type MutationEndpointError,
+	type QueryEndpointError,
+} from "./errors.ts";
+export {
+	getLinkState,
+	getPatternMatch,
+	type LinkState,
+	type LinkStateRules,
+} from "./link-state.ts";
+export { createQueryAtom } from "./queries.ts";
 export type {
+	ActiveApiEndpointCall,
 	ApiEndpointCallId,
-	ApiEndpointCallResult,
-	BootResult,
+	ApiEndpointSuccess,
 	BuildSkew,
 	ClientEvent,
 	ClientState,
-	ClientStateChange,
+	CommitPageCtx,
 	CommitPageFn,
 	CommitReason,
 	CoreOptions,
 	FailureSource,
 	InvalidateClientDataOptions,
-	MutationResult,
+	MutationEndpointSuccess,
 	NavOptions,
 	NavResult,
 	NavSource,
+	NavState,
 	PageError,
 	PageState,
 	PatternMatchSummary,
+	PendingNav,
 	PrefetchResult,
+	PrepareRequestCtx,
 	PrepareRequestFn,
+	QueryAtomOptions,
+	QueryEndpointSuccess,
 	RequestKind,
 	RevalidateOnWindowFocusOptions,
 	RevalidationFailureReason,
 	RevalidationResult,
-	UrlSync,
-	UrlSyncOptions,
-	VormaClient,
-	WatchedQuery,
-	WatchedQueryState,
-	WatchQueryOptions,
+	RevalidationState,
+	SyncUrlOptions,
+	VormaClientDefinition,
+	VormaClientService,
 	WorkIndicatorOptions,
-} from "../protocol/results.js";
-export type { RedirectStatus } from "../protocol/constants.js";
-export type {
-	BeforeLeaveCtx,
-	BeforeLeaveFn,
-	BeforePageCommitCtx,
-	BeforePageCommitFn,
-	ChildErrorProps,
-	ClientLoaderCtx,
-	ClientOutputScope,
-	ViewDef,
-	ViewOptions,
-	ViewProps,
-} from "../protocol/views.js";
-export { CancelPageCommit } from "../protocol/views.js";
-export type { LinkState, LinkStateRules } from "./link-state.js";
-export { getLinkState, getPatternMatch } from "./link-state.js";
-
-/**
- * Pure stateless href encoder for a navigation target. When deployment skew
- * protection is configured on a client instance, prefer `client.toHref(target)`
- * or pass `options.reservedDeploymentQueryParam`.
- */
-export function toHref(
-	target: NavTarget,
-	options?: { readonly reservedDeploymentQueryParam?: string },
-):
-	| { readonly kind: "href"; readonly href: string }
-	| { readonly kind: "invalid-target"; readonly msg: string } {
-	const href = resolveTargetHref(
-		target as RawTarget,
-		options?.reservedDeploymentQueryParam,
-	);
-	return href.kind === "ok"
-		? { kind: "href", href: href.value }
-		: { kind: "invalid-target", msg: href.error };
-}
+	WorkState,
+} from "./types.ts";
+export {
+	CancelPageCommit,
+	type BeforeLeaveCtx,
+	type BeforeLeaveFn,
+	type BeforePageCommitCtx,
+	type BeforePageCommitFn,
+	type ChildErrorProps,
+	type ClientLoaderCtx,
+	type ClientLoaderFn,
+	type ViewDef,
+	type ViewOptions,
+	type ViewProps,
+} from "./views.ts";

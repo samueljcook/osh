@@ -49,6 +49,7 @@ mod acquisition_capability;
 mod constants;
 mod error;
 pub(crate) mod lease;
+mod resource_driver;
 pub(crate) mod throttler;
 pub(crate) mod topic;
 

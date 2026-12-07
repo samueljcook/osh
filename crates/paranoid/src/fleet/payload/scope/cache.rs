@@ -150,7 +150,7 @@ impl PreparedCacheEntryPayload<'_, '_, '_> {
 }
 impl std::fmt::Debug for PreparedCacheEntryPayload<'_, '_, '_> {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.write_str("PreparedCacheValuePayload { .. }")
+		f.write_str("PreparedCacheEntryPayload { .. }")
 	}
 }
 

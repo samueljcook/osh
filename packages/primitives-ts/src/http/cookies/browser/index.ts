@@ -1,31 +1,41 @@
-import { encodeUtf8 } from "../../../encoding/utf8/index.ts";
-import type { Result } from "../../../results/index.ts";
+import * as Result from "effect/Result";
 import {
-	callWithResult,
-	flatMapResult,
-	mapResultError,
-	createErrorResult,
-	createSuccessResult,
-} from "../../../results/index.ts";
+	COOKIE_ATTR_DOMAIN,
+	COOKIE_ATTR_MAX_AGE,
+	COOKIE_ATTR_PARTITIONED,
+	COOKIE_ATTR_PATH,
+	COOKIE_ATTR_SAME_SITE,
+	COOKIE_ATTR_SECURE,
+	COOKIE_PREFIX_DEV,
+	COOKIE_PREFIX_HOST,
+	COOKIE_SAME_SITE_LAX,
+	COOKIE_SAME_SITE_NONE,
+	COOKIE_SAME_SITE_STRICT,
+	MAX_COOKIE_SIZE,
+} from "../../../contract.ts";
+import { encodeUtf8 } from "../../../encoding/utf8/index.ts";
 import type { CookieError } from "../headers/index.ts";
 import { parseCookieValue } from "../headers/index.ts";
-import {
-	testUnprefixedCookieName,
-	COOKIE_VALUE_PATTERN,
-} from "../syntax/index.ts";
+import { testUnprefixedCookieName, COOKIE_VALUE_PATTERN } from "../syntax.ts";
 
 /** Browser scope, with either a managed host prefix or explicit path/domain. */
 export type CookieScope =
+	/** Managed host-only scope (`__Host-` over HTTPS or `__Dev-` over loopback HTTP, `Path=/`, no `Domain`). */
 	| { readonly kind: "host-only" }
+	/** Caller-supplied path and optional domain scope using the unprefixed cookie name. */
 	| {
 			readonly kind: "explicit";
+			/** Path attribute written to the cookie. */
 			readonly path: string;
+			/** Optional Domain attribute written to the cookie, or `undefined` to omit `Domain`. */
 			readonly domain: string | undefined;
 	  };
 
 /** Explicit browser policy. Browser-created cookies cannot be HttpOnly. */
 export type BrowserCookieOptions = {
+	/** Unprefixed cookie name before any managed scope prefix is prepended. */
 	readonly name: string;
+	/** Host-only or explicit path and domain scope for the cookie. */
 	readonly scope: CookieScope;
 	/**
 	 * `https` writes Secure and uses `__Host-` for host-only scope.
@@ -34,6 +44,7 @@ export type BrowserCookieOptions = {
 	 * scope, and rejects `sameSite: "none"`.
 	 */
 	readonly security: "https" | "loopback-http";
+	/** `SameSite` policy attribute written to the cookie (`lax`, `strict`, or `none`). */
 	readonly sameSite: "lax" | "strict" | "none";
 	/**
 	 * Writes Partitioned under `https`. Under `loopback-http`, the writer omits
@@ -53,14 +64,31 @@ const cookieDefinitionBrand: unique symbol = Symbol(
 /** Immutable creation/deletion scope. Construct it with defineBrowserCookie. */
 export type BrowserCookieDefinition = {
 	readonly [cookieDefinitionBrand]: true;
+	/** Final resolved cookie name, including any managed `__Host-` or `__Dev-` prefix. */
 	readonly name: string;
+	/** Value encoding mode (`raw` or `percent`) used when reading and writing the cookie. */
 	readonly encoding: "raw" | "percent";
+	/** Pre-serialized static cookie attribute suffix appended when writing or deleting the cookie. */
 	readonly attrs: string;
+	/** Configured lifetime in seconds, or `undefined` for a browser-session cookie. */
 	readonly maxAgeSeconds: number | undefined;
 };
 
-const MAX_COOKIE_SIZE = 4096;
 const COOKIE_ATTRIBUTE_PATTERN = /^[\x20-\x3a\x3c-\x7e]*$/;
+
+function checkIpv4Address(domain: string): boolean {
+	const parts = domain.split(".");
+	if (parts.length !== 4) {
+		return false;
+	}
+	return parts.every((part) => {
+		if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) {
+			return false;
+		}
+		const value = Number(part);
+		return value >= 0 && value <= 255;
+	});
+}
 
 /**
  * Parses browser cookie policy and resolves its final name and scope.
@@ -73,36 +101,37 @@ const COOKIE_ATTRIBUTE_PATTERN = /^[\x20-\x3a\x3c-\x7e]*$/;
  */
 export function defineBrowserCookie(
 	options: BrowserCookieOptions,
-): Result<BrowserCookieDefinition, CookieError> {
+): Result.Result<BrowserCookieDefinition, CookieError> {
 	if (!testUnprefixedCookieName(options.name)) {
-		return createErrorResult({ kind: "invalid-name" });
+		return Result.fail({ kind: "invalid-name" });
 	}
 	const secure = options.security === "https";
 	if (!secure && options.sameSite === "none") {
-		return createErrorResult({ kind: "same-site-requires-secure" });
+		return Result.fail({ kind: "same-site-requires-secure" });
 	}
 	if (
 		options.maxAgeSeconds !== undefined &&
 		(!Number.isSafeInteger(options.maxAgeSeconds) ||
 			options.maxAgeSeconds <= 0)
 	) {
-		return createErrorResult({ kind: "invalid-max-age" });
+		return Result.fail({ kind: "invalid-max-age" });
 	}
 	let name = options.name;
 	let path = "/";
 	let domain: string | undefined;
 	if (options.scope.kind === "host-only") {
-		name = `${secure ? "__Host-" : "__Dev-"}${name}`;
+		name = `${secure ? COOKIE_PREFIX_HOST : COOKIE_PREFIX_DEV}${name}`;
 	} else {
 		path = options.scope.path;
 		if (!path.startsWith("/") || !COOKIE_ATTRIBUTE_PATTERN.test(path)) {
-			return createErrorResult({ kind: "invalid-path" });
+			return Result.fail({ kind: "invalid-path" });
 		}
 		domain = options.scope.domain?.replace(/^\./, "").toLowerCase();
 		if (
 			domain !== undefined &&
 			(domain.length === 0 ||
 				domain.length > 253 ||
+				checkIpv4Address(domain) ||
 				domain.split(".").some((label) => {
 					return (
 						label.length === 0 ||
@@ -111,10 +140,16 @@ export function defineBrowserCookie(
 					);
 				}))
 		) {
-			return createErrorResult({ kind: "invalid-domain" });
+			return Result.fail({ kind: "invalid-domain" });
 		}
 	}
-	const attrs = `; Path=${path}${domain === undefined ? "" : `; Domain=${domain}`}; SameSite=${options.sameSite === "none" ? "None" : options.sameSite === "lax" ? "Lax" : "Strict"}${secure ? "; Secure" : ""}${secure && options.partitioned ? "; Partitioned" : ""}`;
+	const sameSite =
+		options.sameSite === "none"
+			? COOKIE_SAME_SITE_NONE
+			: options.sameSite === "lax"
+				? COOKIE_SAME_SITE_LAX
+				: COOKIE_SAME_SITE_STRICT;
+	const attrs = `; ${COOKIE_ATTR_PATH}=${path}${domain === undefined ? "" : `; ${COOKIE_ATTR_DOMAIN}=${domain}`}; ${COOKIE_ATTR_SAME_SITE}=${sameSite}${secure ? `; ${COOKIE_ATTR_SECURE}` : ""}${secure && options.partitioned ? `; ${COOKIE_ATTR_PARTITIONED}` : ""}`;
 	const definition: BrowserCookieDefinition = Object.freeze({
 		[cookieDefinitionBrand]: true as const,
 		name,
@@ -126,23 +161,23 @@ export function defineBrowserCookie(
 		serializeCookie(definition, "", false).length > MAX_COOKIE_SIZE ||
 		serializeCookie(definition, "", true).length > MAX_COOKIE_SIZE
 	) {
-		return createErrorResult({ kind: "cookie-too-large" });
+		return Result.fail({ kind: "cookie-too-large" });
 	}
-	return createSuccessResult(definition);
+	return Result.succeed(definition);
 }
 
 /** Reads a unique value from document.cookie using the selected encoding. */
 export function getCookieValue(options: {
 	readonly name: string;
 	readonly encoding: "raw" | "percent";
-}): Result<string | undefined, CookieError> {
-	const text = mapResultError(
-		callWithResult(() => document.cookie),
-		(): CookieError => {
+}): Result.Result<string | undefined, CookieError> {
+	const text = Result.try({
+		try: () => document.cookie,
+		catch: (): CookieError => {
 			return { kind: "cookie-access-denied" };
 		},
-	);
-	return flatMapResult(text, (value) => parseCookieValue(value, options));
+	});
+	return Result.flatMap(text, (value) => parseCookieValue(value, options));
 }
 
 /**
@@ -153,24 +188,24 @@ export function getCookieValue(options: {
 export function setCookieValue(
 	definition: BrowserCookieDefinition,
 	value: string,
-): Result<void, CookieError> {
+): Result.Result<void, CookieError> {
 	const encoded =
 		definition.encoding === "raw"
-			? createSuccessResult(value)
+			? Result.succeed(value)
 			: encodePercentText(value);
-	if (encoded.kind === "error") {
-		return encoded;
+	if (Result.isFailure(encoded)) {
+		return Result.fail(encoded.failure);
 	}
-	if (!COOKIE_VALUE_PATTERN.test(encoded.value)) {
-		return createErrorResult({ kind: "invalid-value" });
+	if (!COOKIE_VALUE_PATTERN.test(encoded.success)) {
+		return Result.fail({ kind: "invalid-value" });
 	}
-	return writeCookie(serializeCookie(definition, encoded.value, false));
+	return writeCookie(serializeCookie(definition, encoded.success, false));
 }
 
 /** Writes Max-Age=0 using the definition's exact name, path, domain, and partition policy. */
 export function deleteCookie(
 	definition: BrowserCookieDefinition,
-): Result<void, CookieError> {
+): Result.Result<void, CookieError> {
 	return writeCookie(serializeCookie(definition, "", true));
 }
 
@@ -180,38 +215,38 @@ function serializeCookie(
 	remove: boolean,
 ): string {
 	const maxAge = remove ? 0 : definition.maxAgeSeconds;
-	return `${definition.name}=${value}${definition.attrs}${maxAge === undefined ? "" : `; Max-Age=${maxAge}`}`;
+	return `${definition.name}=${value}${definition.attrs}${maxAge === undefined ? "" : `; ${COOKIE_ATTR_MAX_AGE}=${maxAge}`}`;
 }
-function writeCookie(text: string): Result<void, CookieError> {
+function writeCookie(text: string): Result.Result<void, CookieError> {
 	if (text.length > MAX_COOKIE_SIZE) {
-		return createErrorResult({ kind: "cookie-too-large" });
+		return Result.fail({ kind: "cookie-too-large" });
 	}
-	return mapResultError(
-		callWithResult(() => {
+	return Result.try({
+		try: () => {
 			document.cookie = text;
-		}),
-		(): CookieError => {
+		},
+		catch: (): CookieError => {
 			return { kind: "cookie-access-denied" };
 		},
-	);
+	});
 }
-function encodePercentText(text: string): Result<string, CookieError> {
+function encodePercentText(text: string): Result.Result<string, CookieError> {
 	if (text.length > MAX_COOKIE_SIZE) {
-		return createErrorResult({ kind: "cookie-too-large" });
+		return Result.fail({ kind: "cookie-too-large" });
 	}
 	const bytes = encodeUtf8(text, { invalidText: "reject" });
-	if (bytes.kind === "error") {
-		return createErrorResult({ kind: "invalid-utf8" });
+	if (Result.isFailure(bytes)) {
+		return Result.fail({ kind: "invalid-utf8" });
 	}
 	let encoded = "";
-	for (const byte of bytes.value) {
+	for (const byte of bytes.success) {
 		const character = String.fromCharCode(byte);
 		encoded += /^[A-Za-z0-9\-_.!~*'()]$/.test(character)
 			? character
 			: `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
 		if (encoded.length > MAX_COOKIE_SIZE) {
-			return createErrorResult({ kind: "cookie-too-large" });
+			return Result.fail({ kind: "cookie-too-large" });
 		}
 	}
-	return createSuccessResult(encoded);
+	return Result.succeed(encoded);
 }

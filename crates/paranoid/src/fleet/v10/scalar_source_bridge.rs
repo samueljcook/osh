@@ -21,8 +21,9 @@ use crate::fleet::HolderId;
 use crate::fleet::once::state::{NativeOnceCompletion, NativeOnceCompletionFields};
 use crate::fleet::scalar_codec::{ScalarStateError, invalid_value, require_permanent};
 
-const COMPONENT: &str = "paranoid.fleet.scalar-source.v10";
-const SEMANTICS: &str = "paranoid.fleet.scalar-source.v10.coexist-and-import.v1";
+use crate::contract::constants::{
+	FLEET_SCALAR_SOURCE_COMPONENT as COMPONENT, FLEET_SCALAR_SOURCE_SEMANTICS as SEMANTICS,
+};
 
 pub(crate) struct ScalarFleetSourceBridge;
 

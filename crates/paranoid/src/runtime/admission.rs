@@ -480,7 +480,9 @@ impl PgNativeAdmission {
 			.capabilities()
 			.check_administrative_policy(administrative_policy)
 			.map_err(NativeAdmissionError::Participant)?;
-		(administration.transitions().require_capabilities_fn)(participant.capabilities())
+		administration
+			.transitions()
+			.require_capabilities(participant.capabilities())
 			.map_err(NativeAdmissionError::Participant)?;
 		if !tx.select_native_generation(control.installation_id(), control.generation()) {
 			return Err(NativeAdmissionError::GenerationChanged);

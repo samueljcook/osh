@@ -88,6 +88,20 @@ impl BoundQueueGroup<'_, '_, '_> {
 					);
 				}
 			}
+			let mut missing = std::collections::BTreeSet::new();
+			let job_identity = self.job_identity(request.job_id);
+			if snapshot.held(&job_identity).is_err() {
+				missing.insert(job_identity);
+			}
+			if self.writes_separate_payload(request.job_id)? {
+				let payload_identity = self.payload_identity(request.job_id);
+				if snapshot.held(&payload_identity).is_err() {
+					missing.insert(payload_identity);
+				}
+			}
+			if !missing.is_empty() {
+				return Ok(QueueGroupPreparation::RequiresReacquisition(missing));
+			}
 			if self.read_job(snapshot, request.job_id)?.is_some() {
 				return Err(QueueGroupError::IdentityCollision);
 			}

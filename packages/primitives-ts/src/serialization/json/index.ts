@@ -1,12 +1,8 @@
-import type { Result } from "../../results/index.ts";
-import {
-	callWithResult,
-	createErrorResult,
-	createSuccessResult,
-} from "../../results/index.ts";
+import * as Result from "effect/Result";
 
 /** These options select formatting for JSON with recursively sorted object keys. */
 export type JsonStringifyOptions = {
+	/** Output formatting mode: compact single-line JSON or pretty-printed JSON with a space/tab indent string. */
 	readonly format:
 		| { readonly kind: "compact" }
 		| { readonly kind: "pretty"; readonly indent: string };
@@ -14,9 +10,16 @@ export type JsonStringifyOptions = {
 
 /** These errors describe JSON conversion failures and invalid formatting. */
 export type JsonStringifyError =
+	/** Pretty-print indent string is empty or contains characters other than spaces and tabs. */
 	| { readonly kind: "invalid-indent" }
+	/** Root value has no JSON representation, such as `undefined`, a function, or a symbol. */
 	| { readonly kind: "no-json-value" }
-	| { readonly kind: "serialization-failed"; readonly cause: unknown };
+	/** Native `JSON.stringify` threw while converting the value. */
+	| {
+			readonly kind: "serialization-failed";
+			/** Underlying error thrown by `JSON.stringify`. */
+			readonly cause: unknown;
+	  };
 
 /**
  * This function serializes with object keys sorted lexicographically by UTF-16
@@ -40,24 +43,29 @@ export type JsonStringifyError =
 export function stringifyJsonStable(
 	value: unknown,
 	options: JsonStringifyOptions,
-): Result<string, JsonStringifyError> {
+): Result.Result<string, JsonStringifyError> {
 	const indent =
 		options.format.kind === "compact" ? "" : options.format.indent;
 	if (options.format.kind === "pretty" && !/^[\t ]+$/.test(indent)) {
-		return createErrorResult({ kind: "invalid-indent" });
+		return Result.fail({ kind: "invalid-indent" });
 	}
-	const serialized = callWithResult(() => JSON.stringify(value));
-	if (serialized.kind === "error") {
-		return createErrorResult({
-			kind: "serialization-failed",
-			cause: serialized.error,
-		});
+	const serialized = Result.try({
+		try: () => JSON.stringify(value),
+		catch: (cause): JsonStringifyError => {
+			return {
+				kind: "serialization-failed",
+				cause,
+			};
+		},
+	});
+	if (Result.isFailure(serialized)) {
+		return serialized;
 	}
-	if (serialized.value === undefined) {
-		return createErrorResult({ kind: "no-json-value" });
+	if (serialized.success === undefined) {
+		return Result.fail({ kind: "no-json-value" });
 	}
-	return createSuccessResult(
-		renderJson(parseSerializedJson(serialized.value), indent),
+	return Result.succeed(
+		renderJson(parseSerializedJson(serialized.success), indent),
 	);
 }
 

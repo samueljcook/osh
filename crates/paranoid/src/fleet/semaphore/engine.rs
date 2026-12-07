@@ -121,7 +121,7 @@ impl PgNativeSemaphore {
 	) -> Result<SemaphoreStatus, NativeSemaphoreError> {
 		run_transaction_read(
 			database,
-			"fleet.native_semaphore.fetch_status",
+			crate::contract::constants::FLEET_NATIVE_SEMAPHORE_FETCH_STATUS_LABEL,
 			async |tx| {
 				self.bindings
 					.admission
@@ -164,49 +164,53 @@ impl PgNativeSemaphore {
 		&self,
 		database: impl WriteDatabase,
 	) -> Result<u64, NativeSemaphoreError> {
-		run_transaction_write(database, "fleet.native_semaphore.reset", async |tx| {
-			self.bindings
-				.admission
-				.execute_write_with_contracts(tx, async |contracts, tx| {
-					let declaration = self.bindings.code.declaration();
-					let writer = contracts
-						.bind_semaphore_writer(&declaration)
-						.map_err(NativeOperationError::Admission)?;
-					let result = async {
-						let resource = writer.bind_resource(SemaphoreResourceWriteFields {
-							identity: &self.identity,
-							key: &self.key,
-							settings: &self.settings,
-						})?;
-						let lock = self
-							.bindings
-							.storage
-							.lock(tx, &self.identity, self.bindings.conflict_attempts)
-							.await?;
-						let Some(record) = lock.snapshot().record() else {
-							lock.keep().await?;
-							return Ok(0);
-						};
-						let mut state = resource.decode_record(record)?;
-						let count = resource.reset(&mut state)?;
-						if count == 0 {
-							lock.keep().await?;
-						} else {
-							let metadata = RecordMetadata {
-								expires_at: None,
-								updated_at: lock.snapshot().observed_at(),
-							};
-							lock.write(resource.encode_record(&state, metadata)?)
+		run_transaction_write(
+			database,
+			crate::contract::constants::FLEET_NATIVE_SEMAPHORE_RESET_LABEL,
+			async |tx| {
+				self.bindings
+					.admission
+					.execute_write_with_contracts(tx, async |contracts, tx| {
+						let declaration = self.bindings.code.declaration();
+						let writer = contracts
+							.bind_semaphore_writer(&declaration)
+							.map_err(NativeOperationError::Admission)?;
+						let result = async {
+							let resource = writer.bind_resource(SemaphoreResourceWriteFields {
+								identity: &self.identity,
+								key: &self.key,
+								settings: &self.settings,
+							})?;
+							let lock = self
+								.bindings
+								.storage
+								.lock(tx, &self.identity, self.bindings.conflict_attempts)
 								.await?;
+							let Some(record) = lock.snapshot().record() else {
+								lock.keep().await?;
+								return Ok(0);
+							};
+							let mut state = resource.decode_record(record)?;
+							let count = resource.reset(&mut state)?;
+							if count == 0 {
+								lock.keep().await?;
+							} else {
+								let metadata = RecordMetadata {
+									expires_at: None,
+									updated_at: lock.snapshot().observed_at(),
+								};
+								lock.write(resource.encode_record(&state, metadata)?)
+									.await?;
+							}
+							Ok::<_, NativeSemaphoreError>(count)
 						}
-						Ok::<_, NativeSemaphoreError>(count)
-					}
-					.await;
-					Ok(result)
-				})
-				.await
-				.map_err(NativeSemaphoreError::from_operation)?
-		})
+						.await;
+						Ok(result)
+					})
+					.await
+					.map_err(NativeSemaphoreError::from_operation)?
+			},
+		)
 		.await
 	}
 }

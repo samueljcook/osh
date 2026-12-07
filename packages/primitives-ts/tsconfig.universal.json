@@ -1,15 +1,12 @@
 {
 	"extends": "@sjcx/repo-tooling/tsconfig.package.json",
 	"compilerOptions": {
-		"lib": ["ES2022", "ES2024.Promise", "WebWorker"],
-		"target": "ES2022",
-		"types": [],
+		"lib": ["ES2022", "WebWorker"],
 		"outDir": "dist",
 		"rootDir": "src",
-		"emitDeclarationOnly": false,
 		"sourceMap": true,
 		"tsBuildInfoFile": "dist/universal.tsbuildinfo"
 	},
 	"include": ["src"],
-	"exclude": ["src/**/browser/**/*", "src/**/node/**/*"]
+	"exclude": ["src/**/browser/**/*"]
 }

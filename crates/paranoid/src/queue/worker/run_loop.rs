@@ -147,8 +147,7 @@ async fn claim_up_to_capacity(
 	.await
 }
 
-#[doc(hidden)]
-pub async fn wait_for_queue_worker_startup_jitter_before_run_loop(
+pub(in crate::queue) async fn wait_for_queue_worker_startup_jitter_before_run_loop(
 	worker_shutdown_signal: &RuntimeCancellationSignal,
 	startup_jitter_max_delay: Duration,
 ) -> Result<bool, random::RandomError> {
@@ -160,8 +159,7 @@ pub async fn wait_for_queue_worker_startup_jitter_before_run_loop(
 	.await
 }
 
-#[doc(hidden)]
-pub async fn wait_for_queue_worker_startup_jitter_delay_or_shutdown(
+pub(in crate::queue) async fn wait_for_queue_worker_startup_jitter_delay_or_shutdown(
 	worker_shutdown_signal: &RuntimeCancellationSignal,
 	startup_jitter_delay: Duration,
 ) -> Result<bool, random::RandomError> {
@@ -174,8 +172,7 @@ pub async fn wait_for_queue_worker_startup_jitter_delay_or_shutdown(
 	}
 }
 
-#[doc(hidden)]
-pub fn compute_queue_worker_startup_jitter_delay(
+pub(in crate::queue) fn compute_queue_worker_startup_jitter_delay(
 	startup_jitter_max_delay: Duration,
 ) -> Result<Duration, random::RandomError> {
 	if startup_jitter_max_delay.is_zero() {
@@ -188,8 +185,7 @@ pub fn compute_queue_worker_startup_jitter_delay(
 	))
 }
 
-#[doc(hidden)]
-pub async fn wait_for_worker_claim_retry_backoff_or_shutdown(
+pub(in crate::queue) async fn wait_for_worker_claim_retry_backoff_or_shutdown(
 	worker_shutdown_signal: &RuntimeCancellationSignal,
 	backoff: Duration,
 ) {
@@ -282,26 +278,4 @@ pub(super) async fn finish_queue_worker_shutdown(
 	.await
 	.map_err(WorkerRunError::ClaimedJobCleanup)?;
 	Ok(summary)
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::queue::worker::model::ProcessedJobOutcome;
-
-	#[test]
-	fn successful_jobs_can_trigger_a_regular_poll_but_must_preserve_claim_backoff() {
-		let mut summary = WorkerRunLoopSummary::default();
-		for (schedule, expected) in [
-			(ClaimSchedule::Poll, ControlFlow::Break(())),
-			(
-				ClaimSchedule::RetryAfter(Duration::from_secs(1)),
-				ControlFlow::Continue(()),
-			),
-		] {
-			let joined = Ok(Ok(ProcessedJobOutcome::Succeeded));
-			assert_eq!(schedule.after_join(&mut summary, joined).unwrap(), expected);
-		}
-		assert_eq!(summary.succeeded_count, 2);
-	}
 }

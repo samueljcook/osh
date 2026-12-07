@@ -43,21 +43,14 @@
 //! ```
 
 use std::fmt;
-use std::future::{Future, ready};
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cookie::Cookie;
 use http::header::{HeaderName, HeaderValue, ORIGIN, REFERER, SET_COOKIE};
-use http::{HeaderMap, Request, Response};
-use serde::{Deserialize, Serialize};
+use http::{HeaderMap, Method, Request};
 use subtle::ConstantTimeEq;
-use tower_layer::Layer;
-use tower_service::Service;
 
-use crate::encoding::binary_to_text::{ByteEncoding, DecodeOptions};
 use crate::http::cookies::manager::{
 	CookieConfig, CookieDefinition, CookieError, CookieManager, CookieMaxAge, CookieScope,
 	CookieSecurity, EncryptedCookieDefinition, EncryptedCookieError, MAX_SET_COOKIE_SIZE, SameSite,
@@ -82,25 +75,30 @@ pub const MAX_CSRF_ALLOWED_ORIGINS: usize = 128;
 mod error;
 mod header_helpers;
 mod host_helpers;
-mod method_helpers;
+mod layer;
 mod origin_helpers;
+mod payload;
 
 pub use error::Error as CsrfError;
 use error::Error;
 use header_helpers::{append_set_cookie_headers, header_to_nonempty_str, submitted_token};
 use host_helpers::validate_localhost_request_authorities;
-use method_helpers::is_csrf_safe_method;
-use origin_helpers::{normalize_allowed_origins, normalize_request_origin_header};
+pub use layer::{CsrfLayer, CsrfService};
+use origin_helpers::{
+	RequestOriginHeader, normalize_allowed_origins, normalize_request_origin_header,
+};
+use payload::CsrfCookiePayload;
+
+fn is_csrf_safe_method(method: &Method) -> bool {
+	matches!(
+		*method,
+		Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE
+	)
+}
 
 /// Callback type that extracts CSRF token binding bytes from HTTP headers.
 pub type CsrfBindingExtractor =
 	dyn Fn(&HeaderMap) -> Result<Option<CsrfBinding>, Error> + Send + Sync + 'static;
-
-type CsrfFailureResponseFn<ResponseBody> =
-	dyn Fn(Error) -> Response<ResponseBody> + Send + Sync + 'static;
-
-type CsrfServiceFuture<ResponseBody, ServiceError> =
-	Pin<Box<dyn Future<Output = Result<Response<ResponseBody>, ServiceError>> + Send>>;
 
 /// Bytes that bind a CSRF token to the current stateless request identity.
 pub struct CsrfBinding {
@@ -338,7 +336,7 @@ impl CsrfProtector {
 	) -> Result<(), CsrfRejection> {
 		self.validate_development_request_host_is_localhost(request)
 			.map_err(CsrfRejection::without_cookies)?;
-		if is_csrf_safe_method(request.method().as_str()) {
+		if is_csrf_safe_method(request.method()) {
 			return Ok(());
 		}
 		let failure = match self.verify_unsafe_request(request) {
@@ -357,7 +355,7 @@ impl CsrfProtector {
 	/// Verifies CSRF protection for an HTTP request.
 	pub fn verify_request<B>(&self, request: &Request<B>) -> Result<(), Error> {
 		self.validate_development_request_host_is_localhost(request)?;
-		if is_csrf_safe_method(request.method().as_str()) {
+		if is_csrf_safe_method(request.method()) {
 			return Ok(());
 		}
 
@@ -494,17 +492,21 @@ impl CsrfProtector {
 		if self.allowed_origins.is_empty() {
 			return Ok(());
 		}
-		if let Some(origin_header) = header_to_nonempty_str(headers, &ORIGIN, "Origin")? {
-			return self.validate_origin_header(origin_header, "Origin");
+		if let Some(origin_header) =
+			header_to_nonempty_str(headers, &ORIGIN, RequestOriginHeader::Origin.label())?
+		{
+			return self.validate_origin_header(origin_header, RequestOriginHeader::Origin);
 		}
-		if let Some(referer_header) = header_to_nonempty_str(headers, &REFERER, "Referer")? {
-			return self.validate_origin_header(referer_header, "Referer");
+		if let Some(referer_header) =
+			header_to_nonempty_str(headers, &REFERER, RequestOriginHeader::Referer.label())?
+		{
+			return self.validate_origin_header(referer_header, RequestOriginHeader::Referer);
 		}
 		Err(Error::OriginAndRefererMissing)
 	}
 
-	fn validate_origin_header(&self, header: &str, label: &'static str) -> Result<(), Error> {
-		let normalized = normalize_request_origin_header(header, label)?;
+	fn validate_origin_header(&self, header: &str, kind: RequestOriginHeader) -> Result<(), Error> {
+		let normalized = normalize_request_origin_header(header, kind)?;
 		if self
 			.allowed_origins
 			.iter()
@@ -593,174 +595,6 @@ impl CsrfVerificationFailure {
 	}
 }
 
-/// Tower layer that applies CSRF verification and token refresh behavior.
-///
-/// The resulting service delegates readiness to the inner service. When an
-/// application response already sets the CSRF cookie name, that response owns
-/// the value and this layer does not append a competing cookie.
-pub struct CsrfLayer<ResponseBody> {
-	protector: Arc<CsrfProtector>,
-	failure_response_fn: Arc<CsrfFailureResponseFn<ResponseBody>>,
-}
-impl<ResponseBody> Clone for CsrfLayer<ResponseBody> {
-	fn clone(&self) -> Self {
-		Self {
-			protector: self.protector.clone(),
-			failure_response_fn: self.failure_response_fn.clone(),
-		}
-	}
-}
-
-impl<ResponseBody> CsrfLayer<ResponseBody> {
-	/// Creates a Tower layer from a CSRF protector and rejection response callback.
-	pub fn new(
-		protector: impl Into<Arc<CsrfProtector>>,
-		failure_response_fn: impl Fn(Error) -> Response<ResponseBody> + Send + Sync + 'static,
-	) -> Self {
-		Self {
-			protector: protector.into(),
-			failure_response_fn: Arc::new(failure_response_fn),
-		}
-	}
-}
-
-impl<S, ResponseBody> Layer<S> for CsrfLayer<ResponseBody> {
-	type Service = CsrfService<S, ResponseBody>;
-
-	fn layer(&self, inner: S) -> Self::Service {
-		CsrfService {
-			inner,
-			protector: self.protector.clone(),
-			failure_response_fn: self.failure_response_fn.clone(),
-		}
-	}
-}
-
-impl<ResponseBody> fmt::Debug for CsrfLayer<ResponseBody> {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("CsrfLayer")
-			.field("protector", &self.protector)
-			.field("failure_response_fn", &"[callback]")
-			.finish()
-	}
-}
-
-/// Tower service produced by [`CsrfLayer`].
-///
-/// `poll_ready` delegates directly to the inner service, including for calls
-/// that CSRF validation may reject before invoking it.
-pub struct CsrfService<S, ResponseBody> {
-	inner: S,
-	protector: Arc<CsrfProtector>,
-	failure_response_fn: Arc<CsrfFailureResponseFn<ResponseBody>>,
-}
-impl<S: Clone, ResponseBody> Clone for CsrfService<S, ResponseBody> {
-	fn clone(&self) -> Self {
-		Self {
-			inner: self.inner.clone(),
-			protector: self.protector.clone(),
-			failure_response_fn: self.failure_response_fn.clone(),
-		}
-	}
-}
-
-impl<S, RequestBody, ResponseBody> Service<Request<RequestBody>> for CsrfService<S, ResponseBody>
-where
-	S: Service<Request<RequestBody>, Response = Response<ResponseBody>>,
-	S::Future: Send + 'static,
-	S::Error: Send + 'static,
-	RequestBody: 'static,
-	ResponseBody: Send + 'static,
-{
-	type Response = Response<ResponseBody>;
-	type Error = S::Error;
-	type Future = CsrfServiceFuture<ResponseBody, S::Error>;
-
-	fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-		self.inner.poll_ready(cx)
-	}
-
-	fn call(&mut self, request: Request<RequestBody>) -> Self::Future {
-		if is_csrf_safe_method(request.method().as_str()) {
-			return self.call_safe_request(request);
-		}
-		if let Err(error) = self
-			.protector
-			.validate_development_request_host_is_localhost(&request)
-		{
-			let response = (self.failure_response_fn)(error);
-			return Box::pin(ready(Ok(response)));
-		}
-		match self.protector.verify_unsafe_request(&request) {
-			Ok(()) => Box::pin(self.inner.call(request)),
-			Err(failure) => {
-				let response = self.response_for_failure(failure);
-				Box::pin(ready(Ok(response)))
-			}
-		}
-	}
-}
-
-impl<S, ResponseBody> CsrfService<S, ResponseBody> {
-	fn call_safe_request<RequestBody>(
-		&mut self,
-		request: Request<RequestBody>,
-	) -> CsrfServiceFuture<ResponseBody, S::Error>
-	where
-		S: Service<Request<RequestBody>, Response = Response<ResponseBody>>,
-		S::Future: Send + 'static,
-		S::Error: Send + 'static,
-		RequestBody: 'static,
-		ResponseBody: Send + 'static,
-	{
-		let cookies = match self
-			.protector
-			.token_renewal_for_safe_request(&request)
-			.and_then(|renewal| self.protector.token_cookies(renewal))
-		{
-			Ok(cookies) => cookies,
-			Err(error) => {
-				let response = (self.failure_response_fn)(error);
-				return Box::pin(ready(Ok(response)));
-			}
-		};
-		let future = self.inner.call(request);
-		let failure_response_fn = self.failure_response_fn.clone();
-		Box::pin(async move {
-			let mut response = future.await?;
-			if let Err(error) = append_set_cookie_headers(response.headers_mut(), &cookies) {
-				return Ok((failure_response_fn)(error));
-			}
-			Ok(response)
-		})
-	}
-
-	fn response_for_failure(&self, failure: CsrfVerificationFailure) -> Response<ResponseBody> {
-		let mut response = (self.failure_response_fn)(failure.error);
-		let cookies = match self.protector.token_cookies(failure.renewal) {
-			Ok(cookies) => cookies,
-			Err(error) => return (self.failure_response_fn)(error),
-		};
-		if let Err(error) = append_set_cookie_headers(response.headers_mut(), &cookies) {
-			return (self.failure_response_fn)(error);
-		}
-		response
-	}
-}
-
-impl<S, ResponseBody> fmt::Debug for CsrfService<S, ResponseBody>
-where
-	S: fmt::Debug,
-{
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("CsrfService")
-			.field("inner", &self.inner)
-			.field("protector", &self.protector)
-			.field("failure_response_fn", &"[callback]")
-			.finish()
-	}
-}
-
 fn is_invalid_client_cookie(error: &EncryptedCookieError) -> bool {
 	matches!(
 		error,
@@ -768,85 +602,6 @@ fn is_invalid_client_cookie(error: &EncryptedCookieError) -> bool {
 			| EncryptedCookieError::InvalidEncryptedValue
 			| EncryptedCookieError::Deserialization
 	)
-}
-
-/// The encrypted token payload. The nonce and binding serialize as unpadded
-/// Base64URL strings, so a token with a binding of [`MAX_CSRF_BINDING_SIZE`]
-/// bytes fits in one cookie.
-#[derive(Deserialize, Serialize)]
-struct CsrfCookiePayload {
-	#[serde(
-		serialize_with = "serialize_base64url",
-		deserialize_with = "deserialize_nonce"
-	)]
-	nonce: [u8; CSRF_NONCE_SIZE],
-	#[serde(rename = "expires_at_unix")]
-	expires_at_unix_secs: i64,
-	#[serde(
-		serialize_with = "serialize_optional_base64url",
-		deserialize_with = "deserialize_binding"
-	)]
-	binding: Option<Vec<u8>>,
-}
-
-fn serialize_base64url<S: serde::Serializer>(
-	bytes: &[u8],
-	serializer: S,
-) -> Result<S::Ok, S::Error> {
-	let text = zeroize::Zeroizing::new(ByteEncoding::Base64UrlUnpadded.encode(bytes));
-	serializer.serialize_str(&text)
-}
-
-fn serialize_optional_base64url<S: serde::Serializer>(
-	bytes: &Option<Vec<u8>>,
-	serializer: S,
-) -> Result<S::Ok, S::Error> {
-	match bytes {
-		Some(bytes) => {
-			let text = zeroize::Zeroizing::new(ByteEncoding::Base64UrlUnpadded.encode(bytes));
-			serializer.serialize_some(text.as_str())
-		}
-		None => serializer.serialize_none(),
-	}
-}
-
-fn deserialize_nonce<'de, D: serde::Deserializer<'de>>(
-	deserializer: D,
-) -> Result<[u8; CSRF_NONCE_SIZE], D::Error> {
-	let text = zeroize::Zeroizing::new(String::deserialize(deserializer)?);
-	let mut nonce = zeroize::Zeroizing::new([0; CSRF_NONCE_SIZE]);
-	match ByteEncoding::Base64UrlUnpadded.decode_into(&text, &mut *nonce) {
-		Ok(CSRF_NONCE_SIZE) => Ok(*nonce),
-		_ => Err(serde::de::Error::custom("invalid CSRF token nonce")),
-	}
-}
-
-fn deserialize_binding<'de, D: serde::Deserializer<'de>>(
-	deserializer: D,
-) -> Result<Option<Vec<u8>>, D::Error> {
-	let Some(text) = Option::<String>::deserialize(deserializer)?.map(zeroize::Zeroizing::new)
-	else {
-		return Ok(None);
-	};
-	ByteEncoding::Base64UrlUnpadded
-		.decode(
-			&text,
-			DecodeOptions {
-				max_decoded_size: MAX_CSRF_BINDING_SIZE,
-			},
-		)
-		.map(Some)
-		.map_err(|_| serde::de::Error::custom("invalid CSRF token binding"))
-}
-
-impl CsrfCookiePayload {
-	fn is_valid(&self, now_unix_secs: i64) -> bool {
-		now_unix_secs < self.expires_at_unix_secs
-			&& self
-				.binding
-				.as_ref()
-				.is_none_or(|value| !value.is_empty() && value.len() <= MAX_CSRF_BINDING_SIZE)
-	}
 }
 
 fn current_unix_secs() -> Result<i64, Error> {
@@ -861,99 +616,5 @@ fn binding_matches(left: Option<&[u8]>, right: Option<&CsrfBinding>) -> bool {
 		(None, None) => true,
 		(Some(left), Some(right)) => left.ct_eq(right).unwrap_u8() == 1,
 		_ => false,
-	}
-}
-
-impl Drop for CsrfCookiePayload {
-	fn drop(&mut self) {
-		use zeroize::Zeroize;
-		self.nonce.zeroize();
-		if let Some(binding) = &mut self.binding {
-			binding.zeroize();
-		}
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::crypto::{Key32, keysets::derive_keyset_from_latest_first_keys};
-	use crate::http::cookies::manager::{CookieKeysetSource, CookieManagerConfig};
-
-	#[test]
-	fn csrf_origin_normalization_preserves_ipv6_brackets() {
-		assert_eq!(
-			origin_helpers::normalize_exact_origin("https://[::1]:8443", "Origin")
-				.expect("normalized"),
-			"https://[::1]:8443"
-		);
-	}
-
-	#[test]
-	fn csrf_origin_normalization_rejects_hostile_corpus() {
-		for header in [
-			"not a url",
-			"https:",
-			"https://",
-			"https://[::1",
-			"file:///etc/passwd",
-			"javascript:alert(1)",
-			"mailto:user@example.com",
-		] {
-			assert!(
-				origin_helpers::normalize_exact_origin(header, "Origin").is_err(),
-				"{header}"
-			);
-		}
-	}
-
-	#[test]
-	fn csrf_response_cookie_ownership_does_not_depend_on_parsing_the_application_value() {
-		let keyset = derive_keyset_from_latest_first_keys([Key32::from_array([11; 32])], "tests")
-			.expect("keyset");
-		let manager = CookieManager::new(CookieManagerConfig {
-			keys: CookieKeysetSource::from_keyset(keyset),
-			security: CookieSecurity::Https,
-			default_same_site: SameSite::Lax,
-			default_http_only: true,
-			default_partitioned: true,
-		})
-		.expect("manager");
-		let protector = CsrfProtector::new(CsrfProtectorConfig {
-			cookie_manager: manager,
-			extract_binding_fn: Arc::new(|_| Ok(None)),
-			cookie_name: "csrf_token".into(),
-			header_name: "x-csrf-token".parse().expect("header"),
-			token_max_age: CookieMaxAge::from_secs(3600).expect("max age"),
-			same_site: None,
-			allowed_origins: Vec::new(),
-		})
-		.expect("protector");
-		let cookie_name = protector.cookie_name().to_owned();
-		let cookie = protector
-			.create_token_cookie_for_binding(None)
-			.expect("csrf cookie");
-		let mut raw = format!(" {cookie_name} =").into_bytes();
-		raw.push(0xff);
-		let mut headers = HeaderMap::new();
-		headers.append(
-			SET_COOKIE,
-			HeaderValue::from_bytes(&raw).expect("opaque Set-Cookie field value"),
-		);
-
-		append_set_cookie_headers(&mut headers, &[cookie])
-			.expect("application owns the cookie name");
-
-		assert_eq!(headers.get_all(SET_COOKIE).iter().count(), 1);
-	}
-
-	#[test]
-	fn csrf_safe_method_set_matches_http_csrf_safety_contract() {
-		assert!(is_csrf_safe_method("GET"));
-		assert!(is_csrf_safe_method("HEAD"));
-		assert!(is_csrf_safe_method("OPTIONS"));
-		assert!(is_csrf_safe_method("TRACE"));
-		assert!(!is_csrf_safe_method("POST"));
-		assert!(!is_csrf_safe_method("PATCH"));
 	}
 }

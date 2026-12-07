@@ -10,7 +10,6 @@ use std::{
 };
 use tokio::{
 	process::{ChildStderr, ChildStdin, ChildStdout},
-	signal::unix::{Signal as SignalStream, SignalKind, signal},
 	sync::oneshot,
 };
 
@@ -27,18 +26,37 @@ pub(super) struct Backend {
 	termination_scope: TerminationScope,
 }
 
-/// A child for a reaper thread to reap, and the sender for the reaping result.
-type ReapRequest = (Child, oneshot::Sender<io::Result<ExitStatus>>);
+/// Commands executed sequentially by one child's dedicated reaper thread.
+enum ReaperCommand {
+	/// Waits for direct-child exit without reaping so that the PID cannot be
+	/// reused before group cleanup ends.
+	ObserveExit {
+		pid: Pid,
+		result: oneshot::Sender<io::Result<ExitStatus>>,
+	},
+	/// Reaps the direct child after final termination signals have been sent.
+	Reap {
+		child: Child,
+		result: oneshot::Sender<io::Result<ExitStatus>>,
+	},
+}
+
+/// Exit-observation state for an owned Unix child.
+enum ExitObservation {
+	NotStarted,
+	Waiting(oneshot::Receiver<io::Result<ExitStatus>>),
+	Observed,
+}
 
 /// Ownership of the direct child. Each child has a dedicated reaper thread from
 /// before the child starts until that thread reaps the child.
 enum ChildOwnership {
-	/// This backend owns the unreaped child, its SIGCHLD stream, and the sender
-	/// that transfers the child to its reaper thread.
+	/// This backend owns the unreaped child, its exit-observation state, and
+	/// the command channel to its reaper thread.
 	Owned {
 		child: Child,
-		reaper: mpsc::Sender<ReapRequest>,
-		signal: SignalStream,
+		reaper: mpsc::Sender<ReaperCommand>,
+		exit_observation: ExitObservation,
 	},
 	/// The reaper thread owns the child and reaps it.
 	TransferredToReaper,
@@ -48,15 +66,22 @@ impl Backend {
 		mut cmd: Command,
 		termination_scope: TerminationScope,
 	) -> io::Result<Spawned> {
-		let signal = signal(SignalKind::child())?;
-		let (reaper, receiver) = mpsc::channel::<ReapRequest>();
-		// Allocate the reaper before spawning so thread allocation cannot orphan a child.
+		let (reaper, receiver) = mpsc::channel::<ReaperCommand>();
+		// Allocate the reaper before spawning so that thread allocation cannot orphan a child.
 		std::thread::Builder::new()
 			.name("process-reaper".into())
 			.stack_size(128 * 1024)
 			.spawn(move || {
-				if let Ok((mut child, result)) = receiver.recv() {
-					let _ = result.send(child.wait());
+				while let Ok(command) = receiver.recv() {
+					match command {
+						ReaperCommand::ObserveExit { pid, result } => {
+							let _ = result.send(observe_exit_without_reaping(pid));
+						}
+						ReaperCommand::Reap { mut child, result } => {
+							let _ = result.send(child.wait());
+							break;
+						}
+					}
 				}
 			})?;
 		if termination_scope == TerminationScope::ProcessGroup {
@@ -70,7 +95,7 @@ impl Backend {
 			ownership: ChildOwnership::Owned {
 				child,
 				reaper,
-				signal,
+				exit_observation: ExitObservation::NotStarted,
 			},
 			id,
 			termination_scope,
@@ -88,36 +113,32 @@ impl Backend {
 			.expect("a positive Unix process ID fits in u32")
 	}
 	pub(super) async fn wait_for_exit(&mut self) -> io::Result<ExitStatus> {
-		let ChildOwnership::Owned { signal, .. } = &mut self.ownership else {
+		let ChildOwnership::Owned {
+			reaper,
+			exit_observation,
+			..
+		} = &mut self.ownership
+		else {
 			unreachable!("exit observation precedes transfer to the reaper");
 		};
-		loop {
-			match waitid(
-				WaitId::Pid(self.id),
-				WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-			) {
-				Ok(Some(status)) => {
-					if let Some(code) = status.exit_status() {
-						return Ok(ExitStatus::from_raw(code << 8));
-					}
-					if let Some(sig) = status.terminating_signal() {
-						return Ok(ExitStatus::from_raw(
-							sig | if status.dumped() { 0x80 } else { 0 },
-						));
-					}
-					return Err(io::Error::other(
-						"waitid reported completion without an exit code or terminating signal",
-					));
-				}
-				Ok(None) => {}
-				Err(rustix::io::Errno::INTR) => continue,
-				Err(error) => return Err(error.into()),
-			}
-			signal
-				.recv()
-				.await
-				.ok_or_else(|| io::Error::other("SIGCHLD listener closed"))?;
+		if matches!(exit_observation, ExitObservation::NotStarted) {
+			let (result, receiver) = oneshot::channel();
+			reaper
+				.send(ReaperCommand::ObserveExit {
+					pid: self.id,
+					result,
+				})
+				.map_err(|_| io::Error::other("process reaper stopped"))?;
+			*exit_observation = ExitObservation::Waiting(receiver);
 		}
+		let ExitObservation::Waiting(receiver) = exit_observation else {
+			unreachable!("exit observation completes at most once");
+		};
+		let status = receiver
+			.await
+			.map_err(|_| io::Error::other("process reaper stopped"))?;
+		*exit_observation = ExitObservation::Observed;
+		status
 	}
 	fn send_signal(&self, signal: Signal) -> io::Result<()> {
 		if matches!(self.ownership, ChildOwnership::TransferredToReaper) {
@@ -163,11 +184,42 @@ impl Backend {
 			std::mem::replace(&mut self.ownership, ChildOwnership::TransferredToReaper)
 		{
 			reaper
-				.send((child, result))
+				.send(ReaperCommand::Reap { child, result })
 				.expect("the reaper waits until its sender closes or supplies a child");
 		}
 	}
 }
+
+fn observe_exit_without_reaping(pid: Pid) -> io::Result<ExitStatus> {
+	loop {
+		match waitid(
+			WaitId::Pid(pid),
+			WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+		) {
+			Ok(Some(status)) => {
+				if let Some(code) = status.exit_status() {
+					return Ok(ExitStatus::from_raw(code << 8));
+				}
+				if let Some(sig) = status.terminating_signal() {
+					return Ok(ExitStatus::from_raw(
+						sig | if status.dumped() { 0x80 } else { 0 },
+					));
+				}
+				return Err(io::Error::other(
+					"waitid reported completion without an exit code or terminating signal",
+				));
+			}
+			Ok(None) => {
+				return Err(io::Error::other(
+					"blocking waitid returned without a child status",
+				));
+			}
+			Err(rustix::io::Errno::INTR) => continue,
+			Err(error) => return Err(error.into()),
+		}
+	}
+}
+
 impl Drop for Backend {
 	fn drop(&mut self) {
 		// The child remains unreaped until this final signal, preventing process ID reuse.

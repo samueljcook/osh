@@ -41,13 +41,5 @@ pub(super) fn parse_entity_tag(input: &[u8]) -> Option<(EntityTag<'_>, &[u8])> {
 
 /// `input` without the spaces and tabs at its start and end.
 pub(super) fn trim_ows(input: &[u8]) -> &[u8] {
-	let start = input
-		.iter()
-		.position(|byte| !matches!(byte, b' ' | b'\t'))
-		.unwrap_or(input.len());
-	let end = input
-		.iter()
-		.rposition(|byte| !matches!(byte, b' ' | b'\t'))
-		.map_or(start, |index| index + 1);
-	&input[start..end]
+	crate::http::syntax::trim_ows_bytes(input)
 }

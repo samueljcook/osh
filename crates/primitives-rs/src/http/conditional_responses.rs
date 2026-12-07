@@ -40,11 +40,15 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use crate::contract::{
+	HTTP_ETAG_V1_DERIVE_CONTEXT, HTTP_HEADER_CONTENT_DIGEST, HTTP_HEADER_CONTENT_MD5,
+	HTTP_HEADER_DIGEST, HTTP_HEADER_REPR_DIGEST,
+};
 use bytes::Bytes;
 use http::header::{
 	CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH,
 	CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE,
-	RANGE, SET_COOKIE, TRAILER,
+	RANGE, SET_COOKIE, TRAILER, TRANSFER_ENCODING,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body::Body;
@@ -371,7 +375,7 @@ fn buffering_size<B: Body>(response: &Response<B>, max_buffer_size: usize) -> Op
 }
 
 fn generate_etag(bytes: &[u8], headers: &HeaderMap, config: &EtagConfig) -> HeaderValue {
-	let mut hasher = blake3::Hasher::new_derive_key("primitives-rs/http-etag/v1");
+	let mut hasher = blake3::Hasher::new_derive_key(HTTP_ETAG_V1_DERIVE_CONTEXT);
 	hasher.update(&(config.additional_representation_header_names.len() as u64).to_le_bytes());
 	for name in &config.additional_representation_header_names {
 		hash_component(&mut hasher, name.as_str().as_bytes());
@@ -403,18 +407,18 @@ fn not_modified<B: Body<Data = Bytes>>(mut parts: http::response::Parts) -> Resp
 fn prepare_not_modified(parts: &mut http::response::Parts) {
 	parts.status = StatusCode::NOT_MODIFIED;
 	for name in [
-		"content-type",
-		"content-length",
-		"content-encoding",
-		"content-language",
-		"content-md5",
-		"content-range",
-		"content-disposition",
-		"content-digest",
-		"repr-digest",
-		"digest",
-		"transfer-encoding",
-		"trailer",
+		CONTENT_TYPE.as_str(),
+		CONTENT_LENGTH.as_str(),
+		CONTENT_ENCODING.as_str(),
+		CONTENT_LANGUAGE.as_str(),
+		HTTP_HEADER_CONTENT_MD5,
+		CONTENT_RANGE.as_str(),
+		CONTENT_DISPOSITION.as_str(),
+		HTTP_HEADER_CONTENT_DIGEST,
+		HTTP_HEADER_REPR_DIGEST,
+		HTTP_HEADER_DIGEST,
+		TRANSFER_ENCODING.as_str(),
+		TRAILER.as_str(),
 	] {
 		parts.headers.remove(name);
 	}

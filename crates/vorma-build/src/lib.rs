@@ -1,8 +1,18 @@
-//! Pure-Rust Rolldown and LightningCSS build and development pipeline for Vorma applications.
+//! Rolldown and LightningCSS build and development pipeline for Vorma applications.
 //!
 //! Applications invoke `vorma-build` through an ordinary Cargo binary entrypoint
 //! (for example `cargo run --bin vorma -- build`, `gen`, or `dev`), keeping
 //! `vorma-build` out of the production server binary.
+//!
+//! # Cargo Workspace Isolation
+//!
+//! `vorma-build` depends on `rolldown` and `oxc_resolver`, which unconditionally
+//! enable additive Cargo features on `serde_json` (`arbitrary_precision`,
+//! `preserve_order`, `raw_value`, and `unbounded_depth`) and `tracing-subscriber`
+//! (`ansi`). If you want to prevent Cargo feature unification from enabling those
+//! features in your runtime server crates, place your `vorma-build` binary crate
+//! in its own standalone Cargo workspace (excluded from the server workspace's
+//! `members` list and declaring its own `[workspace]` table).
 
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
@@ -13,6 +23,7 @@ mod bundler;
 mod config;
 mod contract;
 mod css;
+mod declaration_contract;
 mod dev;
 mod error;
 mod metadata;
@@ -27,8 +38,24 @@ pub use config::{
 	DevConfig, DevOnChangeRule, DevServerConfig, JsxMode, SourcemapMode, StaticPublicAssetsConfig,
 	VormaBuildConfig,
 };
+pub use contract::{
+	CLI_BUILD_SUBCOMMAND, CLI_DEV_SUBCOMMAND, CLI_GEN_SUBCOMMAND, DEFAULT_DEV_PORT,
+	DEFAULT_DIST_DIR, DEV_SERVER_PORT_ENV_VAR, EXPORT_CONTRACT_ARG,
+};
 pub use dev::dev;
 pub use error::BuildError;
+pub use vorma_path_wire::contract::DeclarationContract;
+
+/// Internal protocol and build-pipeline constants shared with workspace tests
+/// and verification harnesses. They are not part of `vorma-build`'s stable
+/// application API.
+#[doc(hidden)]
+pub mod __internal {
+	/// Build-time and shared Vorma protocol constants and wire types.
+	pub mod contract {
+		pub use crate::contract::*;
+	}
+}
 
 /// Runs a minimal `gen` / `build` / `dev` CLI entrypoint using `std::env::args()`.
 ///
@@ -39,15 +66,15 @@ pub async fn run_cli(config: &VormaBuildConfig) -> Result<(), BuildError> {
 	let mut args = std::env::args().skip(1);
 	let subcommand = args.next();
 	match subcommand.as_deref() {
-		Some("gen") => {
+		Some(CLI_GEN_SUBCOMMAND) => {
 			if let Some(extra) = args.next() {
 				return Err(BuildError::InvalidConfig(format!(
-					"unexpected argument after `gen`: {extra:?}"
+					"unexpected argument after `{CLI_GEN_SUBCOMMAND}`: {extra:?}"
 				)));
 			}
 			let summary = generate(config).await?;
 			eprintln!(
-				"[vorma gen] wrote {} ({} views, {} assets, {} ms)",
+				"[vorma {CLI_GEN_SUBCOMMAND}] wrote {} ({} views, {} assets, {} ms)",
 				summary.ts_gen_out_file.display(),
 				summary.view_count,
 				summary.asset_count,
@@ -55,15 +82,15 @@ pub async fn run_cli(config: &VormaBuildConfig) -> Result<(), BuildError> {
 			);
 			Ok(())
 		}
-		Some("build") => {
+		Some(CLI_BUILD_SUBCOMMAND) => {
 			if let Some(extra) = args.next() {
 				return Err(BuildError::InvalidConfig(format!(
-					"unexpected argument after `build`: {extra:?}"
+					"unexpected argument after `{CLI_BUILD_SUBCOMMAND}`: {extra:?}"
 				)));
 			}
 			let summary = build(config).await?;
 			eprintln!(
-				"[vorma build] wrote {} ({} views, {} published files, {} ms)",
+				"[vorma {CLI_BUILD_SUBCOMMAND}] wrote {} ({} views, {} published files, {} ms)",
 				summary.build_dir.display(),
 				summary.view_count,
 				summary.published_file_count,
@@ -71,19 +98,19 @@ pub async fn run_cli(config: &VormaBuildConfig) -> Result<(), BuildError> {
 			);
 			Ok(())
 		}
-		Some("dev") => {
+		Some(CLI_DEV_SUBCOMMAND) => {
 			if let Some(extra) = args.next() {
 				return Err(BuildError::InvalidConfig(format!(
-					"unexpected argument after `dev`: {extra:?}"
+					"unexpected argument after `{CLI_DEV_SUBCOMMAND}`: {extra:?}"
 				)));
 			}
 			dev(config).await
 		}
 		Some(other) => Err(BuildError::InvalidConfig(format!(
-			"unknown subcommand {other:?}; expected `gen`, `build`, or `dev`"
+			"unknown subcommand {other:?}; expected `{CLI_GEN_SUBCOMMAND}`, `{CLI_BUILD_SUBCOMMAND}`, or `{CLI_DEV_SUBCOMMAND}`"
 		))),
-		None => Err(BuildError::InvalidConfig(
-			"missing subcommand; expected `gen`, `build`, or `dev`".to_owned(),
-		)),
+		None => Err(BuildError::InvalidConfig(format!(
+			"missing subcommand; expected `{CLI_GEN_SUBCOMMAND}`, `{CLI_BUILD_SUBCOMMAND}`, or `{CLI_DEV_SUBCOMMAND}`"
+		))),
 	}
 }

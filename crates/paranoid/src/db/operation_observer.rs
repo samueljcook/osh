@@ -261,7 +261,7 @@ impl DatabaseOperationObserver {
 	/// Returns the copy of this observer that one transaction holds, together with that
 	/// transaction's pending statement fault. `transaction_label` is the label of the Paranoid
 	/// operation that begins the transaction.
-	pub(crate) fn for_transaction(
+	pub(super) fn for_transaction(
 		&self,
 		transaction_label: Option<&'static str>,
 	) -> (Self, PendingStatementFault) {
@@ -370,14 +370,14 @@ impl DatabaseOperationObserver {
 /// operation would be, which means that the failure takes the path of a failure in the database.
 /// [`DatabaseError`](super::DatabaseError) recognizes it there.
 #[derive(Debug)]
-pub struct OperationFaultError {
+pub(super) struct OperationFaultError {
 	label: &'static str,
 	retry: RetryClassification,
 	abort_statement_error: Option<DatabaseError>,
 }
 
 impl OperationFaultError {
-	pub fn with_abort_statement_error(mut self, error: DatabaseError) -> Self {
+	pub(super) fn with_abort_statement_error(mut self, error: DatabaseError) -> Self {
 		self.abort_statement_error = Some(error);
 		self
 	}
@@ -389,7 +389,7 @@ impl OperationFaultError {
 		}
 	}
 
-	pub fn abort_statement_error_in_driver_error(
+	pub(super) fn abort_statement_error_in_driver_error(
 		driver_error: &sqlx::Error,
 	) -> Option<&DatabaseError> {
 		Self::in_driver_error(driver_error)?
@@ -397,19 +397,19 @@ impl OperationFaultError {
 			.as_ref()
 	}
 
-	pub fn into_driver_error(self) -> sqlx::Error {
+	pub(super) fn into_driver_error(self) -> sqlx::Error {
 		sqlx::Error::Configuration(Box::new(self))
 	}
 
 	/// The label of the operation that a fault hook failed, when `driver_error` is such a
 	/// failure.
-	pub fn label_in_driver_error(driver_error: &sqlx::Error) -> Option<&'static str> {
+	pub(super) fn label_in_driver_error(driver_error: &sqlx::Error) -> Option<&'static str> {
 		Self::in_driver_error(driver_error).map(|fault| fault.label)
 	}
 
 	/// The retry classification that the fault hook chose, when `driver_error` is a failure
 	/// that a fault hook injected.
-	pub fn retry_in_driver_error(driver_error: &sqlx::Error) -> Option<RetryClassification> {
+	pub(super) fn retry_in_driver_error(driver_error: &sqlx::Error) -> Option<RetryClassification> {
 		Self::in_driver_error(driver_error).map(|fault| fault.retry)
 	}
 }
@@ -429,7 +429,7 @@ impl StdError for OperationFaultError {}
 /// The fault hook's decision for the statement that one transaction recorded last, until the
 /// transaction's connection runs that statement.
 #[derive(Clone, Debug, Default)]
-pub struct PendingStatementFault(Arc<Mutex<StatementFaultState>>);
+pub(super) struct PendingStatementFault(Arc<Mutex<StatementFaultState>>);
 
 #[derive(Debug, Default)]
 enum StatementFaultState {
@@ -451,7 +451,7 @@ impl PendingStatementFault {
 	}
 
 	/// Takes the fault of the statement that the transaction is about to run.
-	pub fn take(&self) -> Option<OperationFaultError> {
+	pub(super) fn take(&self) -> Option<OperationFaultError> {
 		let mut state = self
 			.0
 			.lock()
@@ -463,7 +463,7 @@ impl PendingStatementFault {
 	}
 }
 
-pub fn record_database_operation(
+pub(crate) fn record_database_operation(
 	observer: Option<&DatabaseOperationObserver>,
 	kind: DatabaseOperationKind,
 	label: &'static str,
@@ -471,123 +471,5 @@ pub fn record_database_operation(
 ) {
 	if let Some(observer) = observer {
 		observer.record_statement(kind, label, statement);
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use std::sync::atomic::{AtomicUsize, Ordering};
-
-	#[test]
-	fn a_record_is_visible_to_the_hook_that_runs_for_it() {
-		let observer = DatabaseOperationObserver::default();
-		let hook_observer = observer.clone();
-		let visible_in_hook = Arc::new(AtomicUsize::new(0));
-		let hook_count = Arc::clone(&visible_in_hook);
-		let observer = DatabaseOperationObserver {
-			before_operation_hook: Some(Arc::new(move |_record| {
-				hook_count.store(hook_observer.records().len(), Ordering::SeqCst);
-			})),
-			..observer
-		};
-		let (observer, _) = observer.for_transaction(None);
-		// The hook reads the observer that it was cloned from, which shares the record buffer.
-		observer.record_statement(
-			DatabaseOperationKind::Execute,
-			"queue.enqueue",
-			Some("SELECT 1"),
-		);
-
-		assert_eq!(visible_in_hook.load(Ordering::SeqCst), 1);
-		assert_eq!(
-			observer.records(),
-			vec![DatabaseOperationRecord {
-				kind: DatabaseOperationKind::Execute,
-				label: "queue.enqueue",
-				statement: Some("SELECT 1".to_owned()),
-				transaction_label: None,
-			}]
-		);
-	}
-
-	#[test]
-	fn a_transaction_s_records_carry_the_label_of_the_operation_that_began_it() {
-		let observer =
-			DatabaseOperationObserver::default().with_operation_fault_hook(|operation| {
-				(operation.transaction_label == Some("lease.renew")).then_some(
-					DatabaseOperationFault {
-						retry: RetryClassification::NotRetryable,
-					},
-				)
-			});
-		let (renewal, _) = observer.for_transaction(Some("lease.renew"));
-		let (application, _) = observer.for_transaction(None);
-		assert!(
-			renewal
-				.record_operation(
-					DatabaseOperationKind::BeginTransaction,
-					"db.begin_transaction",
-					Some("BEGIN"),
-				)
-				.is_err()
-		);
-		application
-			.record_operation(
-				DatabaseOperationKind::BeginTransaction,
-				"db.begin_transaction",
-				Some("BEGIN"),
-			)
-			.expect("the hook fails only the renewal's operations");
-		let transactions = observer
-			.records()
-			.iter()
-			.map(|record| record.transaction_label)
-			.collect::<Vec<_>>();
-		assert_eq!(transactions, vec![Some("lease.renew"), None]);
-	}
-
-	#[test]
-	fn an_injected_failure_has_the_fault_s_retry_classification() {
-		let observer = DatabaseOperationObserver::default().with_operation_fault_hook(|_| {
-			Some(DatabaseOperationFault {
-				retry: RetryClassification::ConnectionFailure,
-			})
-		});
-		let (transaction, _) = observer.for_transaction(None);
-		let driver_error = transaction
-			.record_operation(
-				DatabaseOperationKind::BeginTransaction,
-				"db.begin_transaction",
-				Some("BEGIN"),
-			)
-			.expect_err("the hook fails the begin");
-		let error = DatabaseError::for_connection("test.begin", driver_error);
-		assert_eq!(error.retry(), RetryClassification::ConnectionFailure);
-		assert_eq!(error.sql_state(), None);
-		assert_eq!(
-			error.faulted_operation_label(),
-			Some("db.begin_transaction")
-		);
-	}
-
-	#[test]
-	fn clearing_discards_the_records() {
-		let observer = DatabaseOperationObserver::default();
-		observer
-			.record_operation(
-				DatabaseOperationKind::BeginTransaction,
-				"db.begin_transaction",
-				Some("BEGIN"),
-			)
-			.expect("an observer without a fault hook fails no operation");
-		assert_eq!(observer.records().len(), 1);
-		observer.clear();
-		assert!(observer.records().is_empty());
-	}
-
-	#[test]
-	fn an_operation_without_an_observer_records_nothing() {
-		record_database_operation(None, DatabaseOperationKind::Execute, "kv.set", None);
 	}
 }

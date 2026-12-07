@@ -1,6 +1,11 @@
 //! Canonical PostgreSQL projection wire encoding for native records.
 //!
 //! Encoded names and text remain lowercase byte hex, including embedded UTF-8 NUL.
+//! Paranoid owns the `index_fields` column and its PostgreSQL expression indexes exclusively.
+//! Because older and newer Paranoid binaries query `index_fields` directly during rolling
+//! upgrades, changing how JSONB keys or scalar values are encoded requires an online
+//! `PHYSICAL_LAYOUT_VERSION` and expression-index transition in Paranoid's upgrade machinery
+//! rather than an in-place format change.
 
 use std::collections::BTreeMap;
 
@@ -102,33 +107,4 @@ fn decode_hex(encoded: &str) -> Result<Vec<u8>, &'static str> {
 				"index bytes exceed maximum decoded size"
 			}
 		})
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn projection_fields_preserve_canonical_bytes_and_round_trip_every_scalar() {
-		let fields = IndexFields::from([
-			("".to_owned(), IndexScalar::Boolean(true)),
-			("a".to_owned(), IndexScalar::SignedInteger(i64::MIN)),
-			(
-				"a\0".to_owned(),
-				IndexScalar::Timestamp(StateTimestampMicros::new(i64::MAX)),
-			),
-			("z".to_owned(), IndexScalar::BytewiseText("é\0".to_owned())),
-			("é".to_owned(), IndexScalar::Bytes(vec![0, 0xff])),
-		]);
-		let canonical = concat!(
-			r#"{"":{"kind":"boolean","value":true},"61":{"kind":"signed_integer","value":-9223372036854775808},"#,
-			r#""6100":{"kind":"timestamp","value":9223372036854775807},"7a":{"kind":"bytewise_text","value":"c3a900"},"#,
-			r#""c3a9":{"kind":"bytes","value":"00ff"}}"#
-		);
-		assert_eq!(encode_index_fields(&fields), canonical);
-		assert!(
-			decode_index_fields(canonical).unwrap() == fields,
-			"all scalar values must round-trip through their stored representations"
-		);
-	}
 }

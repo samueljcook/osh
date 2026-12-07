@@ -15,10 +15,9 @@ use crate::kv::raw::postgres::{
 	delete::RawDeleteLayout,
 	slot::{PgRawSlotSelection, RawSlotAcquisitionFields, RawSlotStorageError},
 };
-use crate::records::postgres::PgPointStorage;
 use crate::records::{RecordIdentity, RecordNamespace};
-use crate::runtime::admission::{NativeOperationError, PgNativeAdmission};
-use crate::scope::{RawRole, RawScopeDeclaration};
+use crate::runtime::admission::NativeOperationError;
+use crate::scope::RawRole;
 use std::{num::NonZeroU32, sync::Arc};
 pub(in crate::kv) type NativeRawSlotError = NativeRawError<RawSlotFailure>;
 
@@ -106,73 +105,80 @@ async fn acquire_core_prepared(
 		return Ok(RawSlotResult::Empty);
 	}
 	let RawSlotSelectionRequestParts { candidates, ttl } = selection.into_parts();
-	run_transaction_write(database, "kv.native_store.acquire_slot", async move |tx| {
-		bindings
-			.admission
-			.execute_write_with_contracts(tx, async |contracts, tx| {
-				let declaration = bindings.component.declaration();
-				let _bound = contracts
-					.bind(&declaration)
-					.map_err(NativeOperationError::Admission)?;
-				let result: Result<_, RawSlotFailure> = async {
-					let layout = super::delete::core_placement(bindings, &contracts)?;
-					let source = if matches!(
-						layout,
-						RawDeleteLayout::Source(_) | RawDeleteLayout::Relocating(_)
-					) {
-						Some(
-							candidates
-								.source_keys()
-								.map_err(|e| source_error(e, &candidates, &bindings.namespace))?,
-						)
-					} else {
-						None
-					};
-					let selected = PgRawSlotSelection::acquire(RawSlotAcquisitionFields {
-						tx,
-						layout,
-						namespace: &bindings.namespace,
-						candidates: &candidates,
-						source_keys: source.as_ref(),
-						ttl,
-						conflict_attempts: bindings.conflict_attempts,
-					})
-					.await?;
-					finish(selected, None, payload, ttl, &candidates).await
-				}
-				.await;
-				Ok(result)
-			})
-			.await
-			.map_err(NativeRawSlotError::from_operation)?
-			.map_err(NativeRawError::Operation)
-	})
+	run_transaction_write(
+		database,
+		crate::contract::constants::KV_NATIVE_STORE_ACQUIRE_SLOT_LABEL,
+		async move |tx| {
+			bindings
+				.admission
+				.execute_write_with_contracts(tx, async |contracts, tx| {
+					let declaration = bindings.component.declaration();
+					let _bound = contracts
+						.bind(&declaration)
+						.map_err(NativeOperationError::Admission)?;
+					let result: Result<_, RawSlotFailure> = async {
+						let layout = super::delete::core_placement(bindings, &contracts)?;
+						let source =
+							if matches!(
+								layout,
+								RawDeleteLayout::Source(_) | RawDeleteLayout::Relocating(_)
+							) {
+								Some(candidates.source_keys().map_err(|e| {
+									source_error(e, &candidates, &bindings.namespace)
+								})?)
+							} else {
+								None
+							};
+						let selected = PgRawSlotSelection::acquire(RawSlotAcquisitionFields {
+							tx,
+							layout,
+							namespace: &bindings.namespace,
+							candidates: &candidates,
+							source_keys: source.as_ref(),
+							ttl,
+							conflict_attempts: bindings.conflict_attempts,
+						})
+						.await?;
+						finish(selected, None, payload, ttl, &candidates).await
+					}
+					.await;
+					Ok(result)
+				})
+				.await
+				.map_err(NativeRawSlotError::from_operation)?
+				.map_err(NativeRawError::Operation)
+		},
+	)
 	.await
 }
-pub(super) struct NativeRawScopeSlotFields<'a> {
-	pub(super) declaration: &'a RawScopeDeclaration,
-	pub(super) storage: &'a PgPointStorage,
-	pub(super) admission: &'a PgNativeAdmission,
-	pub(super) conflict_attempts: NonZeroU32,
-}
 pub(super) async fn acquire_scope(
-	fields: NativeRawScopeSlotFields<'_>,
+	fields: super::NativeRawScopeTarget<'_>,
+	conflict_attempts: NonZeroU32,
 	database: impl WriteDatabase,
 	request: RawSlotRequest,
 ) -> Result<RawSlotResult, NativeRawSlotError> {
 	let RawSlotRequestParts { selection, value } = request.into_parts();
-	acquire_scope_prepared(fields, database, selection, SlotPayload::Bytes(value)).await
+	acquire_scope_prepared(
+		fields,
+		conflict_attempts,
+		database,
+		selection,
+		SlotPayload::Bytes(value),
+	)
+	.await
 }
 pub(super) async fn acquire_encrypted_scope(
-	fields: NativeRawScopeSlotFields<'_>,
+	fields: super::NativeRawScopeTarget<'_>,
+	conflict_attempts: NonZeroU32,
 	database: impl WriteDatabase,
 	request: EncryptedRawSlotRequest<'_>,
 ) -> Result<RawSlotResult, NativeRawSlotError> {
 	let (selection, payload) = request.into_parts();
-	acquire_scope_prepared(fields, database, selection, payload).await
+	acquire_scope_prepared(fields, conflict_attempts, database, selection, payload).await
 }
 async fn acquire_scope_prepared(
-	fields: NativeRawScopeSlotFields<'_>,
+	fields: super::NativeRawScopeTarget<'_>,
+	conflict_attempts: NonZeroU32,
 	database: impl WriteDatabase,
 	selection: RawSlotSelectionRequest,
 	payload: SlotPayload<'_>,
@@ -181,41 +187,45 @@ async fn acquire_scope_prepared(
 		return Ok(RawSlotResult::Empty);
 	}
 	let RawSlotSelectionRequestParts { candidates, ttl } = selection.into_parts();
-	run_transaction_write(database, "kv.native_scope.acquire_slot", async move |tx| {
-		fields
-			.admission
-			.execute_write_with_contracts(tx, async |contracts, tx| {
-				let declaration = fields.declaration.declaration();
-				let _bound = contracts
-					.bind_raw_scope(fields.declaration, &declaration, RawRole::Writer)
-					.map_err(NativeOperationError::Admission)?;
-				let result: Result<_, RawSlotFailure> = async {
-					let selected = PgRawSlotSelection::acquire(RawSlotAcquisitionFields {
-						tx,
-						layout: RawDeleteLayout::Native(fields.storage),
-						namespace: fields.declaration.identity().namespace(),
-						candidates: &candidates,
-						source_keys: None,
-						ttl,
-						conflict_attempts: fields.conflict_attempts,
-					})
-					.await?;
-					finish(
-						selected,
-						Some(fields.declaration.identity()),
-						payload,
-						ttl,
-						&candidates,
-					)
-					.await
-				}
-				.await;
-				Ok(result)
-			})
-			.await
-			.map_err(NativeRawSlotError::from_operation)?
-			.map_err(NativeRawError::Operation)
-	})
+	run_transaction_write(
+		database,
+		crate::contract::constants::KV_NATIVE_SCOPE_ACQUIRE_SLOT_LABEL,
+		async move |tx| {
+			fields
+				.admission
+				.execute_write_with_contracts(tx, async |contracts, tx| {
+					let declaration = fields.declaration.declaration();
+					let _bound = contracts
+						.bind_raw_scope(fields.declaration, &declaration, RawRole::Writer)
+						.map_err(NativeOperationError::Admission)?;
+					let result: Result<_, RawSlotFailure> = async {
+						let selected = PgRawSlotSelection::acquire(RawSlotAcquisitionFields {
+							tx,
+							layout: RawDeleteLayout::Native(fields.storage),
+							namespace: fields.declaration.identity().namespace(),
+							candidates: &candidates,
+							source_keys: None,
+							ttl,
+							conflict_attempts,
+						})
+						.await?;
+						finish(
+							selected,
+							Some(fields.declaration.identity()),
+							payload,
+							ttl,
+							&candidates,
+						)
+						.await
+					}
+					.await;
+					Ok(result)
+				})
+				.await
+				.map_err(NativeRawSlotError::from_operation)?
+				.map_err(NativeRawError::Operation)
+		},
+	)
 	.await
 }
 async fn finish(

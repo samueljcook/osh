@@ -85,20 +85,27 @@ pub(crate) mod v10;
 use app_storage::PgAppStorageBindings;
 pub(crate) use queue_storage::{PgNativeQueueStorage, PgNativeQueueStorageFields};
 
+/// Physical PostgreSQL table and `index_fields` layout version owned exclusively by Paranoid.
+/// Record-body encodings evolve through versioned `StateSchema` online upgrades, whereas changes
+/// to physical tables, columns, or expression indexes require an online `PHYSICAL_LAYOUT_VERSION`
+/// transition in Paranoid's upgrade machinery so that older and newer Paranoid binaries can
+/// coexist during rolling deployments.
 const PHYSICAL_LAYOUT_VERSION: u32 = 1;
-const FINGERPRINT_DOMAIN: &[u8] = b"paranoid.pg-native-storage-bindings";
-const CREATE_FRESH_LABEL: &str = "db.native_installation.create_fresh";
-const OPEN_RECORDED_LABEL: &str = "db.native_installation.open_recorded";
+use crate::contract::constants::{
+	BINDING_ROLE_COMPONENT_SCHEMA_LEDGER, BINDING_ROLE_CONTROL, BINDING_ROLE_COUNTER,
+	BINDING_ROLE_LEASES, BINDING_ROLE_PARTICIPATION, BINDING_ROLE_RAW_KV,
+	BINDINGS_ORIGIN_IMPORTED_V10, BINDINGS_ORIGIN_NATIVE_FRESH,
+	DB_NATIVE_INSTALLATION_CREATE_FRESH_LABEL as CREATE_FRESH_LABEL,
+	DB_NATIVE_INSTALLATION_CREATE_SCHEMA_LABEL as CREATE_SCHEMA_LABEL,
+	DB_NATIVE_INSTALLATION_INSPECT_LABEL as INSPECT_LABEL,
+	DB_NATIVE_INSTALLATION_OPEN_RECORDED_LABEL as OPEN_RECORDED_LABEL,
+	PG_NATIVE_STORAGE_BINDINGS_FINGERPRINT_DOMAIN as FINGERPRINT_DOMAIN,
+	PG_RELATION_EXISTS_SQL as RELATION_EXISTS_SQL, PG_SCHEMA_EXISTS_SQL as SCHEMA_EXISTS_SQL,
+};
 use crate::db::{
 	DatabaseOperationKind, PgQualifiedTableName, PgSchemaName, Tx, WriteTx, owned_portable_query,
 	owned_portable_query_as,
 };
-
-const INSPECT_LABEL: &str = "db.native_installation.inspect";
-const CREATE_SCHEMA_LABEL: &str = "db.native_installation.create_schema";
-const RELATION_EXISTS_SQL: &str = "SELECT pg_catalog.to_regclass($1) IS NOT NULL";
-const SCHEMA_EXISTS_SQL: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace \
-	WHERE nspname OPERATOR(pg_catalog.=) $1)";
 
 /// Creates each schema of the installation's tables that does not exist. PostgreSQL checks the
 /// database's `CREATE` privilege for `CREATE SCHEMA IF NOT EXISTS` even when the schema exists,
@@ -276,7 +283,7 @@ impl PgNativeStorageBindings {
 		let containers = self.unique_containers();
 		let roles = self.roles();
 		for (entry_index, entry) in registration.document_indexes().iter().enumerate() {
-			let storage = self.app_storage(entry.scope())?;
+			let storage = self.app_storage(entry.scope());
 			if storage.table() != entry.table() {
 				return Err(NativeInstallationError::DocumentIndexContainer { entry_index });
 			}
@@ -324,37 +331,37 @@ impl PgNativeStorageBindings {
 	fn non_fleet_roles(&self) -> Vec<BindingRole<'_>> {
 		let mut roles = vec![
 			BindingRole {
-				name: "control",
+				name: BINDING_ROLE_CONTROL,
 				storage: self.control.point_storage(),
 				namespace: self.control.identity().namespace(),
 				control_key: Some(self.control.identity().key()),
 			},
 			BindingRole {
-				name: "participation",
+				name: BINDING_ROLE_PARTICIPATION,
 				storage: self.participants.storage(),
 				namespace: self.participants.namespace(),
 				control_key: None,
 			},
 			BindingRole {
-				name: "Counter",
+				name: BINDING_ROLE_COUNTER,
 				storage: self.counters.storage(),
 				namespace: self.counters.namespace(),
 				control_key: None,
 			},
 			BindingRole {
-				name: "component schema ledger",
+				name: BINDING_ROLE_COMPONENT_SCHEMA_LEDGER,
 				storage: self.component_schemas.storage(),
 				namespace: self.component_schemas.namespace(),
 				control_key: None,
 			},
 			BindingRole {
-				name: "leases",
+				name: BINDING_ROLE_LEASES,
 				storage: self.leases.storage(),
 				namespace: self.leases.namespace(),
 				control_key: None,
 			},
 			BindingRole {
-				name: "raw KV",
+				name: BINDING_ROLE_RAW_KV,
 				storage: self.raw_kv.storage(),
 				namespace: self.raw_kv.namespace(),
 				control_key: None,
@@ -603,7 +610,6 @@ impl PgNativeInstallation {
 			&parsed_backend,
 			&declaration,
 			InitialInstallationMode::NativeFresh,
-			bindings.queue(),
 			options.fleet_scalar_code,
 		)?;
 		let binding = declaration.bind(
@@ -748,8 +754,8 @@ enum NativeMappingOrigin {
 impl NativeMappingOrigin {
 	fn fingerprint_tag(self) -> &'static [u8] {
 		match self {
-			Self::NativeFresh => b"native_fresh",
-			Self::ImportedV10 => b"imported_v10",
+			Self::NativeFresh => BINDINGS_ORIGIN_NATIVE_FRESH,
+			Self::ImportedV10 => BINDINGS_ORIGIN_IMPORTED_V10,
 		}
 	}
 }
@@ -1073,7 +1079,6 @@ fn check_initial_policies(
 	backend: &PgBackendRegistration,
 	admin_declaration: &ComponentDeclaration<'_, ParticipationSemantics>,
 	mode: InitialInstallationMode<'_>,
-	_queue_storage: &PgNativeQueueStorage,
 	scalar_code: &FleetScalarCode,
 ) -> Result<(), NativeInstallationError> {
 	// A query-ready index needs the physical index that the creation transaction creates and
@@ -1228,7 +1233,7 @@ fn check_initial_policies(
 /// Typed operation/control/rollback causes remain intact; backend content is never formatted.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum NativeInstallationError {
-	#[error("the Queue's due-job and running-job indexes must have different names")]
+	#[error("the Queue's selection indexes must have distinct names")]
 	QueueIndexNamesEqual,
 	#[error("native installation cannot derive initial policies from its code and choices")]
 	InitialPolicy(#[source] Box<initial_policy::InitialPolicyError>),
@@ -1506,6 +1511,12 @@ impl TransactionFailure for NativeInstallationError {
 			Self::Database(error) => error.commit_outcome_is_unknown(),
 			Self::Bootstrap(BootstrapError::Database(error)) => error.commit_outcome_is_unknown(),
 			Self::Schema(error) => error.commit_outcome_is_unknown(),
+			Self::ControlPin(error) => error
+				.database_error()
+				.is_some_and(DatabaseError::commit_outcome_is_unknown),
+			Self::InitialDocumentIndexPhysical { source, .. } => source
+				.database_error()
+				.is_some_and(DatabaseError::commit_outcome_is_unknown),
 			Self::RollbackFailed {
 				operation_error, ..
 			} => operation_error.commit_outcome_is_unknown(),

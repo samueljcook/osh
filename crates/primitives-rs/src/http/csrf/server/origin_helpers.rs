@@ -26,14 +26,28 @@ pub(super) fn normalize_allowed_origins(origins: Vec<String>) -> Result<Vec<Stri
 	Ok(normalized)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum RequestOriginHeader {
+	Origin,
+	Referer,
+}
+
+impl RequestOriginHeader {
+	pub(super) const fn label(self) -> &'static str {
+		match self {
+			Self::Origin => "Origin",
+			Self::Referer => "Referer",
+		}
+	}
+}
+
 pub(super) fn normalize_request_origin_header(
 	header: &str,
-	label: &'static str,
+	kind: RequestOriginHeader,
 ) -> Result<String, Error> {
-	if label == "Referer" {
-		normalize_referer_origin(header, label)
-	} else {
-		normalize_exact_origin(header, label)
+	match kind {
+		RequestOriginHeader::Referer => normalize_referer_origin(header, kind.label()),
+		RequestOriginHeader::Origin => normalize_exact_origin(header, kind.label()),
 	}
 }
 
@@ -41,7 +55,7 @@ pub(super) fn normalize_request_origin_header(
 ///
 /// `label` names the header or configuration field that the origin came from, and it
 /// appears in the returned error.
-pub fn normalize_exact_origin(origin: &str, label: &'static str) -> Result<String, Error> {
+pub(super) fn normalize_exact_origin(origin: &str, label: &'static str) -> Result<String, Error> {
 	validate_origin_size(origin, label, false)?;
 	let authority = origin
 		.split_once("://")

@@ -21,7 +21,7 @@ pub(crate) use expressions::PgDocumentIndexExpressions;
 pub(crate) mod managed;
 pub(crate) mod physical;
 
-const COMPOUND_EXPRESSIONS_V1: &str = "paranoid.pg.document-index.compound-expressions.v1";
+use crate::contract::constants::DOCUMENT_INDEX_COMPOUND_EXPRESSIONS_V1 as COMPOUND_EXPRESSIONS_V1;
 
 /// The physical name of one document index: `paranoid_index_` and 32 hexadecimal digits of a
 /// hash of the scope and the index identity. An upgrade and the opening that creates an
@@ -32,7 +32,7 @@ pub(crate) fn derived_index_name(
 ) -> PgIdentifier {
 	let mut hasher = blake3::Hasher::new();
 	for part in [
-		&b"paranoid.document-index-name.v1"[..],
+		crate::contract::constants::DOCUMENT_INDEX_NAME_DOMAIN,
 		scope.storage().as_bytes(),
 		scope.namespace().as_bytes(),
 		index.identifier().as_bytes(),
@@ -43,8 +43,12 @@ pub(crate) fn derived_index_name(
 		});
 	}
 	let digest = hasher.finalize().to_hex();
-	PgIdentifier::new(format!("paranoid_index_{}", &digest[..32]))
-		.expect("a derived index name is a valid identifier")
+	PgIdentifier::new(format!(
+		"{}{}",
+		crate::contract::constants::INDEX_PREFIX_PARANOID_DOCUMENT,
+		&digest[..32]
+	))
+	.expect("a derived index name is a valid identifier")
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

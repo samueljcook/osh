@@ -49,7 +49,7 @@ pub use ::fastcdc::v2020::Normalization;
 /// Retain this value together with every [`ChunkerOptions`] field when stored
 /// content must be rechunked identically. It identifies the boundary rules,
 /// tables, and mask selection, not a manifest encoding or a cryptographic hash.
-pub const ALGORITHM_ID: &str = "primitives-rs/fastcdc2020/v1";
+pub const ALGORITHM_ID: &str = crate::contract::FASTCDC_ALGORITHM_ID;
 
 /// Parameters that determine the chunk boundaries.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

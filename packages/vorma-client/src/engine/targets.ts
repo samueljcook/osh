@@ -1,12 +1,17 @@
-import {
-	callWithResult,
-	createErrorResult,
-	createSuccessResult,
-	type Result,
-} from "primitives-ts/results";
-import type { RawTarget } from "../protocol/generated-types.js";
-import { buildHref } from "../protocol/href.js";
-import type { ClientCtx } from "./ctx.js";
+import * as Result from "effect/Result";
+import { resolveRedirectUrl } from "primitives-ts/http/redirects";
+import type { RawTarget } from "../protocol/generated-types.ts";
+import { buildHref } from "../protocol/href.ts";
+
+/** Fallback base URL used when resolving relative targets outside a browser document (for example, in Node unit tests). */
+export const DEFAULT_BASE_HREF = "http://localhost/";
+
+/** Returns the active document URL in a browser, or `DEFAULT_BASE_HREF` when `window` is unavailable. */
+export function readDocumentBaseHref(): string {
+	return typeof window !== "undefined"
+		? window.location.href
+		: DEFAULT_BASE_HREF;
+}
 
 /** Whether the URL is a `javascript:` URL, which runs script when a browser follows it, so that no target accepts it. */
 export function checkJavascriptUrl(url: URL): boolean {
@@ -19,18 +24,17 @@ export function checkJavascriptUrl(url: URL): boolean {
  */
 export function resolveTargetHref(
 	target: RawTarget,
-	reservedDeploymentQueryParam?: string,
-): Result<string, string> {
+): Result.Result<string, string> {
 	if (target.href !== undefined) {
-		const url = callWithResult(
-			() => new URL(target.href, window.location.href),
+		const url = Result.try(
+			() => new URL(target.href, readDocumentBaseHref()),
 		);
-		return url.kind === "ok" && checkJavascriptUrl(url.value)
-			? createErrorResult("a target does not accept a javascript: URL")
-			: createSuccessResult(target.href);
+		return Result.isSuccess(url) && checkJavascriptUrl(url.success)
+			? Result.fail("a target does not accept a javascript: URL")
+			: Result.succeed(target.href);
 	}
 	if (typeof target.pattern !== "string") {
-		return createErrorResult("a target needs an href or a pattern");
+		return Result.fail("a target needs an href or a pattern");
 	}
 	const built = buildHref({
 		kind: "view",
@@ -39,41 +43,82 @@ export function resolveTargetHref(
 		splatValues: target.splatValues,
 		search: { kind: "input", input: target.input },
 		hash: target.hash,
-		reservedDeploymentQueryParam,
 	});
-	return built.kind === "ok" ? built : createErrorResult(built.error.msg);
-}
-
-/** Resolves a target href using `ctx`'s deployment skew-protection configuration. */
-export function resolveClientTargetHref(
-	ctx: ClientCtx,
-	target: RawTarget,
-): Result<string, string> {
-	const reservedDeploymentQueryParam =
-		ctx.bootMetadata.kind === "read"
-			? ctx.bootMetadata.metadata.deployment?.queryParam
-			: undefined;
-	return resolveTargetHref(target, reservedDeploymentQueryParam);
+	return Result.isSuccess(built)
+		? Result.succeed(built.success)
+		: Result.fail(built.failure.msg);
 }
 
 /** Whether `navigate` handles the URL in this document: HTTP or HTTPS on the document's origin. */
 export function checkNavigableOrigin(url: URL): boolean {
+	const origin = new URL(readDocumentBaseHref()).origin;
 	return (
 		(url.protocol === "http:" || url.protocol === "https:") &&
-		url.origin === window.location.origin
+		url.origin === origin
 	);
 }
 
 /** Whether the client, not the browser, navigates to the href: it parses, and it is navigable. */
 export function checkNavigableHref(href: string | undefined): boolean {
+	const base = readDocumentBaseHref();
 	return (
 		href !== undefined &&
-		URL.canParse(href, window.location.href) &&
-		checkNavigableOrigin(new URL(href, window.location.href))
+		URL.canParse(href, base) &&
+		checkNavigableOrigin(new URL(href, base))
 	);
 }
 
 /** The path and search that identify a destination; hashes do not. */
 export function readDestination(url: URL): string {
 	return `${url.pathname}${url.search}`;
+}
+
+/**
+ * Resolves a redirect `Location` value against `baseUrl` (preserving any
+ * fragment from `fragmentSourceHref` when the base URL has none) and rejects
+ * non-HTTP(S) schemes.
+ */
+export function resolveHttpRedirectUrl(input: {
+	readonly location: string;
+	readonly baseUrl: URL | string;
+	readonly fragmentSourceHref?: string | undefined;
+}): Result.Result<URL, unknown> {
+	const requestUrl = Result.try(() => {
+		const parsed = new URL(
+			typeof input.baseUrl === "string"
+				? input.baseUrl
+				: input.baseUrl.href,
+		);
+		if (
+			input.fragmentSourceHref !== undefined &&
+			!parsed.href.includes("#")
+		) {
+			const fragmentStart = input.fragmentSourceHref.indexOf("#");
+			if (fragmentStart !== -1) {
+				parsed.hash = input.fragmentSourceHref.slice(fragmentStart);
+			}
+		}
+		return parsed;
+	});
+	if (Result.isFailure(requestUrl)) {
+		return Result.fail(requestUrl.failure);
+	}
+	const target = resolveRedirectUrl({
+		location: input.location,
+		requestUrl: requestUrl.success,
+	});
+	if (Result.isFailure(target)) {
+		return Result.fail(target.failure.cause);
+	}
+	if (
+		target.success.protocol !== "http:" &&
+		target.success.protocol !== "https:"
+	) {
+		return Result.fail(
+			new Error(
+				`A redirect named a non-HTTP target: ${target.success.href}`,
+			),
+		);
+	}
+	return Result.succeed(target.success);
 }

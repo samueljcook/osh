@@ -1,12 +1,9 @@
-import {
-	callWithResult,
-	mapResultError,
-	type Result,
-} from "../../results/index.ts";
+import * as Result from "effect/Result";
 
 /** The Location value is not a URL reference relative to the request URL. */
 export type RedirectUrlError = {
 	readonly kind: "invalid-location";
+	/** Underlying `URL` parsing error. */
 	readonly cause: unknown;
 };
 
@@ -19,16 +16,21 @@ export type RedirectUrlError = {
 export function resolveRedirectUrl(input: {
 	readonly location: string;
 	readonly requestUrl: URL;
-}): Result<URL, RedirectUrlError> {
-	const resolved = callWithResult(() => {
-		const target = new URL(input.location, input.requestUrl);
-		const fragmentStart = input.requestUrl.href.indexOf("#");
-		if (!target.href.includes("#") && fragmentStart !== -1) {
-			target.hash = input.requestUrl.href.slice(fragmentStart);
-		}
-		return target;
-	});
-	return mapResultError(resolved, (cause): RedirectUrlError => {
-		return { kind: "invalid-location", cause };
+}): Result.Result<URL, RedirectUrlError> {
+	return Result.try({
+		try: () => {
+			const target = new URL(input.location, input.requestUrl);
+			const fragmentStart = input.requestUrl.href.indexOf("#");
+			if (!target.href.includes("#") && fragmentStart !== -1) {
+				target.hash = input.requestUrl.href.slice(fragmentStart);
+			}
+			return target;
+		},
+		catch: (cause): RedirectUrlError => {
+			return {
+				kind: "invalid-location",
+				cause,
+			};
+		},
 	});
 }

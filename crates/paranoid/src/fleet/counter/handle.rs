@@ -101,9 +101,7 @@ impl PgCounterError {
 	/// The failure's category.
 	pub fn kind(&self) -> PgCounterErrorKind {
 		match self.source.as_ref() {
-			NativeCounterError::Mutation(error) if is_overflow(error) => {
-				PgCounterErrorKind::ArithmeticOverflow
-			}
+			source if is_overflow_native(source) => PgCounterErrorKind::ArithmeticOverflow,
 			source if source.involves_database_failure() => PgCounterErrorKind::Database,
 			source if runtime_stopped_in_chain(source) => PgCounterErrorKind::RuntimeStopped,
 			NativeCounterError::Admission(_)
@@ -118,6 +116,16 @@ impl PgCounterError {
 	/// have committed.
 	pub fn commit_outcome_is_unknown(&self) -> bool {
 		self.source.commit_outcome_is_unknown()
+	}
+}
+
+fn is_overflow_native(error: &NativeCounterError) -> bool {
+	match error {
+		NativeCounterError::Mutation(error) => is_overflow(error),
+		NativeCounterError::RollbackFailed {
+			operation_error, ..
+		} => is_overflow_native(operation_error),
+		_ => false,
 	}
 }
 

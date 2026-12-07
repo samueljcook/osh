@@ -14,9 +14,6 @@ use crate::records::{
 	StateTimestampMicros, StoredRecord,
 };
 
-use super::attempt_boundary::{
-	GroupAttemptBoundaryPhase, GroupAttemptRejectionError, RecordAttemptProgress, execute_boundary,
-};
 use super::group::PgRecordGroupStorageError;
 use super::{PgPointStorage, StateMutationCompletion, StateStorageError, WriteTx};
 
@@ -173,30 +170,13 @@ impl<'a, 'tx> PgRecordSetLock<'a, 'tx> {
 	/// Omitted targets mean Keep. Full validation, projections and cleanup subsets precede writes.
 	/// Pure rejection completes only after every new reservation is cleaned; locks remain held.
 	pub async fn apply(
-		self,
-		actions: Vec<(PgPlacedRecordIdentity, RecordMutation)>,
-	) -> Result<Result<(), RecordSetRejectionError>, RecordSetError> {
-		self.apply_with_ending(actions, RecordSetEnding::RetainLocks)
-			.await
-	}
-
-	async fn apply_with_ending(
 		mut self,
 		actions: Vec<(PgPlacedRecordIdentity, RecordMutation)>,
-		ending: RecordSetEnding,
 	) -> Result<Result<(), RecordSetRejectionError>, RecordSetError> {
 		let prepared = match PreparedRecordSetMutation::prepare(&self.containers, actions) {
 			Ok(prepared) => prepared,
 			Err(rejection) => {
-				let cleanup = match ending {
-					RecordSetEnding::RetainLocks => self.cleanup_new_reservations().await,
-					RecordSetEnding::ReleaseAttempt => {
-						execute_boundary(self.tx, GroupAttemptBoundaryPhase::RestoreAndRelease)
-							.await
-							.map_err(RecordSetError::from)
-					}
-				};
-				if let Err(cleanup) = cleanup {
+				if let Err(cleanup) = self.cleanup_new_reservations().await {
 					return Err(RecordSetError::RejectionCleanup {
 						rejection_error: Box::new(rejection),
 						cleanup_error: Box::new(cleanup),
@@ -219,9 +199,6 @@ impl<'a, 'tx> PgRecordSetLock<'a, 'tx> {
 				.cleanup_group_reservations_identified(self.tx, &cleanup)
 				.await
 				.map_err(|error| placed_failure(&table, error))?;
-		}
-		if let RecordSetEnding::ReleaseAttempt = ending {
-			execute_boundary(self.tx, GroupAttemptBoundaryPhase::Release).await?;
 		}
 		self.completion.complete();
 		Ok(Ok(()))
@@ -246,13 +223,7 @@ impl<'a, 'tx> PgRecordSetLock<'a, 'tx> {
 	}
 }
 
-#[derive(Clone, Copy)]
-enum RecordSetEnding {
-	RetainLocks,
-	ReleaseAttempt,
-}
-
-/// Only fixed storage owners can discover a later identity or restore this un-timed set.
+/// Only fixed storage owners can discover a later identity or clean up this un-timed set.
 /// No snapshot claims a clock until finish consumes this owner.
 pub struct PgAcquiringRecordSet<'a, 'tx> {
 	tx: &'a mut WriteTx<'tx>,
@@ -269,13 +240,6 @@ impl<'a, 'tx> PgAcquiringRecordSet<'a, 'tx> {
 			greatest: None,
 			completion,
 		}
-	}
-	pub async fn begin_attempt(
-		tx: &'a mut WriteTx<'tx>,
-	) -> Result<PgAcquiringRecordSetAttempt<'a, 'tx>, RecordSetError> {
-		let acquiring = Self::begin(tx);
-		execute_boundary(acquiring.tx, GroupAttemptBoundaryPhase::Create).await?;
-		Ok(PgAcquiringRecordSetAttempt { acquiring })
 	}
 	/// Every new target must follow every existing target; already held identities are skipped.
 	pub async fn acquire_known(
@@ -347,6 +311,60 @@ impl<'a, 'tx> PgAcquiringRecordSet<'a, 'tx> {
 		}
 		Ok(())
 	}
+
+	/// Acquires a single record with an identity derived from an allocator record that is already
+	/// exclusively locked in this set (for example, a newly allocated Topic event after locking
+	/// the Topic sequence).
+	///
+	/// Because no transaction locks a freshly allocated child record before locking its owning
+	/// allocator, keeping the allocator lock held avoids both deadlocks and retry livelocks
+	/// regardless of how the two tables sort alphabetically.
+	pub async fn acquire_allocator_derived_target(
+		&mut self,
+		target: PgRecordTarget<'a>,
+		conflict_attempts: NonZeroU32,
+	) -> Result<(), RecordSetError> {
+		let identity = target.identity;
+		if let Some(held) = self.projection(&identity) {
+			if held == NativeRecordProjection::Header
+				&& target.projection == NativeRecordProjection::Full
+			{
+				return Err(RecordSetError::HeaderToFullUpgrade {
+					identity: Box::new(identity),
+				});
+			}
+			return Ok(());
+		}
+		let (acquired, _) = target
+			.storage
+			.acquire_projected_identity(NativeRecordAcquisitionFields {
+				tx: &mut *self.tx,
+				identity: &identity.record,
+				conflict_attempts,
+				projection: target.projection,
+			})
+			.await
+			.map_err(|error| RecordSetError::Storage {
+				identity: Box::new(identity.clone()),
+				source: Box::new(error),
+			})?;
+		if self
+			.greatest
+			.as_ref()
+			.is_none_or(|greatest| &identity > greatest)
+		{
+			self.greatest = Some(identity.clone());
+		}
+		let container =
+			self.containers
+				.entry(identity.table)
+				.or_insert_with(|| AcquiringContainer {
+					storage: target.storage,
+					records: BTreeMap::new(),
+				});
+		container.records.insert(identity.record, acquired);
+		Ok(())
+	}
 	fn projection(&self, identity: &PgPlacedRecordIdentity) -> Option<NativeRecordProjection> {
 		self.containers
 			.get(identity.table())
@@ -410,80 +428,6 @@ impl<'a, 'tx> PgAcquiringRecordSet<'a, 'tx> {
 				.map_err(|error| placed_failure(table, error))?;
 		}
 		self.completion.complete();
-		Ok(())
-	}
-}
-
-/// This owner retains the actual savepoint and unresolved mutation token during acquisition.
-pub struct PgAcquiringRecordSetAttempt<'a, 'tx> {
-	acquiring: PgAcquiringRecordSet<'a, 'tx>,
-}
-impl<'a, 'tx> PgAcquiringRecordSetAttempt<'a, 'tx> {
-	pub fn records(&self) -> &PgAcquiringRecordSet<'a, 'tx> {
-		&self.acquiring
-	}
-	pub async fn acquire_known(
-		&mut self,
-		targets: Vec<PgRecordTarget<'a>>,
-		conflict_attempts: NonZeroU32,
-	) -> Result<(), RecordSetError> {
-		self.acquiring
-			.acquire_known(targets, conflict_attempts)
-			.await
-	}
-	/// Known restoration discards old records and reservations before sorted reacquisition.
-	/// Budget rejection completes only after restoration; any error retains the token.
-	pub async fn restore_and_advance(
-		mut self,
-		progress: &mut RecordAttemptProgress<PgPlacedRecordIdentity>,
-		required: BTreeSet<PgPlacedRecordIdentity>,
-	) -> Result<Result<Self, GroupAttemptRejectionError>, RecordSetError> {
-		if let Err(rejection) = progress
-			.restore_and_advance(self.acquiring.tx, required)
-			.await?
-		{
-			self.acquiring.completion.complete();
-			return Ok(Err(rejection));
-		}
-		self.acquiring.containers.clear();
-		self.acquiring.greatest = None;
-		Ok(Ok(self))
-	}
-	pub async fn finish(self) -> Result<PgRecordSetAttempt<'a, 'tx>, RecordSetError> {
-		Ok(PgRecordSetAttempt {
-			set: self.acquiring.finish().await?,
-		})
-	}
-	pub async fn restore(mut self) -> Result<(), RecordSetError> {
-		execute_boundary(
-			self.acquiring.tx,
-			GroupAttemptBoundaryPhase::RestoreAndRelease,
-		)
-		.await?;
-		self.acquiring.completion.complete();
-		Ok(())
-	}
-}
-
-/// A complete observed record set retains its actual attempt until application or restoration.
-pub struct PgRecordSetAttempt<'a, 'tx> {
-	set: PgRecordSetLock<'a, 'tx>,
-}
-impl PgRecordSetAttempt<'_, '_> {
-	pub fn observed_at(&self) -> StateTimestampMicros {
-		self.set.observed_at()
-	}
-	pub async fn apply(
-		self,
-		actions: Vec<(PgPlacedRecordIdentity, RecordMutation)>,
-	) -> Result<Result<(), RecordSetRejectionError>, RecordSetError> {
-		self.set
-			.apply_with_ending(actions, RecordSetEnding::ReleaseAttempt)
-			.await
-	}
-	pub async fn restore(mut self) -> Result<(), RecordSetError> {
-		execute_boundary(self.set.tx, GroupAttemptBoundaryPhase::RestoreAndRelease).await?;
-		self.set.completion.complete();
 		Ok(())
 	}
 }

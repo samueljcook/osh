@@ -88,6 +88,7 @@ impl IndexScalarType {
 }
 
 /// One index field: its name and its type.
+#[derive(Clone)]
 pub struct IndexFieldDef {
 	name: String,
 	scalar_type: IndexScalarType,
@@ -127,6 +128,7 @@ impl fmt::Debug for IndexFieldDef {
 
 /// A document index: its identity and its ordered fields. An index without fields records only
 /// which documents it includes.
+#[derive(Clone)]
 pub struct IndexContract {
 	identity: IndexContractIdentity,
 	fields: Vec<IndexFieldDef>,

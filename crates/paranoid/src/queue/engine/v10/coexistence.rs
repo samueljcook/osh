@@ -31,42 +31,24 @@ use crate::runtime::admission::{
 };
 use sqlx::postgres::PgRow;
 
-const ENQUEUE_LABEL: &str = "queue.coexistence.enqueue";
-const CLAIM_LABEL: &str = "queue.coexistence.claim";
-const OWNED_MUTATION_LABEL: &str = "queue.coexistence.owned_mutation";
-const RECOVER_STALE_CLAIM_LABEL: &str = "queue.coexistence.recover_stale_claim";
-const MOVE_TO_DEAD_LETTER_LABEL: &str = "queue.coexistence.move_to_dead_letter";
-const DELETE_FINISHED_JOB_LABEL: &str = "queue.coexistence.delete_finished_job";
-const DELETE_EXPIRED_DEAD_LETTER_LABEL: &str = "queue.coexistence.delete_expired_dead_letter";
-const SELECT_JOBS_LABEL: &str = "queue.coexistence.select_jobs";
-const LIST_JOBS_LABEL: &str = "queue.coexistence.list_jobs";
-const FETCH_JOB_LABEL: &str = "queue.coexistence.fetch_job";
-const LIST_DEAD_LETTERS_LABEL: &str = "queue.coexistence.list_dead_letters";
-
-/// The columns of a job in the form that [`queue_job_from_row`] reads.
-const JOB_PROJECTION_SQL: &str = "id, task_name, payload::pg_catalog.text AS payload_json, status, \
-	(EXTRACT(EPOCH FROM run_at_or_after) OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8 AS run_at_or_after_unix_micros, \
-	last_error AS last_error_message, retry_count, max_retries, timeout_nanos, dedupe_key, worker_id, \
-	(EXTRACT(EPOCH FROM claimed_by_worker_at) OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8 AS claimed_by_worker_at_unix_micros, \
-	(EXTRACT(EPOCH FROM execution_started_at) OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8 AS execution_started_at_unix_micros, \
-	(EXTRACT(EPOCH FROM execution_heartbeat_at) OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8 AS execution_heartbeat_at_unix_micros, \
-	(EXTRACT(EPOCH FROM finished_at) OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8 AS finished_at_unix_micros, \
-	(EXTRACT(EPOCH FROM created_at) OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8 AS created_at_unix_micros, \
-	(EXTRACT(EPOCH FROM updated_at) OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8 AS updated_at_unix_micros";
-
-/// The columns of a dead letter in the form that [`queue_dead_letter_from_row`] reads.
-const DEAD_LETTER_PROJECTION_SQL: &str = "id, original_job_id, task_name, \
-	payload::pg_catalog.text AS payload_json, last_error AS last_error_message, retry_count, \
-	max_retries, timeout_nanos, dedupe_key, reason, \
-	(EXTRACT(EPOCH FROM dead_lettered_at) OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8 AS dead_lettered_at_unix_micros, \
-	(EXTRACT(EPOCH FROM created_at) OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8 AS created_at_unix_micros, \
-	(EXTRACT(EPOCH FROM updated_at) OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8 AS updated_at_unix_micros";
-
-/// The assignments that end a claim; `finished_at` is set separately.
-const CLEAR_CLAIM_ASSIGNMENTS_SQL: &str = "worker_id = NULL, claimed_by_worker_at = NULL, \
-	execution_started_at = NULL, execution_heartbeat_at = NULL";
-
-const STATEMENT_TIMESTAMP_SQL: &str = "pg_catalog.statement_timestamp()";
+use crate::contract::constants::{
+	PG_STATEMENT_TIMESTAMP_SQL as STATEMENT_TIMESTAMP_SQL,
+	PG_STATEMENT_UNIX_MICROS_SQL as STATEMENT_UNIX_MICROS_SQL,
+	QUEUE_COEXISTENCE_CLAIM_LABEL as CLAIM_LABEL,
+	QUEUE_COEXISTENCE_CLEAR_CLAIM_ASSIGNMENTS_SQL as CLEAR_CLAIM_ASSIGNMENTS_SQL,
+	QUEUE_COEXISTENCE_DEAD_LETTER_PROJECTION_SQL as DEAD_LETTER_PROJECTION_SQL,
+	QUEUE_COEXISTENCE_DELETE_EXPIRED_DEAD_LETTER_LABEL as DELETE_EXPIRED_DEAD_LETTER_LABEL,
+	QUEUE_COEXISTENCE_DELETE_FINISHED_JOB_LABEL as DELETE_FINISHED_JOB_LABEL,
+	QUEUE_COEXISTENCE_ENQUEUE_LABEL as ENQUEUE_LABEL,
+	QUEUE_COEXISTENCE_FETCH_JOB_LABEL as FETCH_JOB_LABEL,
+	QUEUE_COEXISTENCE_JOB_PROJECTION_SQL as JOB_PROJECTION_SQL,
+	QUEUE_COEXISTENCE_LIST_DEAD_LETTERS_LABEL as LIST_DEAD_LETTERS_LABEL,
+	QUEUE_COEXISTENCE_LIST_JOBS_LABEL as LIST_JOBS_LABEL,
+	QUEUE_COEXISTENCE_MOVE_TO_DEAD_LETTER_LABEL as MOVE_TO_DEAD_LETTER_LABEL,
+	QUEUE_COEXISTENCE_OWNED_MUTATION_LABEL as OWNED_MUTATION_LABEL,
+	QUEUE_COEXISTENCE_RECOVER_STALE_CLAIM_LABEL as RECOVER_STALE_CLAIM_LABEL,
+	QUEUE_COEXISTENCE_SELECT_JOBS_LABEL as SELECT_JOBS_LABEL,
+};
 
 /// The three v10 Queue tables of an imported installation.
 pub(in crate::queue::engine) struct CoexistenceTables<'a> {
@@ -139,10 +121,6 @@ fn push_paused(sql: &mut AuditedSqlBuilder, tables: &CoexistenceTables<'_>) {
 	sql.push_text(TASK_PAUSE_KEY_PREFIX);
 	sql.push_text("' OPERATOR(pg_catalog.||) j.task_name))");
 }
-
-/// The statement's database time as Unix microseconds.
-const STATEMENT_UNIX_MICROS_SQL: &str = "pg_catalog.floor(EXTRACT(EPOCH FROM \
-	pg_catalog.statement_timestamp()) OPERATOR(pg_catalog.*) 1000000)";
 
 /// Appends a predicate that is true when the timestamp `column` lies more than `param`
 /// microseconds before the statement's database time.

@@ -1,18 +1,16 @@
+# OS and local environment files
 .DS_Store
-.bombadil/
-.pnpm-store/
-.projected/
-.vorma-rust-copy-*/
-*.tsbuildinfo
-node_modules/
-dist/
-dist-*/
-target/
-**/client/vorma.gen.ts
-
 *.local
 *.local.*
-
 .env
 .env.*
 !.env.example
+
+# Build outputs and tool caches
+target/
+node_modules/
+.pnpm-store/
+dist/
+*.tsbuildinfo
+vorma.gen.ts
+vorma.gen.ambient.d.ts

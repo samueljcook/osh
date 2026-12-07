@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -5,9 +6,12 @@ use std::path::Path;
 use cap_fs_ext::{
 	DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsMaybeDirExt, OpenOptionsSyncExt,
 };
-use cap_std::fs::{Dir as CapDir, OpenOptions};
+use cap_std::fs::{
+	Dir as CapDir, DirEntry as CapDirEntry, FileType as CapFileType, OpenOptions,
+	ReadDir as CapReadDir,
+};
 
-use super::{CreateDirOptions, Durability, Permissions, RelativePath};
+use super::{CreateDirOptions, Durability, InvalidRelativePath, Permissions, RelativePath};
 use crate::io::bounded_reads::{ReadError, ReadOptions, read_to_end};
 
 /// An open dir for operations that refuse symlink traversal beneath it.
@@ -15,6 +19,78 @@ use crate::io::bounded_reads::{ReadError, ReadOptions, read_to_end};
 #[non_exhaustive]
 pub struct Dir {
 	pub(crate) inner: CapDir,
+}
+
+/// Iterator over the entries of an open [`Dir`].
+#[derive(Debug)]
+pub struct ReadDir {
+	inner: CapReadDir,
+}
+
+impl Iterator for ReadDir {
+	type Item = io::Result<DirEntry>;
+
+	fn next(&mut self) -> Option<Self::Item> {
+		self.inner
+			.next()
+			.map(|entry| entry.map(|inner| DirEntry { inner }))
+	}
+}
+
+/// Kind of a dir entry observed without following symbolic links.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum DirEntryKind {
+	/// Regular file.
+	File,
+	/// Subdirectory.
+	Dir,
+	/// Symbolic link.
+	Symlink,
+	/// Another operating-system entry kind, such as a FIFO, socket, or device node.
+	Other,
+}
+
+/// Entry yielded by [`Dir::read_dir`].
+#[derive(Debug)]
+pub struct DirEntry {
+	inner: CapDirEntry,
+}
+
+impl DirEntry {
+	/// Returns the entry's bare native file name.
+	pub fn file_name(&self) -> OsString {
+		self.inner.file_name()
+	}
+
+	/// Returns the entry's name validated as a [`RelativePath`] relative to the dir.
+	pub fn relative_path(&self) -> Result<RelativePath, InvalidRelativePath> {
+		RelativePath::new(self.inner.file_name())
+	}
+
+	/// Returns the entry's kind without following symbolic links.
+	///
+	/// Uses the directory-entry type when the filesystem supplies it and falls back
+	/// to non-following metadata lookup when the filesystem reports an unknown type.
+	pub fn kind(&self) -> io::Result<DirEntryKind> {
+		let file_type = match self.inner.file_type()? {
+			ft if ft == CapFileType::unknown() => self.inner.metadata()?.file_type(),
+			ft => ft,
+		};
+		Ok(classify_file_type(file_type))
+	}
+}
+
+fn classify_file_type(file_type: CapFileType) -> DirEntryKind {
+	if file_type.is_file() {
+		DirEntryKind::File
+	} else if file_type.is_dir() {
+		DirEntryKind::Dir
+	} else if file_type.is_symlink() {
+		DirEntryKind::Symlink
+	} else {
+		DirEntryKind::Other
+	}
 }
 
 enum ChildDirPreparation {
@@ -57,6 +133,15 @@ impl Dir {
 		Ok(Self { inner: dir })
 	}
 
+	/// Lists the entries in this dir through its open handle without re-resolving
+	/// its path. Entry order is platform-dependent, `.` and `..` are omitted, and
+	/// [`DirEntry::kind`] does not follow symbolic links.
+	pub fn read_dir(&self) -> io::Result<ReadDir> {
+		Ok(ReadDir {
+			inner: self.inner.entries()?,
+		})
+	}
+
 	/// Creates missing directories and returns a handle to the final dir.
 	/// Existing directories retain their permissions. Each component is opened
 	/// without following links, including when another creator wins a mkdir race.
@@ -67,9 +152,13 @@ impl Dir {
 		options: CreateDirOptions,
 	) -> io::Result<Self> {
 		let mut deferred = Vec::new();
-		let dir = self.create_dir_all_with_deferred(path, options, &mut deferred)?;
-		finalize_deferred_dirs(deferred, options)?;
-		Ok(dir)
+		let result = self.create_dir_all_with_deferred(path, options, &mut deferred);
+		let finalize_result = finalize_deferred_dirs(deferred, options);
+		match (result, finalize_result) {
+			(Ok(dir), Ok(())) => Ok(dir),
+			(Err(error), _) => Err(error),
+			(Ok(_), Err(error)) => Err(error),
+		}
 	}
 
 	pub(super) fn create_dir_all_with_deferred(
@@ -227,15 +316,23 @@ pub(super) fn open_regular_file(
 	if !file.metadata()?.is_file() {
 		return Err(super::invalid_entry());
 	}
-	#[cfg(unix)]
-	{
-		use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-		let flags = fcntl_getfl(&file)?;
-		if flags.contains(OFlags::NONBLOCK) {
-			fcntl_setfl(&file, flags - OFlags::NONBLOCK)?;
-		}
-	}
+	clear_nonblocking(&file)?;
 	Ok(file)
+}
+
+#[cfg(unix)]
+pub(crate) fn clear_nonblocking<F: std::os::fd::AsFd>(file: &F) -> io::Result<()> {
+	use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+	let flags = fcntl_getfl(file)?;
+	if flags.contains(OFlags::NONBLOCK) {
+		fcntl_setfl(file, flags - OFlags::NONBLOCK)?;
+	}
+	Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn clear_nonblocking<F>(_file: &F) -> io::Result<()> {
+	Ok(())
 }
 
 fn needs_deferred_dir_permissions(permissions: Permissions) -> bool {

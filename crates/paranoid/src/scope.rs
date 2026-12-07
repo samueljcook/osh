@@ -61,7 +61,7 @@ pub(crate) enum StorageIdentityError {
 }
 
 /// The storage part of every app scope's identity.
-const APP_STORAGE_IDENTITY: &[u8] = b"paranoid.app";
+use crate::contract::constants::APP_STORAGE_IDENTITY;
 
 impl StorageIdentity {
 	pub(crate) fn new(bytes: Vec<u8>) -> Result<Self, StorageIdentityError> {
@@ -121,24 +121,12 @@ impl ScopeIdentity {
 }
 
 /// Structural shape of an actual index contract, with no projection function or readiness claim.
+#[derive(Clone)]
 pub(crate) struct IndexContractDescriptor(IndexContract);
 
 impl IndexContractDescriptor {
 	pub(crate) fn from_declaration(contract: &IndexContract) -> Self {
-		Self(
-			IndexContract::new(
-				contract.identity().clone(),
-				contract
-					.fields()
-					.iter()
-					.map(|field| {
-						IndexFieldDef::new(field.name().to_owned(), field.scalar_type())
-							.expect("actual index field declaration is parsed")
-					})
-					.collect(),
-			)
-			.expect("actual index contract has unique fields"),
-		)
+		Self(contract.clone())
 	}
 	pub(crate) fn identity(&self) -> &IndexContractIdentity {
 		self.0.identity()
@@ -163,12 +151,6 @@ impl IndexContractDescriptor {
 				.iter()
 				.zip(actual.fields())
 				.all(|(a, b)| a.name() == b.name() && a.scalar_type() == b.scalar_type())
-	}
-}
-
-impl Clone for IndexContractDescriptor {
-	fn clone(&self) -> Self {
-		Self::from_declaration(&self.0)
 	}
 }
 

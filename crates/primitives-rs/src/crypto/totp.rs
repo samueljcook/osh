@@ -178,26 +178,33 @@ impl Totp {
 		let account = utf8_percent_encode(labels.account, RESERVED).to_string();
 		let digits = match self.config.digits {
 			Digits::Six => "",
-			Digits::Seven => "&digits=7",
-			Digits::Eight => "&digits=8",
+			Digits::Seven => crate::contract::TOTP_URI_DIGITS_7_PARAM,
+			Digits::Eight => crate::contract::TOTP_URI_DIGITS_8_PARAM,
 		};
 		let algorithm = match self.config.algorithm {
 			Algorithm::Sha1 => "",
-			Algorithm::Sha256 => "&algorithm=SHA256",
-			Algorithm::Sha512 => "&algorithm=SHA512",
+			Algorithm::Sha256 => crate::contract::TOTP_URI_ALGORITHM_SHA256_PARAM,
+			Algorithm::Sha512 => crate::contract::TOTP_URI_ALGORITHM_SHA512_PARAM,
 		};
 		let period = if self.config.step_secs.get() == 30 {
 			String::new()
 		} else {
-			format!("&period={}", self.config.step_secs)
+			format!(
+				"{}{}",
+				crate::contract::TOTP_URI_PERIOD_PARAM,
+				self.config.step_secs
+			)
 		};
 		let secret = self.inner.secret().as_bytes();
 		let encoded_size = (secret.len() / 5)
 			.checked_mul(8)
 			.and_then(|full| full.checked_add((secret.len() % 5 * 8).div_ceil(5)))
 			.expect("Base32 secret length fits in usize");
-		let capacity = "otpauth://totp/:?secret=&issuer="
-			.len()
+		let fixed_len = crate::contract::TOTP_URI_PREFIX.len()
+			+ 1
+			+ crate::contract::TOTP_URI_SECRET_QUERY.len()
+			+ crate::contract::TOTP_URI_ISSUER_PARAM.len();
+		let capacity = fixed_len
 			.checked_add(
 				issuer
 					.len()
@@ -213,11 +220,11 @@ impl Totp {
 		let mut uri = Zeroizing::new(String::new());
 		uri.try_reserve_exact(capacity)
 			.expect("provisioning URI allocation fits in memory");
-		uri.push_str("otpauth://totp/");
+		uri.push_str(crate::contract::TOTP_URI_PREFIX);
 		uri.push_str(&issuer);
 		uri.push(':');
 		uri.push_str(&account);
-		uri.push_str("?secret=");
+		uri.push_str(crate::contract::TOTP_URI_SECRET_QUERY);
 		// Five input bytes produce eight Base32 characters. Aligned chunks keep
 		// encoder allocations bounded without adding padding between chunks.
 		for chunk in secret.chunks(5 * 1024) {
@@ -226,7 +233,7 @@ impl Totp {
 		}
 		uri.push_str(digits);
 		uri.push_str(algorithm);
-		uri.push_str("&issuer=");
+		uri.push_str(crate::contract::TOTP_URI_ISSUER_PARAM);
 		uri.push_str(&issuer);
 		uri.push_str(&period);
 		debug_assert_eq!(uri.len(), capacity);

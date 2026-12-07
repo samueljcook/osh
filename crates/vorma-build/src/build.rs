@@ -10,26 +10,26 @@ use std::time::Instant;
 
 use crate::bundler::{BundleClientInput, ClientBundleOutput, bundle_client};
 use crate::config::{BuildMode, ResolvedLayout, VormaBuildConfig, resolve_path};
-use crate::contract::{DeclarationContractFile, load_contract};
+use crate::contract::{
+	BUILD_METADATA_FILE_NAME, BUILD_PUBLIC_DIR_NAME, PROD_LOCK_FILE_NAME, PROD_STAGING_DIR_PREFIX,
+	STAGING_DIR_NAME, VERIFY_BUILD_DIR_ARG_PLACEHOLDER,
+};
 use crate::css::bundle_critical_css;
+use crate::declaration_contract::{DeclarationContractFile, load_contract};
 use crate::error::BuildError;
 use crate::metadata::{
 	AssembleMetadataInput, DevMetadataExtras, ServerBuildMetadata, assemble_metadata,
-	write_metadata_atomically,
+	compute_css_link_replacements, write_metadata_atomically,
 };
-use crate::process::{run_pre_build_hooks, run_supervised_command};
+use crate::process::{run_pre_build_hooks, run_supervised_command, substitute_or_append_arg};
 use crate::public_assets::{
 	collect_and_publish_static_public_assets, scan_static_public_assets_for_gen,
 };
-use crate::publication::{lock_output, promote_staged_build};
+use crate::publication::{lock_output, promote_staged_build, prune_obsolete_dev_public_files};
 use crate::tsgen::{
 	ambient_types_path, render_ambient_types, render_generated_types,
 	write_generated_types_atomically,
 };
-
-/// Placeholder token in [`VormaBuildConfig::verify_server_cmd`] replaced with
-/// the staged build directory path. When absent, the path is appended as the final argument.
-const VERIFY_BUILD_DIR_ARG_PLACEHOLDER: &str = "{build_dir}";
 
 /// Summary returned after a successful production or development build pass.
 #[derive(Clone, Debug)]
@@ -67,12 +67,33 @@ pub struct GenSummary {
 	pub duration_millis: u64,
 }
 
+/// Controls whether a development rebuild keeps the prior `client_build_id`
+/// when only plain CSS bundle URLs changed so in-place `<link>` swaps do not
+/// trigger build-skew reloads on subsequent client navigations.
+pub(crate) enum DevMetadataReuse<'a> {
+	NewBuildId,
+	PreserveIfPlainCssOnly(&'a ServerBuildMetadata),
+}
+
+/// Inputs for [`run_build_into_dir`].
+pub(crate) struct BuildPassInput<'a> {
+	pub(crate) config: &'a VormaBuildConfig,
+	pub(crate) layout: &'a ResolvedLayout,
+	pub(crate) contract: &'a DeclarationContractFile,
+	pub(crate) mode: BuildMode,
+	pub(crate) target_build_dir: &'a Path,
+	pub(crate) dev_extras: DevMetadataExtras,
+	pub(crate) metadata_reuse: DevMetadataReuse<'a>,
+	pub(crate) started: Instant,
+}
+
 /// Internal result of one build pass used by both [`build`] and [`crate::dev`].
 pub(crate) struct BuildPassOutput {
 	pub(crate) summary: BuildSummary,
 	pub(crate) metadata: ServerBuildMetadata,
 	pub(crate) watched_files: BTreeSet<PathBuf>,
 	pub(crate) critical_css_sources: BTreeSet<PathBuf>,
+	pub(crate) css_link_replacements: Option<Vec<(String, String)>>,
 }
 
 struct RemoveDirIfEmpty(PathBuf);
@@ -81,6 +102,36 @@ impl Drop for RemoveDirIfEmpty {
 	fn drop(&mut self) {
 		let _ = fs::remove_dir(&self.0);
 	}
+}
+
+/// Removes abandoned `prod-*` staging directories left under `.vorma-staging/`
+/// by crashed or `SIGKILL`ed builds. Callers must hold [`PROD_LOCK_FILE_NAME`].
+fn sweep_abandoned_prod_staging_dirs(staging_parent: &Path) -> Result<(), BuildError> {
+	let entries = match fs::read_dir(staging_parent) {
+		Ok(entries) => entries,
+		Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+		Err(err) => return Err(BuildError::io(staging_parent, err)),
+	};
+	for entry in entries {
+		let entry = entry.map_err(|err| BuildError::io(staging_parent, err))?;
+		let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+			continue;
+		};
+		if !name.starts_with(PROD_STAGING_DIR_PREFIX) {
+			continue;
+		}
+		let path = entry.path();
+		let file_type = entry
+			.file_type()
+			.map_err(|err| BuildError::io(&path, err))?;
+		if file_type.is_dir() {
+			fs::remove_dir_all(&path).map_err(|err| BuildError::io(&path, err))?;
+		} else {
+			fs::remove_file(&path).map_err(|err| BuildError::io(&path, err))?;
+		}
+	}
+	let _ = fs::remove_dir(staging_parent);
+	Ok(())
 }
 
 /// Generates `vorma.gen.ts` and its sibling `vorma.gen.ambient.d.ts` without
@@ -92,14 +143,11 @@ pub async fn generate(config: &VormaBuildConfig) -> Result<GenSummary, BuildErro
 	run_pre_build_hooks(&config.pre_build_hooks, &layout.root_dir).await?;
 	let contract = load_contract(&config.contract, &layout.root_dir, &BTreeMap::new()).await?;
 	let view_files = resolve_client_view_files(config, &layout, &contract)?;
-	let public_assets = scan_static_public_assets_for_gen(
-		&layout.static_public_assets_src_dir,
-		&layout.root_files,
-		&layout.dynamic_asset_dirs,
-	)?;
+	let public_assets = scan_static_public_assets_for_gen(&layout.static_public_assets_src_dir)?;
 
 	let generated_types = render_generated_types(
 		&contract,
+		Some(&layout.entry_file),
 		&view_files,
 		&public_assets,
 		&layout.ts_gen_out_file,
@@ -141,52 +189,41 @@ where
 	let layout = config.resolve_layout(BuildMode::Prod)?;
 
 	fs::create_dir_all(&layout.dist_dir).map_err(|err| BuildError::io(&layout.dist_dir, err))?;
-	let _lock = lock_output(&layout.dist_dir, ".vorma-prod.lock")?;
+	let _lock = lock_output(&layout.dist_dir, PROD_LOCK_FILE_NAME)?;
+	let staging_parent = layout.dist_dir.join(STAGING_DIR_NAME);
+	sweep_abandoned_prod_staging_dirs(&staging_parent)?;
 	run_pre_build_hooks(&config.pre_build_hooks, &layout.root_dir).await?;
 	let contract = load_contract(&config.contract, &layout.root_dir, &BTreeMap::new()).await?;
 
-	let staging_parent = layout.dist_dir.join(".vorma-staging");
 	fs::create_dir_all(&staging_parent).map_err(|err| BuildError::io(&staging_parent, err))?;
 	let _cleanup_staging_parent = RemoveDirIfEmpty(staging_parent.clone());
 	let stage = tempfile::Builder::new()
-		.prefix("prod-")
+		.prefix(PROD_STAGING_DIR_PREFIX)
 		.tempdir_in(&staging_parent)
 		.map_err(|err| BuildError::io(&staging_parent, err))?;
 	let stage_path = stage.path().join("build");
 	let stage_dir = stage_path.as_path();
-	let stage_public_dir = stage_dir.join("public");
-	let stage_metadata_path = stage_dir.join("metadata.json");
 
-	let mut pass = run_build_into_dirs(
+	let mut pass = run_build_into_dir(BuildPassInput {
 		config,
-		&layout,
-		&contract,
-		BuildMode::Prod,
-		stage_dir,
-		&stage_public_dir,
-		&stage_metadata_path,
-		DevMetadataExtras::default(),
+		layout: &layout,
+		contract: &contract,
+		mode: BuildMode::Prod,
+		target_build_dir: stage_dir,
+		dev_extras: DevMetadataExtras::default(),
+		metadata_reuse: DevMetadataReuse::NewBuildId,
 		started,
-	)
+	})
 	.await?;
 
 	verify_staged_dir(stage_dir.to_owned()).await?;
 
 	if let Some(verify_cmd) = &config.verify_server_cmd {
-		let stage_str = stage_dir.to_string_lossy().into_owned();
-		let mut resolved_cmd = Vec::with_capacity(verify_cmd.len() + 1);
-		let mut substituted = false;
-		for arg in verify_cmd {
-			if arg == VERIFY_BUILD_DIR_ARG_PLACEHOLDER {
-				resolved_cmd.push(stage_str.clone());
-				substituted = true;
-			} else {
-				resolved_cmd.push(arg.clone());
-			}
-		}
-		if !substituted {
-			resolved_cmd.push(stage_str);
-		}
+		let resolved_cmd = substitute_or_append_arg(
+			verify_cmd,
+			VERIFY_BUILD_DIR_ARG_PLACEHOLDER,
+			&stage_dir.to_string_lossy(),
+		);
 		run_supervised_command(&resolved_cmd, &layout.root_dir, &BTreeMap::new()).await?;
 	}
 
@@ -198,31 +235,33 @@ where
 	Ok(pass.summary)
 }
 
-/// Runs one build pass directly into the provided target directories.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_build_into_dirs(
-	config: &VormaBuildConfig,
-	layout: &ResolvedLayout,
-	contract: &DeclarationContractFile,
-	mode: BuildMode,
-	target_build_dir: &Path,
-	target_public_dir: &Path,
-	target_metadata_path: &Path,
-	dev_extras: DevMetadataExtras,
-	started: Instant,
+/// Runs one build pass directly into `input.target_build_dir`.
+pub(crate) async fn run_build_into_dir(
+	input: BuildPassInput<'_>,
 ) -> Result<BuildPassOutput, BuildError> {
+	let BuildPassInput {
+		config,
+		layout,
+		contract,
+		mode,
+		target_build_dir,
+		dev_extras,
+		metadata_reuse,
+		started,
+	} = input;
+	let target_public_dir = target_build_dir.join(BUILD_PUBLIC_DIR_NAME);
+	let target_metadata_path = target_build_dir.join(BUILD_METADATA_FILE_NAME);
 	let view_files = resolve_client_view_files(config, layout, contract)?;
 
 	let public_assets = Arc::new(collect_and_publish_static_public_assets(
 		&layout.static_public_assets_src_dir,
-		target_public_dir,
+		&target_public_dir,
 		&layout.serve_url_path_prefix,
-		&layout.root_files,
-		&layout.dynamic_asset_dirs,
 	)?);
 
 	let generated_types = render_generated_types(
 		contract,
+		Some(&layout.entry_file),
 		&view_files,
 		&public_assets,
 		&layout.ts_gen_out_file,
@@ -233,8 +272,11 @@ pub(crate) async fn run_build_into_dirs(
 	write_generated_types_atomically(&ambient_path, &ambient_types)?;
 
 	let minify = mode == BuildMode::Prod;
-	let (critical_css, critical_sources) =
-		bundle_critical_css(layout.critical_css_file.as_deref(), minify, &public_assets)?;
+	let (critical_css, critical_sources) = bundle_critical_css(
+		layout.critical_css_file.as_deref(),
+		minify,
+		&public_assets.urls_by_key,
+	)?;
 
 	let ClientBundleOutput {
 		client_entry,
@@ -243,7 +285,7 @@ pub(crate) async fn run_build_into_dirs(
 		watched_files,
 	} = bundle_client(BundleClientInput {
 		root_dir: &layout.root_dir,
-		out_public_dir: target_public_dir,
+		out_public_dir: &target_public_dir,
 		serve_url_path_prefix: &layout.serve_url_path_prefix,
 		entry_file: &layout.entry_file,
 		view_files_by_pattern: &view_files,
@@ -253,7 +295,7 @@ pub(crate) async fn run_build_into_dirs(
 	})
 	.await?;
 
-	let metadata = assemble_metadata(AssembleMetadataInput {
+	let mut metadata = assemble_metadata(AssembleMetadataInput {
 		mode,
 		serve_url_path_prefix: &layout.serve_url_path_prefix,
 		contract,
@@ -264,7 +306,22 @@ pub(crate) async fn run_build_into_dirs(
 		client_views,
 		dev_extras,
 	})?;
-	write_metadata_atomically(target_metadata_path, target_public_dir, &metadata)?;
+	let css_link_replacements = match metadata_reuse {
+		DevMetadataReuse::NewBuildId => None,
+		DevMetadataReuse::PreserveIfPlainCssOnly(previous) => {
+			match compute_css_link_replacements(previous, &metadata) {
+				Some(replacements) if !replacements.is_empty() => {
+					metadata.client_build_id = previous.client_build_id.clone();
+					Some(replacements)
+				}
+				other => other,
+			}
+		}
+	};
+	write_metadata_atomically(&target_metadata_path, &target_public_dir, &metadata)?;
+	if mode == BuildMode::Dev {
+		prune_obsolete_dev_public_files(&target_public_dir, &metadata)?;
+	}
 
 	let summary = BuildSummary {
 		client_build_id: metadata.client_build_id.clone(),
@@ -281,6 +338,7 @@ pub(crate) async fn run_build_into_dirs(
 		metadata,
 		watched_files,
 		critical_css_sources: critical_sources,
+		css_link_replacements,
 	})
 }
 
@@ -291,23 +349,38 @@ pub(crate) fn resolve_client_view_files(
 	layout: &ResolvedLayout,
 	contract: &DeclarationContractFile,
 ) -> Result<BTreeMap<String, PathBuf>, BuildError> {
-	let mut merged: BTreeMap<String, PathBuf> = BTreeMap::new();
-	for loader in &contract.view_loaders {
-		if let Some(file) = &loader.client_view_file {
-			merged.insert(
-				loader.pattern.clone(),
-				resolve_path(&layout.root_dir, Path::new(file)),
-			);
+	let mut merged = BTreeMap::new();
+	for (pattern, declared_file) in contract
+		.contract
+		.view_loaders
+		.iter()
+		.map(|loader| (&loader.pattern, loader.client_view_file.as_deref()))
+		.chain(
+			contract
+				.contract
+				.client_views
+				.iter()
+				.map(|view| (&view.pattern, Some(view.client_view_file.as_str()))),
+		) {
+		if let Some(file) = config
+			.client
+			.client_views
+			.get(pattern)
+			.map(PathBuf::as_path)
+			.or_else(|| declared_file.map(Path::new))
+		{
+			merged.insert(pattern.clone(), resolve_path(&layout.root_dir, file));
 		}
 	}
-	for client_only in &contract.client_views {
-		merged.insert(
-			client_only.pattern.clone(),
-			resolve_path(&layout.root_dir, Path::new(&client_only.client_view_file)),
-		);
-	}
-	for (pattern, path) in &config.client.client_views {
-		merged.insert(pattern.clone(), resolve_path(&layout.root_dir, path));
+	if let Some(unknown) = config
+		.client
+		.client_views
+		.keys()
+		.find(|pattern| !merged.contains_key(*pattern))
+	{
+		return Err(BuildError::InvalidConfig(format!(
+			"client view override for {unknown:?} requires a route declared by the server"
+		)));
 	}
 	for (pattern, path) in &merged {
 		if !path.is_file() {

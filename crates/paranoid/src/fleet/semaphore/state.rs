@@ -34,8 +34,9 @@ pub(super) mod wire;
 
 pub use settings::{SemaphoreSettings, SemaphoreSettingsError, SemaphoreSettingsFields};
 
-const COMPONENT: &str = "paranoid.semaphore";
-const SEMANTICS: &str = "paranoid.semaphore.v1";
+use crate::contract::constants::{
+	SEMAPHORE_COMPONENT as COMPONENT, SEMAPHORE_SEMANTICS_V1 as SEMANTICS,
+};
 const NATIVE_REPRESENTATION_VERSION: u32 = 1;
 const SLOT_COUNT: usize = MAX_SLOT_COUNT as usize;
 

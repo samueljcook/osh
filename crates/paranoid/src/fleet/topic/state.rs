@@ -15,10 +15,10 @@ use crate::fleet::scalar_codec::{
 	encode_nonnegative_integer, initial_native_schema_policy, native_schema, require_nonnegative,
 };
 
-const COMPONENT: &str = "paranoid.topic-metadata";
-const SEQUENCE_SCHEMA: &str = "paranoid.topic-sequence";
-const CURSOR_SCHEMA: &str = "paranoid.subscription-cursor";
-const SEMANTICS: &str = "paranoid.topic-metadata.v1";
+use crate::contract::constants::{
+	SUBSCRIPTION_CURSOR_SCHEMA as CURSOR_SCHEMA, TOPIC_METADATA_COMPONENT as COMPONENT,
+	TOPIC_METADATA_SEMANTICS_V1 as SEMANTICS, TOPIC_SEQUENCE_SCHEMA as SEQUENCE_SCHEMA,
+};
 
 pub(crate) struct TopicMetadataComponent {
 	sequence: StateSchema<i64, ValueError>,

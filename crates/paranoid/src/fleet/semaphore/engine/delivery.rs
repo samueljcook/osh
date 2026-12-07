@@ -3,85 +3,60 @@
 use super::driver::{DriverShared, NativeSemaphoreAccountingObservation, NativeSemaphoreObserver};
 use super::{Arc, NativeSemaphoreError};
 use crate::fleet::SemaphoreClaimSnapshot;
-use crate::runtime::local_admission::semaphore_work::RuntimeSemaphoreCallerWorkPermit;
-use std::{
-	future::Future,
-	pin::Pin,
-	task::{Context, Poll},
+use crate::fleet::resource_driver::{
+	CallerReceive, PendingDelivery, ResourceDriverShared, SupportedCallerFuture,
 };
+use crate::runtime::local_admission::semaphore_work::RuntimeSemaphoreCallerWorkPermit;
+use std::future::Future;
 use tokio::sync::oneshot;
+
+pub(super) type InitialDelivery =
+	crate::fleet::resource_driver::InitialDelivery<DriverShared, NativeSemaphoreStartResult>;
+pub(super) type CallerDelivery = crate::fleet::resource_driver::CallerDelivery<DriverShared>;
+
+impl ResourceDriverShared for DriverShared {
+	type Error = NativeSemaphoreError;
+
+	fn close(&self) {
+		DriverShared::close(self);
+	}
+
+	fn driver_closed_error() -> Arc<Self::Error> {
+		Arc::new(NativeSemaphoreError::DriverClosed)
+	}
+
+	fn accept_initial(&self) -> Result<(), Arc<Self::Error>> {
+		DriverShared::accept_initial(self)
+	}
+}
 
 pub(crate) enum NativeSemaphoreStartResult {
 	Acquired(NativeSemaphoreClient),
 	Unavailable,
 }
+
 /// Both receiver and queued response retain closure until actual acknowledgment.
-pub(crate) struct NativeSemaphorePendingDelivery {
-	pub(super) receiver: oneshot::Receiver<InitialDelivery>,
-	pub(super) shared: Arc<DriverShared>,
-	pub(super) acknowledgement: DeliveryAcknowledgement,
-}
+pub(crate) struct NativeSemaphorePendingDelivery(
+	PendingDelivery<DriverShared, NativeSemaphoreStartResult>,
+);
+
 impl NativeSemaphorePendingDelivery {
+	pub(super) fn new(
+		receiver: oneshot::Receiver<InitialDelivery>,
+		shared: Arc<DriverShared>,
+	) -> Self {
+		Self(PendingDelivery::new(receiver, shared))
+	}
+
 	pub(crate) async fn receive(
-		mut self,
+		self,
 	) -> Result<NativeSemaphoreStartResult, Arc<NativeSemaphoreError>> {
-		let mut delivery = (&mut self.receiver)
+		self.0
+			.receive(|result| matches!(result, NativeSemaphoreStartResult::Acquired(_)))
 			.await
-			.map_err(|_| Arc::new(NativeSemaphoreError::DriverClosed))?;
-		let value = delivery.accept()?;
-		self.acknowledgement = DeliveryAcknowledgement::Accepted;
-		value
 	}
-}
-impl Drop for NativeSemaphorePendingDelivery {
-	fn drop(&mut self) {
-		if matches!(self.acknowledgement, DeliveryAcknowledgement::Awaiting) {
-			self.shared.close();
-		}
-	}
-}
-pub(super) enum DeliveryAcknowledgement {
-	Awaiting,
-	Accepted,
 }
 
-pub(super) enum InitialDeliveryState {
-	Queued(Result<NativeSemaphoreStartResult, Arc<NativeSemaphoreError>>),
-	Accepted,
-}
-
-pub(super) struct InitialDelivery {
-	pub(super) state: InitialDeliveryState,
-	pub(super) shared: Arc<DriverShared>,
-}
-impl InitialDelivery {
-	fn accept(
-		&mut self,
-	) -> Result<
-		Result<NativeSemaphoreStartResult, Arc<NativeSemaphoreError>>,
-		Arc<NativeSemaphoreError>,
-	> {
-		if matches!(
-			&self.state,
-			InitialDeliveryState::Queued(Ok(NativeSemaphoreStartResult::Acquired(_)))
-		) {
-			self.shared.accept_initial()?;
-		}
-		match std::mem::replace(&mut self.state, InitialDeliveryState::Accepted) {
-			InitialDeliveryState::Queued(value) => Ok(value),
-			InitialDeliveryState::Accepted => {
-				unreachable!("initial delivery is accepted exactly once")
-			}
-		}
-	}
-}
-impl Drop for InitialDelivery {
-	fn drop(&mut self) {
-		if matches!(self.state, InitialDeliveryState::Queued(_)) {
-			self.shared.close();
-		}
-	}
-}
 /// The unique client contains no claim, capability or free cleanup target.
 pub(crate) struct NativeSemaphoreClient {
 	shared: Arc<DriverShared>,
@@ -105,17 +80,9 @@ impl NativeSemaphoreClient {
 	{
 		let (sender, receiver) = oneshot::channel();
 		self.shared.request_caller(sender)?;
-		let mut receive = CallerReceive {
-			receiver,
-			shared: Arc::clone(&self.shared),
-			acknowledgement: DeliveryAcknowledgement::Awaiting,
-		};
-		let mut delivery = (&mut receive.receiver)
-			.await
-			.map_err(|_| Arc::new(NativeSemaphoreError::DriverClosed))??;
-		let (permit, claim) = self.shared.accept_caller()?;
-		delivery.acknowledgement = DeliveryAcknowledgement::Accepted;
-		receive.acknowledgement = DeliveryAcknowledgement::Accepted;
+		let (permit, claim) = CallerReceive::new(receiver, Arc::clone(&self.shared))
+			.receive_and_accept(|| self.shared.accept_caller())
+			.await?;
 		let observer = self.observer();
 		let task = CallerTask {
 			shared: Arc::clone(&self.shared),
@@ -157,29 +124,6 @@ pub(crate) struct NativeSemaphoreTaskResult<T, E> {
 	pub(crate) local: super::driver::NativeSemaphoreLocalObservation,
 	pub(crate) accounting: NativeSemaphoreAccountingObservation,
 }
-struct CallerReceive {
-	receiver: oneshot::Receiver<Result<CallerDelivery, Arc<NativeSemaphoreError>>>,
-	shared: Arc<DriverShared>,
-	acknowledgement: DeliveryAcknowledgement,
-}
-impl Drop for CallerReceive {
-	fn drop(&mut self) {
-		if matches!(self.acknowledgement, DeliveryAcknowledgement::Awaiting) {
-			self.shared.close();
-		}
-	}
-}
-pub(super) struct CallerDelivery {
-	pub(super) shared: Arc<DriverShared>,
-	pub(super) acknowledgement: DeliveryAcknowledgement,
-}
-impl Drop for CallerDelivery {
-	fn drop(&mut self) {
-		if matches!(self.acknowledgement, DeliveryAcknowledgement::Awaiting) {
-			self.shared.close();
-		}
-	}
-}
 struct CallerTask {
 	shared: Arc<DriverShared>,
 	_permit: RuntimeSemaphoreCallerWorkPermit,
@@ -187,16 +131,5 @@ struct CallerTask {
 impl Drop for CallerTask {
 	fn drop(&mut self) {
 		self.shared.finish_caller();
-	}
-}
-/// Cancellation destroys caller work before releasing its real shared-runtime caller count.
-struct SupportedCallerFuture<F> {
-	future: Pin<Box<F>>,
-	task: CallerTask,
-}
-impl<F: Future> Future for SupportedCallerFuture<F> {
-	type Output = F::Output;
-	fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-		self.get_mut().future.as_mut().poll(cx)
 	}
 }

@@ -152,39 +152,3 @@ impl_nonzero_canonical_decimal!(
 	(NonZeroI128, i128),
 	(NonZeroIsize, isize),
 );
-
-#[cfg(test)]
-mod tests {
-	use super::{CanonicalDecimalError, parse_canonical_decimal};
-	use std::num::NonZeroU64;
-
-	#[test]
-	fn canonical_decimal_rejects_noncanonical_spellings_and_distinguishes_range() {
-		assert_eq!(parse_canonical_decimal::<u64>("0"), Ok(0));
-		assert_eq!(parse_canonical_decimal::<u64>("42"), Ok(42));
-		assert_eq!(parse_canonical_decimal::<i64>("-42"), Ok(-42));
-		assert_eq!(
-			parse_canonical_decimal::<u64>(""),
-			Err(CanonicalDecimalError::Empty)
-		);
-		for noncanonical in ["00", "01", "-0", "+1", " 1", "1 ", "1_000", "-"] {
-			assert_eq!(
-				parse_canonical_decimal::<i64>(noncanonical),
-				Err(CanonicalDecimalError::NonCanonicalSyntax),
-				"{noncanonical:?}"
-			);
-		}
-		assert_eq!(
-			parse_canonical_decimal::<u64>("-1"),
-			Err(CanonicalDecimalError::OutOfRange)
-		);
-		assert_eq!(
-			parse_canonical_decimal::<NonZeroU64>("0"),
-			Err(CanonicalDecimalError::OutOfRange)
-		);
-		assert_eq!(
-			parse_canonical_decimal::<u8>("256"),
-			Err(CanonicalDecimalError::OutOfRange)
-		);
-	}
-}

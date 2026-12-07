@@ -1,11 +1,14 @@
-import type { BootMetadata, ClientCtx } from "./ctx.js";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import type { BootMetadata, ClientCtx } from "./ctx.ts";
+import { getCoreState } from "./state.ts";
 
 /**
  * The document's build metadata. Every caller runs after boot has read it:
  * page reads start only while the client is ready, and an endpoint call builds
  * its request only while the client is ready or after `awaitBootMetadata`
- * resolved true. A call before that point is a defect in the client, so it
- * throws.
+ * succeeded with true. A call before that point is a defect in the client, so
+ * it throws.
  */
 export function getBootMetadata(ctx: ClientCtx): BootMetadata {
 	const state = ctx.bootMetadata;
@@ -17,7 +20,7 @@ export function getBootMetadata(ctx: ClientCtx): BootMetadata {
 	return state.metadata;
 }
 
-/** Records the metadata that boot read and resolves the Effect Deferred with true. */
+/** Records the metadata that boot read and completes pending metadata waiters with true. */
 export function recordBootMetadata(
 	ctx: ClientCtx,
 	metadata: BootMetadata,
@@ -27,24 +30,48 @@ export function recordBootMetadata(
 		return;
 	}
 	ctx.bootMetadata = { kind: "read", metadata };
-	state.deferred.succeed(true);
+	Deferred.doneUnsafe(state.deferred, Effect.succeed(true));
 }
 
-/** Records that the metadata will not be read, because boot failed first or the client was disposed, and resolves the Deferred with false. */
+/** Records that the metadata will not be read, because boot failed first or the client was disposed, and completes pending metadata waiters with false. */
 export function closeBootMetadata(ctx: ClientCtx): void {
 	const state = ctx.bootMetadata;
 	if (state.kind !== "unread") {
 		return;
 	}
 	ctx.bootMetadata = { kind: "unavailable" };
-	state.deferred.succeed(false);
+	Deferred.doneUnsafe(state.deferred, Effect.succeed(false));
 }
 
-/** Resolves true once boot has read the metadata, and false when it never will. */
-export function awaitBootMetadata(ctx: ClientCtx): Promise<boolean> {
-	const state = ctx.bootMetadata;
-	if (state.kind !== "unread") {
-		return Promise.resolve(state.kind === "read");
-	}
-	return state.deferred.promise;
+/** Marks the boot lifecycle as settled with `ready` (true on ready, false on failure or disposal). */
+export function settleBoot(ctx: ClientCtx, ready: boolean): void {
+	Deferred.doneUnsafe(ctx.bootSettled, Effect.succeed(ready));
+}
+
+/** Succeeds with true once boot has read the metadata, and false when it never will. */
+export function awaitBootMetadata(ctx: ClientCtx): Effect.Effect<boolean> {
+	return Effect.suspend(() => {
+		const state = ctx.bootMetadata;
+		if (state.kind !== "unread") {
+			return Effect.succeed(state.kind === "read");
+		}
+		return Deferred.await(state.deferred);
+	});
+}
+
+/**
+ * Succeeds with true when the client is ready, and false when its boot failed
+ * or it was disposed.
+ */
+export function awaitBoot(ctx: ClientCtx): Effect.Effect<boolean> {
+	return Effect.suspend(() => {
+		const lifecycle = getCoreState(ctx).lifecycle;
+		if (lifecycle !== "pre-boot" && lifecycle !== "booting") {
+			return Effect.succeed(lifecycle === "ready");
+		}
+		return Effect.map(
+			Deferred.await(ctx.bootSettled),
+			(ready) => ready && getCoreState(ctx).lifecycle === "ready",
+		);
+	});
 }

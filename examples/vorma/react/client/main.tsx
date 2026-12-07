@@ -1,4 +1,6 @@
 import { createVormaClient } from "@vorma/client/react";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
@@ -15,7 +17,7 @@ const client = createVormaClient({
 	},
 	defaultErrorComponent: (props) => <p role="alert">{props.error.kind}</p>,
 });
-const result = await client.boot();
-if (result.kind === "failure") {
-	console.error(result.msg, result.cause);
-}
+
+export default client;
+
+Effect.runFork(Layer.launch(client.layer));

@@ -6,7 +6,7 @@ use crate::crypto::{KEY32_LEN, KEY32_TEXT_LEN};
 pub use crate::random::secure_bytes::RandomError;
 pub(crate) use crate::secret_bytes::AllocationFailedError;
 
-/// A derivation requested more output than its algorithm permits.
+/// A cryptographic operation requested a zero or over-limit output size.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OutputLengthError {
 	/// The requested output size in bytes.
@@ -18,7 +18,7 @@ impl fmt::Display for OutputLengthError {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		write!(
 			f,
-			"crypto output size {}, maximum {}",
+			"crypto output size {} must be between 1 and {}",
 			self.actual, self.max
 		)
 	}

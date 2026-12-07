@@ -30,7 +30,7 @@ pub(super) fn submitted_token<'a>(
 /// response `Cache-Control: private, no-store`. An empty list changes nothing.
 /// When the response already sets a cookie with the name of any listed cookie,
 /// the response owns that cookie and this function leaves `headers` unchanged.
-pub fn append_set_cookie_headers(
+pub(super) fn append_set_cookie_headers(
 	headers: &mut HeaderMap,
 	cookies: &[Cookie<'_>],
 ) -> Result<(), Error> {
@@ -47,7 +47,7 @@ pub fn append_set_cookie_headers(
 		.collect::<Result<Vec<_>, _>>()?;
 	headers.insert(
 		http::header::CACHE_CONTROL,
-		HeaderValue::from_static("private, no-store"),
+		HeaderValue::from_static(crate::contract::CSRF_TOKEN_CACHE_CONTROL),
 	);
 	for value in values {
 		headers.append(SET_COOKIE, value);
@@ -63,15 +63,9 @@ fn response_already_sets_cookie(headers: &HeaderMap, name: &str) -> bool {
 }
 
 fn set_cookie_name(value: &[u8]) -> Option<&[u8]> {
-	let value = value
-		.iter()
-		.position(|byte| !matches!(byte, b' ' | b'\t'))
-		.map(|start| &value[start..])?;
+	let value = crate::http::syntax::trim_leading_ows_bytes(value);
 	let equals = value.iter().position(|byte| *byte == b'=')?;
-	let name = value[..equals]
-		.iter()
-		.rposition(|byte| !matches!(byte, b' ' | b'\t'))
-		.map(|end| &value[..=end])?;
+	let name = crate::http::syntax::trim_trailing_ows_bytes(&value[..equals]);
 	(!name.is_empty()).then_some(name)
 }
 

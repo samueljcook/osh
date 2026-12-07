@@ -1,13 +1,10 @@
+import * as Result from "effect/Result";
+import { MAX_COOKIE_HEADER_SIZE } from "../../../contract.ts";
 import { decodeUtf8 } from "../../../encoding/utf8/index.ts";
-import type { Result } from "../../../results/index.ts";
-import {
-	createErrorResult,
-	createSuccessResult,
-} from "../../../results/index.ts";
-import { COOKIE_NAME_PATTERN, COOKIE_VALUE_PATTERN } from "../syntax/index.ts";
-const MAX_HEADER_SIZE = 16 * 1024;
+import { COOKIE_NAME_PATTERN, COOKIE_VALUE_PATTERN } from "../syntax.ts";
 /** A cookie operation failure. Errors contain no cookie values. */
 export type CookieError = {
+	/** Failure category identifying why the cookie operation was rejected. */
 	readonly kind:
 		| "invalid-name"
 		| "invalid-value"
@@ -40,12 +37,12 @@ export type CookieError = {
 export function parseCookieValue(
 	header: string,
 	options: { readonly name: string; readonly encoding: "raw" | "percent" },
-): Result<string | undefined, CookieError> {
+): Result.Result<string | undefined, CookieError> {
 	if (!COOKIE_NAME_PATTERN.test(options.name)) {
-		return createErrorResult({ kind: "invalid-name" });
+		return Result.fail({ kind: "invalid-name" });
 	}
-	if (header.length + 1 > MAX_HEADER_SIZE) {
-		return createErrorResult({ kind: "header-too-large" });
+	if (header.length + 1 > MAX_COOKIE_HEADER_SIZE) {
+		return Result.fail({ kind: "header-too-large" });
 	}
 	let requested:
 		| { readonly kind: "absent" }
@@ -59,7 +56,7 @@ export function parseCookieValue(
 			continue;
 		}
 		if (requested.kind !== "absent") {
-			return createErrorResult({ kind: "duplicate-cookie" });
+			return Result.fail({ kind: "duplicate-cookie" });
 		}
 		let value = pair.slice(separator + 1);
 		if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
@@ -71,23 +68,23 @@ export function parseCookieValue(
 	}
 	switch (requested.kind) {
 		case "absent":
-			return createSuccessResult(undefined);
+			return Result.succeed(undefined);
 		case "invalid":
-			return createErrorResult({ kind: "malformed-header" });
+			return Result.fail({ kind: "malformed-header" });
 		case "valid":
 			return options.encoding === "raw"
-				? createSuccessResult(requested.value)
+				? Result.succeed(requested.value)
 				: decodePercentText(requested.value);
 	}
 }
 
-function decodePercentText(text: string): Result<string, CookieError> {
+function decodePercentText(text: string): Result.Result<string, CookieError> {
 	const bytes: Array<number> = [];
 	for (let index = 0; index < text.length; index++) {
 		if (text[index] === "%") {
 			const hex = text.slice(index + 1, index + 3);
 			if (!/^[0-9A-Fa-f]{2}$/.test(hex)) {
-				return createErrorResult({ kind: "invalid-percent-encoding" });
+				return Result.fail({ kind: "invalid-percent-encoding" });
 			}
 			bytes.push(Number.parseInt(hex, 16));
 			index += 2;
@@ -98,7 +95,7 @@ function decodePercentText(text: string): Result<string, CookieError> {
 	const decoded = decodeUtf8(Uint8Array.from(bytes), {
 		invalidBytes: "reject",
 	});
-	return decoded.kind === "ok"
-		? decoded
-		: createErrorResult({ kind: "invalid-utf8" });
+	return Result.isSuccess(decoded)
+		? Result.succeed(decoded.success)
+		: Result.fail({ kind: "invalid-utf8" });
 }

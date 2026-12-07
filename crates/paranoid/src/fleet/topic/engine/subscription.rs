@@ -88,7 +88,7 @@ impl PgNativeTopic<'_, '_> {
 	) -> Result<NativeTopicReadResult<T>, NativeTopicError<C>> {
 		run_transaction_write(
 			database,
-			"fleet.native_topic.read_events_and_advance_cursor",
+			crate::contract::constants::FLEET_NATIVE_TOPIC_READ_EVENTS_AND_ADVANCE_CURSOR_LABEL,
 			async |tx| {
 				self.admission
 					.execute_write_with_contracts(tx, async |contracts, tx| {
@@ -244,40 +244,44 @@ impl PgNativeTopic<'_, '_> {
 		database: impl Database,
 		subscription: &SubscriptionKey,
 	) -> Result<i64, NativeTopicError<C>> {
-		run_transaction_read(database, "fleet.native_topic.fetch_cursor", async |tx| {
-			self.admission
-				.execute_read_with_contracts(tx, async |contracts, tx| {
-					let operation = |error: NativeTopicCause<C>| {
-						NativeOperationError::Operation(self.failure(error))
-					};
-					let declaration = self.code.topic.declaration();
-					let component = contracts
-						.bind(&declaration)
-						.map_err(NativeOperationError::Admission)?;
-					let cursor_schema = self
-						.code
-						.topic
-						.bind_cursor(&component)
-						.map_err(|error| operation(NativeTopicCause::Cursor(error)))?;
-					let snapshot = self
-						.placement
-						.storage()
-						.read(tx, &self.cursor_identity(subscription))
-						.await
-						.map_err(|error| operation(NativeTopicCause::CursorStorage(error)))?;
-					let current = snapshot
-						.live_record()
-						.map(|record| cursor_schema.decode_record(record))
-						.transpose()
-						.map_err(|error| operation(NativeTopicCause::Cursor(error)))?;
-					self.code
-						.topic
-						.cursor(current)
-						.map_err(|error| operation(NativeTopicCause::Cursor(error)))
-				})
-				.await
-				.map_err(NativeTopicError::from_operation)
-		})
+		run_transaction_read(
+			database,
+			crate::contract::constants::FLEET_NATIVE_TOPIC_FETCH_CURSOR_LABEL,
+			async |tx| {
+				self.admission
+					.execute_read_with_contracts(tx, async |contracts, tx| {
+						let operation = |error: NativeTopicCause<C>| {
+							NativeOperationError::Operation(self.failure(error))
+						};
+						let declaration = self.code.topic.declaration();
+						let component = contracts
+							.bind(&declaration)
+							.map_err(NativeOperationError::Admission)?;
+						let cursor_schema = self
+							.code
+							.topic
+							.bind_cursor(&component)
+							.map_err(|error| operation(NativeTopicCause::Cursor(error)))?;
+						let snapshot = self
+							.placement
+							.storage()
+							.read(tx, &self.cursor_identity(subscription))
+							.await
+							.map_err(|error| operation(NativeTopicCause::CursorStorage(error)))?;
+						let current = snapshot
+							.live_record()
+							.map(|record| cursor_schema.decode_record(record))
+							.transpose()
+							.map_err(|error| operation(NativeTopicCause::Cursor(error)))?;
+						self.code
+							.topic
+							.cursor(current)
+							.map_err(|error| operation(NativeTopicCause::Cursor(error)))
+					})
+					.await
+					.map_err(NativeTopicError::from_operation)
+			},
+		)
 		.await
 		.map_err(|error: NativeTopicError<C>| {
 			error.with_context_if_absent(self.event.scope(), &self.key)
@@ -292,55 +296,59 @@ impl PgNativeTopic<'_, '_> {
 		subscription: &SubscriptionKey,
 		sequence: i64,
 	) -> Result<(), NativeTopicError<C>> {
-		run_transaction_write(database, "fleet.native_topic.set_cursor", async |tx| {
-			self.admission
-				.execute_write_with_contracts(tx, async |contracts, tx| {
-					let operation = |error: NativeTopicCause<C>| {
-						NativeOperationError::Operation(self.failure(error))
-					};
-					let declaration = self.code.topic.declaration();
-					let component = contracts
-						.bind(&declaration)
-						.map_err(NativeOperationError::Admission)?;
-					let cursor_schema = self
-						.code
-						.topic
-						.bind_cursor(&component)
-						.map_err(|error| operation(NativeTopicCause::Cursor(error)))?;
-					let SubscriptionCursorMutation::Set(value) = self
-						.code
-						.topic
-						.set_cursor(sequence)
-						.map_err(|error| operation(NativeTopicCause::Cursor(error)))?
-					else {
-						unreachable!("an explicit cursor setting always sets the cursor")
-					};
-					let lock = self
-						.placement
-						.storage()
-						.lock(
-							tx,
-							&self.cursor_identity(subscription),
-							self.budget.conflict_attempts,
-						)
-						.await
-						.map_err(|error| operation(NativeTopicCause::CursorStorage(error)))?;
-					let record = cursor_schema
-						.encode_record(
-							&value,
-							RecordMetadata {
-								expires_at: None,
-								updated_at: lock.snapshot().observed_at(),
-							},
-						)
-						.map_err(|error| operation(NativeTopicCause::Cursor(error)))?;
-					lock.write(record)
-						.await
-						.map_err(|error| operation(NativeTopicCause::CursorStorage(error)))
-				})
-				.await
-				.map_err(NativeTopicError::from_operation)
-		})
+		let SubscriptionCursorMutation::Set(value) = self
+			.code
+			.topic
+			.set_cursor(sequence)
+			.map_err(|error| self.failure(NativeTopicCause::Cursor(error)))?
+		else {
+			unreachable!("an explicit cursor setting always sets the cursor")
+		};
+		run_transaction_write(
+			database,
+			crate::contract::constants::FLEET_NATIVE_TOPIC_SET_CURSOR_LABEL,
+			async |tx| {
+				self.admission
+					.execute_write_with_contracts(tx, async |contracts, tx| {
+						let operation = |error: NativeTopicCause<C>| {
+							NativeOperationError::Operation(self.failure(error))
+						};
+						let declaration = self.code.topic.declaration();
+						let component = contracts
+							.bind(&declaration)
+							.map_err(NativeOperationError::Admission)?;
+						let cursor_schema = self
+							.code
+							.topic
+							.bind_cursor(&component)
+							.map_err(|error| operation(NativeTopicCause::Cursor(error)))?;
+						let lock = self
+							.placement
+							.storage()
+							.lock(
+								tx,
+								&self.cursor_identity(subscription),
+								self.budget.conflict_attempts,
+							)
+							.await
+							.map_err(|error| operation(NativeTopicCause::CursorStorage(error)))?;
+						let record = cursor_schema
+							.encode_record(
+								&value,
+								RecordMetadata {
+									expires_at: None,
+									updated_at: lock.snapshot().observed_at(),
+								},
+							)
+							.map_err(|error| operation(NativeTopicCause::Cursor(error)))?;
+						lock.write(record)
+							.await
+							.map_err(|error| operation(NativeTopicCause::CursorStorage(error)))
+					})
+					.await
+					.map_err(NativeTopicError::from_operation)
+			},
+		)
 		.await
 		.map_err(|error: NativeTopicError<C>| {
 			error.with_context_if_absent(self.event.scope(), &self.key)

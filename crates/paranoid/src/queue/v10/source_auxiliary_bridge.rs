@@ -21,8 +21,9 @@ use crate::queue::{
 use crate::records::{RecordMetadata, StateTimestampMicros};
 use std::fmt;
 
-const COMPONENT: &str = "paranoid.queue.auxiliary.source.v10";
-const SEMANTICS: &str = "paranoid.queue.auxiliary.source.v10.import.v1";
+use crate::contract::constants::{
+	QUEUE_AUXILIARY_SOURCE_COMPONENT as COMPONENT, QUEUE_AUXILIARY_SOURCE_SEMANTICS as SEMANTICS,
+};
 
 /// Exact parsed SQL facts; counts and retained source timestamps keep their source domains.
 pub(in crate::queue) struct QueueSourceDeadLetter {

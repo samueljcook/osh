@@ -20,12 +20,14 @@ use primitives_rs::http::range_requests::unsatisfied_content_range;
 use serde_json::Value;
 use tower_layer::Layer;
 use tower_service::Service;
+use vorma_path_wire::contract::{
+	ACCEPT_RANGES_BYTES, DEV_CACHE_CONTROL, DEV_CRITICAL_CSS_PATH, DEV_READINESS_PATH,
+	IMMUTABLE_CACHE_CONTROL, NO_STORE_CACHE_CONTROL, TEXT_CONTENT_TYPE, UNNAMED_BUILD_QUERY_VALUE,
+	VIEW_PAYLOAD_QUERY_KEY,
+};
 use vorma_path_wire::{canonicalize_request_path, decode_path_segment};
 
-use crate::build_output::{
-	BuildOutput, BuildOutputError, BuildSnapshot, ClientBuildId, RuntimeMode,
-	UNNAMED_BUILD_QUERY_VALUE,
-};
+use crate::build_output::{BuildOutput, BuildRead, BuildSnapshot, ClientBuildId, RuntimeMode};
 use crate::ctx::{
 	MatchedApiEndpoint, MatchedPage, PageRequestMode, PatternMatch, RequestFacts, RequestKind,
 	RequestedBuild,
@@ -33,13 +35,15 @@ use crate::ctx::{
 use crate::declarations::{
 	ApiEndpointInputSource, ApiEndpointKind, InputError, Invocation, input_failure_outcome,
 };
+use crate::document::HeadRules;
 use crate::execution::{Committed, FailedPosition, PhaseInvocation, PhaseResult, run_phase};
 use crate::finalize::{
 	ACCEPTS_CLIENT_REDIRECT_HEADER, CLIENT_BUILD_ID_HEADER, RedirectForm, ResolvedRedirect,
 	VormaBody, finalize_api_endpoint_failure, finalize_api_endpoint_or_report,
 	finalize_api_endpoint_redirect, finalize_api_endpoint_success, finalize_build_skew,
-	finalize_html, finalize_json, finalize_not_modified, finalize_or_report,
-	finalize_page_redirect, finalize_readiness, finalize_status, is_json_content_type,
+	finalize_dev_critical_css, finalize_html, finalize_json, finalize_not_modified,
+	finalize_or_report, finalize_page_redirect, finalize_readiness, finalize_status,
+	is_json_content_type, strip_head_body,
 };
 use crate::href::PlanTargetResolver;
 use crate::outcome::{
@@ -48,23 +52,17 @@ use crate::outcome::{
 };
 use crate::pattern::DecodedMatch;
 use crate::payload::{
-	CompiledPatternWire, DeploymentSkewWire, DocumentInput, FailureWire, NavPayload, OrderedObject,
-	PageFailureWire, PageWire, RouteRecordWire, SsrPayload, create_destination_key, prepare_assets,
+	BootstrapPayload, CompiledPatternWire, DocumentInput, FailureWire, NavPayload, OrderedObject,
+	PageFailureWire, PageWire, RouteRecordWire, create_destination_key, prepare_assets,
 	render_document, to_document_attrs_wire, to_head_wire,
 };
 use crate::plan::{
-	ApiEndpointInputPlan, ApiEndpointNode, ClassifiedRequest, CurrentPlan, Declarations, Plan,
-	ViewPosition,
+	ApiEndpointInputPlan, ApiEndpointNode, ClassifiedRequest, CurrentPlan, Plan, ViewPosition,
 };
-use crate::search::{QueryIndex, VIEW_PAYLOAD_QUERY_KEY};
-use crate::skew_protection::SkewProtection;
+use crate::search::QueryIndex;
 use crate::static_public_asset::{
 	FileRange, StaticPublicAssetAnswer, StaticPublicAssetBody, decide_static_public_asset_answer,
 	read_content_type,
-};
-use crate::{
-	dev::{CRITICAL_CSS_PATH, READINESS_PATH},
-	document::HeadRules,
 };
 use primitives_rs::http::form_data::{FormContentType, FormContentTypeError};
 
@@ -135,13 +133,11 @@ impl<State, Fallback: Clone> Clone for AppService<State, Fallback> {
 }
 
 pub(crate) struct AppServiceInner<State> {
-	pub(crate) declarations: Arc<Declarations<State>>,
 	pub(crate) head_rules: Arc<HeadRules>,
 	pub(crate) build: Arc<BuildOutput>,
 	pub(crate) plan: Arc<CurrentPlan<State>>,
 	pub(crate) max_request_body_size: usize,
 	pub(crate) tasks: TaskRuntime<State>,
-	pub(crate) skew_protection: SkewProtection,
 	pub(crate) cross_origin_protection: Arc<CrossOriginProtection>,
 }
 
@@ -281,7 +277,7 @@ impl<State> RequestSession<'_, State> {
 	}
 
 	fn contract_version_header(&self) -> &HeaderValue {
-		&self.plan.snapshot.contract_version_header
+		self.plan.snapshot.metadata.declarations_hash.header_value()
 	}
 
 	/// A navigation redirect is a client redirect when the request accepts
@@ -329,9 +325,8 @@ impl<State> RequestSession<'_, State> {
 /// `dist/dev/metadata.json` twice on one request.
 #[derive(Clone)]
 struct RequestBuildSnapshot {
-	build_ptr: usize,
-	read_sequence: u64,
-	result: Result<Arc<BuildSnapshot>, Arc<BuildOutputError>>,
+	build: Arc<BuildOutput>,
+	read: BuildRead,
 }
 
 impl<State: Send + Sync + 'static> AppServiceInner<State> {
@@ -341,26 +336,11 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 	/// state changes before another read of the build starts, so the state
 	/// follows the latest read.
 	async fn read_plan(&self, cached: Option<RequestBuildSnapshot>) -> Option<Arc<Plan<State>>> {
-		if let Some(cached) = cached
-			&& cached.build_ptr == Arc::as_ptr(&self.build) as usize
-			&& cached.read_sequence == self.build.current_read_sequence()
-		{
-			return match cached.result {
-				Ok(snapshot) => self.plan.update(&self.declarations, snapshot).ok(),
-				Err(error) => {
-					self.plan.reject_build(error);
-					None
-				}
-			};
-		}
+		let cached = cached
+			.filter(|cached| Arc::ptr_eq(&cached.build, &self.build))
+			.map(|cached| cached.read);
 		self.build
-			.read_snapshot_then(|snapshot| match snapshot {
-				Ok(snapshot) => self.plan.update(&self.declarations, snapshot).ok(),
-				Err(error) => {
-					self.plan.reject_build(error);
-					None
-				}
-			})
+			.read_snapshot_then(cached, |read| self.plan.update(read.result))
 			.await
 	}
 
@@ -385,7 +365,23 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		PhaseInvocation { future, label }
 	}
 
-	async fn handle<RequestBody>(&self, mut request: Request<RequestBody>) -> Handled<RequestBody>
+	async fn handle<RequestBody>(&self, request: Request<RequestBody>) -> Handled<RequestBody>
+	where
+		RequestBody: http_body::Body + Send + 'static,
+		RequestBody::Data: Send,
+		RequestBody::Error: Into<Box<dyn StdError + Send + Sync>>,
+	{
+		let is_head = request.method() == Method::HEAD;
+		match self.handle_inner(request).await {
+			Handled::Response(response) if is_head => Handled::Response(strip_head_body(response)),
+			handled => handled,
+		}
+	}
+
+	async fn handle_inner<RequestBody>(
+		&self,
+		mut request: Request<RequestBody>,
+	) -> Handled<RequestBody>
 	where
 		RequestBody: http_body::Body + Send + 'static,
 		RequestBody::Data: Send,
@@ -399,15 +395,16 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		let snapshot: &BuildSnapshot = &plan.snapshot;
 		let client_build_id = &snapshot.metadata.client_build_id;
 		let is_dev = snapshot.metadata.runtime_mode == RuntimeMode::Dev;
-		if is_dev && parts.method == Method::GET {
-			match parts.uri.path() {
-				READINESS_PATH => return Handled::Response(finalize_readiness(client_build_id)),
-				CRITICAL_CSS_PATH => {
-					return Handled::Response(crate::finalize::finalize_dev_critical_css(
-						&snapshot.metadata.critical_css,
-					));
+		if is_dev && matches!(parts.method, Method::GET | Method::HEAD) {
+			let response = match parts.uri.path() {
+				DEV_READINESS_PATH => Some(finalize_readiness(client_build_id)),
+				DEV_CRITICAL_CSS_PATH => {
+					Some(finalize_dev_critical_css(&snapshot.metadata.critical_css))
 				}
-				_ => {}
+				_ => None,
+			};
+			if let Some(response) = response {
+				return Handled::Response(response);
 			}
 		}
 		let bad_request = || {
@@ -420,8 +417,8 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		let Ok(path) = canonicalize_request_path(parts.uri.path()) else {
 			return Handled::Unmatched(Request::from_parts(parts, body));
 		};
-		// A HEAD request is answered as the GET request for its URL; the
-		// server omits the body.
+		// A HEAD request is answered as the GET request for its URL, and
+		// `handle` strips the body frames while preserving the exact length.
 		let method = if parts.method == Method::HEAD {
 			Method::GET
 		} else {
@@ -438,8 +435,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
 				.into_owned()
 				.collect();
-		let reserved_deployment_query_key = self.skew_protection.reserved_query_key();
-		let contract_version = &snapshot.contract_version_header;
+		let contract_version = snapshot.metadata.declarations_hash.header_value();
 		let (kind, dispatch) = match classified {
 			ClassifiedRequest::View { positions } => {
 				let Ok(mode) = read_page_request_mode(&search_entries) else {
@@ -456,15 +452,14 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 					}
 					PageRequestMode::NavPayload(_) => PageResponse::NavPayload,
 				};
-				search_entries
-					.retain(|(key, _)| !is_transport_param(key, reserved_deployment_query_key));
-				parts.uri = without_transport_params(&parts.uri, reserved_deployment_query_key);
+				search_entries.retain(|(key, _)| !is_transport_param(key));
+				parts.uri = without_transport_params(&parts.uri);
 				let kind = RequestKind::Page {
 					matched: MatchedPage {
 						pattern_matches: positions
 							.iter()
 							.map(|position| PatternMatch {
-								pattern: position.node.pattern.clone(),
+								pattern: position.node.pattern.to_owned(),
 								decoded_match: position.decoded_match.clone(),
 							})
 							.collect(),
@@ -536,7 +531,6 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		let accepts_client_redirect = parts.headers.contains_key(ACCEPTS_CLIENT_REDIRECT_HEADER);
 		let target_resolver: Arc<dyn ResolveTarget> = Arc::new(PlanTargetResolver {
 			plan: Arc::clone(&plan),
-			reserved_deployment_query_key: reserved_deployment_query_key.map(str::to_owned),
 		});
 		let request_path: Arc<str> = Arc::from(parts.uri.path());
 		let facts = Arc::new(RequestFacts {
@@ -578,44 +572,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			let inserters = std::mem::take(&mut contribution.extension_inserters);
 			let mut extensions = http::Extensions::new();
 			inserters.apply_to(&mut extensions);
-			let middleware_extensions = Arc::new(extensions);
-			let current = &*session.facts;
-			let kind = match &current.kind {
-				RequestKind::Page {
-					matched,
-					head_rules,
-					csp_sources,
-					mode,
-				} => RequestKind::Page {
-					matched: matched.clone(),
-					head_rules: Arc::clone(head_rules),
-					csp_sources: Arc::clone(csp_sources),
-					mode: match mode {
-						PageRequestMode::Document => PageRequestMode::Document,
-						PageRequestMode::NavPayload(RequestedBuild::Named(id)) => {
-							PageRequestMode::NavPayload(RequestedBuild::Named(id.clone()))
-						}
-						PageRequestMode::NavPayload(RequestedBuild::Unnamed) => {
-							PageRequestMode::NavPayload(RequestedBuild::Unnamed)
-						}
-					},
-				},
-				RequestKind::ApiEndpoint {
-					matched,
-					requested_client_build_id,
-				} => RequestKind::ApiEndpoint {
-					matched: matched.clone(),
-					requested_client_build_id: requested_client_build_id.clone(),
-				},
-			};
-			session.facts = Arc::new(RequestFacts {
-				target_resolver: Arc::clone(&current.target_resolver),
-				request_parts: Arc::clone(&current.request_parts),
-				middleware_extensions,
-				latest_known_client_build_id: current.latest_known_client_build_id.clone(),
-				static_public_assets: Arc::clone(&current.static_public_assets),
-				kind,
-			});
+			Arc::make_mut(&mut session.facts).middleware_extensions = Arc::new(extensions);
 		}
 		Handled::Response(match dispatch {
 			Dispatch::ApiEndpoint {
@@ -836,10 +793,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				phase.push((index, None));
 				continue;
 			};
-			let label = session.handler_label(
-				HandlerKind::ViewLoader,
-				Arc::from(loader.declaration.pattern),
-			);
+			let label = session.handler_label(HandlerKind::ViewLoader, Arc::from(loader.pattern));
 			let invocation = match &searches[index] {
 				Some(Err(())) => PhaseInvocation {
 					future: future::ready(invalid_input_outcome()).boxed(),
@@ -920,7 +874,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 					segments: node.compiled_pattern.as_pattern().segments(),
 				});
 			routes.push(RouteRecordWire {
-				pattern: &node.pattern,
+				pattern: node.pattern,
 				params: OrderedObject(
 					position
 						.decoded_match
@@ -961,7 +915,6 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 					document_attrs: to_document_attrs_wire(document),
 					deps: &assets.nav_dep_urls,
 					css_bundles: &assets.nav_css_bundle_urls,
-					static_public_asset_preloads: &assets.nav_static_public_asset_preloads,
 				};
 				serde_json::to_string(&payload)
 					.map_err(crate::finalize::FinalizeError::Serialization)
@@ -984,26 +937,13 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 						.map(PathAndQuery::as_str)
 						.unwrap_or("/"),
 				);
-				let deployment = match &self.skew_protection {
-					SkewProtection::Off => None,
-					SkewProtection::Enabled {
-						deployment_id,
-						query_param_name,
-						header_name,
-					} => Some(DeploymentSkewWire {
-						id: deployment_id.as_str(),
-						query_param: query_param_name.as_str(),
-						header: header_name.as_deref(),
-					}),
-				};
-				let payload = SsrPayload {
+				let payload = BootstrapPayload {
 					page,
 					client_build_id: client_build_id.as_str(),
 					contract_version: metadata.declarations_hash.as_str(),
 					destination_key: &destination_key,
 					document_attrs: to_document_attrs_wire(document),
 					is_dev: metadata.runtime_mode == RuntimeMode::Dev,
-					deployment,
 				};
 				serde_json::to_string(&payload)
 					.map_err(crate::finalize::FinalizeError::Serialization)
@@ -1015,12 +955,9 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 							head: &head,
 							critical_css: &metadata.critical_css,
 							dev_head_html: metadata.dev_head_html.as_deref(),
-							dev_body_prepend_html: metadata.dev_body_prepend_html.as_deref(),
 							dev_body_html: metadata.dev_body_html.as_deref(),
 							css_bundle_urls: &assets.document_css_bundle_urls,
 							module_preload_urls,
-							static_public_asset_preloads: &assets
-								.document_static_public_asset_preloads,
 							entry_import_url: &metadata.client_entry.import_url,
 							payload_json: &payload_json,
 						});
@@ -1062,21 +999,20 @@ fn read_requested_client_build_id(headers: &HeaderMap) -> Result<Option<String>,
 		(None, _) => Ok(None),
 		(Some(_), Some(_)) => Err(()),
 		(Some(value), None) => match value.to_str() {
-			Ok(id) if !id.is_empty() => Ok(Some(id.to_owned())),
+			Ok(id) if crate::build_output::is_visible_ascii(id) => Ok(Some(id.to_owned())),
 			_ => Err(()),
 		},
 	}
 }
 
-/// Whether a query key belongs to the transport: `vorma-json` always, and
-/// any configured deployment skew-protection query key while skew protection is on.
-fn is_transport_param(key: &str, reserved_deployment_query_key: Option<&str>) -> bool {
-	key == VIEW_PAYLOAD_QUERY_KEY || reserved_deployment_query_key == Some(key)
+/// Whether a query key belongs to Vorma's transport (`vorma-json`).
+fn is_transport_param(key: &str) -> bool {
+	key == VIEW_PAYLOAD_QUERY_KEY
 }
 
-/// The URI without the transport parameters, with the rest of the query kept
+/// The URI without Vorma's transport parameters, with the rest of the query kept
 /// as it arrived.
-fn without_transport_params(uri: &Uri, reserved_deployment_query_key: Option<&str>) -> Uri {
+fn without_transport_params(uri: &Uri) -> Uri {
 	let Some(query) = uri.query() else {
 		return uri.clone();
 	};
@@ -1084,7 +1020,7 @@ fn without_transport_params(uri: &Uri, reserved_deployment_query_key: Option<&st
 		.split('&')
 		.filter(|pair| {
 			let key = form_urlencoded::parse(pair.as_bytes()).next();
-			!key.is_some_and(|(key, _)| is_transport_param(&key, reserved_deployment_query_key))
+			!key.is_some_and(|(key, _)| is_transport_param(&key))
 		})
 		.collect();
 	let path = uri.path();
@@ -1141,9 +1077,8 @@ struct RenderViewInput<'session, 'plan, 'request, State> {
 /// that decoded name. A path that cannot be decoded, or that names no
 /// published file, passes on to the inner service.
 ///
-/// The layer answers ranges of `GET` and `HEAD` requests for a file as Go's
-/// `http.FileServer` does, so that browsers can play published video and
-/// audio:
+/// The layer answers HTTP byte-range `GET` and `HEAD` requests for a file so
+/// that browsers can seek and play published video and audio:
 ///
 /// - Every `200`, `206`, and `416` answer carries `Accept-Ranges: bytes`. No
 ///   answer carries `Last-Modified` or `ETag`: a production file is immutable
@@ -1158,24 +1093,23 @@ struct RenderViewInput<'session, 'plan, 'request, State> {
 /// - A `Range` header with several satisfiable ranges gets `200` with the
 ///   whole file, which RFC 9110 permits. The layer never answers with
 ///   `multipart/byteranges`.
-/// - Unlike Go's `http.FileServer`, the layer ignores a `Range` header with a
-///   range unit other than `bytes` and answers `200` with the whole file, as
-///   RFC 9110 section 14.2 requires.
+/// - The layer ignores a `Range` header with a range unit other than `bytes`
+///   and answers `200` with the whole file, as RFC 9110 section 14.2 requires.
 /// - A request with `If-Range` gets `200` with the whole file because the
 ///   file has no validator to compare. Conditional headers other than
 ///   `If-Range` have no effect.
 /// - A `HEAD` request gets the status and headers of the `GET` request.
 ///
-/// Unlike Go's `http.FileServer`, the layer sets `Cache-Control`. A `200` or
-/// `206` answer carries `public, max-age=31536000, immutable` in production
-/// and `no-cache` in development, where `vorma dev` writes a file again
-/// under its name. A `416` answer carries `no-store`, because it depends on
-/// the request's `Range` header, which a cache key does not include.
+/// The layer sets `Cache-Control` on every response. A `200` or `206` answer
+/// carries `public, max-age=31536000, immutable` in production and `no-cache`
+/// in development, where `vorma dev` writes a file again under its name. A
+/// `416` answer carries `no-store`, because it depends on the request's
+/// `Range` header, which a cache key does not include.
 ///
-/// In development, the layer reads the build's metadata for each request that
-/// it receives, and it uses that read only for its own answer; the
-/// application service reads the metadata again for a request that reaches
-/// it. When the metadata cannot be read, the layer passes the request on.
+/// In development, the layer reads the build's metadata for each `GET` or `HEAD`
+/// request that it receives and passes that snapshot on request extensions to
+/// [`AppService`] so that `metadata.json` is not read twice on the same request.
+/// When the metadata cannot be read, the layer passes the request on.
 #[derive(Clone)]
 pub struct StaticPublicAssetsLayer {
 	build: Arc<BuildOutput>,
@@ -1203,17 +1137,6 @@ impl<Inner> Layer<Inner> for StaticPublicAssetsLayer {
 pub struct StaticPublicAssetsService<Inner> {
 	inner: Inner,
 	build: Arc<BuildOutput>,
-}
-
-const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
-const ROOT_FILE_CACHE_CONTROL: &str = "public, max-age=3600";
-const DEV_CACHE_CONTROL: &str = "no-cache";
-const RANGE_NOT_SATISFIABLE_CACHE_CONTROL: &str = "no-store";
-
-#[derive(Clone, Copy)]
-enum StaticAssetMatchKind {
-	ImmutableHashed,
-	RootFile,
 }
 
 impl<Inner, RequestBody, ResponseBody> Service<Request<RequestBody>>
@@ -1249,8 +1172,8 @@ where
 		}
 		let build = Arc::clone(&self.build);
 		async move {
-			let (read_sequence, snapshot) = build.read_snapshot_with_sequence().await;
-			if let Ok(snapshot) = &snapshot
+			let read = build.read_snapshot_then(None, |read| read).await;
+			if let Ok(snapshot) = &read.result
 				&& let Some(response) = serve_static_public_asset(
 					&build,
 					snapshot,
@@ -1262,11 +1185,9 @@ where
 			{
 				return Ok(response.map(Either::Left));
 			}
-			request.extensions_mut().insert(RequestBuildSnapshot {
-				build_ptr: Arc::as_ptr(&build) as usize,
-				read_sequence,
-				result: snapshot,
-			});
+			request
+				.extensions_mut()
+				.insert(RequestBuildSnapshot { build, read });
 			inner
 				.call(request)
 				.await
@@ -1276,41 +1197,21 @@ where
 	}
 }
 
-/// The published file that a request path names: either a hashed artifact under
-/// `static_public_assets_serve_url_path_prefix`, or a declared root file under `/`.
-/// `None` for any path that cannot be decoded or that names no published file.
+/// The published hashed file under `static_public_assets_serve_url_path_prefix`
+/// that a request path names. `None` for any path outside the prefix, any path
+/// that cannot be decoded, or any path that names no published file.
 fn find_static_public_asset_file_name<'a>(
 	snapshot: &'a BuildSnapshot,
 	path: &str,
-) -> Option<(&'a str, StaticAssetMatchKind)> {
-	if let Some(encoded) =
-		path.strip_prefix(&snapshot.metadata.static_public_assets_serve_url_path_prefix)
-		&& let Some(file_name) = decode_relative_asset_path(encoded)
-		&& let Some(found) = snapshot
-			.metadata
-			.static_public_asset_file_names
-			.get(&file_name)
-	{
-		return Some((found.as_str(), StaticAssetMatchKind::ImmutableHashed));
-	}
-	if !snapshot.metadata.root_public_file_names.is_empty()
-		&& let Some(encoded) = path.strip_prefix('/')
-		&& let Some(file_name) = decode_relative_asset_path(encoded)
-		&& let Some(found) = snapshot.metadata.root_public_file_names.get(&file_name)
-	{
-		let published = snapshot
-			.metadata
-			.static_public_asset_urls
-			.get(found)
-			.and_then(|url| {
-				url.strip_prefix(&snapshot.metadata.static_public_assets_serve_url_path_prefix)
-			})
-			.and_then(decode_relative_asset_path)
-			.and_then(|name| snapshot.metadata.static_public_asset_file_names.get(&name))
-			.unwrap_or(found);
-		return Some((published.as_str(), StaticAssetMatchKind::RootFile));
-	}
-	None
+) -> Option<&'a str> {
+	let encoded =
+		path.strip_prefix(&snapshot.metadata.static_public_assets_serve_url_path_prefix)?;
+	let file_name = decode_relative_asset_path(encoded)?;
+	snapshot
+		.metadata
+		.static_public_asset_file_names
+		.get(&file_name)
+		.map(String::as_str)
 }
 
 fn decode_relative_asset_path(encoded: &str) -> Option<String> {
@@ -1324,7 +1225,7 @@ fn decode_relative_asset_path(encoded: &str) -> Option<String> {
 
 /// A `GET` or `HEAD` request for a published file.
 ///
-/// The answer follows `http.FileServer`'s ranges: `Accept-Ranges`, `206` for
+/// File responses support RFC 9110 byte ranges: `Accept-Ranges`, `206` for
 /// one satisfiable range, and `416` for a range that selects nothing. See
 /// [`decide_static_public_asset_answer`].
 async fn serve_static_public_asset(
@@ -1334,33 +1235,28 @@ async fn serve_static_public_asset(
 	path: &str,
 	headers: &HeaderMap,
 ) -> Option<Response<StaticPublicAssetBody>> {
-	if method != Method::GET && method != Method::HEAD {
-		return None;
-	}
-	let (file_name, match_kind) = find_static_public_asset_file_name(snapshot, path)?;
+	debug_assert!(matches!(*method, Method::GET | Method::HEAD));
+	let file_name = find_static_public_asset_file_name(snapshot, path)?;
 	let file_path = build.public_dir()?.join(file_name);
 	let answer = match answer_static_public_asset_request(&file_path, method, headers).await {
 		Ok(answer) => answer,
 		Err(error) => {
 			tracing::error!(path = %file_path.display(), error = &error as &(dyn StdError + 'static), "Vorma could not read a static public asset");
-			return Some(create_status_response(StatusCode::INTERNAL_SERVER_ERROR).await);
+			return Some(create_status_response(StatusCode::INTERNAL_SERVER_ERROR));
 		}
 	};
 	let mut response = Response::new(answer.body);
 	*response.status_mut() = answer.status;
 	let headers = response.headers_mut();
-	let cache_control = match (answer.status, snapshot.metadata.runtime_mode, match_kind) {
-		(StatusCode::RANGE_NOT_SATISFIABLE, _, _) => RANGE_NOT_SATISFIABLE_CACHE_CONTROL,
-		(_, RuntimeMode::Dev, _) => DEV_CACHE_CONTROL,
-		(_, RuntimeMode::Prod, StaticAssetMatchKind::ImmutableHashed) => IMMUTABLE_CACHE_CONTROL,
-		(_, RuntimeMode::Prod, StaticAssetMatchKind::RootFile) => ROOT_FILE_CACHE_CONTROL,
+	let cache_control = match (answer.status, snapshot.metadata.runtime_mode) {
+		(StatusCode::RANGE_NOT_SATISFIABLE, _) => NO_STORE_CACHE_CONTROL,
+		(_, RuntimeMode::Dev) => DEV_CACHE_CONTROL,
+		(_, RuntimeMode::Prod) => IMMUTABLE_CACHE_CONTROL,
 	};
 	headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
-	headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-	if matches!(answer.status, StatusCode::OK | StatusCode::PARTIAL_CONTENT)
-		&& let Ok(content_type) = HeaderValue::from_str(&read_content_type(file_name))
-	{
-		headers.insert(CONTENT_TYPE, content_type);
+	headers.insert(ACCEPT_RANGES, HeaderValue::from_static(ACCEPT_RANGES_BYTES));
+	if matches!(answer.status, StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
+		headers.insert(CONTENT_TYPE, read_content_type(file_name));
 	}
 	if let Some(content_range) = answer.content_range {
 		headers.insert(CONTENT_RANGE, content_range);
@@ -1422,11 +1318,14 @@ async fn answer_static_public_asset_request(
 }
 
 /// The status response that Vorma makes, with its body in memory.
-async fn create_status_response(status: StatusCode) -> Response<StaticPublicAssetBody> {
-	let (parts, body) = finalize_status(status, None).into_parts();
-	let bytes = match body.collect().await {
-		Ok(collected) => collected.to_bytes(),
-		Err(never) => match never {},
-	};
-	Response::from_parts(parts, StaticPublicAssetBody::from_bytes(bytes))
+fn create_status_response(status: StatusCode) -> Response<StaticPublicAssetBody> {
+	let text = status.canonical_reason().unwrap_or_default();
+	let mut response = Response::new(StaticPublicAssetBody::from_bytes(Bytes::from_static(
+		text.as_bytes(),
+	)));
+	*response.status_mut() = status;
+	response
+		.headers_mut()
+		.insert(CONTENT_TYPE, HeaderValue::from_static(TEXT_CONTENT_TYPE));
+	response
 }

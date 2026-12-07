@@ -159,7 +159,10 @@ impl RecordStore<'_, '_> {
 					 AND length(key) + length(value) <= ?4 THEN value ELSE NULL END",
 				);
 			}
-			sql.push_str(" FROM main.primitives_records WHERE namespace = ?1");
+			sql.push_str(&format!(
+				" FROM main.{} WHERE namespace = ?1",
+				crate::contract::SQLITE_RECORDS_TABLE
+			));
 			let mut params = vec![
 				Value::Blob(request.namespace.as_bytes().to_vec()),
 				Value::Integer(sql_size_limit(limits.max_key_size)),

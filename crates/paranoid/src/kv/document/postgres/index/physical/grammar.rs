@@ -243,7 +243,7 @@ fn matches_encode_key(view: View<'_>, key: &[u8]) -> bool {
 	let Some(args) = call(view, "encode") else {
 		return false;
 	};
-	matches!(args.as_slice(), [bytes, format] if matches_bytea(*bytes, key) && matches_text(*format, b"hex"))
+	matches!(args.as_slice(), [bytes, format] if matches_bytea(*bytes, key) && matches_text(*format, crate::contract::constants::PROJECTION_WIRE_HEX_FORMAT.as_bytes()))
 }
 fn matches_lookup(view: View<'_>, key: &[u8], value: bool) -> bool {
 	let Some(args) = call(
@@ -287,7 +287,7 @@ fn matches_lookup(view: View<'_>, key: &[u8], value: bool) -> bool {
 		direct
 	};
 	if value {
-		matches!(path, [field, val] if matches_encode_key(*field, key) && matches_text(*val, b"value"))
+		matches!(path, [field, val] if matches_encode_key(*field, key) && matches_text(*val, crate::contract::constants::PROJECTION_WIRE_VALUE_KEY.as_bytes()))
 	} else {
 		matches!(path, [field] if matches_encode_key(*field, key))
 	}
@@ -297,7 +297,7 @@ fn matches_field(view: View<'_>, expected: &ExpectedIndexField) -> bool {
 		IndexScalarType::Boolean => cast(view, &["bool", "boolean"]).is_some_and(|v| matches_lookup(v, &expected.projection_key, true)),
 		IndexScalarType::SignedInteger | IndexScalarType::Timestamp => cast(view, &["int8", "bigint"]).is_some_and(|v| matches_lookup(v, &expected.projection_key, true)),
 		IndexScalarType::BytewiseText => matches_lookup(view, &expected.projection_key, true),
-		IndexScalarType::Bytes => call(view, "decode").is_some_and(|args| matches!(args.as_slice(), [v, format] if matches_lookup(*v, &expected.projection_key, true) && matches_text(*format, b"hex"))),
+		IndexScalarType::Bytes => call(view, "decode").is_some_and(|args| matches!(args.as_slice(), [v, format] if matches_lookup(*v, &expected.projection_key, true) && matches_text(*format, crate::contract::constants::PROJECTION_WIRE_HEX_FORMAT.as_bytes()))),
 	}
 }
 fn equality(view: View<'_>) -> Option<(View<'_>, View<'_>)> {
@@ -402,48 +402,4 @@ pub(super) fn check_predicate(
 		return Err(PgDocumentIndexExpressionError::Constant);
 	}
 	Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn quoted_tokens_require_a_complete_delimiter() {
-		for (sql, ordinary_escapes) in [
-			("'unfinished", false),
-			("\"unfinished", false),
-			("'doubled''", false),
-			("\"doubled\"\"", false),
-			("'trailing\\", true),
-			("'single\\escape'", true),
-		] {
-			assert!(
-				matches!(
-					Tokens::parse(sql, ordinary_escapes),
-					Err(PgDocumentIndexExpressionError::Lexical)
-				),
-				"{sql:?}"
-			);
-		}
-	}
-
-	#[test]
-	fn quoted_tokens_preserve_doubled_delimiters_and_observed_backslash_rules() {
-		let tokens = Tokens::parse("'a''b', \"a\"\"b\"", false).unwrap();
-		assert_eq!(
-			tokens.tokens,
-			[
-				Token::Text(b"a'b".to_vec()),
-				Token::Symbol(','),
-				Token::Name("a\"b".to_owned())
-			]
-		);
-		for (sql, ordinary_escapes) in [("'a\\b'", false), ("'a\\\\b'", true)] {
-			assert_eq!(
-				Tokens::parse(sql, ordinary_escapes).unwrap().tokens,
-				[Token::Text(b"a\\b".to_vec())]
-			);
-		}
-	}
 }

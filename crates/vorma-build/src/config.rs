@@ -7,10 +7,13 @@ use std::path::{Path, PathBuf};
 use rolldown_plugin::__inner::SharedPluginable;
 use serde::Deserialize;
 
+pub use crate::contract::DEFAULT_ASSET_URL_PREFIX;
+use crate::contract::{
+	BUILD_METADATA_FILE_NAME, BUILD_PUBLIC_DIR_NAME, DEFAULT_DEV_PORT, DEFAULT_DIST_DIR,
+	DEV_BUILD_DIR_NAME, DEV_DIST_DIR_ENV_VAR, DEV_SERVER_PORT_ENV_VAR, DeclarationContract,
+	EXPORT_CONTRACT_ARG, PROD_BUILD_DIR_NAME,
+};
 use crate::error::BuildError;
-
-/// Default URL path prefix under which immutable hashed build outputs are served.
-pub const DEFAULT_ASSET_URL_PREFIX: &str = "/_vorma/";
 
 /// Which build pipeline mode is executing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,12 +27,12 @@ pub enum BuildMode {
 /// How `vorma-build` obtains the server application's declaration contract.
 #[derive(Clone, Debug)]
 pub enum ContractSource {
-	/// Declaration contract JSON produced directly in-process via
-	/// `vorma::App::export_contract_json`.
-	InlineJson(String),
+	/// Typed declaration contract produced directly in-process via
+	/// `vorma::App::export_contract`.
+	Inline(DeclarationContract),
 	/// Executable and arguments executed without a shell from `root_dir`.
 	///
-	/// If any element equals `"{contract_file}"`, `vorma-build` replaces that
+	/// If any element equals `"{vorma_contract_file}"`, `vorma-build` replaces that
 	/// element with the temporary contract output path; otherwise `vorma-build`
 	/// appends the temporary contract output path as the final argument.
 	ServerCommand(Vec<String>),
@@ -40,8 +43,6 @@ pub enum ContractSource {
 pub enum JsxMode {
 	/// Automatic JSX runtime with `react/jsx-runtime` (and `react/jsx-dev-runtime` in dev).
 	React,
-	/// Automatic JSX runtime with `preact/jsx-runtime` (and `preact/jsx-dev-runtime` in dev).
-	Preact,
 	/// Custom automatic or classic JSX configuration.
 	Custom {
 		/// `"automatic"` or `"classic"`.
@@ -53,12 +54,13 @@ pub enum JsxMode {
 		/// Fragment factory for `"classic"` runtime.
 		pragma_frag: Option<String>,
 	},
-	/// Disable JSX compilation (for pure TypeScript renderers such as `@effect/ui`).
+	/// Disable JSX compilation for plain TypeScript client modules.
 	None,
 }
 
 /// Source map emission strategy for client JavaScript bundles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum SourcemapMode {
 	/// Emit no source maps in either mode.
 	None,
@@ -72,8 +74,7 @@ pub enum SourcemapMode {
 	Hidden,
 }
 
-/// Static public asset source directory, published URL prefix, root files, and
-/// optional dynamic-asset map directories.
+/// Static public asset source directory and published URL prefix.
 #[derive(Clone, Debug)]
 pub struct StaticPublicAssetsConfig {
 	/// Directory containing static public asset source files, resolved relative
@@ -82,24 +83,15 @@ pub struct StaticPublicAssetsConfig {
 	/// URL path prefix under which immutable hashed build outputs are served
 	/// (for example `"/_vorma/"` or `"/static/"`). Must begin and end with `'/'`.
 	pub serve_url_path_prefix: String,
-	/// Optional unhashed files inside `src_dir` (for example `"favicon.ico"` or
-	/// `"robots.txt"`) that are also published and served at `/<name>`.
-	pub root_files: Vec<String>,
-	/// Optional subdirectories inside `src_dir` (for example `"icons/flags"`)
-	/// exposed as frozen hashed URL maps via `@public-map/<dir>` ESM imports.
-	pub dynamic_asset_dirs: Vec<PathBuf>,
 }
 
 impl StaticPublicAssetsConfig {
 	/// Creates a static public assets configuration for `src_dir` using
-	/// [`DEFAULT_ASSET_URL_PREFIX`] (`"/_vorma/"`), no root files, and no
-	/// dynamic asset directories.
+	/// [`DEFAULT_ASSET_URL_PREFIX`] (`"/_vorma/"`).
 	pub fn new(src_dir: impl Into<PathBuf>) -> Self {
 		Self {
 			src_dir: src_dir.into(),
 			serve_url_path_prefix: DEFAULT_ASSET_URL_PREFIX.to_owned(),
-			root_files: Vec::new(),
-			dynamic_asset_dirs: Vec::new(),
 		}
 	}
 }
@@ -153,7 +145,8 @@ pub struct ClientConfig {
 }
 
 /// Action triggered by a matching [`DevOnChangeRule`] in development mode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum DevAction {
 	/// Ask connected browsers to revalidate active route loader data without a full reload.
 	RevalidateClientData,
@@ -187,12 +180,16 @@ pub struct DevServerConfig {
 	/// Arguments passed to the compiled server executable to export its
 	/// declaration contract file (for example `["--export-contract"]`).
 	///
-	/// `vorma-build` replaces `"{contract_file}"` if present or appends the
+	/// `vorma-build` replaces `"{vorma_contract_file}"` if present or appends the
 	/// temporary contract file path as the final argument.
 	pub export_contract_args: Vec<String>,
 	/// First local TCP port probed when selecting a free port for the server.
+	/// The runner passes the selected port to the application in `PORT`.
 	pub preferred_port: u16,
 	/// Extra environment variables passed to the development server process.
+	///
+	/// Must not set `PORT` or `__VORMA_DEV_DIST_DIR`; `vorma dev` manages both
+	/// variables itself and rejects configurations that specify them here.
 	pub env: BTreeMap<String, String>,
 }
 
@@ -219,7 +216,7 @@ pub struct VormaBuildConfig {
 	/// Optional server command executed to verify the staged production build
 	/// before promoting it into `<dist_dir>/prod`.
 	///
-	/// `vorma-build` replaces `"{build_dir}"` if present or appends the staged
+	/// `vorma-build` replaces `"{vorma_build_dir}"` if present or appends the staged
 	/// build directory path as the final argument.
 	pub verify_server_cmd: Option<Vec<String>>,
 	/// Client entry, views, JSX, CSS, and TypeScript generation settings.
@@ -240,18 +237,16 @@ pub(crate) struct ResolvedLayout {
 	pub(crate) metadata_path: PathBuf,
 	pub(crate) static_public_assets_src_dir: PathBuf,
 	pub(crate) serve_url_path_prefix: String,
-	pub(crate) root_files: Vec<String>,
-	pub(crate) dynamic_asset_dirs: Vec<String>,
 	pub(crate) entry_file: PathBuf,
 	pub(crate) ts_gen_out_file: PathBuf,
 	pub(crate) critical_css_file: Option<PathBuf>,
 }
 
 impl VormaBuildConfig {
-	/// Replaces [`VormaBuildConfig::contract`] with an in-process declaration
-	/// contract JSON string (for example from `vorma::App::export_contract_json`).
-	pub fn with_inline_contract(mut self, json: String) -> Self {
-		self.contract = ContractSource::InlineJson(json);
+	/// Replaces [`VormaBuildConfig::contract`] with an in-process typed
+	/// declaration contract (for example from `vorma::App::export_contract`).
+	pub fn with_inline_contract(mut self, contract: DeclarationContract) -> Self {
+		self.contract = ContractSource::Inline(contract);
 		self
 	}
 
@@ -268,31 +263,30 @@ impl VormaBuildConfig {
 	/// relative paths against the directory that contains the TOML file unless
 	/// the file overrides `root_dir`.
 	pub fn from_toml_file(path: impl AsRef<Path>) -> Result<Self, BuildError> {
-		let path = path.as_ref();
-		let raw = fs::read_to_string(path).map_err(|err| BuildError::io(path, err))?;
-		let base_dir = path
-			.parent()
-			.filter(|parent| !parent.as_os_str().is_empty())
-			.unwrap_or_else(|| Path::new("."))
-			.to_path_buf();
-		Self::from_toml_str_inner(&raw, base_dir, None)
+		Self::from_toml_file_inner(path.as_ref(), None)
 	}
 
 	/// Reads and parses a declarative `vorma.toml` file from disk and attaches
-	/// an explicit [`ContractSource`] (such as `ContractSource::InlineJson`
+	/// an explicit [`ContractSource`] (such as `ContractSource::Inline`
 	/// linked directly from the application's Rust route declarations).
 	pub fn from_toml_file_with_contract(
 		path: impl AsRef<Path>,
 		contract: ContractSource,
 	) -> Result<Self, BuildError> {
-		let path = path.as_ref();
+		Self::from_toml_file_inner(path.as_ref(), Some(contract))
+	}
+
+	fn from_toml_file_inner(
+		path: &Path,
+		override_contract: Option<ContractSource>,
+	) -> Result<Self, BuildError> {
 		let raw = fs::read_to_string(path).map_err(|err| BuildError::io(path, err))?;
 		let base_dir = path
 			.parent()
 			.filter(|parent| !parent.as_os_str().is_empty())
 			.unwrap_or_else(|| Path::new("."))
 			.to_path_buf();
-		Self::from_toml_str_inner(&raw, base_dir, Some(contract))
+		Self::from_toml_str_inner(&raw, base_dir, override_contract)
 	}
 
 	fn from_toml_str_inner(
@@ -320,93 +314,50 @@ impl VormaBuildConfig {
 			}
 		};
 		let jsx = match doc.client.jsx {
-			TomlJsx::Short(name) => match name.as_str() {
-				"react" => JsxMode::React,
-				"preact" => JsxMode::Preact,
-				"none" => JsxMode::None,
-				other => {
-					return Err(BuildError::InvalidConfig(format!(
-						"invalid client.jsx value {other:?}; expected \"react\", \"preact\", \"none\", or a custom JSX table"
-					)));
-				}
-			},
-			TomlJsx::Custom {
-				runtime,
-				import_source,
-				pragma,
-				pragma_frag,
-			} => JsxMode::Custom {
-				runtime,
-				import_source,
-				pragma,
-				pragma_frag,
+			TomlJsx::Short(TomlShortJsx::React) => JsxMode::React,
+			TomlJsx::Short(TomlShortJsx::None) => JsxMode::None,
+			TomlJsx::Custom(custom) => JsxMode::Custom {
+				runtime: custom.runtime,
+				import_source: custom.import_source,
+				pragma: custom.pragma,
+				pragma_frag: custom.pragma_frag,
 			},
 		};
-		let sourcemap = match doc.client.sourcemap.as_deref() {
-			None | Some("dev-only") => SourcemapMode::DevOnly,
-			Some("none") => SourcemapMode::None,
-			Some("file") => SourcemapMode::File,
-			Some("inline") => SourcemapMode::Inline,
-			Some("hidden") => SourcemapMode::Hidden,
-			Some(other) => {
-				return Err(BuildError::InvalidConfig(format!(
-					"invalid client.sourcemap value {other:?}; expected \"none\", \"dev-only\", \"file\", \"inline\", or \"hidden\""
-				)));
-			}
-		};
-		let dev = match doc.dev {
-			None => None,
-			Some(dev_doc) => {
-				let mut on_change = Vec::with_capacity(dev_doc.on_change.len());
-				for rule in dev_doc.on_change {
-					let mut actions = Vec::with_capacity(rule.actions.len());
-					for action in rule.actions {
-						let parsed = match action.as_str() {
-							"revalidate-client-data" => DevAction::RevalidateClientData,
-							"hard-browser-reload" => DevAction::HardBrowserReload,
-							"restart-server" => DevAction::RestartServer,
-							other => {
-								return Err(BuildError::InvalidConfig(format!(
-									"invalid dev.on_change action {other:?}; expected \"revalidate-client-data\", \"hard-browser-reload\", or \"restart-server\""
-								)));
-							}
-						};
-						actions.push(parsed);
-					}
-					on_change.push(DevOnChangeRule {
-						triggers: rule.triggers,
-						actions,
-					});
-				}
-				Some(DevConfig {
-					server: DevServerConfig {
-						cargo_manifest_file: dev_doc.server.cargo_manifest_file,
-						cargo_bin: dev_doc.server.cargo_bin,
-						cargo_args: dev_doc.server.cargo_args,
-						bin_args: dev_doc.server.bin_args,
-						export_contract_args: dev_doc
-							.server
-							.export_contract_args
-							.unwrap_or_else(|| vec!["--export-contract".to_owned()]),
-						preferred_port: dev_doc.server.preferred_port.unwrap_or(8080),
-						env: dev_doc.server.env,
-					},
-					on_change,
+		let sourcemap = doc.client.sourcemap.unwrap_or(SourcemapMode::DevOnly);
+		let dev = doc.dev.map(|dev_doc| DevConfig {
+			server: DevServerConfig {
+				cargo_manifest_file: dev_doc.server.cargo_manifest_file,
+				cargo_bin: dev_doc.server.cargo_bin,
+				cargo_args: dev_doc.server.cargo_args,
+				bin_args: dev_doc.server.bin_args,
+				export_contract_args: dev_doc
+					.server
+					.export_contract_args
+					.unwrap_or_else(|| vec![EXPORT_CONTRACT_ARG.to_owned()]),
+				preferred_port: dev_doc.server.preferred_port.unwrap_or(DEFAULT_DEV_PORT),
+				env: dev_doc.server.env,
+			},
+			on_change: dev_doc
+				.on_change
+				.into_iter()
+				.map(|rule| DevOnChangeRule {
+					triggers: rule.triggers,
+					actions: rule.actions,
 				})
-			}
-		};
+				.collect(),
+		});
 
 		Ok(Self {
 			root_dir,
-			dist_dir: doc.dist_dir.unwrap_or_else(|| PathBuf::from("dist")),
+			dist_dir: doc
+				.dist_dir
+				.unwrap_or_else(|| PathBuf::from(DEFAULT_DIST_DIR)),
 			static_public_assets: StaticPublicAssetsConfig {
 				src_dir: doc.static_public_assets.src_dir,
 				serve_url_path_prefix: doc
 					.static_public_assets
 					.serve_url_path_prefix
 					.unwrap_or_else(|| DEFAULT_ASSET_URL_PREFIX.to_owned()),
-				root_files: doc.static_public_assets.root_files,
-				dynamic_asset_dirs: doc.static_public_assets.dynamic_asset_dirs,
 			},
 			contract,
 			verify_server_cmd: doc.verify_server_cmd,
@@ -471,35 +422,15 @@ impl VormaBuildConfig {
 				"static_public_assets.serve_url_path_prefix must be a clean URL path prefix, got {prefix:?}"
 			)));
 		}
-		let mut root_files = Vec::with_capacity(self.static_public_assets.root_files.len());
-		for root_file in &self.static_public_assets.root_files {
-			let normalized =
-				validate_clean_relative_posix(root_file, "static_public_assets.root_files")?;
-			root_files.push(normalized);
-		}
-		let mut dynamic_asset_dirs =
-			Vec::with_capacity(self.static_public_assets.dynamic_asset_dirs.len());
-		for dir in &self.static_public_assets.dynamic_asset_dirs {
-			let raw = dir.to_str().ok_or_else(|| {
-				BuildError::InvalidConfig(format!(
-					"static_public_assets.dynamic_asset_dirs entry must be valid UTF-8: {}",
-					dir.display()
-				))
-			})?;
-			let trimmed = raw.trim_end_matches('/');
-			let normalized =
-				validate_clean_relative_posix(trimmed, "static_public_assets.dynamic_asset_dirs")?;
-			dynamic_asset_dirs.push(normalized);
-		}
 
-		if ts_gen_out_file.starts_with(&dist_dir) {
+		if is_path_inside_dir(&ts_gen_out_file, &dist_dir) {
 			return Err(BuildError::InvalidConfig(format!(
 				"client.ts_gen_out_file ({}) must not be inside dist_dir ({})",
 				ts_gen_out_file.display(),
 				dist_dir.display()
 			)));
 		}
-		if ts_gen_out_file.starts_with(&static_src) {
+		if is_path_inside_dir(&ts_gen_out_file, &static_src) {
 			return Err(BuildError::InvalidConfig(format!(
 				"client.ts_gen_out_file ({}) must not be inside static_public_assets.src_dir ({})",
 				ts_gen_out_file.display(),
@@ -512,13 +443,20 @@ impl VormaBuildConfig {
 				entry_file.display()
 			)));
 		}
-		if let Some(critical) = &critical_css_file
-			&& !critical.is_file()
-		{
-			return Err(BuildError::InvalidConfig(format!(
-				"client.critical_css_file does not exist: {}",
-				critical.display()
-			)));
+		if let Some(critical) = &critical_css_file {
+			if is_path_inside_dir(critical, &static_src) {
+				return Err(BuildError::InvalidConfig(format!(
+					"client.critical_css_file ({}) must not be inside static_public_assets.src_dir ({})",
+					critical.display(),
+					static_src.display()
+				)));
+			}
+			if !critical.is_file() {
+				return Err(BuildError::InvalidConfig(format!(
+					"client.critical_css_file does not exist: {}",
+					critical.display()
+				)));
+			}
 		}
 		for hook in &self.pre_build_hooks {
 			if hook.cmd.is_empty() || hook.cmd[0].is_empty() {
@@ -528,6 +466,16 @@ impl VormaBuildConfig {
 			}
 		}
 		if let Some(dev) = &self.dev {
+			if dev.server.env.contains_key(DEV_SERVER_PORT_ENV_VAR) {
+				return Err(BuildError::InvalidConfig(format!(
+					"dev.server.env must not set {DEV_SERVER_PORT_ENV_VAR}; vorma dev sets {DEV_SERVER_PORT_ENV_VAR} from dev.server.preferred_port"
+				)));
+			}
+			if dev.server.env.contains_key(DEV_DIST_DIR_ENV_VAR) {
+				return Err(BuildError::InvalidConfig(format!(
+					"dev.server.env must not set {DEV_DIST_DIR_ENV_VAR}; vorma dev sets {DEV_DIST_DIR_ENV_VAR} from dist_dir"
+				)));
+			}
 			for rule in &dev.on_change {
 				if rule.actions.is_empty() {
 					return Err(BuildError::InvalidConfig(
@@ -560,12 +508,12 @@ impl VormaBuildConfig {
 		}
 
 		let build_dir_name = match mode {
-			BuildMode::Prod => "prod",
-			BuildMode::Dev => "dev",
+			BuildMode::Prod => PROD_BUILD_DIR_NAME,
+			BuildMode::Dev => DEV_BUILD_DIR_NAME,
 		};
 		let build_dir = dist_dir.join(build_dir_name);
-		let public_dir = build_dir.join("public");
-		let metadata_path = build_dir.join("metadata.json");
+		let public_dir = build_dir.join(BUILD_PUBLIC_DIR_NAME);
+		let metadata_path = build_dir.join(BUILD_METADATA_FILE_NAME);
 
 		Ok(ResolvedLayout {
 			root_dir,
@@ -575,8 +523,6 @@ impl VormaBuildConfig {
 			metadata_path,
 			static_public_assets_src_dir: static_src,
 			serve_url_path_prefix: prefix.clone(),
-			root_files,
-			dynamic_asset_dirs,
 			entry_file,
 			ts_gen_out_file,
 			critical_css_file,
@@ -584,29 +530,41 @@ impl VormaBuildConfig {
 	}
 }
 
-fn validate_clean_relative_posix(raw: &str, field_name: &str) -> Result<String, BuildError> {
-	if raw.is_empty() || raw.starts_with('/') || raw.ends_with('/') {
-		return Err(BuildError::InvalidConfig(format!(
-			"{field_name} entry must be a clean relative POSIX path without leading or trailing slashes, got {raw:?}"
-		)));
-	}
-	if raw
-		.split('/')
-		.any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.contains(['\\', ':', '\0']))
-	{
-		return Err(BuildError::InvalidConfig(format!(
-			"{field_name} entry contains an invalid path segment: {raw:?}"
-		)));
-	}
-	Ok(raw.to_owned())
-}
-
 pub(crate) fn resolve_path(root: &Path, path: &Path) -> PathBuf {
-	if path.is_absolute() {
+	let joined = if path.is_absolute() {
 		path.to_path_buf()
 	} else {
 		root.join(path)
+	};
+	normalize_lexical_path(&joined)
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+	use std::path::Component;
+
+	let mut normalized = PathBuf::new();
+	for component in path.components() {
+		match component {
+			Component::CurDir => {}
+			Component::ParentDir => {
+				if !normalized.pop() {
+					normalized.push(component.as_os_str());
+				}
+			}
+			other => normalized.push(other.as_os_str()),
+		}
 	}
+	normalized
+}
+
+fn is_path_inside_dir(path: &Path, dir: &Path) -> bool {
+	if normalize_lexical_path(path).starts_with(normalize_lexical_path(dir)) {
+		return true;
+	}
+	if let (Ok(canon_path), Ok(canon_dir)) = (fs::canonicalize(path), fs::canonicalize(dir)) {
+		return canon_path.starts_with(canon_dir);
+	}
+	false
 }
 
 #[derive(Deserialize)]
@@ -628,10 +586,6 @@ struct TomlConfigDoc {
 struct TomlStaticPublicAssets {
 	src_dir: PathBuf,
 	serve_url_path_prefix: Option<String>,
-	#[serde(default)]
-	root_files: Vec<String>,
-	#[serde(default)]
-	dynamic_asset_dirs: Vec<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -641,15 +595,26 @@ struct TomlContract {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum TomlShortJsx {
+	React,
+	None,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TomlCustomJsx {
+	runtime: String,
+	import_source: Option<String>,
+	pragma: Option<String>,
+	pragma_frag: Option<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum TomlJsx {
-	Short(String),
-	Custom {
-		runtime: String,
-		import_source: Option<String>,
-		pragma: Option<String>,
-		pragma_frag: Option<String>,
-	},
+	Short(TomlShortJsx),
+	Custom(TomlCustomJsx),
 }
 
 #[derive(Deserialize)]
@@ -661,7 +626,7 @@ struct TomlClient {
 	#[serde(default)]
 	client_views: BTreeMap<String, PathBuf>,
 	jsx: TomlJsx,
-	sourcemap: Option<String>,
+	sourcemap: Option<SourcemapMode>,
 	target: Option<String>,
 	#[serde(default)]
 	define: BTreeMap<String, String>,
@@ -707,5 +672,5 @@ struct TomlDevServer {
 #[serde(deny_unknown_fields)]
 struct TomlDevOnChangeRule {
 	triggers: Vec<String>,
-	actions: Vec<String>,
+	actions: Vec<DevAction>,
 }

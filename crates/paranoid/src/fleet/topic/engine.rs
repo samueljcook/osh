@@ -100,80 +100,88 @@ impl<'scope, 'code> PgNativeTopic<'scope, 'code> {
 		database: impl WriteDatabase,
 		fields: NativeTopicPublishFields<'_, '_, '_, T, C>,
 	) -> Result<TopicPublication, NativeTopicError<C>> {
-		run_transaction_write(database, "fleet.native_topic.publish_value", async |tx| {
-			self.admission
-				.execute_write_with_contracts(tx, async |contracts, tx| {
-					let writer = contracts
-						.bind_topic_event_writer(self.event.declaration())
-						.map_err(NativeOperationError::Admission)?;
-					let declaration = self.code.topic.declaration();
-					let component = contracts
-						.bind(&declaration)
-						.map_err(NativeOperationError::Admission)?;
-					let sequence = TopicSequenceTarget::new(TopicSequenceTargetFields {
-						fleet_scalar: &self.placement,
-						component: &self.code.topic,
-						contract: &component,
-					})
-					.map_err(|error| {
-						NativeOperationError::Operation(
-							self.failure(NativeTopicCause::Sequence(error)),
-						)
-					})?;
-					let schema = self.code.topic.bind_sequence(&component).map_err(|error| {
-						NativeOperationError::Operation(
-							self.failure(NativeTopicCause::Sequence(error)),
-						)
-					})?;
-					let payload = {
-						let NativeTopicPublishFields {
-							payload: declaration,
-							value,
-						} = fields;
-						self.event
-							.require_payload_declaration(declaration)
-							.map_err(|error| {
+		run_transaction_write(
+			database,
+			crate::contract::constants::FLEET_NATIVE_TOPIC_PUBLISH_VALUE_LABEL,
+			async |tx| {
+				self.admission
+					.execute_write_with_contracts(tx, async |contracts, tx| {
+						let writer = contracts
+							.bind_topic_event_writer(self.event.declaration())
+							.map_err(NativeOperationError::Admission)?;
+						let declaration = self.code.topic.declaration();
+						let component = contracts
+							.bind(&declaration)
+							.map_err(NativeOperationError::Admission)?;
+						let sequence = TopicSequenceTarget::new(TopicSequenceTargetFields {
+							fleet_scalar: &self.placement,
+							component: &self.code.topic,
+							contract: &component,
+						})
+						.map_err(|error| {
+							NativeOperationError::Operation(
+								self.failure(NativeTopicCause::Sequence(error)),
+							)
+						})?;
+						let schema =
+							self.code.topic.bind_sequence(&component).map_err(|error| {
+								NativeOperationError::Operation(
+									self.failure(NativeTopicCause::Sequence(error)),
+								)
+							})?;
+						let payload = {
+							let NativeTopicPublishFields {
+								payload: declaration,
+								value,
+							} = fields;
+							self.event
+								.require_payload_declaration(declaration)
+								.map_err(|error| {
+									NativeOperationError::Operation(
+										self.failure(NativeTopicCause::Scope(error)),
+									)
+								})?;
+							let producer = contracts
+								.bind_payload_producer(PayloadAdmissionFields {
+									actual_scope: self.event.scope(),
+									declaration,
+								})
+								.map_err(NativeOperationError::Admission)?;
+							producer.require_declaration(declaration).map_err(|error| {
 								NativeOperationError::Operation(
 									self.failure(NativeTopicCause::Scope(error)),
 								)
 							})?;
-						let producer = contracts
-							.bind_payload_producer(PayloadAdmissionFields {
-								actual_scope: self.event.scope(),
-								declaration,
-							})
-							.map_err(NativeOperationError::Admission)?;
-						producer.require_declaration(declaration).map_err(|error| {
-							NativeOperationError::Operation(
-								self.failure(NativeTopicCause::Scope(error)),
-							)
-						})?;
-						match writer.prepare_payload_with_producer(&producer, value) {
-							Ok(payload) => payload,
-							Err(source) => {
-								return Ok(Err(self.failure(NativeTopicCause::Payload(source))));
+							match writer.prepare_payload_with_producer(&producer, value) {
+								Ok(payload) => payload,
+								Err(source) => {
+									return Ok(
+										Err(self.failure(NativeTopicCause::Payload(source))),
+									);
+								}
 							}
-						}
-					};
-					let result = publication::publish(PublicationFields {
-						tx,
-						sequence,
-						sequence_schema: &schema,
-						events: TopicEventTarget {
-							storage: self.event.storage(),
-							namespace: self.event.scope().namespace(),
-						},
-						topic: &self.key,
-						budget: self.budget,
-						ttl: self.event_ttl,
-						payload,
+						};
+						let result = publication::publish(PublicationFields {
+							tx,
+							sequence,
+							sequence_schema: &schema,
+							events: TopicEventTarget {
+								storage: self.event.storage(),
+								namespace: self.event.scope().namespace(),
+							},
+							topic: &self.key,
+							budget: self.budget,
+							ttl: self.event_ttl,
+							payload,
+						})
+						.await;
+						Ok(result
+							.map_err(|error| self.failure(NativeTopicCause::Publication(error))))
 					})
-					.await;
-					Ok(result.map_err(|error| self.failure(NativeTopicCause::Publication(error))))
-				})
-				.await
-				.map_err(NativeTopicError::from_operation)?
-		})
+					.await
+					.map_err(NativeTopicError::from_operation)?
+			},
+		)
 		.await
 		.map_err(|error: NativeTopicError<C>| {
 			error.with_context_if_absent(self.event.scope(), &self.key)

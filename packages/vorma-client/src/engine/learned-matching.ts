@@ -1,11 +1,13 @@
+import * as Result from "effect/Result";
+import type {
+	CompiledNestedPattern,
+	DuplicatePositionError,
+} from "primitives-ts/path-matcher";
 import {
 	createNestedValueMatcher,
 	findNestedValueMatches,
-	type CompiledNestedPattern,
-	type DuplicatePositionError,
 } from "primitives-ts/path-matcher";
-import { createSuccessResult, type Result } from "primitives-ts/results";
-import { decodeMatch } from "../protocol/path.js";
+import { decodeMatch } from "../protocol/path.ts";
 
 /*
 What a client loader's early start needs: the matcher over the registrations
@@ -37,16 +39,16 @@ export function createLearnedMatcher<Value>(
 		readonly pattern: CompiledNestedPattern;
 		readonly value: Value;
 	}>,
-): Result<
+): Result.Result<
 	LearnedMatcher<Value>,
 	DuplicatePositionError<CompiledNestedPattern>
 > {
 	const created = createNestedValueMatcher(registrations);
-	if (created.kind === "error") {
-		return created;
+	if (Result.isFailure(created)) {
+		return Result.fail(created.failure);
 	}
-	const matcher = created.value;
-	return createSuccessResult({
+	const matcher = created.success;
+	return Result.succeed({
 		matchPath: (path) => {
 			const matches = findNestedValueMatches(matcher, path);
 			if (matches === undefined) {
@@ -55,11 +57,11 @@ export function createLearnedMatcher<Value>(
 			const chain: Array<LearnedMatch<Value>> = [];
 			for (const match of matches) {
 				const decodedMatch = decodeMatch(match);
-				if (decodedMatch.kind === "error") {
+				if (Result.isFailure(decodedMatch)) {
 					// The server refuses such a path; there is nothing to start early.
 					return null;
 				}
-				chain.push({ value: match.value, ...decodedMatch.value });
+				chain.push({ value: match.value, ...decodedMatch.success });
 			}
 			return chain;
 		},

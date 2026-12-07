@@ -10,7 +10,7 @@ use super::{
 	decode_physical_record, owned_portable_query_as,
 };
 
-const LOCK_POINT_HEADER_LABEL: &str = "db.state_storage.lock_point_header";
+use crate::contract::constants::DB_STATE_STORAGE_LOCK_POINT_HEADER_LABEL as LOCK_POINT_HEADER_LABEL;
 type LockedPointRow = (Option<Bytea>, Option<i64>, Option<i64>, String, i64);
 type HeaderPointRow = (bool, Option<i64>, Option<i64>, String, i64);
 

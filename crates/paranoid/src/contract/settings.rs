@@ -2,7 +2,7 @@
 
 use super::{
 	BoundStateSchema, ComponentBindingAccess, ContractStateReadError, SchemaPolicy,
-	StateContractError, StateStorageEnvelope, check_representation,
+	StateContractError, StateStorageEnvelope, check_schema_policy_representations,
 };
 use crate::records::state_schema::{
 	NativeDocumentError, NativeStateDocument, StateSchema, StateSchemaCapabilities,
@@ -228,14 +228,8 @@ fn bind_schema<'a, T, E>(
 		return Err(ComponentSettingsBindingError::WrongSchema);
 	}
 	let capabilities = schema.capabilities();
-	if access == ComponentBindingAccess::Complete {
-		check_representation(&capabilities, policy.writer(), 0, true)
-			.map_err(ComponentSettingsBindingError::Policy)?;
-	}
-	for reader in policy.required_readers() {
-		check_representation(&capabilities, *reader, 0, false)
-			.map_err(ComponentSettingsBindingError::Policy)?;
-	}
+	check_schema_policy_representations(&capabilities, policy, 0, access)
+		.map_err(ComponentSettingsBindingError::Policy)?;
 	Ok(BoundStateSchema {
 		schema,
 		policy,
@@ -308,9 +302,7 @@ impl fmt::Display for ComponentSettingsBindingError {
 			Self::DifferentWorkingType => "settings binding has a different working type",
 			Self::WrongSchema => "settings policy and document have a different schema",
 			Self::NativeJsonRequired => "component settings require native JSON representations",
-			Self::StoredReaderNotRetained { .. } => {
-				"stored settings version is not retained by policy"
-			}
+			Self::StoredReaderNotRetained => "stored settings version is not retained by policy",
 			Self::Policy(_) => "component settings representation policy rejected",
 			Self::Document(_) => "component settings native envelope rejected",
 			Self::Codec { .. } => "component settings codec rejected the representation",

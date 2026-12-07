@@ -4,6 +4,7 @@ use std::{num::NonZeroUsize, time::Duration};
 
 use super::{NativeSemaphoreError, SemaphoreTimingError};
 use crate::fleet::HolderId;
+use crate::fleet::resource_driver::ResourceAccountingTiming;
 
 /// Explicit retry cadence and failure budgets for managed Semaphore accounting.
 pub(crate) struct SemaphoreDriverTimingFields {
@@ -21,28 +22,36 @@ pub(crate) struct SemaphoreDriverTimingFields {
 /// Parsed accounting retry policy; pending physical proof does not consume a failure budget.
 #[derive(Clone, Copy)]
 pub(crate) struct SemaphoreDriverTiming {
-	pub(super) physical_proof_retry_interval: Duration,
-	pub(super) cleanup_retry_interval: Duration,
-	pub(super) max_consecutive_cleanup_failures: NonZeroUsize,
-	pub(super) release_retry_interval: Duration,
-	pub(super) max_consecutive_release_failures: NonZeroUsize,
+	inner: ResourceAccountingTiming,
 }
 impl SemaphoreDriverTiming {
 	/// Checks positive retry intervals and retains the explicit nonzero budgets.
 	pub fn new(fields: SemaphoreDriverTimingFields) -> Result<Self, SemaphoreTimingError> {
-		if fields.physical_proof_retry_interval.is_zero()
-			|| fields.cleanup_retry_interval.is_zero()
-			|| fields.release_retry_interval.is_zero()
-		{
-			return Err(SemaphoreTimingError);
-		}
-		Ok(Self {
-			physical_proof_retry_interval: fields.physical_proof_retry_interval,
-			cleanup_retry_interval: fields.cleanup_retry_interval,
-			max_consecutive_cleanup_failures: fields.max_consecutive_cleanup_failures,
-			release_retry_interval: fields.release_retry_interval,
-			max_consecutive_release_failures: fields.max_consecutive_release_failures,
-		})
+		let inner = ResourceAccountingTiming::new(
+			fields.physical_proof_retry_interval,
+			fields.cleanup_retry_interval,
+			fields.max_consecutive_cleanup_failures,
+			fields.release_retry_interval,
+			fields.max_consecutive_release_failures,
+		)
+		.ok_or(SemaphoreTimingError)?;
+		Ok(Self { inner })
+	}
+
+	pub(super) fn physical_proof_retry_interval(&self) -> Duration {
+		self.inner.physical_proof_retry_interval
+	}
+	pub(super) fn cleanup_retry_interval(&self) -> Duration {
+		self.inner.cleanup_retry_interval
+	}
+	pub(super) fn max_consecutive_cleanup_failures(&self) -> NonZeroUsize {
+		self.inner.max_consecutive_cleanup_failures
+	}
+	pub(super) fn release_retry_interval(&self) -> Duration {
+		self.inner.reconciliation_retry_interval
+	}
+	pub(super) fn max_consecutive_release_failures(&self) -> NonZeroUsize {
+		self.inner.max_consecutive_reconciliation_failures
 	}
 }
 

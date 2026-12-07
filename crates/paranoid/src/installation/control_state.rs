@@ -26,7 +26,7 @@ use crate::records::{EncodedRecord, IndexFields, PointRecordRead, RecordIdentity
 use crate::scope::ScopePolicySet;
 use crate::scope::wire::{ScopePolicySetWire, ScopeWireError};
 
-const CONTROL_SCHEMA: &str = "paranoid.installation-control";
+use crate::contract::constants::INSTALLATION_CONTROL_SCHEMA as CONTROL_SCHEMA;
 const CONTROL_REPRESENTATION_VERSION: u32 = 1;
 
 /// Exact storage phase supplied by the owning adapter's checked control interpretation.

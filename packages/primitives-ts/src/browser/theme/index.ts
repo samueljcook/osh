@@ -1,65 +1,92 @@
+import * as Data from "effect/Data";
+import * as Effect from "effect/Effect";
+import * as PubSub from "effect/PubSub";
+import * as Result from "effect/Result";
+import type * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 import {
-	createObservableValue,
-	type ObservableValueChange,
-} from "../../observable-values/index.ts";
-import { createResourceScope } from "../../resource-scopes/index.ts";
-import { callWithResult, type Result } from "../../results/index.ts";
+	DOM_EVENT_CHANGE,
+	DOM_EVENT_PAGESHOW,
+	DOM_EVENT_STORAGE,
+	THEME_DARK_MEDIA_QUERY,
+	THEME_PREFERENCE_DARK,
+	THEME_PREFERENCE_LIGHT,
+	THEME_PREFERENCE_SYSTEM,
+} from "../../contract.ts";
 
 /** The stored selection; `system` follows the browser's preferred color scheme. */
 export type ThemePreference = "light" | "dark" | "system";
 
 /** The selected preference and the light/dark value applied to the document. */
 export type ThemeState = {
+	/** User-selected theme preference (`light`, `dark`, or `system`). */
 	readonly preference: ThemePreference;
+	/** Effective light or dark theme applied to the document root. */
 	readonly resolvedTheme: "light" | "dark";
 };
 
 /** Use identical configuration for the pre-paint script and browser installation. */
 export type ThemeConfig = {
+	/** `localStorage` key used to persist the theme preference. */
 	readonly storageKey: string;
 	/** The preference to use when storage has no valid selection or cannot be read initially. */
 	readonly defaultPreference: ThemePreference;
 };
 
 /** A failed browser-storage operation retains its original cause. */
-export type ThemeStorageError = {
-	readonly kind: "storage-error";
+export class ThemeStorageError extends Data.TaggedError("ThemeStorageError")<{
+	/** Storage operation (`read` or `write`) that threw. */
 	readonly operation: "read" | "write";
+	/** Underlying error thrown by `localStorage`. */
 	readonly cause: unknown;
-};
+}> {}
 
-/** Automatic failures are reported without converting their causes to strings. */
-export type ThemeRuntimeError =
-	| ThemeStorageError
-	| { readonly kind: "listener-error"; readonly cause: unknown }
-	| { readonly kind: "cleanup-error"; readonly cause: unknown };
+/** Rejects installing a second theme owner on the same browser window. */
+export class ThemeAlreadyInstalledError extends Data.TaggedError(
+	"ThemeAlreadyInstalledError",
+)<{}> {}
+
+/** Browser API setup failed while installing theme management. */
+export class ThemeBrowserError extends Data.TaggedError("ThemeBrowserError")<{
+	/** Underlying error thrown by the browser DOM or media-query API. */
+	readonly cause: unknown;
+}> {}
+
+/** Rejects mutating a theme controller after its installation scope has closed. */
+export class ThemeDisposedError extends Data.TaggedError(
+	"ThemeDisposedError",
+)<{}> {}
 
 /** Installation rejects a second owner of the same window's root theme classes. */
-export type ThemeInstallError =
-	| { readonly kind: "already-installed" }
-	| { readonly kind: "browser-error"; readonly cause: unknown };
+export type ThemeInstallError = ThemeAlreadyInstalledError | ThemeBrowserError;
 
-/** One installation owns the document's theme state and its browser listeners. */
+/** One scoped installation owns the document's theme state and its browser listeners. */
 export type ThemeController = {
-	readonly getState: () => ThemeState;
+	/** Reads the current theme state. */
+	readonly getState: Effect.Effect<ThemeState>;
+	/** Reads the current theme state synchronously. */
+	readonly getStateSync: () => ThemeState;
 	/**
-	 * Applies the preference even if persistence fails. A storage error means the
-	 * page changed but the selection was not saved. Listener-error-handler failures
-	 * propagate as defects, as they do for observable values.
+	 * Applies the preference immediately even if persistence fails. A
+	 * `ThemeStorageError` means the document updated but `localStorage` did not
+	 * persist the selection. Fails with `ThemeDisposedError` after the
+	 * installation scope closes.
 	 */
 	readonly setPreference: (
 		preference: ThemePreference,
-	) => Result<void, ThemeStorageError | { readonly kind: "disposed" }>;
-	/** Subscribes to future changes. After disposal, registration has no effect. */
-	readonly subscribe: (
-		listener: (change: ObservableValueChange<ThemeState>) => void,
-	) => () => void;
-	/** Removes all listeners; the last applied classes and stored preference remain. */
-	readonly dispose: () => void;
+	) => Effect.Effect<void, ThemeStorageError | ThemeDisposedError>;
+	/**
+	 * Stream starting with the current theme state and emitting every
+	 * subsequent distinct state transition until the installation scope closes.
+	 */
+	readonly changes: Stream.Stream<ThemeState>;
 };
 
-const DARK_MEDIA_QUERY = "(prefers-color-scheme: dark)";
-const THEME_CLASSES = ["light", "dark", "system"] as const;
+const THEME_CLASSES = [
+	THEME_PREFERENCE_LIGHT,
+	THEME_PREFERENCE_DARK,
+	THEME_PREFERENCE_SYSTEM,
+] as const;
 const installedWindows = new WeakSet<Window>();
 
 /** Returns the next selection in the system, light, dark, system cycle. */
@@ -67,35 +94,39 @@ export function getNextThemePreference(
 	preference: ThemePreference,
 ): ThemePreference {
 	switch (preference) {
-		case "system":
-			return "light";
-		case "light":
-			return "dark";
-		case "dark":
-			return "system";
+		case THEME_PREFERENCE_SYSTEM:
+			return THEME_PREFERENCE_LIGHT;
+		case THEME_PREFERENCE_LIGHT:
+			return THEME_PREFERENCE_DARK;
+		case THEME_PREFERENCE_DARK:
+			return THEME_PREFERENCE_SYSTEM;
 	}
 }
 
 function parseStoredPreference(
 	value: string | null,
 ): ThemePreference | undefined {
-	return value === "light" || value === "dark" || value === "system"
+	return value === THEME_PREFERENCE_LIGHT ||
+		value === THEME_PREFERENCE_DARK ||
+		value === THEME_PREFERENCE_SYSTEM
 		? value
 		: undefined;
 }
 
 /**
- * Installs light/dark/system theme management on the supplied window. The root
- * element receives `light` or `dark`, plus `system` when that preference is
- * selected. Other classes are preserved; applications supply their own CSS.
+ * Installs scoped light/dark/system theme management on the supplied window.
+ * The root element receives `light` or `dark`, plus `system` when that
+ * preference is selected. Other classes are preserved; applications supply
+ * their own CSS.
  *
  * Only the preference is stored. System changes, storage events, and page
  * restoration resolve the current theme without persisting derived state.
  * Storage events re-read the current stored value rather than applying stale
- * event payloads. Failed automatic reads retain the current preference and go to
- * `onErrorFn`; the initial failed read uses `defaultPreference` and is reported.
- * Explicit writes report persistence failure through their returned Result.
- * The error handler and subscribers must be synchronous.
+ * event payloads. Failed automatic reads retain the current preference and go
+ * to `onStorageErrorFn`; an initial failed read uses `defaultPreference` and
+ * is reported. Closing the surrounding `Scope` removes all listeners and ends
+ * active `changes` streams while leaving the last applied classes and stored
+ * preference intact.
  *
  * Imports perform no browser work. Insert the matching pre-paint script before
  * stylesheets to apply the theme before this runtime module loads.
@@ -103,189 +134,247 @@ function parseStoredPreference(
 export function installTheme(input: {
 	readonly window: Window;
 	readonly config: ThemeConfig;
-	readonly onErrorFn: (error: ThemeRuntimeError) => void;
-}): Result<ThemeController, ThemeInstallError> {
-	const { window: targetWindow, onErrorFn } = input;
-	if (installedWindows.has(targetWindow)) {
-		return { kind: "error", error: { kind: "already-installed" } };
-	}
-	const { storageKey, defaultPreference } = input.config;
-	const scope = createResourceScope({
-		onCleanupErrorFn: (cause) =>
-			onErrorFn({ kind: "cleanup-error", cause }),
-	});
-	installedWindows.add(targetWindow);
-	scope.addCleanup(() => installedWindows.delete(targetWindow));
+	readonly onStorageErrorFn: (error: ThemeStorageError) => void;
+}): Effect.Effect<ThemeController, ThemeInstallError, Scope.Scope> {
+	return Effect.gen(function* () {
+		const { window: targetWindow, onStorageErrorFn } = input;
+		if (installedWindows.has(targetWindow)) {
+			return yield* Effect.fail(new ThemeAlreadyInstalledError());
+		}
+		const { storageKey, defaultPreference } = input.config;
 
-	function readPreference(): Result<ThemePreference, ThemeStorageError> {
-		const stored = callWithResult(() =>
-			targetWindow.localStorage.getItem(storageKey),
+		function readPreference(): Result.Result<
+			ThemePreference,
+			ThemeStorageError
+		> {
+			return Result.try({
+				try: () => {
+					return (
+						parseStoredPreference(
+							targetWindow.localStorage.getItem(storageKey),
+						) ?? defaultPreference
+					);
+				},
+				catch: (cause) =>
+					new ThemeStorageError({ operation: "read", cause }),
+			});
+		}
+
+		let disposed = false;
+		yield* Effect.acquireRelease(
+			Effect.sync(() => {
+				installedWindows.add(targetWindow);
+			}),
+			() => {
+				return Effect.sync(() => {
+					disposed = true;
+					installedWindows.delete(targetWindow);
+				});
+			},
 		);
-		return stored.kind === "ok"
-			? {
-					kind: "ok",
-					value:
-						parseStoredPreference(stored.value) ??
-						defaultPreference,
-				}
-			: {
-					kind: "error",
-					error: {
-						kind: "storage-error",
-						operation: "read",
-						cause: stored.error,
-					},
-				};
-	}
 
-	const installed = callWithResult(() => {
-		const mediaQuery = targetWindow.matchMedia(DARK_MEDIA_QUERY);
+		const pubsub = yield* Effect.acquireRelease(
+			PubSub.unbounded<ThemeState>({ replay: 1 }),
+			(queue) => PubSub.shutdown(queue),
+		);
+
+		const mediaQuery = yield* Effect.try({
+			try: () => targetWindow.matchMedia(THEME_DARK_MEDIA_QUERY),
+			catch: (cause) => new ThemeBrowserError({ cause }),
+		});
+
 		function resolveState(preference: ThemePreference): ThemeState {
 			return Object.freeze({
 				preference,
 				resolvedTheme:
-					preference === "system"
+					preference === THEME_PREFERENCE_SYSTEM
 						? mediaQuery.matches
-							? "dark"
-							: "light"
+							? THEME_PREFERENCE_DARK
+							: THEME_PREFERENCE_LIGHT
 						: preference,
 			});
 		}
+
 		function applyClasses(state: ThemeState): void {
 			const classes = targetWindow.document.documentElement.classList;
 			classes.remove(...THEME_CLASSES);
 			classes.add(state.preference);
-			if (state.preference === "system") {
+			if (state.preference === THEME_PREFERENCE_SYSTEM) {
 				classes.add(state.resolvedTheme);
 			}
 		}
+
 		const initialPreference = readPreference();
-		const state = createObservableValue<ThemeState>({
-			initialValue: resolveState(
-				initialPreference.kind === "ok"
-					? initialPreference.value
-					: defaultPreference,
-			),
-			compareValuesForEqualityFn: ({ left, right }) => {
-				return (
-					left.preference === right.preference &&
-					left.resolvedTheme === right.resolvedTheme
+		let current: ThemeState = yield* Effect.try({
+			try: () => {
+				const initial = resolveState(
+					Result.isSuccess(initialPreference)
+						? initialPreference.success
+						: defaultPreference,
 				);
+				applyClasses(initial);
+				PubSub.publishUnsafe(pubsub, initial);
+				return initial;
 			},
-			onListenerErrorFn: (cause) =>
-				onErrorFn({ kind: "listener-error", cause }),
+			catch: (cause) => new ThemeBrowserError({ cause }),
 		});
+
+		function publishState(next: ThemeState): void {
+			if (
+				current.preference !== next.preference ||
+				current.resolvedTheme !== next.resolvedTheme
+			) {
+				current = next;
+				PubSub.publishUnsafe(pubsub, next);
+			}
+		}
+
 		function applyPreference(preference: ThemePreference): void {
 			const next = resolveState(preference);
 			applyClasses(next);
-			state.setValue(next);
+			publishState(next);
 		}
+
 		function refreshStoredPreference(): void {
-			if (scope.signal.aborted) {
+			if (disposed) {
 				return;
 			}
 			const preference = readPreference();
-			if (preference.kind === "error") {
-				applyPreference(state.getValue().preference);
-				onErrorFn(preference.error);
+			if (Result.isFailure(preference)) {
+				applyPreference(current.preference);
+				onStorageErrorFn(preference.failure);
 			} else {
-				applyPreference(preference.value);
+				applyPreference(preference.success);
 			}
 		}
+
 		function handleSystemChange(): void {
-			if (
-				!scope.signal.aborted &&
-				state.getValue().preference === "system"
-			) {
-				applyPreference("system");
+			if (!disposed && current.preference === THEME_PREFERENCE_SYSTEM) {
+				applyPreference(THEME_PREFERENCE_SYSTEM);
 			}
 		}
+
 		function handleStorage(event: StorageEvent): void {
-			if (
-				scope.signal.aborted ||
-				(event.key !== null && event.key !== storageKey)
-			) {
+			if (disposed || (event.key !== null && event.key !== storageKey)) {
 				return;
 			}
-			const storage = callWithResult(() => targetWindow.localStorage);
-			if (storage.kind === "error") {
-				onErrorFn({
-					kind: "storage-error",
-					operation: "read",
-					cause: storage.error,
-				});
-			} else if (event.storageArea === storage.value) {
+			const storage = Result.try({
+				try: () => targetWindow.localStorage,
+				catch: (cause) =>
+					new ThemeStorageError({ operation: "read", cause }),
+			});
+			if (Result.isFailure(storage)) {
+				onStorageErrorFn(storage.failure);
+			} else if (event.storageArea === storage.success) {
 				refreshStoredPreference();
 			}
 		}
-		applyClasses(state.getValue());
-		mediaQuery.addEventListener("change", handleSystemChange);
-		scope.addCleanup(() =>
-			mediaQuery.removeEventListener("change", handleSystemChange),
-		);
-		targetWindow.addEventListener("storage", handleStorage);
-		scope.addCleanup(() =>
-			targetWindow.removeEventListener("storage", handleStorage),
-		);
-		targetWindow.addEventListener("pageshow", refreshStoredPreference);
-		scope.addCleanup(() => {
-			targetWindow.removeEventListener(
-				"pageshow",
-				refreshStoredPreference,
-			);
-		});
 
-		const controller: ThemeController = {
-			getState: state.getValue,
-			setPreference: (preference) => {
-				if (scope.signal.aborted) {
-					return { kind: "error", error: { kind: "disposed" } };
-				}
-				const saved = callWithResult(() =>
-					targetWindow.localStorage.setItem(storageKey, preference),
-				);
-				applyPreference(preference);
-				return saved.kind === "ok"
-					? { kind: "ok", value: undefined }
-					: {
-							kind: "error",
-							error: {
-								kind: "storage-error",
-								operation: "write",
-								cause: saved.error,
-							},
-						};
+		yield* Effect.acquireRelease(
+			Effect.try({
+				try: () => {
+					mediaQuery.addEventListener(
+						DOM_EVENT_CHANGE,
+						handleSystemChange,
+					);
+				},
+				catch: (cause) => new ThemeBrowserError({ cause }),
+			}),
+			() => {
+				return Effect.sync(() => {
+					Result.try(() => {
+						mediaQuery.removeEventListener(
+							DOM_EVENT_CHANGE,
+							handleSystemChange,
+						);
+					});
+				});
 			},
-			subscribe: (listener) => {
-				const unsubscribe = state.subscribe(listener);
-				const removeCleanup = scope.addCleanup(unsubscribe);
-				return () => {
-					removeCleanup();
-					unsubscribe();
-				};
+		);
+
+		yield* Effect.acquireRelease(
+			Effect.try({
+				try: () => {
+					targetWindow.addEventListener(
+						DOM_EVENT_STORAGE,
+						handleStorage,
+					);
+				},
+				catch: (cause) => new ThemeBrowserError({ cause }),
+			}),
+			() => {
+				return Effect.sync(() => {
+					Result.try(() => {
+						targetWindow.removeEventListener(
+							DOM_EVENT_STORAGE,
+							handleStorage,
+						);
+					});
+				});
 			},
-			dispose: () => {
-				scope.dispose();
+		);
+
+		yield* Effect.acquireRelease(
+			Effect.try({
+				try: () => {
+					targetWindow.addEventListener(
+						DOM_EVENT_PAGESHOW,
+						refreshStoredPreference,
+					);
+				},
+				catch: (cause) => new ThemeBrowserError({ cause }),
+			}),
+			() => {
+				return Effect.sync(() => {
+					Result.try(() => {
+						targetWindow.removeEventListener(
+							DOM_EVENT_PAGESHOW,
+							refreshStoredPreference,
+						);
+					});
+				});
 			},
-		};
-		return { controller, initialPreference };
-	});
-	if (installed.kind === "error") {
-		scope.dispose();
-		return {
-			kind: "error",
-			error: { kind: "browser-error", cause: installed.error },
-		};
-	}
-	if (installed.value.initialPreference.kind === "error") {
-		const error = installed.value.initialPreference.error;
-		const reported = callWithResult(() => onErrorFn(error));
-		if (reported.kind === "error") {
-			scope.dispose();
-			throw reported.error;
+		);
+
+		if (Result.isFailure(initialPreference)) {
+			onStorageErrorFn(initialPreference.failure);
 		}
-	}
-	return { kind: "ok", value: installed.value.controller };
+
+		return {
+			getState: Effect.sync(() => current),
+			getStateSync: () => current,
+			setPreference: (preference) => {
+				return Effect.suspend<
+					void,
+					ThemeStorageError | ThemeDisposedError,
+					never
+				>(() => {
+					if (disposed) {
+						return Effect.fail(new ThemeDisposedError());
+					}
+					const saved = Result.try({
+						try: () => {
+							targetWindow.localStorage.setItem(
+								storageKey,
+								preference,
+							);
+						},
+						catch: (cause) => {
+							return new ThemeStorageError({
+								operation: "write",
+								cause,
+							});
+						},
+					});
+					applyPreference(preference);
+					return Result.isFailure(saved)
+						? Effect.fail(saved.failure)
+						: Effect.void;
+				});
+			},
+			changes: Stream.fromPubSub(pubsub),
+		};
+	});
 }
 
 /**
@@ -303,12 +392,16 @@ export function createThemePrePaintScript(config: ThemeConfig): string {
 				`\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
 		);
 	}
+	const light = encodeScriptString(THEME_PREFERENCE_LIGHT);
+	const dark = encodeScriptString(THEME_PREFERENCE_DARK);
+	const system = encodeScriptString(THEME_PREFERENCE_SYSTEM);
+	const darkMediaQuery = encodeScriptString(THEME_DARK_MEDIA_QUERY);
 	return `(function(){
 const storageKey=${encodeScriptString(config.storageKey)};
 let preference=${encodeScriptString(config.defaultPreference)};
-try{const stored=window.localStorage.getItem(storageKey);if(stored==="light"||stored==="dark"||stored==="system")preference=stored;}catch{}
-const resolved=preference==="system"?(window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"):preference;
+try{const stored=window.localStorage.getItem(storageKey);if(stored===${light}||stored===${dark}||stored===${system})preference=stored;}catch{}
+const resolved=preference===${system}?(window.matchMedia(${darkMediaQuery}).matches?${dark}:${light}):preference;
 const classes=window.document.documentElement.classList;
-classes.remove("light","dark","system");classes.add(preference);if(preference==="system")classes.add(resolved);
+classes.remove(${light},${dark},${system});classes.add(preference);if(preference===${system})classes.add(resolved);
 })();`;
 }

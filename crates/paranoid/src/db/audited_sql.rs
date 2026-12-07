@@ -14,11 +14,12 @@
 //! with other SQL text at run time must separate the two pieces so that no token of one
 //! continues into the other, as [`SimpleQuery`](super::SimpleQuery) does with one space.
 //!
-//! The macro's expansion builds the text with [`AuditedSqlBuilder`], which the hidden module
-//! `paranoid::__private` exports. That module is the builder's only path outside this crate and
-//! is not part of the public API: it exists for the expansion, and code other than the
-//! expansion must not use it because [`AuditedSqlBuilder::push_text`] accepts any
-//! `&'static str`, also a runtime string that a program leaks.
+//! The macro's expansion builds the text with [`AuditedSqlBuilder`] or
+//! `paranoid::__internal::audited_sql_static`, both exported from the hidden module
+//! `paranoid::__internal`. That module is the only path outside this crate and is not part of
+//! the public API: it exists for the expansion, and code other than the expansion must not use
+//! it because [`AuditedSqlBuilder::push_text`] and `audited_sql_static` accept any
+//! `&'static str`, including a runtime string that a program leaks.
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -62,6 +63,11 @@ use super::{PgIdentifier, PgQualifiedTableName, PgSchemaName};
 pub struct AuditedSql(Cow<'static, str>);
 
 impl AuditedSql {
+	/// Wraps a compile-time-checked static template without heap allocation.
+	pub(crate) const fn from_static(sql: &'static str) -> Self {
+		Self(Cow::Borrowed(sql))
+	}
+
 	/// Returns the SQL text.
 	pub fn as_str(&self) -> &str {
 		&self.0

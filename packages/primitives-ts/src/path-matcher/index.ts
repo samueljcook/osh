@@ -1,8 +1,4 @@
-import {
-	createErrorResult,
-	createSuccessResult,
-	type Result,
-} from "../results/index.ts";
+import * as Result from "effect/Result";
 import type {
 	CompiledFlatPattern,
 	CompiledNestedPattern,
@@ -51,9 +47,13 @@ nested matcher prefers the index, then the root splat, then the plain route.
 
 type DynamicParams = Readonly<Record<string, string>>;
 
+/** Result returned by `findBestMatch` when a flat pattern matches an input path. */
 export type FlatMatch = {
+	/** Authored pattern string of the matched route. */
 	readonly pattern: string;
+	/** Captured dynamic parameter values keyed by parameter name on a null-prototype record. */
 	readonly dynamicParams: DynamicParams;
+	/** Remaining path segments captured by a trailing splat segment, or an empty array. */
 	readonly splatValues: ReadonlyArray<string>;
 	/** The normalized path ends in a slash after its segments. */
 	readonly hasTrailingSlash: boolean;
@@ -61,8 +61,11 @@ export type FlatMatch = {
 
 /** Describes one matched position in a nested match, including its pattern and the parameters that the pattern names. */
 export type NestedMatch = {
+	/** Authored pattern string of this matched position. */
 	readonly pattern: string;
+	/** Dynamic parameter values named by this position's pattern on a null-prototype record. */
 	readonly dynamicParams: DynamicParams;
+	/** Trailing path segments captured when this position is a splat leaf, or an empty array. */
 	readonly splatValues: ReadonlyArray<string>;
 };
 
@@ -78,7 +81,6 @@ type TreePattern<Payload extends object> = {
 	/** The pattern's index among the registrations that the constructor received. */
 	readonly registrationIndex: number;
 	readonly pattern: string;
-	readonly consumedSegmentCount: number;
 	readonly paramIndexes: ReadonlyArray<number>;
 	readonly paramNames: ReadonlyArray<string>;
 	readonly terminalKind: TerminalKind;
@@ -104,8 +106,11 @@ type Tree<Payload extends object> = {
 const flatTree: unique symbol = Symbol("primitives-ts/path-matcher/flat");
 const nestedTree: unique symbol = Symbol("primitives-ts/path-matcher/nested");
 
+/** Immutable flat route matcher created by `createFlatMatcher`. */
 export type FlatMatcher = { readonly [flatTree]: Tree<object> };
+/** Immutable nested route matcher created by `createNestedMatcher`. */
 export type NestedMatcher = { readonly [nestedTree]: Tree<object> };
+/** Immutable nested route matcher retaining a value per pattern, created by `createNestedValueMatcher`. */
 export type NestedValueMatcher<Value> = {
 	readonly [nestedTree]: Tree<{ readonly value: Value }>;
 };
@@ -178,16 +183,16 @@ export type DuplicatePositionError<Pattern extends CompiledPattern> = {
  */
 export function createFlatMatcher(
 	patterns: ReadonlyArray<CompiledFlatPattern>,
-): Result<FlatMatcher, DuplicatePositionError<CompiledFlatPattern>> {
+): Result.Result<FlatMatcher, DuplicatePositionError<CompiledFlatPattern>> {
 	const tree = createTree(
 		"flat",
 		patterns,
 		(pattern) => pattern,
 		() => EMPTY_FIELDS,
 	);
-	return tree.kind === "error"
-		? tree
-		: createSuccessResult({ [flatTree]: tree.value });
+	return Result.map(tree, (value) => {
+		return { [flatTree]: value };
+	});
 }
 
 /**
@@ -199,16 +204,16 @@ export function createFlatMatcher(
  */
 export function createNestedMatcher(
 	patterns: ReadonlyArray<CompiledNestedPattern>,
-): Result<NestedMatcher, DuplicatePositionError<CompiledNestedPattern>> {
+): Result.Result<NestedMatcher, DuplicatePositionError<CompiledNestedPattern>> {
 	const tree = createTree(
 		"nested",
 		patterns,
 		(pattern) => pattern,
 		() => EMPTY_FIELDS,
 	);
-	return tree.kind === "error"
-		? tree
-		: createSuccessResult({ [nestedTree]: tree.value });
+	return Result.map(tree, (value) => {
+		return { [nestedTree]: value };
+	});
 }
 
 /**
@@ -220,7 +225,7 @@ export function createNestedValueMatcher<Value>(
 		readonly pattern: CompiledNestedPattern;
 		readonly value: Value;
 	}>,
-): Result<
+): Result.Result<
 	NestedValueMatcher<Value>,
 	DuplicatePositionError<CompiledNestedPattern>
 > {
@@ -232,9 +237,9 @@ export function createNestedValueMatcher<Value>(
 			return { value: entry.value };
 		},
 	);
-	return tree.kind === "error"
-		? tree
-		: createSuccessResult({ [nestedTree]: tree.value });
+	return Result.map(tree, (value) => {
+		return { [nestedTree]: value };
+	});
 }
 
 /**
@@ -311,7 +316,7 @@ function createTree<
 	registrations: ReadonlyArray<Registration>,
 	getPatternFn: (registration: Registration) => Pattern,
 	getPayloadFn: (registration: Registration) => Payload,
-): Result<Tree<Payload>, DuplicatePositionError<Pattern>> {
+): Result.Result<Tree<Payload>, DuplicatePositionError<Pattern>> {
 	const root = createSegmentNode<Payload>(0);
 	const staticPatterns = new Map<string, TreePattern<Payload>>();
 	const duplicates: Array<DuplicatePosition<Pattern>> = [];
@@ -371,8 +376,8 @@ function createTree<
 	}
 	const [firstDuplicate, ...otherDuplicates] = duplicates;
 	return firstDuplicate === undefined
-		? createSuccessResult({ kind, root, staticPatterns })
-		: createErrorResult({
+		? Result.succeed({ kind, root, staticPatterns })
+		: Result.fail({
 				kind: "duplicate-position",
 				duplicates: [firstDuplicate, ...otherDuplicates],
 			});
@@ -423,7 +428,6 @@ function toTreePattern<Payload extends object>(input: {
 		payload: input.payload,
 		registrationIndex: input.registrationIndex,
 		pattern: compiled.pattern,
-		consumedSegmentCount,
 		paramIndexes,
 		paramNames,
 		terminalKind,

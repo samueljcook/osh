@@ -111,9 +111,6 @@ pub enum ParamDecodeError {
 	},
 }
 
-/// Backwards-compatible alias for [`ParamDecodeError`].
-pub type MissingParamError = ParamDecodeError;
-
 impl fmt::Display for ParamDecodeError {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {

@@ -7,10 +7,11 @@ use std::{num::NonZeroU32, sync::Arc};
 use crate::contract::{BoundComponentContract, ComponentDeclaration};
 use crate::db::ProtocolError;
 use crate::db::{DatabaseError, TransactionFailure, Tx, WriteDatabase, run_transaction_write};
+use crate::records::postgres::v10::PgV10PointSourceStorage;
 use crate::records::postgres::v10::relocating_point::{
 	PgRelocatingPointStorage, RelocatingPointBinding, RelocatingPointError,
 };
-use crate::records::postgres::v10::source_point::{PgSourcePointStorage, SourcePointError};
+use crate::records::postgres::v10::source_point::SourcePointError;
 use crate::records::postgres::{PgPointStorage, StateStorageError};
 use crate::records::{
 	EncodedRecord, PointRecordLock, RecordIdentity, RecordMetadata, RelocatingPointRecordLock,
@@ -45,17 +46,11 @@ pub(crate) struct NativeCacheEpochFields {
 pub(crate) struct PgNativeCacheEpoch {
 	code: Arc<FleetScalarCode>,
 	storage: PgPointStorage,
-	source: Option<CacheEpochSourceStorage>,
+	source: Option<PgV10PointSourceStorage>,
 	admission: Arc<PgNativeAdmission>,
 	key: CoalescingCacheKey,
 	identity: RecordIdentity,
 	conflict_attempts: NonZeroU32,
-}
-/// Both operation builders retain the same exact validated source relation.
-#[derive(Clone)]
-struct CacheEpochSourceStorage {
-	source: PgSourcePointStorage,
-	relocation: PgRelocatingPointStorage,
 }
 impl PgNativeCacheEpoch {
 	pub(crate) fn new(fields: NativeCacheEpochFields) -> Result<Self, NativeCacheEpochError> {
@@ -75,10 +70,7 @@ impl PgNativeCacheEpoch {
 		Ok(Self {
 			storage: placement.storage().clone(),
 			code: fields.code,
-			source: fields.source.map(|relocation| CacheEpochSourceStorage {
-				source: relocation.source_point_storage(),
-				relocation,
-			}),
+			source: fields.source.map(PgV10PointSourceStorage::new),
 			identity,
 			key: fields.key,
 			admission: fields.admission,
@@ -89,7 +81,7 @@ impl PgNativeCacheEpoch {
 		&self,
 	) -> Result<
 		(
-			&CacheEpochSourceStorage,
+			&PgV10PointSourceStorage,
 			RelocatingPointBinding,
 			crate::fleet::v10::source_state_keys::FleetSourceKey,
 		),
@@ -117,7 +109,7 @@ impl PgNativeCacheEpoch {
 			return Err(NativeCacheEpochError::SourceMappingAbsent);
 		}
 		let parsed = installation
-			.verify_fleet_scalar_source_storage(&source.relocation, &binding)
+			.verify_fleet_scalar_source_storage(source.relocation(), &binding)
 			.map_err(NativeAdmissionError::from)?;
 		Ok((source, binding, parsed))
 	}
@@ -149,7 +141,7 @@ impl PgNativeCacheEpoch {
 	) -> Result<i64, NativeCacheEpochError> {
 		run_transaction_write(
 			database,
-			"fleet.native_cache_epoch.invalidate",
+			crate::contract::constants::FLEET_NATIVE_CACHE_EPOCH_INVALIDATE_LABEL,
 			async |tx| {
 				self.admission
 					.execute_write_with_contracts(tx, async |contracts, tx| {
@@ -180,7 +172,7 @@ impl PgNativeCacheEpoch {
 									let bridge_contract = contracts.bind(&bridge_declaration)?;
 									let bridge = self.code.source.bind(&bridge_contract)?;
 									let lock = source
-										.source
+										.source()
 										.lock(tx, binding.source_key(), self.conflict_attempts)
 										.await?;
 									let prepared = prepare_increment(
@@ -197,7 +189,7 @@ impl PgNativeCacheEpoch {
 									let bridge_contract = contracts.bind(&bridge_declaration)?;
 									let bridge = self.code.source.bind(&bridge_contract)?;
 									let lock = source
-										.relocation
+										.relocation()
 										.lock(tx, &binding, self.conflict_attempts)
 										.await?;
 									let prepared = prepare_increment(
@@ -251,7 +243,7 @@ impl BoundCacheEpochRead<'_> {
 				let declaration = self.epoch.code.source.declaration();
 				let component = self.contracts.bind(&declaration)?;
 				let bridge = self.epoch.code.source.bind(&component)?;
-				let snapshot = source.source.read(tx, binding.source_key()).await?;
+				let snapshot = source.source().read(tx, binding.source_key()).await?;
 				read_source(&bridge, &parsed, snapshot.record())?
 			}
 			InstallationStorageRoute::SourceRelocation => {
@@ -259,7 +251,7 @@ impl BoundCacheEpochRead<'_> {
 				let declaration = self.epoch.code.source.declaration();
 				let component = self.contracts.bind(&declaration)?;
 				let bridge = self.epoch.code.source.bind(&component)?;
-				let snapshot = source.relocation.read(tx, &binding).await?;
+				let snapshot = source.relocation().read(tx, &binding).await?;
 				read_relocated(&self.schema, &bridge, &parsed, snapshot.record())?
 			}
 		};

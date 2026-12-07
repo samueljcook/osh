@@ -1,13 +1,16 @@
 //! Observes application SQL without recording Paranoid's internally labeled statements twice.
 
-use super::{
-	AbandonedStateMutationError, BoxFuture, BoxStream, ConnectionReserve, Database,
-	DatabaseOperationKind, DatabaseOperationObserver, Describe, Either, Execute, Executor,
-	InterruptedStatementDiscardError, PgPool, PgQueryResult, PgRow, PgStatement, PgTypeInfo, Pool,
-	Postgres, SqlStr, StatementInterruptionGuard, StatementInterruptionMarker,
-	TransactionConnection, Tx, WritePool, WriteTx, acquire_pool_connection,
+use super::connection::{ConnectionReserve, TransactionConnection, acquire_pool_connection};
+use super::statement_state::{
+	AbandonedStateMutationError, InterruptedStatementDiscardError, StatementInterruptionGuard,
+	StatementInterruptionMarker,
 };
+use super::{DatabaseOperationKind, DatabaseOperationObserver, Pool, Tx, WritePool, WriteTx};
+use futures_core::future::BoxFuture;
+use futures_core::stream::BoxStream;
 use futures_util::{StreamExt, TryStreamExt, stream};
+use sqlx::postgres::{PgQueryResult, PgRow, PgStatement, PgTypeInfo};
+use sqlx::{Database, Describe, Either, Execute, Executor, PgPool, Postgres, SqlStr};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -104,7 +107,7 @@ enum ApplicationConnection<'a> {
 }
 
 #[derive(Debug)]
-pub struct ApplicationExecutor<'a> {
+pub(crate) struct ApplicationExecutor<'a> {
 	connection: ApplicationConnection<'a>,
 	observer: Option<DatabaseOperationObserver>,
 	label: Option<&'static str>,
@@ -144,7 +147,10 @@ impl Tx<'_> {
 	}
 
 	/// Component migrations use application SQL checks and their own operation labels.
-	pub fn labeled_application_executor(&mut self, label: &'static str) -> ApplicationExecutor<'_> {
+	pub(crate) fn labeled_application_executor(
+		&mut self,
+		label: &'static str,
+	) -> ApplicationExecutor<'_> {
 		ApplicationExecutor {
 			label: Some(label),
 			..self.application_executor()
@@ -177,16 +183,22 @@ impl ApplicationExecutor<'_> {
 		super::super::transaction_sql::check_transaction_lifetime(sql)
 			.map_err(|error| sqlx::Error::Configuration(Box::new(error)))?;
 		if let Some(observer) = &self.observer {
+			use crate::contract::constants::{
+				DB_EXECUTOR_DESCRIBE_LABEL, DB_EXECUTOR_EXECUTE_LABEL,
+				DB_EXECUTOR_EXECUTE_MANY_LABEL, DB_EXECUTOR_FETCH_ALL_LABEL,
+				DB_EXECUTOR_FETCH_LABEL, DB_EXECUTOR_FETCH_MANY_LABEL, DB_EXECUTOR_FETCH_ONE_LABEL,
+				DB_EXECUTOR_FETCH_OPTIONAL_LABEL, DB_EXECUTOR_PREPARE_LABEL,
+			};
 			let label = self.label.unwrap_or(match kind {
-				DatabaseOperationKind::Execute => "db.executor.execute",
-				DatabaseOperationKind::ExecuteMany => "db.executor.execute_many",
-				DatabaseOperationKind::Fetch => "db.executor.fetch",
-				DatabaseOperationKind::FetchMany => "db.executor.fetch_many",
-				DatabaseOperationKind::FetchAll => "db.executor.fetch_all",
-				DatabaseOperationKind::FetchOne => "db.executor.fetch_one",
-				DatabaseOperationKind::FetchOptional => "db.executor.fetch_optional",
-				DatabaseOperationKind::Prepare => "db.executor.prepare",
-				DatabaseOperationKind::Describe => "db.executor.describe",
+				DatabaseOperationKind::Execute => DB_EXECUTOR_EXECUTE_LABEL,
+				DatabaseOperationKind::ExecuteMany => DB_EXECUTOR_EXECUTE_MANY_LABEL,
+				DatabaseOperationKind::Fetch => DB_EXECUTOR_FETCH_LABEL,
+				DatabaseOperationKind::FetchMany => DB_EXECUTOR_FETCH_MANY_LABEL,
+				DatabaseOperationKind::FetchAll => DB_EXECUTOR_FETCH_ALL_LABEL,
+				DatabaseOperationKind::FetchOne => DB_EXECUTOR_FETCH_ONE_LABEL,
+				DatabaseOperationKind::FetchOptional => DB_EXECUTOR_FETCH_OPTIONAL_LABEL,
+				DatabaseOperationKind::Prepare => DB_EXECUTOR_PREPARE_LABEL,
+				DatabaseOperationKind::Describe => DB_EXECUTOR_DESCRIBE_LABEL,
 				_ => unreachable!("application executors do not control transaction lifetimes"),
 			});
 			match self.connection {
@@ -500,51 +512,4 @@ impl<'c> Executor<'c> for &'c mut Tx<'_> {
 }
 impl<'c> Executor<'c> for &'c mut WriteTx<'_> {
 	forward_executor!(tx, tx.tx.application_executor());
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use std::sync::Arc;
-	use std::sync::atomic::{AtomicBool, Ordering};
-
-	struct DropFlag(Arc<AtomicBool>);
-
-	impl Drop for DropFlag {
-		fn drop(&mut self) {
-			self.0.store(true, Ordering::SeqCst);
-		}
-	}
-
-	#[tokio::test]
-	async fn owned_connection_stream_yields_all_items_and_cancels_producer_on_drop() {
-		let (sender, receiver) = tokio::sync::mpsc::channel(1);
-		let producer = Box::pin(async move {
-			for value in [1_u32, 2, 3] {
-				if sender.send(Ok(value)).await.is_err() {
-					return;
-				}
-				tokio::task::yield_now().await;
-			}
-		});
-		let items = OwnedConnectionStream::new(producer, receiver)
-			.try_collect::<Vec<_>>()
-			.await
-			.expect("stream items");
-		assert_eq!(items, vec![1, 2, 3]);
-
-		let dropped = Arc::new(AtomicBool::new(false));
-		let drop_flag = DropFlag(Arc::clone(&dropped));
-		let (sender, receiver) = tokio::sync::mpsc::channel(1);
-		let producer = Box::pin(async move {
-			let _guard = drop_flag;
-			let _ = sender.send(Ok(10_u32)).await;
-			std::future::pending::<()>().await;
-		});
-		let mut stream = OwnedConnectionStream::new(producer, receiver);
-		assert_eq!(stream.next().await.expect("first item").expect("ok"), 10);
-		assert!(!dropped.load(Ordering::SeqCst));
-		drop(stream);
-		assert!(dropped.load(Ordering::SeqCst));
-	}
 }

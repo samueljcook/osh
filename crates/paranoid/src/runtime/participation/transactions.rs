@@ -141,7 +141,9 @@ impl PgNativeParticipation {
 		&self,
 		options: NativeRegistrationOptions,
 	) -> Result<CommittedParticipation, NativeParticipationError> {
-		let mut tx = self.begin("db.native_participation.register").await?;
+		let mut tx = self
+			.begin(crate::contract::constants::DB_NATIVE_PARTICIPATION_REGISTER_LABEL)
+			.await?;
 		let outcome = self.register_in_transaction(&mut tx, options).await;
 		let pending = finish_transaction(tx, outcome).await?;
 		Ok(CommittedParticipation {
@@ -159,7 +161,9 @@ impl PgNativeParticipation {
 		registration: &CommittedParticipation,
 		duration: ParticipationDuration,
 	) -> Result<(), NativeParticipationError> {
-		let mut tx = self.begin("db.native_participation.renew").await?;
+		let mut tx = self
+			.begin(crate::contract::constants::DB_NATIVE_PARTICIPATION_RENEW_LABEL)
+			.await?;
 		let outcome = self
 			.renew_in_transaction(&mut tx, registration, duration)
 			.await;
@@ -173,7 +177,9 @@ impl PgNativeParticipation {
 		&self,
 		registration: &CommittedParticipation,
 	) -> Result<bool, NativeParticipationError> {
-		let mut tx = self.begin("db.native_participation.unregister").await?;
+		let mut tx = self
+			.begin(crate::contract::constants::DB_NATIVE_PARTICIPATION_UNREGISTER_LABEL)
+			.await?;
 		let outcome = self.unregister_in_transaction(&mut tx, registration).await;
 		finish_transaction(tx, outcome).await
 	}
@@ -320,7 +326,9 @@ impl PgNativeParticipation {
 		}
 		let now = point.snapshot().observed_at();
 		let state =
-			(binding.transitions().register_fn)(&authority, capabilities, options.duration, now)?;
+			binding
+				.transitions()
+				.register(&authority, capabilities, options.duration, now)?;
 		check_installation(control, &state)?;
 		let encoded = component
 			.encode_record(&state, writer_version, now)
@@ -391,7 +399,9 @@ impl PgNativeParticipation {
 		state
 			.capabilities()
 			.check_scope_policies(control.scope_policies())?;
-		(binding.transitions().renew_fn)(&mut state, &registration.authority, duration, now)?;
+		binding
+			.transitions()
+			.renew(&mut state, &registration.authority, duration, now)?;
 		let expires_at = state.expires_at();
 		let encoded = component
 			.encode_record(&state, writer_version, now)
@@ -444,7 +454,9 @@ impl PgNativeParticipation {
 			return Ok(false);
 		};
 		check_installation(control, &state)?;
-		(binding.transitions().authorize_removal_fn)(&state, &registration.authority)?;
+		binding
+			.transitions()
+			.authorize_removal(&state, &registration.authority)?;
 		point.delete().await?;
 		Ok(true)
 	}
@@ -466,11 +478,11 @@ async fn finish_transaction<T>(
 	outcome: Result<T, NativeParticipationError>,
 ) -> Result<T, NativeParticipationError> {
 	crate::db::finish_pool_owned_write_transaction_and_preserve_rollback_error(
-		"db.native_participation.finish",
+		crate::contract::constants::DB_NATIVE_PARTICIPATION_FINISH_LABEL,
 		tx,
 		outcome,
 		NativeParticipationError::Commit,
-		|_, operation, rollback| NativeParticipationError::RollbackFailed {
+		|operation, rollback| NativeParticipationError::RollbackFailed {
 			operation_error: Box::new(operation),
 			rollback_error: rollback,
 		},

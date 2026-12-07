@@ -1,19 +1,16 @@
 import { defineRule, type ESTree } from "@oxlint/plugins";
-import { testInsideExternalDeclaration } from "./shared.ts";
+import { MESSAGE_IDS, RULE_NAMES } from "../../contract.ts";
+import {
+	getPropertyName,
+	type NamedIdentifier,
+	testInsideExternalDeclaration,
+} from "./shared.ts";
 
-export const RULE_NAME = "no-common-boolean-function-prefixes";
+export const RULE_NAME = RULE_NAMES.noCommonBooleanFunctionPrefixes;
 
-const MSG_ID = "reserved_boolean_prefix";
+const MSG_ID =
+	MESSAGE_IDS.noCommonBooleanFunctionPrefixes.reservedBooleanPrefix;
 const BOOLEAN_VALUE_PREFIX = /^(?:is|are|has|should)[^a-z]/;
-
-type NamedIdentifier =
-	| ESTree.IdentifierName
-	| ESTree.IdentifierReference
-	| ESTree.BindingIdentifier
-	| ESTree.LabelIdentifier
-	| ESTree.TSIndexSignatureName
-	| ESTree.TSThisParameter
-	| ESTree.PrivateIdentifier;
 
 type ObjectExpressionProperty = Extract<
 	ESTree.ObjectExpression["properties"][number],
@@ -38,7 +35,7 @@ export const rule = defineRule({
 		schema: [],
 		messages: {
 			[MSG_ID]:
-				"Function `{{name}}` uses a prefix reserved for boolean values. Functions are themselves truthy, so omitting `()` would silently behave as true.",
+				"Function `{{name}}` uses a prefix reserved for boolean values. Functions are themselves truthy, so omitting `()` would silently behave as true. Use a verb prefix such as `check`, `test`, or `verify` instead.",
 		},
 	},
 	create(ctx) {
@@ -56,11 +53,9 @@ export const rule = defineRule({
 		}
 
 		function checkPropertyName(key: ESTree.PropertyKey, computed: boolean) {
-			if (
-				!computed &&
-				(key.type === "Identifier" || key.type === "PrivateIdentifier")
-			) {
-				checkName(key);
+			const name = getPropertyName(key, computed);
+			if (name) {
+				checkName(name);
 			}
 		}
 

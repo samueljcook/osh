@@ -1,16 +1,21 @@
-import { DOCUMENT_PROTOCOL } from "../../protocol/constants.js";
+import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
+import { DOCUMENT_PROTOCOL } from "../../protocol/contract.ts";
 import {
 	checkNavigableHref,
 	computeLinkStateWithCurrentPage,
+	reportUnhandledNavError,
 	selectLinkStateFacts,
+	type LinkAtomSnapshot,
 	type LinkStateFacts,
 	type VormaAdapterHost,
-} from "../adapter-api.js";
+} from "../adapter-api.ts";
+import { validatePrefetchDelayMillis } from "../link-intent.ts";
 import type {
 	ClientState,
 	LinkStateRules,
 	NavOptions,
-} from "../public-client.js";
+} from "../public-client.ts";
 
 /*
 The renderer-neutral part of every adapter's `Link`: single-pass link state
@@ -18,16 +23,27 @@ computation, click/pointer-down navigation with pre-nav intent reset, and
 touchstart/pointerdown speculative prefetching.
 */
 
+/** Shared navigation, prefetch, and link-state behavior props accepted by every adapter's `Link`. */
 export type LinkBehaviorProps = {
+	/** Prefetch policy for this link: `"intent"` prefetches on hover/focus/touch, and `"none"` disables automatic prefetching. */
 	readonly prefetch?: "intent" | "none";
+	/** Delay in milliseconds before hover or focus starts a prefetch under `prefetch: "intent"`; must be finite and between 0 and 2,147,483,647 milliseconds. Defaults to 100. */
 	readonly prefetchDelayMillis?: number;
+	/** When true, starts SPA navigation on primary mouse or pen `pointerdown` and suppresses the following click. */
 	readonly navigateOnPointerDown?: boolean;
+	/** Rules controlling how active and pending matching attributes are computed for this link. */
 	readonly linkStateRules?: LinkStateRules;
+	/** When true, replaces the current browser history entry instead of pushing a new entry. */
 	readonly replace?: NavOptions["replace"];
+	/** When false, preserves scroll position instead of scrolling to the top on navigation. */
 	readonly scrollToTop?: NavOptions["scrollToTop"];
+	/** When false, skips scrolling to the target URL hash element on navigation. */
 	readonly scrollToHash?: NavOptions["scrollToHash"];
+	/** Structured-cloneable user history state stored on the navigated history entry. */
 	readonly historyState?: unknown;
+	/** When true, excludes this navigation from the client work indicator. */
 	readonly skipWorkIndicator?: boolean;
+	/** When true, forces a server round trip even when only client-only search parameters changed. */
 	readonly forceServerPreparation?: boolean;
 };
 
@@ -52,6 +68,35 @@ export function selectLinkSelection(state: ClientState): LinkSelection {
 }
 
 /**
+ * Computes active, pending, and `aria-current` attributes from a per-link
+ * reactive `LinkAtomSnapshot`.
+ */
+export function computeLinkStateAttrsFromSnapshot<AriaCurrent>(input: {
+	readonly snapshot: LinkAtomSnapshot;
+	readonly ariaCurrent: AriaCurrent | undefined;
+}): Readonly<Record<string, AriaCurrent | "" | "page" | undefined>> {
+	const names = DOCUMENT_PROTOCOL.attrs;
+	if (input.snapshot.bootFailed) {
+		return {
+			[names.linkActiveExact]: undefined,
+			[names.linkActiveAncestor]: undefined,
+			[names.linkPendingExact]: undefined,
+			[names.linkPendingAncestor]: undefined,
+			"aria-current": input.ariaCurrent,
+		};
+	}
+	const { state, isCurrentPage } = input.snapshot;
+	return {
+		[names.linkActiveExact]: state.active.exact ? "" : undefined,
+		[names.linkActiveAncestor]: state.active.ancestor ? "" : undefined,
+		[names.linkPendingExact]: state.pending.exact ? "" : undefined,
+		[names.linkPendingAncestor]: state.pending.ancestor ? "" : undefined,
+		"aria-current":
+			input.ariaCurrent ?? (isCurrentPage ? "page" : undefined),
+	};
+}
+
+/**
  * Computes active, pending, and `aria-current` attributes in one URL-parsing
  * pass per render.
  */
@@ -65,7 +110,7 @@ export function computeLinkStateAttrs<AriaCurrent>(input: {
 	const names = DOCUMENT_PROTOCOL.attrs;
 	const { href, targetPattern, rules } = input;
 	const facts = input.selection.linkStateFacts;
-	if (href === undefined) {
+	if (href === undefined || input.selection.bootFailed) {
 		return {
 			[names.linkActiveExact]: undefined,
 			[names.linkActiveAncestor]: undefined,
@@ -176,10 +221,19 @@ export function createLinkInteraction(input: {
 	function navigateToLinkHref(): void {
 		const behavior = readBehaviorFn();
 		if (behavior.href !== undefined) {
-			void host.client.navigate({
-				href: behavior.href,
-				...behavior.navOptions,
-			});
+			Effect.runFork(
+				Effect.catch(
+					host.client.navigate({
+						href: behavior.href,
+						...behavior.navOptions,
+					}),
+					(error) => {
+						return Effect.sync(() => {
+							reportUnhandledNavError(host.client, error);
+						});
+					},
+				),
+			);
 		}
 	}
 	return {
@@ -233,7 +287,14 @@ export function createLinkInteraction(input: {
 				behavior.prefetch === "intent" &&
 				checkNavigableHref(behavior.href)
 			) {
-				intent.start(source, behavior.prefetchDelayMillis);
+				const validatedDelay = validatePrefetchDelayMillis(
+					behavior.prefetchDelayMillis,
+				);
+				if (Result.isFailure(validatedDelay)) {
+					host.reportLinkFailure(validatedDelay.failure);
+					return;
+				}
+				intent.start(source, validatedDelay.success);
 			}
 		},
 		endIntent: (source) => intent.end(source),

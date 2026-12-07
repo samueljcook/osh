@@ -13,6 +13,9 @@
 //! (re-exported through `primitives_rs::http::csp`) returns the hash source of
 //! the script text as a browser builds it from an inline `<script>` element.
 
+use crate::contract::{
+	THEME_DARK_MEDIA_QUERY, THEME_PREFERENCE_DARK, THEME_PREFERENCE_LIGHT, THEME_PREFERENCE_SYSTEM,
+};
 use crate::html::escaping::encode_json_string_for_html_script;
 
 /// The selected theme preference; `System` follows the browser's color scheme.
@@ -30,9 +33,9 @@ impl ThemePreference {
 	/// Returns the local-storage representation shared with the TypeScript API.
 	pub fn as_str(self) -> &'static str {
 		match self {
-			Self::Light => "light",
-			Self::Dark => "dark",
-			Self::System => "system",
+			Self::Light => THEME_PREFERENCE_LIGHT,
+			Self::Dark => THEME_PREFERENCE_DARK,
+			Self::System => THEME_PREFERENCE_SYSTEM,
 		}
 	}
 }
@@ -62,14 +65,18 @@ pub struct ThemeConfig<'a> {
 pub fn pre_paint_script(config: ThemeConfig<'_>) -> String {
 	let storage_key = encode_json_string_for_html_script(config.storage_key);
 	let preference = encode_json_string_for_html_script(config.default_preference.as_str());
+	let light = encode_json_string_for_html_script(THEME_PREFERENCE_LIGHT);
+	let dark = encode_json_string_for_html_script(THEME_PREFERENCE_DARK);
+	let system = encode_json_string_for_html_script(THEME_PREFERENCE_SYSTEM);
+	let dark_media_query = encode_json_string_for_html_script(THEME_DARK_MEDIA_QUERY);
 	format!(
 		r#"(function(){{
 const storageKey={storage_key};
 let preference={preference};
-try{{const stored=window.localStorage.getItem(storageKey);if(stored==="light"||stored==="dark"||stored==="system")preference=stored;}}catch{{}}
-const resolved=preference==="system"?(window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"):preference;
+try{{const stored=window.localStorage.getItem(storageKey);if(stored==={light}||stored==={dark}||stored==={system})preference=stored;}}catch{{}}
+const resolved=preference==={system}?(window.matchMedia({dark_media_query}).matches?{dark}:{light}):preference;
 const classes=window.document.documentElement.classList;
-classes.remove("light","dark","system");classes.add(preference);if(preference==="system")classes.add(resolved);
+classes.remove({light},{dark},{system});classes.add(preference);if(preference==={system})classes.add(resolved);
 }})();"#
 	)
 }

@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use crate::installation::creation::{NativeInstallationError, PgNativeStorageBindings};
+use crate::installation::creation::PgNativeStorageBindings;
 use crate::kv::document::schema::IndexContractIdentity;
 use crate::kv::document::schema::managed::{
 	ManagedDocumentIndexLookupError, ManagedDocumentRegistration,
@@ -34,8 +34,6 @@ pub(crate) struct PgManagedDocumentIndexBinding<'a> {
 pub(crate) enum PgManagedDocumentIndexError {
 	#[error("managed physical index has no contract")]
 	Lookup(#[source] Box<ManagedDocumentIndexLookupError>),
-	#[error("managed physical index configured storage is invalid")]
-	Placement(#[source] Box<NativeInstallationError>),
 	#[error("managed physical index expression derivation failed")]
 	Expression(#[from] PgDocumentIndexError),
 }
@@ -48,11 +46,7 @@ impl<'a> PgManagedDocumentIndexBinding<'a> {
 		let index = registration
 			.index_contract(fields.index)
 			.map_err(|error| PgManagedDocumentIndexError::Lookup(Box::new(error)))?;
-		let storage = fields
-			.native
-			.app_storage(registration.scope())
-			.map_err(|error| PgManagedDocumentIndexError::Placement(Box::new(error)))?
-			.clone();
+		let storage = fields.native.app_storage(registration.scope()).clone();
 		let descriptor = PgDocumentIndexDescriptor {
 			format: PgDocumentIndexFormat::CompoundExpressionsV1,
 			scope: registration.scope().clone(),

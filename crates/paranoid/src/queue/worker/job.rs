@@ -340,16 +340,14 @@ fn start_worker_heartbeat_loop(
 	)
 }
 
-#[doc(hidden)]
-pub async fn stop_worker_heartbeat_loop(
+pub(in crate::queue) async fn stop_worker_heartbeat_loop(
 	mut handle: WorkerHeartbeatLoopHandle,
 ) -> Result<(), WorkerJobError> {
 	handle.request_stop();
 	handle.await_stop().await
 }
 
-#[doc(hidden)]
-pub struct WorkerHeartbeatLoopHandle {
+pub(in crate::queue) struct WorkerHeartbeatLoopHandle {
 	state: WorkerHeartbeatState,
 }
 
@@ -363,8 +361,7 @@ enum WorkerHeartbeatState {
 }
 
 impl WorkerHeartbeatLoopHandle {
-	#[doc(hidden)]
-	pub fn new(
+	pub(in crate::queue) fn new(
 		join_handle: tokio::task::JoinHandle<Result<(), HeartbeatError>>,
 		stop_sender: tokio::sync::oneshot::Sender<()>,
 	) -> Self {
@@ -602,8 +599,7 @@ pub(super) async fn requeue_started_job_after_worker_persistence_failure(
 	}
 }
 
-#[doc(hidden)]
-pub fn worker_job_persistence_error_after_requeue(
+pub(in crate::queue) fn worker_job_persistence_error_after_requeue(
 	persistence_error: WorkerPersistenceError,
 	requeue_result: Result<(), WorkerRequeueError>,
 ) -> WorkerJobError {

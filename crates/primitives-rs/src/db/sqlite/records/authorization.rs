@@ -113,8 +113,8 @@ impl TableAuthorization {
 }
 
 fn is_owned_name(name: &str) -> bool {
-	name.eq_ignore_ascii_case(super::schema::STORE_TABLE)
-		|| name.eq_ignore_ascii_case(super::schema::RECORD_TABLE)
+	name.eq_ignore_ascii_case(crate::contract::SQLITE_RECORD_STORE_TABLE)
+		|| name.eq_ignore_ascii_case(crate::contract::SQLITE_RECORDS_TABLE)
 }
 
 pub(super) struct TableAccessGuard(Arc<TableAuthorization>);

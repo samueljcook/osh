@@ -1,36 +1,45 @@
-import {
-	callWithResult,
-	createErrorResult,
-	createSuccessResult,
-	type Result,
-} from "primitives-ts/results";
+import * as Result from "effect/Result";
 import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
-import { applyDocumentAttrs } from "../dom/document-attrs.js";
-import { moveFocusAfterScroll } from "../dom/focus.js";
-import { applyHead } from "../dom/head.js";
+import type { DocumentAttrsPlan } from "../dom/document-attrs.ts";
+import {
+	applyDocumentAttrsPlan,
+	planDocumentAttrs,
+} from "../dom/document-attrs.ts";
+import { moveFocusAfterScroll } from "../dom/focus.ts";
+import type { HeadPlan } from "../dom/head.ts";
+import { applyHeadPlan, planHead } from "../dom/head.ts";
+import type { BrowserHistoryEntry, HistoryStateError } from "../dom/history.ts";
 import {
 	readBrowserHistoryEntry,
 	writeBrowserHistoryEntry,
-	type BrowserHistoryEntry,
-	type HistoryStateError,
-} from "../dom/history.js";
-import { createRandomId } from "../dom/random-id.js";
-import { applyScroll, type ScrollTarget } from "../dom/scroll.js";
-import { applyStylesheets } from "../dom/stylesheets.js";
-import type { AnyPatternMatch } from "../protocol/generated-types.js";
-import type { CommitReason } from "../protocol/results.js";
-import type { DocumentAttrs } from "../protocol/wire.js";
-import { retainClientOutputs } from "./client-output-resources.js";
-import type { CoreSlices, Frame, RouteEntry } from "./core-state.js";
-import type { ClientCtx } from "./ctx.js";
-import { reportFailure } from "./events.js";
-import type { PreparedPage } from "./prepare.js";
-import { updateState } from "./state.js";
+} from "../dom/history.ts";
+import type { ScrollTarget } from "../dom/scroll.ts";
+import { applyScroll } from "../dom/scroll.ts";
+import type { StylesheetsPlan } from "../dom/stylesheets.ts";
+import { applyStylesheetsPlan, planStylesheets } from "../dom/stylesheets.ts";
+import type { AnyPatternMatch } from "../protocol/generated-types.ts";
+import type { DocumentAttrs } from "../protocol/wire.ts";
+import { createRandomId } from "../random-id.ts";
+import { retainClientOutputs } from "./client-output-resources.ts";
+import type { CommittedFrame, CoreSlices, RouteEntry } from "./core-state.ts";
+import type { ClientCtx } from "./ctx.ts";
+import { reportFailure } from "./events.ts";
+import type { PreparedPage } from "./prepare.ts";
+import { getCoreState, updateState } from "./state.ts";
+import { readDestination } from "./targets.ts";
+import type { CommitReason } from "./types.ts";
 
-export type CommitFailure = {
-	readonly stage: "commit" | "document";
-	readonly cause: unknown;
-};
+export type CommitFailure =
+	| {
+			readonly stage: "commit";
+			readonly cause: unknown;
+	  }
+	| {
+			readonly stage: "document";
+			/** False when pre-mutation document validation failed before history or DOM changed. */
+			readonly historyWritten: boolean;
+			readonly cause: unknown;
+	  };
 
 /** How a commit writes history. */
 export type HistoryEntryWrite =
@@ -146,10 +155,10 @@ function writeHistoryEntry(input: {
 	readonly href: string;
 	readonly historyState: unknown;
 	readonly historyEntry: HistoryEntryWrite;
-}): Result<BrowserHistoryEntry, HistoryStateError> {
+}): Result.Result<BrowserHistoryEntry, HistoryStateError> {
 	const { historyEntry } = input;
 	if (historyEntry.kind === "keep") {
-		return createSuccessResult(historyEntry.entry);
+		return Result.succeed(historyEntry.entry);
 	}
 	if (historyEntry.kind === "write") {
 		return writeBrowserHistoryEntry({
@@ -160,10 +169,10 @@ function writeHistoryEntry(input: {
 		});
 	}
 	const read = readBrowserHistoryEntry();
-	if (read.kind === "error") {
-		return read;
+	if (Result.isFailure(read)) {
+		return Result.fail(read.failure);
 	}
-	const entry = read.value;
+	const entry = read.success;
 	if (historyEntry.kind === "boot") {
 		return writeBrowserHistoryEntry({
 			href: entry.href,
@@ -212,7 +221,7 @@ export function releaseAllPendingOutputs(ctx: ClientCtx): void {
  */
 export function markFrameCommitted(ctx: ClientCtx, revision: number): void {
 	drainPendingOutputReleases(ctx, revision);
-	const frame = ctx.state.getValue().frame;
+	const frame = getCoreState(ctx).frame;
 	const scroll = ctx.scrollApplication;
 	if (
 		frame === undefined ||
@@ -225,62 +234,108 @@ export function markFrameCommitted(ctx: ClientCtx, revision: number): void {
 	}
 	ctx.scrollApplication = { kind: "applied", revision };
 	const applied = applyScroll(frame.scrollIntent);
-	if (applied.kind === "error") {
-		reportFailure(ctx, "nav", applied.error);
+	if (Result.isFailure(applied)) {
+		reportFailure(ctx, "nav", applied.failure);
 		return;
 	}
 	if (frame.commitReason === "nav" || frame.commitReason === "popstate") {
-		const focused = moveFocusAfterScroll(applied.value);
-		if (focused.kind === "error") {
-			reportFailure(ctx, "nav", focused.error);
+		const focused = moveFocusAfterScroll(applied.success);
+		if (Result.isFailure(focused)) {
+			reportFailure(ctx, "nav", focused.failure);
 		}
 	}
 }
 
 /**
- * The one synchronous commit: write history, apply the head, document
- * attributes, and stylesheets, set the frame and let the renderer present it,
- * and publish the state. Sync renderers release outgoing outputs before return;
- * async renderers retain them until `markFrameCommitted(revision)` or unmount.
+ * The one synchronous two-phase commit: first validate and plan head,
+ * document attributes, and stylesheets with zero side effects; then write
+ * history; then apply the pre-planned document changes, set the frame so the
+ * renderer presents it, and publish the state. Sync renderers release outgoing
+ * outputs before return; async renderers retain them until
+ * `markFrameCommitted(revision)` or unmount.
  */
 export function commitFrame(
 	ctx: ClientCtx,
 	input: CommitInput,
-): Result<Frame, CommitFailure> {
-	const previous = ctx.state.getValue().frame;
-	const written = writeHistoryEntry(input);
-	if (written.kind === "error") {
-		return createErrorResult({ stage: "commit", cause: written.error });
-	}
-	const entry = written.value;
+): Result.Result<CommittedFrame, CommitFailure> {
+	const previous = getCoreState(ctx).frame;
 	const { prepared } = input;
+	// Phase 1: validate and plan document updates with zero history or DOM mutation.
+	let documentPlan:
+		| {
+				readonly head: HeadPlan;
+				readonly attrs: DocumentAttrsPlan;
+				readonly stylesheets: StylesheetsPlan;
+		  }
+		| undefined;
 	if (input.documentUpdate === "apply") {
-		const head = applyHead(prepared.head);
-		if (head.kind === "error") {
-			return createErrorResult({ stage: "document", cause: head.error });
+		const head = planHead(prepared.head);
+		if (Result.isFailure(head)) {
+			return Result.fail({
+				stage: "document",
+				historyWritten: false,
+				cause: head.failure,
+			});
 		}
-		const attrs = applyDocumentAttrs({
+		const attrs = planDocumentAttrs({
 			previous:
 				previous?.documentAttrs ??
 				input.previousDocumentAttrs ??
 				prepared.documentAttrs,
 			next: prepared.documentAttrs,
 		});
-		if (attrs.kind === "error") {
-			return createErrorResult({ stage: "document", cause: attrs.error });
-		}
-		// Each prepared stylesheet applies here, in the same task as the
-		// renderer's DOM change below.
-		const stylesheets = applyStylesheets(prepared.stylesheets);
-		if (stylesheets.kind === "error") {
-			return createErrorResult({
+		if (Result.isFailure(attrs)) {
+			return Result.fail({
 				stage: "document",
+				historyWritten: false,
+				cause: attrs.failure,
+			});
+		}
+		const stylesheets = planStylesheets(prepared.stylesheets);
+		if (Result.isFailure(stylesheets)) {
+			return Result.fail({
+				stage: "document",
+				historyWritten: false,
 				cause: new Error(
-					`The document has no prepared stylesheet for ${stylesheets.error.bundles.map((bundle) => JSON.stringify(bundle)).join(", ")}.`,
-					{ cause: stylesheets.error },
+					`The document has no prepared stylesheet for ${stylesheets.failure.bundles.map((bundle) => JSON.stringify(bundle)).join(", ")}.`,
+					{ cause: stylesheets.failure },
 				),
 			});
 		}
+		documentPlan = {
+			head: head.success,
+			attrs: attrs.success,
+			stylesheets: stylesheets.success,
+		};
+	}
+	// Phase 2: write history before applying live DOM mutations so a rejected
+	// history write leaves the document untouched and raw head scripts observe
+	// the destination URL.
+	const written = writeHistoryEntry(input);
+	if (Result.isFailure(written)) {
+		return Result.fail({ stage: "commit", cause: written.failure });
+	}
+	const entry = written.success;
+	if (documentPlan !== undefined) {
+		const head = applyHeadPlan(documentPlan.head);
+		if (Result.isFailure(head)) {
+			return Result.fail({
+				stage: "document",
+				historyWritten: true,
+				cause: head.failure,
+			});
+		}
+		const attrs = applyDocumentAttrsPlan(documentPlan.attrs);
+		if (Result.isFailure(attrs)) {
+			return Result.fail({
+				stage: "document",
+				historyWritten: true,
+				cause: attrs.failure,
+			});
+		}
+		// Each prepared stylesheet applies here, in the same task as the
+		// renderer's DOM change below.
+		applyStylesheetsPlan(documentPlan.stylesheets);
 	}
 	const entries = prepared.entries.map((routeEntry, index) => {
 		const earlier = previous?.entries[index];
@@ -297,23 +352,18 @@ export function commitFrame(
 	const takesBrowserEntry =
 		input.historyEntry.kind === "adopt" ||
 		input.historyEntry.kind === "boot";
-	const frame: Frame = {
+	const href = takesBrowserEntry ? entry.href : input.href;
+	const frame: CommittedFrame = {
+		...prepared,
+		destination: readDestination(new URL(href)),
 		revision: ++ctx.frameRevision,
-		href: takesBrowserEntry ? entry.href : input.href,
+		href,
 		historyState: takesBrowserEntry ? entry.userState : input.historyState,
 		entryKey: entry.entryKey,
 		entryPosition: entry.position,
 		entryNavigationIndex: entry.navigationIndex,
 		entries,
-		error: prepared.error,
-		head: prepared.head,
-		documentAttrs: prepared.documentAttrs,
-		stylesheets: prepared.stylesheets,
 		commitReason: input.reason,
-		preparedAt: prepared.preparedAt,
-		readSequence: prepared.readSequence,
-		records: prepared.records,
-		serverFailure: prepared.serverFailure,
 		clientOnlySearchParams,
 		scrollIntent: input.scrollIntent,
 	};
@@ -369,23 +419,23 @@ export function commitFrame(
 		}
 	}
 	const present = ctx.renderer.presentFrame;
-	const flushed = callWithResult(() =>
+	const flushed = Result.try(() =>
 		present === undefined ? applyFrame() : present(applyFrame),
 	);
 	// History and document application precede renderer execution, so this frame
 	// must become authoritative even when the renderer fails before calling apply.
-	const applied = callWithResult(applyFrame);
+	const applied = Result.try(applyFrame);
 	finishPublication();
-	if (flushed.kind === "error" || applied.kind === "error") {
-		return createErrorResult({
+	if (Result.isFailure(flushed) || Result.isFailure(applied)) {
+		return Result.fail({
 			stage: "document",
-			cause:
-				flushed.kind === "error"
-					? flushed.error
-					: applied.kind === "error"
-						? applied.error
-						: undefined,
+			historyWritten: true,
+			cause: Result.isFailure(flushed)
+				? flushed.failure
+				: Result.isFailure(applied)
+					? applied.failure
+					: undefined,
 		});
 	}
-	return createSuccessResult(frame);
+	return Result.succeed(frame);
 }

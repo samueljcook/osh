@@ -1,5 +1,7 @@
 //! One native requested-key relation retains actual stored projections and a shared clock.
 
+pub mod write;
+
 use crate::records::{
 	PointRecordRead, RecordIdentity, RecordKey, RecordNamespace, StateTimestampMicros,
 };
@@ -9,7 +11,7 @@ use super::{
 	decode_physical_record, owned_portable_query_as,
 };
 
-const READ_RECORD_MANY_LABEL: &str = "db.state_storage.read_record_many";
+use crate::contract::constants::DB_STATE_STORAGE_READ_RECORD_MANY_LABEL as READ_RECORD_MANY_LABEL;
 type ReadRow = (
 	i64,
 	Bytea,
@@ -195,5 +197,3 @@ fn parse_rows(
 		observed_at,
 	})
 }
-
-pub mod write;

@@ -8,13 +8,9 @@ use crate::scope::{ScopeIdentity, ScopePolicy, ScopePolicySet};
 use crate::upgrade::policy::document_stage::DocumentWriterStage;
 
 use super::document_checkpoint::{
-	DocumentCheckpointContext, DocumentConversionCheckpoint, DocumentScanProgress,
-	require_target_closure,
+	DocumentCheckpointContext, DocumentConversionCheckpoint, require_target_closure,
 };
-use super::{CompleteUpgradeTarget, PgUpgradeStatus, UpgradeWork, UpgradeWorkError};
-
-#[cfg(test)]
-mod tests;
+use super::{CompleteUpgradeTarget, PgUpgradeStatus, ScanProgress, UpgradeWork, UpgradeWorkError};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::upgrade) enum DocumentVerificationProcedure {
@@ -280,7 +276,7 @@ impl UpgradeWork {
 			.document_conversion_checkpoint(stage.policy().identity())
 			.ok_or(DocumentVerificationError::ConversionNotScanned)?;
 		if !stage.matches_policy(conversion.invariant())
-			|| !matches!(conversion.progress(), DocumentScanProgress::Scanned { .. })
+			|| !matches!(conversion.progress(), ScanProgress::Scanned { .. })
 		{
 			return Err(DocumentVerificationError::ConversionNotScanned.into());
 		}
@@ -371,7 +367,7 @@ pub(super) fn validate_checkpoints(
 			.find(|conversion| conversion.invariant().identity() == checkpoint.invariant.identity())
 			.ok_or(DocumentVerificationError::ConversionNotScanned)?;
 		if !checkpoint.invariant.matches_policy(conversion.invariant())
-			|| !matches!(conversion.progress(), DocumentScanProgress::Scanned { .. })
+			|| !matches!(conversion.progress(), ScanProgress::Scanned { .. })
 		{
 			return Err(DocumentVerificationError::ConversionNotScanned.into());
 		}

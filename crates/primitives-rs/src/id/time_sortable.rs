@@ -154,54 +154,12 @@ fn generate_batch_at_unix_micros_with_random_fill(
 	Ok(ids)
 }
 
-fn id_to_unix_micros(id: SortableId) -> i64 {
-	(read_timestamp_ticks(id.0) as i64) * TIMESTAMP_RESOLUTION_MICROS
-}
-
-fn id_to_system_time(id: SortableId) -> SystemTime {
-	let unix_micros = id_to_unix_micros(id);
-	UNIX_EPOCH + Duration::from_micros(unix_micros as u64)
-}
-
 fn serialize_id_array(id: SortableId) -> [u8; SORTABLE_ID_TEXT_LEN] {
 	let mut encoded = id.0;
 	for index in 0..TIME_LEN {
 		encoded[index] ^= encoded[index + TIME_LEN];
 	}
 	encode_base32_no_padding_lower_array(&encoded)
-}
-
-fn serialize_id(id: SortableId) -> String {
-	String::from_utf8(serialize_id_array(id).to_vec()).expect("base32 output is ASCII")
-}
-
-fn parse_id(input: &str) -> Result<SortableId, SortableIdParseError> {
-	if input.len() != SORTABLE_ID_TEXT_LEN {
-		return Err(SortableIdParseError::InvalidTextLength {
-			actual: input.len(),
-		});
-	}
-
-	let mut bytes = decode_base32_no_padding(input.as_bytes())?;
-	for index in 0..TIME_LEN {
-		bytes[index] ^= bytes[index + TIME_LEN];
-	}
-	Ok(SortableId(bytes))
-}
-
-fn min_id_at_unix_micros(unix_micros: i64) -> SortableId {
-	let mut id = [0_u8; SORTABLE_ID_LEN];
-	put_timestamp_ticks(&mut id, unix_micros_to_timestamp_ticks(unix_micros));
-	SortableId(id)
-}
-
-fn max_id_at_unix_micros(unix_micros: i64) -> SortableId {
-	let mut upper = min_id_at_unix_micros(unix_micros);
-	upper.0[6] |= 0x0f;
-	for byte in &mut upper.0[7..] {
-		*byte = 0xff;
-	}
-	upper
 }
 
 impl SortableId {
@@ -277,12 +235,12 @@ impl SortableId {
 
 	/// Converts this ID to a Unix timestamp in microseconds.
 	pub fn to_unix_micros(self) -> i64 {
-		id_to_unix_micros(self)
+		(read_timestamp_ticks(self.0) as i64) * TIMESTAMP_RESOLUTION_MICROS
 	}
 
 	/// Converts this ID to a `SystemTime` using its encoded timestamp.
 	pub fn to_system_time(self) -> SystemTime {
-		id_to_system_time(self)
+		UNIX_EPOCH + Duration::from_micros(self.to_unix_micros() as u64)
 	}
 
 	/// Encodes this ID into its canonical lowercase 26-character text form.
@@ -292,7 +250,7 @@ impl SortableId {
 	/// conceals nothing: anyone who has the text recovers the ID, and its timestamp, with
 	/// [`SortableId::parse`].
 	pub fn to_text(self) -> String {
-		serialize_id(self)
+		String::from_utf8(serialize_id_array(self).to_vec()).expect("base32 output is ASCII")
 	}
 
 	/// Decodes an ID from its 26-character base32 text form.
@@ -300,7 +258,17 @@ impl SortableId {
 	/// Both lowercase and uppercase input are accepted. Callers that
 	/// require one persistent spelling should normalize by calling [`Self::to_text`].
 	pub fn parse(input: &str) -> Result<Self, SortableIdParseError> {
-		parse_id(input)
+		if input.len() != SORTABLE_ID_TEXT_LEN {
+			return Err(SortableIdParseError::InvalidTextLength {
+				actual: input.len(),
+			});
+		}
+
+		let mut bytes = decode_base32_no_padding(input.as_bytes())?;
+		for index in 0..TIME_LEN {
+			bytes[index] ^= bytes[index + TIME_LEN];
+		}
+		Ok(Self(bytes))
 	}
 
 	/// Returns the earliest possible ID for `unix_micros`.
@@ -308,7 +276,9 @@ impl SortableId {
 	/// A time outside the range of the ID is clamped as
 	/// [`SortableId::generate_at_unix_micros`] clamps it.
 	pub fn min_at_unix_micros(unix_micros: i64) -> Self {
-		min_id_at_unix_micros(unix_micros)
+		let mut id = [0_u8; SORTABLE_ID_LEN];
+		put_timestamp_ticks(&mut id, unix_micros_to_timestamp_ticks(unix_micros));
+		Self(id)
 	}
 
 	/// Returns the latest possible ID for `unix_micros`.
@@ -316,7 +286,12 @@ impl SortableId {
 	/// A time outside the range of the ID is clamped as
 	/// [`SortableId::generate_at_unix_micros`] clamps it.
 	pub fn max_at_unix_micros(unix_micros: i64) -> Self {
-		max_id_at_unix_micros(unix_micros)
+		let mut upper = Self::min_at_unix_micros(unix_micros);
+		upper.0[6] |= 0x0f;
+		for byte in &mut upper.0[7..] {
+			*byte = 0xff;
+		}
+		upper
 	}
 }
 
@@ -387,7 +362,7 @@ fn read_timestamp_ticks(id: [u8; SORTABLE_ID_LEN]) -> u64 {
 		| ((id[6] >> 4) as u64)
 }
 
-const BASE32_LOWER_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+const BASE32_LOWER_ALPHABET: &[u8] = crate::contract::BASE32_LOWER_ALPHABET.as_bytes();
 
 fn encode_base32_no_padding_lower_array(
 	bytes: &[u8; SORTABLE_ID_LEN],
@@ -440,361 +415,4 @@ fn decode_base32_no_padding(input: &[u8]) -> Result<[u8; SORTABLE_ID_LEN], Sorta
 			},
 		})?;
 	Ok(output)
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	fn assert_lower_base32_text(text: &str) {
-		assert_eq!(text.len(), SORTABLE_ID_TEXT_LEN);
-		assert!(
-			text.bytes()
-				.all(|byte| byte.is_ascii_lowercase() || (b'2'..=b'7').contains(&byte)),
-			"unexpected id text format: {text:?}"
-		);
-	}
-
-	#[test]
-	fn generate_generates_current_timestamped_id() {
-		let id = SortableId::generate().expect("new id");
-		let timestamp = id.to_unix_micros();
-
-		assert!(timestamp > 0);
-		assert_eq!(timestamp % TIMESTAMP_RESOLUTION_MICROS, 0);
-
-		let now = now_unix_micros();
-		let delta = now - timestamp;
-		assert!(
-			(-5_000_000..=5_000_000).contains(&delta),
-			"timestamp outside expected range: now={now} id={timestamp} delta={delta}"
-		);
-	}
-
-	#[test]
-	fn generate_batch_generates_independent_ids_with_shared_timestamp() {
-		let ids = SortableId::generate_batch(8).expect("ids");
-		assert_eq!(ids.len(), 8);
-
-		let expected_timestamp = ids[0].to_unix_micros();
-		for id in &ids {
-			assert_lower_base32_text(&id.to_text());
-			assert_eq!(id.to_unix_micros(), expected_timestamp);
-		}
-
-		let mut changed = ids.clone();
-		changed[0].0[0] ^= 0xff;
-		assert_eq!(changed[1], ids[1]);
-	}
-
-	#[test]
-	fn generate_batch_zero_returns_empty_vec() {
-		let ids = SortableId::generate_batch(0).expect("ids");
-		assert!(ids.is_empty());
-	}
-
-	#[test]
-	fn generate_returns_random_error() {
-		let error = generate_at_unix_micros_with_random_fill_internal(0, |_| {
-			Err(RandomError::new(getrandom::Error::UNSUPPORTED))
-		})
-		.expect_err("random failure");
-
-		assert_eq!(
-			error.getrandom_error().to_string(),
-			getrandom::Error::UNSUPPORTED.to_string()
-		);
-	}
-
-	#[test]
-	fn generate_batch_returns_random_error() {
-		let error = generate_batch_at_unix_micros_with_random_fill(2, 0, |_| {
-			Err(RandomError::new(getrandom::Error::UNSUPPORTED))
-		})
-		.expect_err("random failure");
-
-		assert_eq!(
-			error.source().expect("random source").to_string(),
-			getrandom::Error::UNSUPPORTED.to_string()
-		);
-	}
-
-	#[test]
-	fn generate_batch_rejects_overlarge_counts_before_allocation() {
-		assert!(matches!(
-			SortableId::generate_batch(MAX_SORTABLE_ID_BATCH_COUNT + 1),
-			Err(SortableIdBatchError::CountTooLarge {
-				actual,
-				max: MAX_SORTABLE_ID_BATCH_COUNT,
-			}) if actual == MAX_SORTABLE_ID_BATCH_COUNT + 1
-		));
-	}
-
-	#[test]
-	fn generate_batch_draws_all_random_bytes_in_one_request_and_never_for_zero_or_overlarge_counts()
-	{
-		let unix_micros = 1_738_838_400_123_456;
-		let requests = std::cell::RefCell::new(Vec::new());
-		let mut fill = |bytes: &mut [u8]| {
-			requests.borrow_mut().push(bytes.len());
-			bytes.fill(0xa5);
-			Ok(())
-		};
-
-		let none = generate_batch_at_unix_micros_with_random_fill(0, unix_micros, &mut fill)
-			.expect("zero ids");
-		assert!(none.is_empty());
-		assert!(matches!(
-			generate_batch_at_unix_micros_with_random_fill(
-				MAX_SORTABLE_ID_BATCH_COUNT + 1,
-				unix_micros,
-				&mut fill,
-			),
-			Err(SortableIdBatchError::CountTooLarge { .. })
-		));
-		assert!(requests.borrow().is_empty());
-
-		let ids = generate_batch_at_unix_micros_with_random_fill(8, unix_micros, &mut fill)
-			.expect("eight ids");
-		assert_eq!(*requests.borrow(), [8 * RANDOM_BYTES_LEN]);
-		for id in ids {
-			assert_eq!(id.to_unix_micros(), 1_738_838_400_123_400);
-		}
-	}
-
-	#[test]
-	fn min_id_at_unix_micros_is_byte_sortable() {
-		let t0 = 1_738_838_400_123_400_i64;
-		let t1 = t0 + TIMESTAMP_RESOLUTION_MICROS;
-
-		let id0 = SortableId::min_at_unix_micros(t0);
-		let id1 = SortableId::min_at_unix_micros(t1);
-
-		assert!(id0.as_bytes() < id1.as_bytes());
-		assert_eq!(id0.to_unix_micros(), t0);
-		assert_eq!(id1.to_unix_micros(), t1);
-	}
-
-	#[test]
-	fn min_id_at_unix_micros_rounds_down_to_resolution() {
-		let id = SortableId::min_at_unix_micros(1_738_838_400_123_456);
-		assert_eq!(id.to_unix_micros(), 1_738_838_400_123_400);
-	}
-
-	#[test]
-	fn min_id_at_unix_micros_clamps_to_supported_range() {
-		let max_unix_micros = (MAX_TIMESTAMP_TICKS as i64) * TIMESTAMP_RESOLUTION_MICROS;
-		assert_eq!(
-			SortableId::min_at_unix_micros(max_unix_micros + TIMESTAMP_RESOLUTION_MICROS * 100)
-				.to_unix_micros(),
-			max_unix_micros
-		);
-		assert_eq!(SortableId::min_at_unix_micros(-1).to_unix_micros(), 0);
-	}
-
-	#[test]
-	fn max_id_at_unix_micros_uses_highest_random_suffix() {
-		let lower = SortableId::min_at_unix_micros(1_738_838_400_123_400);
-		let upper = SortableId::max_at_unix_micros(1_738_838_400_123_400);
-
-		assert_eq!(lower.to_unix_micros(), upper.to_unix_micros());
-		assert!(lower <= upper);
-		assert_eq!(upper.as_bytes()[6] & 0x0f, 0x0f);
-		assert!(upper.as_bytes()[7..].iter().all(|byte| *byte == 0xff));
-	}
-
-	#[test]
-	fn min_and_max_id_at_unix_micros_enclose_tick_ids() {
-		let lower = SortableId::min_at_unix_micros(1_738_838_400_123_400);
-		let upper = SortableId::max_at_unix_micros(1_738_838_400_123_400);
-
-		let mut id = lower;
-		id.0[6] |= 0x0a;
-		id.0[7] = 0x01;
-		id.0[15] = 0xfe;
-
-		assert!(id >= lower);
-		assert!(id <= upper);
-	}
-
-	#[test]
-	fn to_text_has_stable_lower_base32_output() {
-		let id = SortableId([
-			0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
-			0x0e, 0x0f,
-		]);
-
-		let first = id.to_text();
-		let second = id.to_text();
-
-		assert_eq!(id.0, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
-		assert_eq!(first, second);
-		assert_eq!(first, "a4eqwcipbefqocajbifqydiob4");
-		assert_lower_base32_text(&first);
-	}
-
-	#[test]
-	fn parse_accepts_uppercase_and_lowercase() {
-		let id = SortableId([
-			0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0,
-			0xf0, 0x11,
-		]);
-		let encoded = id.to_text();
-
-		let upper = SortableId::parse(&encoded.to_uppercase()).expect("upper");
-		let lower = SortableId::parse(&encoded).expect("lower");
-
-		assert_eq!(upper, lower);
-		assert_eq!(lower, id);
-	}
-
-	#[test]
-	fn parse_rejects_invalid_length() {
-		for input in ["", "aa", "a".repeat(SORTABLE_ID_TEXT_LEN - 1).as_str()] {
-			assert!(matches!(
-				SortableId::parse(input),
-				Err(SortableIdParseError::InvalidTextLength { .. })
-			));
-		}
-
-		let too_long = "a".repeat(SORTABLE_ID_TEXT_LEN + 1);
-		assert!(matches!(
-			SortableId::parse(&too_long),
-			Err(SortableIdParseError::InvalidTextLength { .. })
-		));
-	}
-
-	#[test]
-	fn parse_rejects_invalid_characters() {
-		let invalid = format!("{}!", "a".repeat(SORTABLE_ID_TEXT_LEN - 1));
-		assert!(matches!(
-			SortableId::parse(&invalid),
-			Err(SortableIdParseError::InvalidTextByte { .. })
-		));
-	}
-
-	#[test]
-	fn parse_rejects_non_canonical_trailing_bits() {
-		let canonical = format!("{}a", "a".repeat(SORTABLE_ID_TEXT_LEN - 1));
-		let non_canonical = format!("{}7", "a".repeat(SORTABLE_ID_TEXT_LEN - 1));
-
-		assert_eq!(
-			SortableId::parse(&canonical).expect("canonical"),
-			SortableId([0_u8; SORTABLE_ID_LEN])
-		);
-		assert!(matches!(
-			SortableId::parse(&non_canonical),
-			Err(SortableIdParseError::InvalidTextByte { .. })
-		));
-	}
-
-	#[test]
-	fn generated_ids_round_trip_through_text() {
-		for _ in 0..256 {
-			let id = SortableId::generate().expect("new id");
-			let encoded = id.to_text();
-			assert_lower_base32_text(&encoded);
-
-			let decoded = SortableId::parse(&encoded).expect("parse");
-			assert_eq!(decoded, id);
-			assert_eq!(decoded.to_text(), encoded);
-		}
-	}
-
-	#[test]
-	fn from_bytes_validates_length_and_copies_input() {
-		let mut input = [
-			0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
-			0x0e, 0x0f,
-		];
-		let id = SortableId::from_bytes(&input).expect("id");
-		assert_eq!(id.as_bytes(), &input);
-
-		input[0] ^= 0xff;
-		assert_ne!(id.as_bytes(), &input);
-
-		for bad in [
-			&[][..],
-			&[1, 2, 3][..],
-			&[0; SORTABLE_ID_LEN - 1][..],
-			&[0; SORTABLE_ID_LEN + 1][..],
-		] {
-			assert!(matches!(
-				SortableId::from_bytes(bad),
-				Err(SortableIdParseError::InvalidByteLength { .. })
-			));
-		}
-	}
-
-	#[test]
-	fn all_zero_id_timestamp_is_zero() {
-		assert_eq!(SortableId([0_u8; SORTABLE_ID_LEN]).to_unix_micros(), 0);
-	}
-
-	#[test]
-	fn system_time_method_uses_encoded_timestamp() {
-		let id = SortableId::min_at_unix_micros(1_738_838_400_123_400);
-		assert_eq!(
-			id.to_system_time()
-				.duration_since(UNIX_EPOCH)
-				.expect("post-epoch")
-				.as_micros(),
-			1_738_838_400_123_400
-		);
-	}
-
-	#[test]
-	fn display_and_from_str_use_text_encoding() {
-		let id = SortableId::from_bytes(&[
-			0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
-			0x32, 0x10,
-		])
-		.expect("16-byte id");
-		let text = id.to_string();
-		assert_eq!(text, id.to_text());
-		assert_eq!(SortableId::from_str(&text).expect("parse"), id);
-	}
-
-	#[test]
-	fn generate_at_unix_micros_with_random_fill_is_deterministic_and_encodes_the_timestamp() {
-		let unix_micros = 1_738_838_400_123_456;
-		let fill = |bytes: &mut [u8]| {
-			bytes.fill(0xff);
-			Ok(())
-		};
-
-		let id_a =
-			generate_at_unix_micros_with_random_fill_internal(unix_micros, fill).expect("id a");
-		let id_b =
-			generate_at_unix_micros_with_random_fill_internal(unix_micros, fill).expect("id b");
-		assert_eq!(id_a, id_b);
-
-		assert_eq!(
-			id_a.to_unix_micros(),
-			(unix_micros / TIMESTAMP_RESOLUTION_MICROS) * TIMESTAMP_RESOLUTION_MICROS
-		);
-		assert_eq!(id_a.as_bytes()[6] & 0x0f, 0x0f);
-		assert_eq!(&id_a.as_bytes()[7..], &[0xff_u8; 9]);
-		assert_eq!(
-			id_a,
-			SortableId::max_at_unix_micros(unix_micros),
-			"all-ones random bits at a fixed tick are the tick's maximum ID"
-		);
-
-		let failed = generate_at_unix_micros_with_random_fill_internal(unix_micros, |_| {
-			Err(RandomError::new(getrandom::Error::UNSUPPORTED))
-		});
-		assert!(failed.is_err());
-	}
-
-	#[test]
-	fn parse_reports_padding_equals_as_invalid_text_byte() {
-		assert_eq!(
-			SortableId::parse("aaaaaaaaaaaaaaaaaaaaaaaaa="),
-			Err(SortableIdParseError::InvalidTextByte {
-				index: 25,
-				byte: b'=',
-			})
-		);
-	}
 }

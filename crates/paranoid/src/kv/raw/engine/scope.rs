@@ -28,6 +28,13 @@ pub(crate) struct PgNativeRawScope<'a> {
 	conflict_attempts: NonZeroU32,
 }
 impl<'a> PgNativeRawScope<'a> {
+	fn target(&self) -> super::NativeRawScopeTarget<'_> {
+		super::NativeRawScopeTarget {
+			declaration: self.declaration,
+			storage: &self.storage,
+			admission: &self.admission,
+		}
+	}
 	/// Borrows the exact logical storage and namespace of this declaration.
 	pub(crate) fn scope(&self) -> &crate::scope::ScopeIdentity {
 		self.declaration.identity()
@@ -39,12 +46,8 @@ impl<'a> PgNativeRawScope<'a> {
 		request: crate::kv::raw::model::slot_preparation::EncryptedRawSlotRequest<'_>,
 	) -> Result<crate::kv::raw::model::slot::RawSlotResult, super::slot::NativeRawSlotError> {
 		super::slot::acquire_encrypted_scope(
-			super::slot::NativeRawScopeSlotFields {
-				declaration: self.declaration,
-				storage: &self.storage,
-				admission: &self.admission,
-				conflict_attempts: self.conflict_attempts,
-			},
+			self.target(),
+			self.conflict_attempts,
 			database,
 			request,
 		)
@@ -57,17 +60,7 @@ impl<'a> PgNativeRawScope<'a> {
 		database: impl WriteDatabase,
 		request: crate::kv::raw::model::slot::RawSlotRequest,
 	) -> Result<crate::kv::raw::model::slot::RawSlotResult, super::slot::NativeRawSlotError> {
-		super::slot::acquire_scope(
-			super::slot::NativeRawScopeSlotFields {
-				declaration: self.declaration,
-				storage: &self.storage,
-				admission: &self.admission,
-				conflict_attempts: self.conflict_attempts,
-			},
-			database,
-			request,
-		)
-		.await
+		super::slot::acquire_scope(self.target(), self.conflict_attempts, database, request).await
 	}
 
 	/// Deletes the selected raw scope records atomically without predicate exclusion.
@@ -79,16 +72,7 @@ impl<'a> PgNativeRawScope<'a> {
 		crate::kv::raw::model::namespace::RecordSelectionDeleteResult,
 		super::delete::NativeRawSelectionDeleteError,
 	> {
-		super::delete::delete_selection_scope(
-			super::delete::NativeRawScopeDeleteFields {
-				declaration: self.declaration,
-				storage: &self.storage,
-				admission: &self.admission,
-			},
-			database,
-			request,
-		)
-		.await
+		super::delete::delete_selection_scope(self.target(), database, request).await
 	}
 	/// Cleans expired windows in separate pool transactions and reports an honest underfilled stop.
 	/// Earlier successful batches remain committed if a later batch, pacing, or caller cancellation
@@ -113,16 +97,7 @@ impl<'a> PgNativeRawScope<'a> {
 		crate::kv::raw::model::delete::RecordDeleteBatchResult,
 		super::delete::NativeRawDeleteError,
 	> {
-		super::delete::delete_scope(
-			super::delete::NativeRawScopeDeleteFields {
-				declaration: self.declaration,
-				storage: &self.storage,
-				admission: &self.admission,
-			},
-			database,
-			request,
-		)
-		.await
+		super::delete::delete_scope(self.target(), database, request).await
 	}
 
 	/// Counts live raw identities in one statement without enumerating bodies or granting
@@ -135,16 +110,7 @@ impl<'a> PgNativeRawScope<'a> {
 		crate::kv::raw::model::aggregate::RecordLiveCount,
 		super::aggregate::NativeRawAggregateError,
 	> {
-		super::aggregate::count_scope(
-			super::aggregate::NativeRawScopeAggregateFields {
-				declaration: self.declaration,
-				storage: &self.storage,
-				admission: &self.admission,
-			},
-			database,
-			selection,
-		)
-		.await
+		super::aggregate::count_scope(self.target(), database, selection).await
 	}
 
 	/// Replaces the complete parsed set atomically; empty input performs no SQL.
@@ -154,16 +120,7 @@ impl<'a> PgNativeRawScope<'a> {
 		request: crate::kv::raw::model::many::RawManySetRequest,
 	) -> Result<crate::kv::raw::model::many::RawManyWriteResult, super::many::NativeRawManyError>
 	{
-		super::many::write_scope(
-			super::many::NativeRawScopeManyFields {
-				declaration: self.declaration,
-				storage: &self.storage,
-				admission: &self.admission,
-			},
-			database,
-			request,
-		)
-		.await
+		super::many::write_scope(self.target(), database, request).await
 	}
 
 	/// Observes a complete native key set with current Raw Reader access; empty input uses no SQL.
@@ -173,16 +130,7 @@ impl<'a> PgNativeRawScope<'a> {
 		request: &crate::kv::raw::model::many::RawManyReadRequest,
 	) -> Result<crate::kv::raw::model::many::RawManyReadResult, super::many::NativeRawManyError>
 	{
-		super::many::read_scope(
-			super::many::NativeRawScopeManyFields {
-				declaration: self.declaration,
-				storage: &self.storage,
-				admission: &self.admission,
-			},
-			database,
-			request,
-		)
-		.await
+		super::many::read_scope(self.target(), database, request).await
 	}
 
 	/// Reads one native application namespace with actual current Raw Reader admission.
@@ -191,16 +139,7 @@ impl<'a> PgNativeRawScope<'a> {
 		database: impl Database,
 		request: &crate::kv::raw::model::page::RecordPageRequest,
 	) -> Result<crate::kv::raw::model::page::RawValuePage, super::page::NativeRawPageError> {
-		super::page::read_scope::<super::page::Values>(
-			super::page::NativeRawScopePageFields {
-				declaration: self.declaration,
-				storage: &self.storage,
-				admission: &self.admission,
-			},
-			database,
-			request,
-		)
-		.await
+		super::page::read_scope::<super::page::Values>(self.target(), database, request).await
 	}
 
 	/// Reads one body-free native application page under actual Raw Reader admission.
@@ -209,16 +148,7 @@ impl<'a> PgNativeRawScope<'a> {
 		database: impl Database,
 		request: &crate::kv::raw::model::page::RecordPageRequest,
 	) -> Result<crate::kv::raw::model::page::RecordKeyPage, super::page::NativeRawPageError> {
-		super::page::read_scope::<super::page::Keys>(
-			super::page::NativeRawScopePageFields {
-				declaration: self.declaration,
-				storage: &self.storage,
-				admission: &self.admission,
-			},
-			database,
-			request,
-		)
-		.await
+		super::page::read_scope::<super::page::Keys>(self.target(), database, request).await
 	}
 
 	pub(crate) fn new(
@@ -245,7 +175,7 @@ impl<'a> PgNativeRawScope<'a> {
 		self.read(
 			database,
 			key,
-			"kv.native_scope.get_bytes",
+			crate::contract::constants::KV_NATIVE_SCOPE_GET_BYTES_LABEL,
 			RawKvComponent::get_bytes,
 		)
 		.await
@@ -258,7 +188,7 @@ impl<'a> PgNativeRawScope<'a> {
 		self.read_header(
 			database,
 			key,
-			"kv.native_scope.lifetime",
+			crate::contract::constants::KV_NATIVE_SCOPE_LIFETIME_LABEL,
 			RawKvComponent::lifetime,
 		)
 		.await
@@ -272,7 +202,7 @@ impl<'a> PgNativeRawScope<'a> {
 		self.read(
 			database,
 			key,
-			"kv.native_scope.get_bytes_observation",
+			crate::contract::constants::KV_NATIVE_SCOPE_GET_BYTES_OBSERVATION_LABEL,
 			RawKvComponent::get_bytes_observation,
 		)
 		.await
@@ -285,7 +215,7 @@ impl<'a> PgNativeRawScope<'a> {
 		let identity = self.identity(key);
 		run_transaction_write(
 			tx,
-			"kv.native_scope.get_bytes_observation_with_lock",
+			crate::contract::constants::KV_NATIVE_SCOPE_GET_BYTES_OBSERVATION_WITH_LOCK_LABEL,
 			async |tx| {
 				self.admission
 					.execute_write_with_contracts(tx, async |contracts, tx| {
@@ -316,7 +246,7 @@ impl<'a> PgNativeRawScope<'a> {
 		self.read_header(
 			database,
 			key,
-			"kv.native_scope.exists",
+			crate::contract::constants::KV_NATIVE_SCOPE_EXISTS_LABEL,
 			RawKvComponent::exists,
 		)
 		.await
@@ -390,7 +320,7 @@ impl<'a> PgNativeRawScope<'a> {
 		self.write_header(
 			database,
 			key,
-			"kv.native_scope.set_bytes",
+			crate::contract::constants::KV_NATIVE_SCOPE_SET_BYTES_LABEL,
 			async |component, lock| {
 				component
 					.set_bytes(lock, value, ttl)
@@ -411,7 +341,7 @@ impl<'a> PgNativeRawScope<'a> {
 		self.write_header(
 			database,
 			key,
-			"kv.native_scope.set_bytes_if_absent",
+			crate::contract::constants::KV_NATIVE_SCOPE_SET_BYTES_IF_ABSENT_LABEL,
 			async |component, lock| {
 				component
 					.set_bytes_if_absent(lock, value, ttl)
@@ -430,7 +360,7 @@ impl<'a> PgNativeRawScope<'a> {
 		self.write_header(
 			database,
 			key,
-			"kv.native_scope.delete_live",
+			crate::contract::constants::KV_NATIVE_SCOPE_DELETE_LIVE_LABEL,
 			async |component, lock| component.delete_live(lock).await.map_err(mutation_error),
 		)
 		.await
@@ -446,7 +376,7 @@ impl<'a> PgNativeRawScope<'a> {
 		self.write(
 			database,
 			key,
-			"kv.native_scope.mutate",
+			crate::contract::constants::KV_NATIVE_SCOPE_MUTATE_LABEL,
 			async |component, lock| {
 				component
 					.mutate(lock, decide_mutation_fn)
@@ -468,41 +398,47 @@ impl<'a> PgNativeRawScope<'a> {
 	) -> Result<AtomicMutationResult, NativeRawKvError<C>> {
 		let read_identity = self.identity(read_key);
 		let mutation_identity = self.identity(mutation_key);
-		run_transaction_write(database, "kv.native_scope.mutate_after_read", async |tx| {
-			self.admission
-				.execute_write_with_contracts(tx, async |contracts, tx| {
-					let declaration = self.declaration.declaration();
-					let bound = contracts
-						.bind_raw_scope(self.declaration, &declaration, RawRole::Writer)
-						.map_err(NativeOperationError::Admission)?;
-					contracts
-						.bind_raw_scope(self.declaration, &declaration, RawRole::Reader)
-						.map_err(NativeOperationError::Admission)?;
-					let result = async {
-						let snapshot = self.storage.read(tx, &read_identity).await?;
-						let prerequisite =
-							parse_prerequisite_fn(crate::kv::raw::state::get_bytes(&snapshot))
-								.map_err(|error| {
-									NativeRawKvError::Mutation(
-										crate::kv::raw::state::RecordMutationError::Callback(error),
-									)
-								})?;
-						let lock = self
-							.storage
-							.lock(tx, &mutation_identity, self.conflict_attempts)
-							.await?;
-						bound
-							.transitions()
-							.mutate(lock, |current| decide_mutation_fn(current, prerequisite))
-							.await
-							.map_err(mutation_error)
-					}
-					.await;
-					Ok(result)
-				})
-				.await
-				.map_err(NativeRawKvError::from_operation)?
-		})
+		run_transaction_write(
+			database,
+			crate::contract::constants::KV_NATIVE_SCOPE_MUTATE_AFTER_READ_LABEL,
+			async |tx| {
+				self.admission
+					.execute_write_with_contracts(tx, async |contracts, tx| {
+						let declaration = self.declaration.declaration();
+						let bound = contracts
+							.bind_raw_scope(self.declaration, &declaration, RawRole::Writer)
+							.map_err(NativeOperationError::Admission)?;
+						contracts
+							.bind_raw_scope(self.declaration, &declaration, RawRole::Reader)
+							.map_err(NativeOperationError::Admission)?;
+						let result = async {
+							let snapshot = self.storage.read(tx, &read_identity).await?;
+							let prerequisite =
+								parse_prerequisite_fn(crate::kv::raw::state::get_bytes(&snapshot))
+									.map_err(|error| {
+										NativeRawKvError::Mutation(
+											crate::kv::raw::state::RecordMutationError::Callback(
+												error,
+											),
+										)
+									})?;
+							let lock = self
+								.storage
+								.lock(tx, &mutation_identity, self.conflict_attempts)
+								.await?;
+							bound
+								.transitions()
+								.mutate(lock, |current| decide_mutation_fn(current, prerequisite))
+								.await
+								.map_err(mutation_error)
+						}
+						.await;
+						Ok(result)
+					})
+					.await
+					.map_err(NativeRawKvError::from_operation)?
+			},
+		)
 		.await
 	}
 
@@ -517,7 +453,7 @@ impl<'a> PgNativeRawScope<'a> {
 		self.write(
 			database,
 			key,
-			"kv.native_scope.mutate_live",
+			crate::contract::constants::KV_NATIVE_SCOPE_MUTATE_LIVE_LABEL,
 			async |component, lock| {
 				component
 					.mutate_live(lock, decide_mutation_fn)
@@ -540,7 +476,7 @@ impl<'a> PgNativeRawScope<'a> {
 		self.write(
 			database,
 			key,
-			"kv.native_scope.mutate_live_or_init",
+			crate::contract::constants::KV_NATIVE_SCOPE_MUTATE_LIVE_OR_INIT_LABEL,
 			async |component, lock| {
 				component
 					.mutate_live_or_init(lock, initialize_value_fn, decide_mutation_fn)

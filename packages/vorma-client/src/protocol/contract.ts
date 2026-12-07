@@ -1,0 +1,157 @@
+/*
+Canonical protocol, DOM, header, query-key, and browser-state names for
+`@vorma/client`. Shared server/build names match
+`crates/vorma-path-wire/src/contract.rs` and `crates/vorma-path-wire/src/lib.rs`.
+*/
+
+const CLIENT_BUILD_ID_HEADER = "x-vorma-client-build-id";
+
+/** Request and response vocabulary shared by the browser and the server. */
+export const HTTP_PROTOCOL = {
+	queryKeys: {
+		viewPayload: "vorma-json",
+	},
+	unnamedBuildQueryValue: "_",
+	headerFlagValue: "1",
+	mediaTypes: {
+		json: "application/json",
+		html: "text/html",
+		text: "text/plain",
+	},
+	redirectStatuses: [302, 303, 307, 308] as const,
+	requestHeaders: {
+		clientBuildId: CLIENT_BUILD_ID_HEADER,
+		clientAcceptsRedirect: "x-vorma-accepts-client-redirect",
+	},
+	responseHeaders: {
+		clientBuildId: CLIENT_BUILD_ID_HEADER,
+		contractVersion: "x-vorma-contract-version",
+		buildSkew: "x-vorma-build-skew",
+		clientRedirect: "x-vorma-redirect",
+		clientRedirectStatus: "x-vorma-redirect-status",
+		/** Marks an endpoint success without a body, because the endpoint declares no output. */
+		noOutput: "x-vorma-no-output",
+	},
+} as const;
+
+/** Reserved markup names shared by the server's document and browser reconciliation. */
+export const DOCUMENT_PROTOCOL = {
+	elementIds: {
+		root: "vorma-root",
+		data: "vorma-data-json",
+		criticalCss: "vorma-critical-css",
+	},
+	attrs: {
+		cssBundle: "data-vorma-css-bundle",
+		/** Marks a managed stylesheet that a preparation loaded and that does not apply until a commit applies it. */
+		cssPreload: "data-vorma-css-preload",
+		linkActiveExact: "data-vorma-active-exact",
+		linkActiveAncestor: "data-vorma-active-ancestor",
+		linkPendingExact: "data-vorma-pending-exact",
+		linkPendingAncestor: "data-vorma-pending-ancestor",
+	},
+	/** A media query that matches no medium, so that a loaded stylesheet does not apply before commit. */
+	unappliedMedia: "not all",
+	headMarkers: {
+		/** The `name` of each `<meta>` element that begins a managed head region. */
+		name: "vorma-head",
+		/** The `content` of the marker that begins each managed head region. */
+		regions: {
+			items: "items",
+			assets: "assets",
+		},
+	},
+	/**
+	 * The data of the comments that bound one raw HTML head item, each followed
+	 * by the item's key: `<!--vorma-raw:KEY-->` before the item's nodes and
+	 * `<!--/vorma-raw:KEY-->` after them.
+	 */
+	rawHtmlMarkers: {
+		start: "vorma-raw:",
+		end: "/vorma-raw:",
+	},
+} as const;
+
+/** Global `Symbol.for(...)` registry keys shared between `vorma-build`'s lazy stylesheet loader and `@vorma/client`. */
+export const STYLESHEET_LINK_SYMBOL_KEYS = {
+	lazyStylesheet: "@vorma/client/lazyStylesheet",
+	applyPreparedStylesheet: "@vorma/client/applyPreparedStylesheet",
+} as const;
+
+/** Global symbols attached to managed `<link>` elements to coordinate lazy imports and prepared stylesheets without enumerable string expandos. */
+export const STYLESHEET_LINK_SYMBOLS = {
+	lazyStylesheet: Symbol.for(STYLESHEET_LINK_SYMBOL_KEYS.lazyStylesheet),
+	applyPreparedStylesheet: Symbol.for(
+		STYLESHEET_LINK_SYMBOL_KEYS.applyPreparedStylesheet,
+	),
+} as const;
+
+/** Persistent names owned by the browser client. */
+export const BROWSER_STATE_PROTOCOL = {
+	historyStateFields: {
+		userState: "vorma-user-state",
+		entryKey: "vorma-entry-key",
+		/** The identifier of the epoch of the entry's position. */
+		entryEpoch: "vorma-entry-epoch",
+		/** The index of the entry's position, which increases with each entry that Vorma pushes in the same epoch. */
+		entryIndex: "vorma-entry-index",
+	},
+	/** Session storage key holding saved scroll positions by history entry key. */
+	scrollStorageKey: "vorma-scroll",
+} as const;
+
+/**
+The markers of Vorma's route pattern language: a segment that starts with the
+dynamic param prefix names a param, a segment that is the splat segment takes
+every remaining path segment, and a trailing index segment in a view pattern
+names its parent path. The server's `vorma-path-wire` crate defines the same
+markers.
+*/
+export const PATTERN_PROTOCOL = {
+	dynamicParamPrefix: ":",
+	splatSegment: "*",
+	indexSegment: "_index",
+} as const;
+
+/** Escaping and reserved-value tokens of Vorma's search-parameter wire grammar. */
+export const SEARCH_WIRE_PROTOCOL = {
+	escapePrefix: "~",
+	keySeparator: ".",
+	escapedTilde: "~0",
+	escapedKeySeparator: "~1",
+	emptyKeySegment: "~2",
+	nullMarker: "~n",
+	emptyArrayMarker: "~a",
+	emptyObjectMarker: "~o",
+	escapedScalarPrefix: "~s",
+} as const;
+
+/** Asset URL and virtual module specifier prefixes shared by the build and client. */
+export const ASSET_PROTOCOL = {
+	defaultUrlPrefix: "/_vorma/",
+	publicAssetSpecifierPrefix: "@public/",
+} as const;
+
+/** Public package entrypoints of `@vorma/client`. */
+export const PACKAGE_SPECIFIERS = {
+	root: "@vorma/client",
+	react: "@vorma/client/react",
+	effectUi: "@vorma/client/effect-ui",
+	adapter: "@vorma/client/adapter",
+	protocol: "@vorma/client/protocol",
+} as const;
+
+/** The module that the build augments with the application's generated types. */
+export const GENERATED_TYPES_PROTOCOL = {
+	moduleSpecifier: PACKAGE_SPECIFIERS.root,
+	interfaceName: "VormaGeneratedTypes",
+} as const;
+
+/** The development runner dispatches these browser events to refresh application data and retire stale CSS caches. */
+export const DEV_CONTROLS_PROTOCOL = {
+	revalidateEvent: "vorma:revalidate",
+	cssLinksEvent: "vorma:css-links",
+} as const;
+
+/** HTTP redirect status code supported by Vorma's client redirect protocol. */
+export type RedirectStatus = (typeof HTTP_PROTOCOL.redirectStatuses)[number];

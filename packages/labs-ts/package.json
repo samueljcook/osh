@@ -1,6 +1,6 @@
 {
 	"name": "labs-ts",
-	"version": "0.0.1-pre.3",
+	"version": "0.0.1-pre.4",
 	"private": true,
 	"release": {
 		"family": "labs",
@@ -22,13 +22,13 @@
 	"files": [
 		"dist/",
 		"src/",
-		"!**/*.tsbuildinfo",
-		"!src/**/tsconfig.json"
+		"!**/*.tsbuildinfo"
 	],
 	"exports": {
 		"./react/resizer": {
 			"types": "./dist/react/resizer/index.d.ts",
-			"import": "./dist/react/resizer/index.js"
+			"import": "./dist/react/resizer/index.js",
+			"default": "./dist/react/resizer/index.js"
 		}
 	},
 	"dependencies": {
@@ -36,10 +36,14 @@
 	},
 	"peerDependencies": {
 		"@types/react": ">=18.0.0",
+		"effect": ">=4.2.0",
 		"react": ">=18.0.0"
 	},
 	"peerDependenciesMeta": {
 		"@types/react": {
+			"optional": true
+		},
+		"effect": {
 			"optional": true
 		},
 		"react": {
@@ -48,8 +52,9 @@
 	},
 	"devDependencies": {
 		"@sjcx/repo-tooling": "workspace:*",
-		"@types/react": "^19.2.18",
-		"react": "19.2.8",
+		"@types/react": "^19.3.3",
+		"effect": "^4.2.0",
+		"react": "19.3.1",
 		"typescript": "^7.0.2"
 	},
 	"sideEffects": false

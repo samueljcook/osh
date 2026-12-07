@@ -112,9 +112,10 @@ impl NativeLeaseCachePublication {
 		let mut tx = wait_final_purpose_work(
 			shared,
 			deadline,
-			bindings
-				.control_pool
-				.begin_registered_transaction(registration, "fleet.native_cache.publication"),
+			bindings.control_pool.begin_registered_transaction(
+				registration,
+				crate::contract::constants::FLEET_NATIVE_CACHE_PUBLICATION_LABEL,
+			),
 		)
 		.await
 		.map_err(|error| Error::new(Cause::Authority(error)))?
@@ -134,11 +135,11 @@ impl NativeLeaseCachePublication {
 			}
 		};
 		finish_pool_owned_write_transaction_and_preserve_rollback_error(
-			"fleet.native_cache.publication",
+			crate::contract::constants::FLEET_NATIVE_CACHE_PUBLICATION_LABEL,
 			tx,
 			result,
 			Error::from_database_error,
-			|_, operation, rollback| Error::from_rollback_failure(operation, rollback),
+			Error::from_rollback_failure,
 		)
 		.await
 	}

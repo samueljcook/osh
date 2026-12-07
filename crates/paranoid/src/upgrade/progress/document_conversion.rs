@@ -16,10 +16,10 @@ use crate::upgrade::policy::UpgradeCompatibilityError;
 use crate::upgrade::policy::document_stage::{
 	BoxedDocumentStageError, DocumentWriterStage, ResolvedDocumentTargets,
 };
-use crate::upgrade::work::document_checkpoint::{
-	DocumentCheckpointContext, DocumentScanProgress, DocumentScanUpdate,
+use crate::upgrade::work::document_checkpoint::DocumentCheckpointContext;
+use crate::upgrade::work::{
+	PgUpgradeStatus, ScanProgress, ScanUpdate, UpgradeWork, UpgradeWorkError,
 };
-use crate::upgrade::work::{PgUpgradeStatus, UpgradeWork, UpgradeWorkError};
 
 use super::{ControlProgressError, PgControlProgressLock};
 use crate::records::postgres::StateStorageError;
@@ -184,15 +184,15 @@ impl PgControlProgressLock<'_, '_> {
 			if !stage.matches_policy(checkpoint.invariant()) {
 				return Err(DocumentConversionPageError::CheckpointInvariantMismatch);
 			}
-			if matches!(checkpoint.progress(), DocumentScanProgress::Scanned { .. }) {
+			if matches!(checkpoint.progress(), ScanProgress::Scanned { .. }) {
 				let observed = self.keep_observed().await?;
 				return Ok(DocumentConversionPageResult { observed, work });
 			}
 		}
 		let after_key = checkpoint
 			.and_then(|checkpoint| match checkpoint.progress() {
-				DocumentScanProgress::Scanning { after_key } => after_key.as_ref(),
-				DocumentScanProgress::Scanned { .. } => {
+				ScanProgress::Scanning { after_key } => after_key.as_ref(),
+				ScanProgress::Scanned { .. } => {
 					unreachable!("completed checkpoint returns before discovery")
 				}
 			})
@@ -235,9 +235,9 @@ impl PgControlProgressLock<'_, '_> {
 			}
 		}
 		let update = if scanned {
-			DocumentScanUpdate::Scanned { last_key }
+			ScanUpdate::Scanned { last_key }
 		} else {
-			DocumentScanUpdate::Advance {
+			ScanUpdate::Advance {
 				after_key: last_key.expect("a full nonzero page has a last key"),
 			}
 		};

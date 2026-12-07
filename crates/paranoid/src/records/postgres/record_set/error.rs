@@ -59,8 +59,6 @@ pub enum RecordSetError {
 	NonCanonicalExtension {
 		identity: Box<PgPlacedRecordIdentity>,
 	},
-	#[error("native placed record attempt boundary failed")]
-	Boundary(#[source] Box<super::super::attempt_boundary::GroupAttemptError>),
 	#[error("native placed record acquisition requires at least one target")]
 	EmptySet,
 	#[error("native placed record storage work failed")]
@@ -83,7 +81,6 @@ impl RecordSetError {
 	pub fn database_error(&self) -> Option<&DatabaseError> {
 		match self {
 			Self::Storage { source, .. } => source.database_error(),
-			Self::Boundary(error) => error.database_error(),
 			Self::Clock(source) => source.database_error(),
 			Self::RejectionCleanup { cleanup_error, .. } => cleanup_error.database_error(),
 			Self::EmptySet
@@ -97,11 +94,5 @@ impl RecordSetError {
 	pub fn commit_outcome_is_unknown(&self) -> bool {
 		self.database_error()
 			.is_some_and(DatabaseError::commit_outcome_is_unknown)
-	}
-}
-
-impl From<super::super::attempt_boundary::GroupAttemptError> for RecordSetError {
-	fn from(source: super::super::attempt_boundary::GroupAttemptError) -> Self {
-		Self::Boundary(Box::new(source))
 	}
 }

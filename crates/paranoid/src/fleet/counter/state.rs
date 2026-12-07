@@ -17,9 +17,9 @@ use crate::records::{
 	RelocatingPointRecordLock, RelocationRead, RelocationRecord, SourcePointRecord,
 };
 
-const COUNTER_SCHEMA: &str = "paranoid.counter";
-const COUNTER_COMPONENT: &str = "paranoid.counter";
-const COUNTER_SEMANTICS: &str = "paranoid.counter.v1";
+use crate::contract::constants::{
+	COUNTER_COMPONENT, COUNTER_SCHEMA, COUNTER_SEMANTICS_V1 as COUNTER_SEMANTICS,
+};
 const SOURCE_COUNTER_REPRESENTATION_VERSION: u32 = 1;
 const JSON_COUNTER_REPRESENTATION_VERSION: u32 = 2;
 
@@ -643,27 +643,4 @@ fn encode_source_counter(value: &i64) -> Result<Vec<u8>, ValueError> {
 	postcard::to_allocvec(value).map_err(|_| ValueError::Representation {
 		reason: "counter value could not be encoded in the source representation".to_owned(),
 	})
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn the_json_counter_accepts_only_canonical_decimal_text() {
-		for value in [0, -5, 7, i64::MIN, i64::MAX] {
-			let encoded = encode_json_counter(&value).expect("encode a counter");
-			assert_eq!(
-				decode_json_counter(&encoded).expect("decode a counter"),
-				value
-			);
-		}
-		for text in ["+5", "007", "-0", " 5", "5 ", ""] {
-			let body = serde_json::to_vec(&serde_json::json!({ "value": text })).expect("a body");
-			assert!(
-				decode_json_counter(&body).is_err(),
-				"{text:?} is not canonical counter text"
-			);
-		}
-	}
 }

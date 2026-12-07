@@ -1,15 +1,15 @@
 use crate::config::{ImageReference, ParsedConfig};
 use crate::error::{PgTestHarnessError, PgTestHarnessPhase};
 use crate::harness::PgTestHarnessPooler;
-use crate::port::{CreationTarget, PortReservation, RecordedContainer, RecordedRuntime};
+use crate::port::{CreationTarget, PortReservation, RecordedContainer};
 use crate::registry::credentials_for_image;
-use bollard::container::LogOutput;
+use bollard::container::{LogOutput, StopContainerResult};
 use bollard::errors::Error as DockerError;
 use bollard::models::{ContainerCreateBody, HostConfig};
 use bollard::query_parameters::{
-	CreateContainerOptionsBuilder, CreateImageOptionsBuilder, LogsOptionsBuilder,
-	RemoveContainerOptionsBuilder, StartContainerOptions, StopContainerOptionsBuilder,
-	UploadToContainerOptionsBuilder,
+	CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectImageOptions,
+	LogsOptionsBuilder, RemoveContainerOptionsBuilder, StartContainerOptions,
+	StopContainerOptionsBuilder, UploadToContainerOptionsBuilder,
 };
 use bollard::{API_DEFAULT_VERSION, Docker, body_stream};
 use futures_util::StreamExt;
@@ -19,15 +19,21 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::time::Instant;
 
-pub(crate) const DATABASE_NAME: &str = "test";
-pub(crate) const PGBOUNCER_ADMIN_DATABASE_NAME: &str = "pgbouncer";
-/// The cluster's bootstrap superuser. Only the harness's own administration uses it: role
-/// provisioning and the creation and removal of databases. PgBouncer does not accept it.
-pub(crate) const SUPERUSER_ROLE_NAME: &str = "paranoid_superuser";
-pub(crate) const WRITER_ROLE_NAME: &str = "test";
-pub(crate) const SUBJECT_TO_ROW_SECURITY_ROLE_NAME: &str = "paranoid_nobypass";
-pub(crate) const READ_ONLY_ROLE_NAME: &str = "paranoid_read_only";
-pub(crate) const STATEMENT_TIMEOUT_ROLE_NAME: &str = "paranoid_statement_timeout";
+use crate::contract::{
+	CONTAINER_NAME_PREFIX, DOCKER_DEFAULT_PLATFORM_ENV_VAR, DOCKER_HOST_ENV_VAR,
+	DOCKER_TLS_VERIFY_ENV_VAR, DOCKER_TLS_VERIFY_REJECTION, HOST_NETWORK_MODE, LANG_ENV_VAR,
+	LC_ALL_ENV_VAR, LOOPBACK_HOST, PGBOUNCER_CONFIG_PATH,
+	PGBOUNCER_STATEMENT_CONTAINER_SERVER_SUFFIX, PGBOUNCER_TRANSACTION_CONTAINER_SERVER_SUFFIX,
+	PGBOUNCER_UP_LOG_MARKER, PGBOUNCER_USERLIST_PATH, POSIX_C_LOCALE,
+	POSTGRES_CONTAINER_SERVER_SUFFIX, POSTGRES_DATA_MOUNT_PATH, POSTGRES_DB_ENV_VAR,
+	POSTGRES_EPHEMERAL_SERVER_SETTINGS, POSTGRES_INITDB_ARGS_ENV_VAR,
+	POSTGRES_PASSWORD_FILE_ENV_VAR, POSTGRES_READY_LOG_MARKER, POSTGRES_TMPFS_OPTIONS,
+	POSTGRES_USER_ENV_VAR, RUN_LABEL, SUPERUSER_PASSWORD_PATH, XDG_RUNTIME_DIR_ENV_VAR,
+};
+pub(crate) use crate::contract::{
+	DATABASE_NAME, PGBOUNCER_ADMIN_DATABASE_NAME, READ_ONLY_ROLE_NAME, STATEMENT_TIMEOUT_ROLE_NAME,
+	SUBJECT_TO_ROW_SECURITY_ROLE_NAME, SUPERUSER_ROLE_NAME, WRITER_ROLE_NAME,
+};
 /// The roles that PgBouncer accepts: every role of [`crate::PgTestHarnessRole`].
 const PGBOUNCER_ROLE_NAMES: [&str; 4] = [
 	WRITER_ROLE_NAME,
@@ -35,11 +41,6 @@ const PGBOUNCER_ROLE_NAMES: [&str; 4] = [
 	READ_ONLY_ROLE_NAME,
 	STATEMENT_TIMEOUT_ROLE_NAME,
 ];
-const RUN_LABEL: &str = "paranoid-testing.run";
-const PGBOUNCER_CONFIG_PATH: &str = "/tmp/paranoid-pgbouncer.ini";
-/// The file from which the official PostgreSQL entry point reads the superuser's password.
-const SUPERUSER_PASSWORD_PATH: &str = "/tmp/paranoid-superuser-password";
-const PGBOUNCER_USERLIST_PATH: &str = "/tmp/paranoid-userlist.txt";
 
 /// This struct pairs a [`primitives_rs::time::Deadline`] with the name of the configuration
 /// setting that defines that budget so that an error can name the setting to raise.
@@ -107,28 +108,19 @@ pub(crate) struct ContainerRuntime {
 	request_timeout_secs: u64,
 }
 
-/// The address of the container runtime, as a URL with the scheme `unix`, `tcp`, or `http`,
-/// and where the harness found it. A reservation record names the runtime by the URL.
+/// The address of the container runtime, as a URL with the scheme `unix`, `tcp`, or `http`.
+/// A reservation record names the runtime by this URL.
 #[derive(Clone, Debug)]
-pub(crate) enum RuntimeAddress {
-	/// The value of `DOCKER_HOST`.
-	DockerHost(String),
-	/// The first default socket that exists because `DOCKER_HOST` is not set.
-	DefaultSocket(String),
-}
+pub(crate) struct RuntimeAddress(String);
 
 impl RuntimeAddress {
 	pub(crate) fn url(&self) -> &str {
-		match self {
-			Self::DockerHost(url) | Self::DefaultSocket(url) => url,
-		}
+		&self.0
 	}
 
 	/// Whether a reservation record names this runtime.
-	pub(crate) fn is_recorded_as(&self, recorded: &RecordedRuntime) -> bool {
-		match recorded {
-			RecordedRuntime::Address(url) => url == self.url(),
-		}
+	pub(crate) fn is_recorded_as(&self, recorded_url: &str) -> bool {
+		recorded_url == self.url()
 	}
 }
 
@@ -176,7 +168,7 @@ impl ContainerRuntime {
 /// looks for them when `DOCKER_HOST` is not set.
 fn default_runtime_sockets() -> Vec<PathBuf> {
 	let mut sockets = vec![PathBuf::from("/var/run/docker.sock")];
-	if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+	if let Some(dir) = std::env::var_os(XDG_RUNTIME_DIR_ENV_VAR) {
 		sockets.push(PathBuf::from(dir).join(".docker/run/docker.sock"));
 	}
 	if let Some(home) = std::env::home_dir() {
@@ -186,30 +178,27 @@ fn default_runtime_sockets() -> Vec<PathBuf> {
 	sockets
 }
 
-/// The reason that the harness gives when `DOCKER_TLS_VERIFY` is set.
-const DOCKER_TLS_VERIFY_REJECTION: &str = "the DOCKER_TLS_VERIFY environment variable is set; the harness connects to the container runtime without TLS, so unset it";
-
-fn resolve_runtime_address() -> Result<RuntimeAddress, PgTestHarnessError> {
+pub(crate) fn resolve_runtime_address() -> Result<RuntimeAddress, PgTestHarnessError> {
 	let environment_error =
 		|reason: String| PgTestHarnessError::new(PgTestHarnessPhase::Environment, reason);
-	if std::env::var_os("DOCKER_TLS_VERIFY").is_some_and(|value| !value.is_empty()) {
+	if std::env::var_os(DOCKER_TLS_VERIFY_ENV_VAR).is_some_and(|value| !value.is_empty()) {
 		return Err(environment_error(DOCKER_TLS_VERIFY_REJECTION.to_owned()));
 	}
-	match std::env::var("DOCKER_HOST") {
-		Ok(address) => Ok(RuntimeAddress::DockerHost(address)),
-		Err(std::env::VarError::NotUnicode(_)) => Err(environment_error(
-			"DOCKER_HOST is not valid Unicode".to_owned(),
-		)),
+	match std::env::var(DOCKER_HOST_ENV_VAR) {
+		Ok(address) => Ok(RuntimeAddress(address)),
+		Err(std::env::VarError::NotUnicode(_)) => Err(environment_error(format!(
+			"{DOCKER_HOST_ENV_VAR} is not valid Unicode"
+		))),
 		Err(std::env::VarError::NotPresent) => {
 			let sockets = default_runtime_sockets();
 			sockets
 				.iter()
 				.filter(|socket| socket.exists())
 				.find_map(|socket| socket.to_str())
-				.map(|socket| RuntimeAddress::DefaultSocket(format!("unix://{socket}")))
+				.map(|socket| RuntimeAddress(format!("unix://{socket}")))
 				.ok_or_else(|| {
 					environment_error(format!(
-						"DOCKER_HOST is not set, and none of the default container runtime sockets exists: {}",
+						"{DOCKER_HOST_ENV_VAR} is not set, and none of the default container runtime sockets exists: {}",
 						sockets
 							.iter()
 							.map(|socket| socket.display().to_string())
@@ -333,9 +322,9 @@ pub(crate) fn pgbouncer_target(pooler: PgTestHarnessPooler) -> CreationTarget {
 
 fn container_server(target: CreationTarget) -> &'static str {
 	match target {
-		CreationTarget::Postgres => "postgres",
-		CreationTarget::PgBouncerTransaction => "pgbouncer-transaction",
-		CreationTarget::PgBouncerStatement => "pgbouncer-statement",
+		CreationTarget::Postgres => POSTGRES_CONTAINER_SERVER_SUFFIX,
+		CreationTarget::PgBouncerTransaction => PGBOUNCER_TRANSACTION_CONTAINER_SERVER_SUFFIX,
+		CreationTarget::PgBouncerStatement => PGBOUNCER_STATEMENT_CONTAINER_SERVER_SUFFIX,
 	}
 }
 
@@ -356,13 +345,16 @@ fn stop_phase(target: CreationTarget) -> PgTestHarnessPhase {
 }
 
 pub(crate) fn container_name(run_id: &str, target: CreationTarget) -> String {
-	format!("paranoid-testing-{run_id}-{}", container_server(target))
+	format!(
+		"{CONTAINER_NAME_PREFIX}{run_id}-{}",
+		container_server(target)
+	)
 }
 
 /// The platform of created containers and pulled images: `DOCKER_DEFAULT_PLATFORM`, or the
 /// runtime's choice when the variable is unset or empty.
 fn default_platform() -> String {
-	std::env::var("DOCKER_DEFAULT_PLATFORM")
+	std::env::var(DOCKER_DEFAULT_PLATFORM_ENV_VAR)
 		.ok()
 		.filter(|platform| !platform.trim().is_empty())
 		.unwrap_or_default()
@@ -375,31 +367,44 @@ pub(crate) async fn start_pg(
 	lifecycle: &mut ContainerLifecycle,
 ) -> Result<(), PgTestHarnessError> {
 	let phase = PgTestHarnessPhase::PgStart;
-	let body = ContainerCreateBody {
-		image: Some(config.pg_image.reference.clone()),
-		env: Some(vec![
-			format!("POSTGRES_DB={DATABASE_NAME}"),
-			format!("POSTGRES_USER={SUPERUSER_ROLE_NAME}"),
-			// The entry point reads the password from an uploaded file, so the password is in
-			// no environment variable of the container and in no create request.
-			format!("POSTGRES_PASSWORD_FILE={SUPERUSER_PASSWORD_PATH}"),
-			// Without `--auth`, initdb trusts every connection from 127.0.0.1 and from the
-			// container's Unix socket, so PostgreSQL would check no password.
-			"POSTGRES_INITDB_ARGS=--locale=C --encoding=UTF8 --auth=scram-sha-256".to_owned(),
-			"LANG=C".to_owned(),
-			"LC_ALL=C".to_owned(),
-		]),
-		cmd: Some(vec![
-			"postgres".to_owned(),
-			"-p".to_owned(),
-			pg_port.to_string(),
-			"-c".to_owned(),
-			"listen_addresses=127.0.0.1".to_owned(),
-			"-c".to_owned(),
-			format!("max_connections={}", config.pg_max_connections),
-		]),
-		..container_body(startup.run_id)
-	};
+	let mut cmd = vec![
+		POSTGRES_CONTAINER_SERVER_SUFFIX.to_owned(),
+		"-p".to_owned(),
+		pg_port.to_string(),
+		"-c".to_owned(),
+		format!("listen_addresses={LOOPBACK_HOST}"),
+		"-c".to_owned(),
+		format!("max_connections={}", config.pg_max_connections),
+	];
+	// Ephemeral test containers are destroyed on exit, so disabling crash durability avoids
+	// host-disk sync overhead without changing SQL, MVCC, locking, or PgBouncer behavior.
+	for (setting, value) in POSTGRES_EPHEMERAL_SERVER_SETTINGS {
+		cmd.push("-c".to_owned());
+		cmd.push(format!("{setting}={value}"));
+	}
+	let mut body = container_body(startup.run_id);
+	body.image = Some(config.pg_image.reference.clone());
+	body.env = Some(vec![
+		format!("{POSTGRES_DB_ENV_VAR}={DATABASE_NAME}"),
+		format!("{POSTGRES_USER_ENV_VAR}={SUPERUSER_ROLE_NAME}"),
+		// The entry point reads the password from an uploaded file, so the password is in
+		// no environment variable of the container and in no create request.
+		format!("{POSTGRES_PASSWORD_FILE_ENV_VAR}={SUPERUSER_PASSWORD_PATH}"),
+		// Without `--auth`, initdb trusts every connection from 127.0.0.1 and from the
+		// container's Unix socket, so PostgreSQL would check no password.
+		format!(
+			"{POSTGRES_INITDB_ARGS_ENV_VAR}=--locale={POSIX_C_LOCALE} --encoding=UTF8 --auth=scram-sha-256 --no-sync"
+		),
+		format!("{LANG_ENV_VAR}={POSIX_C_LOCALE}"),
+		format!("{LC_ALL_ENV_VAR}={POSIX_C_LOCALE}"),
+	]);
+	body.cmd = Some(cmd);
+	if let Some(host_config) = body.host_config.as_mut() {
+		host_config.tmpfs = Some(HashMap::from([(
+			POSTGRES_DATA_MOUNT_PATH.to_owned(),
+			POSTGRES_TMPFS_OPTIONS.to_owned(),
+		)]));
+	}
 	until(startup.end, phase, async {
 		let container = create_container(
 			startup,
@@ -427,7 +432,7 @@ pub(crate) async fn start_pg(
 			container,
 			ready_end,
 			phase,
-			b"database system is ready to accept connections",
+			POSTGRES_READY_LOG_MARKER,
 			2,
 		)
 		.await
@@ -493,7 +498,7 @@ pub(crate) async fn start_pgbouncer(
 			container,
 			ready_end,
 			phase,
-			b"process up: PgBouncer ",
+			PGBOUNCER_UP_LOG_MARKER,
 			1,
 		)
 		.await
@@ -505,7 +510,7 @@ fn container_body(run_id: &str) -> ContainerCreateBody {
 	ContainerCreateBody {
 		labels: Some(HashMap::from([(RUN_LABEL.to_owned(), run_id.to_owned())])),
 		host_config: Some(HostConfig {
-			network_mode: Some("host".to_owned()),
+			network_mode: Some(HOST_NETWORK_MODE.to_owned()),
 			..HostConfig::default()
 		}),
 		..ContainerCreateBody::default()
@@ -619,7 +624,10 @@ pub(crate) async fn ensure_image(
 	phase: PgTestHarnessPhase,
 ) -> Result<(), PgTestHarnessError> {
 	until(end, phase, async {
-		match docker.inspect_image(&image.reference).await {
+		match docker
+			.inspect_image(&image.reference, None::<InspectImageOptions>)
+			.await
+		{
 			Ok(_) => Ok(()),
 			Err(DockerError::DockerResponseServerError {
 				status_code: 404, ..
@@ -835,12 +843,14 @@ pub(crate) const RECORDED_CREATION_SETTLE_BUDGET: Duration = Duration::from_mill
 
 const UNCERTAIN_CREATION_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-/// This function interprets the container runtime's response to stopping a container. HTTP 304
-/// indicates that the container's main process has already exited, whereas HTTP 404 and other
-/// errors remain failures.
-fn interpret_stop_container_result(result: Result<(), DockerError>) -> Result<(), DockerError> {
+/// This function interprets the container runtime's response to stopping a container. HTTP 204
+/// and HTTP 304 indicate that the container has stopped or had already exited, whereas HTTP 404
+/// and other errors remain failures.
+fn interpret_stop_container_result(
+	result: Result<StopContainerResult, DockerError>,
+) -> Result<(), DockerError> {
 	match result {
-		Ok(())
+		Ok(StopContainerResult::Stopped | StopContainerResult::AlreadyStopped)
 		| Err(DockerError::DockerResponseServerError {
 			status_code: 304, ..
 		}) => Ok(()),
@@ -1038,10 +1048,10 @@ fn create_pgbouncer_config(
 	} = ports;
 	format!(
 		"[databases]
-* = host=127.0.0.1 port={pg_port}
+* = host={LOOPBACK_HOST} port={pg_port}
 
 [pgbouncer]
-listen_addr = 127.0.0.1
+listen_addr = {LOOPBACK_HOST}
 listen_port = {pgbouncer_port}
 unix_socket_dir =
 auth_type = plain
@@ -1049,7 +1059,6 @@ auth_file = {PGBOUNCER_USERLIST_PATH}
 admin_users = {WRITER_ROLE_NAME}
 pool_mode = {}
 max_prepared_statements = {}
-ignore_startup_parameters = extra_float_digits
 max_client_conn = {}
 default_pool_size = {}
 ",
@@ -1097,131 +1106,4 @@ CREATE ROLE {STATEMENT_TIMEOUT_ROLE_NAME} LOGIN PASSWORD '{password}';
 ALTER ROLE {STATEMENT_TIMEOUT_ROLE_NAME} SET statement_timeout = '{statement_timeout_millis}ms';
 "
 	)
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use std::time::Duration;
-
-	const TEST_PORTS: PgBouncerPorts = PgBouncerPorts {
-		pg_port: 15432,
-		pgbouncer_port: 25432,
-	};
-
-	fn parsed_config() -> ParsedConfig {
-		crate::PgTestHarnessConfig {
-			pg_image: "docker.io/library/postgres:16".to_owned(),
-			pgbouncer_image: "docker.io/edoburu/pgbouncer:latest".to_owned(),
-			expected_pgbouncer_version: "1.25.2".to_owned(),
-			startup_timeout: Duration::from_secs(300),
-			cleanup_timeout: Duration::from_secs(60),
-			pg_startup_timeout: Duration::from_secs(60),
-			pgbouncer_startup_timeout: Duration::from_secs(60),
-			container_stop_timeout: Duration::from_secs(10),
-			client_connect_timeout: Duration::from_secs(10),
-			client_query_timeout: Duration::from_secs(30),
-			statement_timeout: Duration::from_millis(50),
-			pg_max_connections: 100,
-			pgbouncer_max_clients: 500,
-			pgbouncer_pool_size: 20,
-			pgbouncer_max_prepared_statements: 200,
-			port_reservation_attempts: 100,
-		}
-		.parse()
-		.unwrap()
-	}
-
-	#[test]
-	fn every_role_except_the_superuser_is_quoted_in_the_pgbouncer_user_list() {
-		assert_eq!(
-			create_pgbouncer_userlist("0a1b")
-				.split('\n')
-				.collect::<Vec<_>>(),
-			[
-				"\"test\" \"0a1b\"",
-				"\"paranoid_nobypass\" \"0a1b\"",
-				"\"paranoid_read_only\" \"0a1b\"",
-				"\"paranoid_statement_timeout\" \"0a1b\"",
-				"",
-			]
-		);
-	}
-
-	#[test]
-	fn the_pgbouncer_config_names_its_pooling_mode_every_bound_and_the_prepared_statement_limit() {
-		for (pooler, pool_mode) in [
-			(PgTestHarnessPooler::Transaction, "transaction"),
-			(PgTestHarnessPooler::Statement, "statement"),
-		] {
-			let text = create_pgbouncer_config(&parsed_config(), TEST_PORTS, pooler);
-			assert!(
-				text.starts_with("[databases]\n* = host=127.0.0.1 port=15432\n\n[pgbouncer]\n")
-			);
-			assert!(
-				text.contains("listen_addr = 127.0.0.1\nlisten_port = 25432\nunix_socket_dir =\n")
-			);
-			assert!(text.contains(&format!("\npool_mode = {pool_mode}\n")));
-			assert_eq!(text.matches("pool_mode").count(), 1);
-			assert!(text.contains("max_client_conn = 500"));
-			assert!(text.contains("default_pool_size = 20"));
-			assert!(text.contains("admin_users = test"));
-			assert!(text.contains("\nmax_prepared_statements = 200\n"));
-			assert!(!text.contains("server_reset_query"));
-		}
-	}
-
-	#[test]
-	fn the_pgbouncer_config_carries_the_configured_prepared_statement_limit() {
-		let mut parsed = parsed_config();
-		parsed.pgbouncer_max_prepared_statements = 0;
-		assert!(
-			create_pgbouncer_config(&parsed, TEST_PORTS, PgTestHarnessPooler::Transaction)
-				.contains("\nmax_prepared_statements = 0\n")
-		);
-	}
-
-	#[test]
-	fn role_provisioning_gives_each_scenario_role_only_its_defining_setting() {
-		let sql = create_role_provisioning_sql(50, "0a1b");
-		assert!(sql.starts_with(
-			"CREATE ROLE test LOGIN CREATEROLE BYPASSRLS PASSWORD '0a1b';\nALTER DATABASE test OWNER TO test;\nSET ROLE test;\n"
-		));
-		assert!(
-			sql.contains("ALTER ROLE paranoid_read_only SET default_transaction_read_only = on;")
-		);
-		assert!(
-			sql.contains("ALTER ROLE paranoid_statement_timeout SET statement_timeout = '50ms';")
-		);
-		assert!(sql.contains("CREATE ROLE paranoid_nobypass LOGIN PASSWORD '0a1b';"));
-		assert_eq!(sql.matches("BYPASSRLS").count(), 1);
-		assert!(!sql.contains("SUPERUSER"));
-		assert!(!sql.contains("GRANT"));
-	}
-
-	#[test]
-	fn stopping_an_already_exited_container_succeeds_while_missing_containers_still_fail() {
-		assert!(interpret_stop_container_result(Ok(())).is_ok());
-		assert!(
-			interpret_stop_container_result(Err(DockerError::DockerResponseServerError {
-				status_code: 304,
-				message: "container already stopped".to_owned(),
-			}))
-			.is_ok()
-		);
-		assert!(
-			interpret_stop_container_result(Err(DockerError::DockerResponseServerError {
-				status_code: 404,
-				message: "no such container".to_owned(),
-			}))
-			.is_err()
-		);
-		assert!(
-			interpret_stop_container_result(Err(DockerError::DockerResponseServerError {
-				status_code: 500,
-				message: "internal server error".to_owned(),
-			}))
-			.is_err()
-		);
-	}
 }

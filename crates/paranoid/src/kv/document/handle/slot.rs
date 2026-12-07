@@ -31,8 +31,10 @@ impl<T, C, P> PgDocument<'_, T, C, P> {
 			return Ok(DocumentSlotResult::Empty);
 		}
 		let keys = request.keys_in_input_order();
-		let result =
-			run_transaction_write(database, "db.native_document.acquire_slot", async |tx| {
+		let result = run_transaction_write(
+			database,
+			crate::contract::constants::DB_NATIVE_DOCUMENT_ACQUIRE_SLOT_LABEL,
+			async |tx| {
 				self.admission
 					.execute_write_with_contracts(tx, async |contracts, tx| {
 						let producer = contracts
@@ -110,8 +112,9 @@ impl<T, C, P> PgDocument<'_, T, C, P> {
 					})
 					.await
 					.map_err(Cause::from_operation)?
-			})
-			.await;
+			},
+		)
+		.await;
 		result.map_err(|source| {
 			PgDocumentManyError::new(PgDocumentManyErrorFields {
 				scope: self.declaration.identity(),

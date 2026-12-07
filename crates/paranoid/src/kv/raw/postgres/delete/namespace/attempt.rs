@@ -11,14 +11,14 @@ use super::super::{
 use super::collection::{self, CollectionFields};
 use super::error::{RawNamespaceRejectionError, RawNamespaceRetryReasonError};
 use super::{RawNamespaceDeletionFields, RawNamespaceStorageError};
+use crate::contract::constants::DB_STATE_STORAGE_RAW_NAMESPACE_ACQUIRE_NATIVE_LABEL as ACQUIRE_NATIVE_LABEL;
+use crate::contract::constants::DB_STATE_STORAGE_RAW_NAMESPACE_ACQUIRE_SOURCE_LABEL as ACQUIRE_SOURCE_LABEL;
 use crate::kv::raw::model::delete::RecordDeleteContention;
 use crate::kv::raw::model::namespace::{
 	RecordSelectionDeleteResult, RecordSelectionDeleteResultFields,
 };
 use crate::records::RecordIdentity;
 use std::collections::BTreeSet;
-const ACQUIRE_NATIVE_LABEL: &str = "db.state_storage.raw_namespace.acquire_native";
-const ACQUIRE_SOURCE_LABEL: &str = "db.state_storage.raw_namespace.acquire_source";
 pub(super) async fn delete(
 	fields: RawNamespaceDeletionFields<'_, '_>,
 ) -> Result<RecordSelectionDeleteResult, RawNamespaceStorageError> {

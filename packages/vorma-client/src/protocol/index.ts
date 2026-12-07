@@ -1,17 +1,21 @@
 /**
  * Shared Vorma wire protocol vocabulary and route pattern encoding. This entry
- * does not depend on `effect` or a DOM environment.
+ * uses only lightweight `effect/Result` values and does not depend on the
+ * Effect fiber runtime or a DOM environment.
  */
 
 export {
+	ASSET_PROTOCOL,
 	DEV_CONTROLS_PROTOCOL,
 	DOCUMENT_PROTOCOL,
 	GENERATED_TYPES_PROTOCOL,
 	HTTP_PROTOCOL,
+	PACKAGE_SPECIFIERS,
 	PATTERN_PROTOCOL,
-} from "./constants.js";
+	SEARCH_WIRE_PROTOCOL,
+} from "./contract.ts";
 export {
 	encodeRoutePattern,
 	formatPathWireError,
 	type PathWireError,
-} from "./path.js";
+} from "./path.ts";

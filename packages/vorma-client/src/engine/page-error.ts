@@ -1,6 +1,6 @@
-import { callWithResult } from "primitives-ts/results";
-import type { PageError } from "../protocol/results.js";
-import type { ServerFailure } from "../protocol/wire.js";
+import * as Result from "effect/Result";
+import type { ServerFailure } from "../protocol/wire.ts";
+import type { PageError } from "./types.ts";
 
 const GENERIC_CLIENT_MSG = "An unexpected error occurred.";
 
@@ -9,7 +9,7 @@ function readBrowserFailureFields(cause: unknown): {
 	readonly status: number;
 	readonly clientMsg: string;
 } {
-	const fields = callWithResult(() => {
+	const fields = Result.try(() => {
 		if (
 			typeof cause !== "object" ||
 			cause === null ||
@@ -23,8 +23,8 @@ function readBrowserFailureFields(cause: unknown): {
 			? { status, clientMsg }
 			: undefined;
 	});
-	if (fields.kind === "ok" && fields.value !== undefined) {
-		return fields.value;
+	if (Result.isSuccess(fields) && fields.success !== undefined) {
+		return fields.success;
 	}
 	return { status: 500, clientMsg: GENERIC_CLIENT_MSG };
 }
@@ -48,6 +48,7 @@ export function toServerPageError(failure: ServerFailure): PageError {
 	}
 }
 
+/** Converts a browser client-loader or render failure into a normalized `PageError`. */
 export function toBrowserPageError(
 	input:
 		| {

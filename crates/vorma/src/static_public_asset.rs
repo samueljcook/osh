@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use http::HeaderMap;
+use http::{HeaderMap, HeaderValue};
 use http_body::{Body, Frame, SizeHint};
 use primitives_rs::http::file_bodies::{FileBody, FileBodyConfig};
 use primitives_rs::http::media_types::find_media_type_by_extension;
@@ -16,12 +16,10 @@ use primitives_rs::http::range_requests::{
 	ByteRange, RangeLimits, RangeRepresentation, RangeSelection, select_byte_ranges,
 };
 use tokio::fs::File;
+use vorma_path_wire::contract::UNKNOWN_CONTENT_TYPE;
 
 /// The maximum number of bytes in one frame of a streamed file.
 const MAX_FRAME_SIZE: NonZeroUsize = NonZeroUsize::new(64 * 1024).unwrap();
-
-/// The content type of a file with an extension that has no registered media type.
-const UNKNOWN_CONTENT_TYPE: &str = "application/octet-stream";
 
 /// The body of a response from [`StaticPublicAssetsService`](crate::StaticPublicAssetsService).
 ///
@@ -112,11 +110,10 @@ impl Body for StaticPublicAssetBody {
 }
 
 /// The content type of a file, from its name's extension.
-pub(crate) fn read_content_type(file_name: &str) -> String {
-	find_media_type_by_extension(Path::new(file_name)).map_or_else(
-		|| UNKNOWN_CONTENT_TYPE.to_owned(),
-		|media_type| media_type.as_str().to_owned(),
-	)
+pub(crate) fn read_content_type(file_name: &str) -> HeaderValue {
+	find_media_type_by_extension(Path::new(file_name))
+		.and_then(|media_type| HeaderValue::from_str(media_type.as_str()).ok())
+		.unwrap_or_else(|| HeaderValue::from_static(UNKNOWN_CONTENT_TYPE))
 }
 
 /// A run of a file's bytes that a `GET` answer sends: `length` bytes from
@@ -148,9 +145,8 @@ pub(crate) enum StaticPublicAssetAnswer {
 /// The layer sends at most one range, so a `Range` header with several
 /// satisfiable ranges gets the whole file, which RFC 9110 section 14.2
 /// permits, and so does a list of byte ranges for an empty file, which no
-/// range overlaps. A `bytes` header that is not a list of byte ranges, and a
-/// request with several `Range` header lines, get `416`, as Go's
-/// `http.FileServer` answers a header that is not a list of byte ranges.
+/// A `bytes` header that is not a list of byte ranges, and a request with
+/// several `Range` header lines, receive `416`.
 pub(crate) fn decide_static_public_asset_answer(
 	headers: &HeaderMap,
 	length: u64,

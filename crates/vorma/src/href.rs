@@ -11,17 +11,15 @@ use std::fmt;
 use std::sync::Arc;
 
 use http::Method;
+use primitives_rs::path_matcher::{Pattern, Segment};
 use serde_json::{Map, Value};
-use vorma_path_wire::{
-	DYNAMIC_PARAM_PREFIX, INDEX_SEGMENT, SPLAT_SEGMENT, canonicalize_pattern, encode_path_segment,
-};
+use vorma_path_wire::contract::VIEW_PAYLOAD_QUERY_KEY;
+use vorma_path_wire::encode_path_segment;
 
 use crate::outcome::{RedirectingApiEndpoint, ResolveTarget};
 use crate::plan::{ApiEndpointNode, ClassifiedRequest, CurrentPlan, Plan, ViewNode};
 use crate::result::{ApiEndpointTarget, PageTarget, RedirectStatus};
-use crate::search::{
-	PermittedStrings, QueryIndex, SearchShape, VIEW_PAYLOAD_QUERY_KEY, serialize_search_params,
-};
+use crate::search::{PermittedStrings, QueryIndex, SearchShape, serialize_search_params};
 
 /// Turns page targets into hrefs. Every handler context has one as
 /// `page_hrefs`, and [`LoadedApp::page_hrefs`](crate::LoadedApp::page_hrefs)
@@ -67,9 +65,8 @@ impl PageHrefs {
 	/// spells such entries is invalid. An array in the search input can hold
 	/// only scalars and null, because the href repeats the array's key for each
 	/// item and has no key for an item's own items or fields. The search input
-	/// cannot have the key `vorma-json`, and, while Vercel skew protection is
-	/// on, the key `dpl`, because the server removes these keys from a page's
-	/// query. Path segments and search parameters get Vorma's encoding, and
+	/// cannot have the key `vorma-json` because the server removes that key
+	/// from a page's query. Path segments and search parameters get Vorma's encoding, and
 	/// the hash gets the URL standard's fragment encoding. The path that the
 	/// target builds must reach the target's own page: when another page
 	/// pattern or a `GET` API endpoint is more specific for that path, such as
@@ -144,7 +141,6 @@ impl std::error::Error for HrefError {}
 /// a request read.
 pub(crate) struct CurrentPlanTargetResolver<State> {
 	pub(crate) plan: Arc<CurrentPlan<State>>,
-	pub(crate) reserved_deployment_query_key: Option<String>,
 }
 
 impl<State: Send + Sync + 'static> ResolveTarget for CurrentPlanTargetResolver<State> {
@@ -152,7 +148,7 @@ impl<State: Send + Sync + 'static> ResolveTarget for CurrentPlanTargetResolver<S
 		self.plan
 			.read_serving_plan()
 			.map_err(|error| error.to_string())?
-			.resolve_page_target(target, self.reserved_deployment_query_key.as_deref())
+			.resolve_page_target(target)
 	}
 
 	fn resolve_api_endpoint_target(
@@ -164,25 +160,18 @@ impl<State: Send + Sync + 'static> ResolveTarget for CurrentPlanTargetResolver<S
 		self.plan
 			.read_serving_plan()
 			.map_err(|error| error.to_string())?
-			.resolve_api_endpoint_target(
-				redirecting,
-				target,
-				status,
-				self.reserved_deployment_query_key.as_deref(),
-			)
+			.resolve_api_endpoint_target(redirecting, target, status)
 	}
 }
 
 /// Resolves the targets of one request with the plan that the request uses.
 pub(crate) struct PlanTargetResolver<State> {
 	pub(crate) plan: Arc<Plan<State>>,
-	pub(crate) reserved_deployment_query_key: Option<String>,
 }
 
 impl<State: Send + Sync + 'static> ResolveTarget for PlanTargetResolver<State> {
 	fn resolve_page_target(&self, target: &PageTarget) -> Result<String, String> {
-		self.plan
-			.resolve_page_target(target, self.reserved_deployment_query_key.as_deref())
+		self.plan.resolve_page_target(target)
 	}
 
 	fn resolve_api_endpoint_target(
@@ -191,31 +180,22 @@ impl<State: Send + Sync + 'static> ResolveTarget for PlanTargetResolver<State> {
 		target: &ApiEndpointTarget,
 		status: RedirectStatus,
 	) -> Result<String, String> {
-		self.plan.resolve_api_endpoint_target(
-			redirecting,
-			target,
-			status,
-			self.reserved_deployment_query_key.as_deref(),
-		)
+		self.plan
+			.resolve_api_endpoint_target(redirecting, target, status)
 	}
 }
 
 impl<State> Plan<State> {
-	/// The href of a page target. While deployment skew protection reserves a
-	/// query key, the target's search input cannot use it because the server
-	/// removes it from a page's query.
-	fn resolve_page_target(
-		&self,
-		target: &PageTarget,
-		reserved_deployment_query_key: Option<&str>,
-	) -> Result<String, String> {
+	/// The href of a page target.
+	fn resolve_page_target(&self, target: &PageTarget) -> Result<String, String> {
 		let node = self
 			.find_view_node(target.pattern)
 			.ok_or_else(|| "no view loader or view declares this pattern".to_owned())?;
-		let search_entries = resolve_search(node, target, reserved_deployment_query_key)?;
+		let search_entries = resolve_search(node, target)?;
 		let parts = HrefParts {
 			kind: PatternKind::View,
-			pattern: &node.pattern,
+			compiled_pattern: node.compiled_pattern.as_pattern(),
+			pattern: node.pattern,
 			params: &target.params,
 			splat_values: &target.splat_values,
 			search_entries,
@@ -227,14 +207,12 @@ impl<State> Plan<State> {
 		Ok(href)
 	}
 
-	/// The href of an endpoint target. While deployment skew protection
-	/// reserves a query key, the target's search input cannot use it.
+	/// The href of an endpoint target.
 	fn resolve_api_endpoint_target(
 		&self,
 		redirecting: &RedirectingApiEndpoint,
 		target: &ApiEndpointTarget,
 		status: RedirectStatus,
-		reserved_deployment_query_key: Option<&str>,
 	) -> Result<String, String> {
 		let follow_up = follow_up_method(status, &redirecting.method);
 		let node = self
@@ -269,10 +247,11 @@ impl<State> Plan<State> {
 			}
 			Vec::new()
 		} else {
-			resolve_api_endpoint_search(node, target, reserved_deployment_query_key)?
+			resolve_api_endpoint_search(node, target)?
 		};
 		let parts = HrefParts {
 			kind: PatternKind::ApiEndpoint,
+			compiled_pattern: node.compiled_pattern.as_pattern(),
 			pattern: node.declaration.pattern,
 			params: &target.params,
 			splat_values: &target.splat_values,
@@ -311,9 +290,7 @@ impl<State> Plan<State> {
 			)),
 			Ok(Some(ClassifiedRequest::View { positions })) => Err(format!(
 				"the path {path:?} belongs to the view pattern {:?}",
-				positions
-					.last()
-					.map_or("", |leaf| leaf.node.pattern.as_str())
+				positions.last().map_or("", |leaf| leaf.node.pattern)
 			)),
 			Ok(None) => Err(format!(
 				"the path {path:?} matches no {method} API endpoint"
@@ -337,9 +314,7 @@ impl<State> Plan<State> {
 			}
 			Ok(Some(ClassifiedRequest::View { positions })) => Err(format!(
 				"the path {path:?} belongs to the view pattern {:?}",
-				positions
-					.last()
-					.map_or("", |leaf| leaf.node.pattern.as_str())
+				positions.last().map_or("", |leaf| leaf.node.pattern)
 			)),
 			Ok(Some(ClassifiedRequest::ApiEndpoint { node, .. })) => Err(format!(
 				"the path {path:?} belongs to the GET API endpoint {:?}",
@@ -365,55 +340,97 @@ fn follow_up_method(status: RedirectStatus, method: &Method) -> Method {
 	}
 }
 
-/// The query entries of a follow-up `GET` request's search input, which must
-/// fit the target endpoint's input type. The endpoint must receive every
-/// entry in its input.
-fn resolve_api_endpoint_search<State>(
-	node: &ApiEndpointNode<State>,
-	target: &ApiEndpointTarget,
-	reserved_deployment_query_key: Option<&str>,
+struct SearchOwner<'a> {
+	shape: &'a SearchShape,
+	validate_fn: fn(Value) -> bool,
+	invalid_message: String,
+}
+
+struct ResolveSearchMessages<'a> {
+	no_owner: &'a str,
+	unread_by: &'a str,
+	missed_by: &'a str,
+}
+
+/// Validates and spells a target's search input across one or more search owners.
+fn resolve_target_search(
+	raw_input: &Option<Result<Value, String>>,
+	owners: &[SearchOwner<'_>],
+	kind: PatternKind,
+	messages: ResolveSearchMessages<'_>,
 ) -> Result<Vec<(String, String)>, String> {
-	let input = match &target.input {
+	let input = match raw_input {
 		None => None,
 		Some(Ok(input)) => Some(input),
 		Some(Err(error)) => return Err(format!("the search input cannot be serialized: {error}")),
 	};
-	let Some(shape) = node.search_shape() else {
+	if owners.is_empty() {
 		return match input {
 			None => Ok(Vec::new()),
-			Some(_) => Err("the endpoint takes no search input".to_owned()),
+			Some(_) => Err(messages.no_owner.to_owned()),
 		};
-	};
+	}
 	let empty = Map::new();
 	let object = match input {
-		// An omitted search is an empty one; the input type decides whether
-		// that fits it.
+		// An omitted search is an empty one; each owner decides whether that
+		// satisfies it.
 		None => &empty,
 		Some(Value::Object(object)) => object,
 		Some(_) => return Err("the search input is not an object".to_owned()),
 	};
 	check_search_keys(
 		object,
-		[shape],
+		owners.iter().map(|owner| owner.shape),
 		SearchKeyRules {
-			kind: PatternKind::ApiEndpoint,
-			reserved_deployment_query_key,
-			unread_by: "the endpoint's input type does not read",
+			kind,
+			unread_by: messages.unread_by,
 		},
 	)?;
-	let entries = spell_search(&Value::Object(project_search(shape, object)))?;
+	let mut search = Map::new();
+	for owner in owners {
+		search.extend(project_search(owner.shape, object));
+	}
+	let entries = spell_search(&Value::Object(search))?;
 	let query = QueryIndex::new(&entries);
-	let parsed = query
-		.parse_search(shape)
-		.ok()
-		.filter(|value| (node.declaration.is_search_input_valid_fn)(value.clone()))
-		.ok_or_else(|| "the search input does not fit the endpoint's input type".to_owned())?;
-	check_entries_received(
-		&entries,
-		&[spell_search(&parsed)?],
-		"the endpoint does not receive in its input",
-	)?;
+	let mut received = Vec::with_capacity(owners.len());
+	for owner in owners {
+		let parsed = query
+			.parse_search(owner.shape)
+			.ok()
+			.filter(|value| (owner.validate_fn)(value.clone()))
+			.ok_or_else(|| owner.invalid_message.clone())?;
+		received.push(spell_search(&parsed)?);
+	}
+	check_entries_received(&entries, &received, messages.missed_by)?;
 	Ok(entries)
+}
+
+/// The query entries of a follow-up `GET` request's search input, which must
+/// fit the target endpoint's input type. The endpoint must receive every
+/// entry in its input.
+fn resolve_api_endpoint_search<State>(
+	node: &ApiEndpointNode<State>,
+	target: &ApiEndpointTarget,
+) -> Result<Vec<(String, String)>, String> {
+	let owners: Vec<SearchOwner<'_>> = node
+		.search_shape()
+		.into_iter()
+		.map(|shape| SearchOwner {
+			shape,
+			validate_fn: node.declaration.is_search_input_valid_fn,
+			invalid_message: "the search input does not fit the endpoint's input type".to_owned(),
+		})
+		.collect();
+	resolve_target_search(
+		&target.input,
+		&owners,
+		PatternKind::ApiEndpoint,
+		ResolveSearchMessages {
+			no_owner: "the endpoint takes no search input",
+			unread_by: "the endpoint's input type does not read",
+			missed_by: "the endpoint does not receive in its input",
+		},
+	)
 }
 
 /// How many times each entry appears.
@@ -514,34 +531,19 @@ fn accepts_search_key(shape: &SearchShape, key: &str) -> bool {
 struct SearchKeyRules<'a> {
 	/// Whether the target is a page or an endpoint.
 	kind: PatternKind,
-	reserved_deployment_query_key: Option<&'a str>,
 	/// The end of the message for keys that no shape reads.
 	unread_by: &'a str,
 }
 
 /// Why a target's search input cannot use the top-level key `key`, or `None`
 /// when it can.
-fn find_reserved_key_reason(
-	kind: PatternKind,
-	reserved_deployment_query_key: Option<&str>,
-	key: &str,
-) -> Option<&'static str> {
+fn find_reserved_key_reason(kind: PatternKind, key: &str) -> Option<&'static str> {
 	if key == VIEW_PAYLOAD_QUERY_KEY {
 		return Some(match kind {
 			PatternKind::View => {
 				"which the server removes from a page's query because Vorma's wire protocol uses it"
 			}
 			PatternKind::ApiEndpoint => "which Vorma's wire protocol reserves",
-		});
-	}
-	if reserved_deployment_query_key == Some(key) {
-		return Some(match kind {
-			PatternKind::View => {
-				"which the server removes from a page's query while deployment skew protection is on"
-			}
-			PatternKind::ApiEndpoint => {
-				"which deployment skew protection reads to choose the deployment that serves the request"
-			}
 		});
 	}
 	None
@@ -554,10 +556,9 @@ fn check_search_keys<'a>(
 	shapes: impl IntoIterator<Item = &'a SearchShape> + Clone,
 	rules: SearchKeyRules<'_>,
 ) -> Result<(), String> {
-	let reserved = object.keys().find_map(|key| {
-		find_reserved_key_reason(rules.kind, rules.reserved_deployment_query_key, key)
-			.map(|reason| (key, reason))
-	});
+	let reserved = object
+		.keys()
+		.find_map(|key| find_reserved_key_reason(rules.kind, key).map(|reason| (key, reason)));
 	if let Some((key, reason)) = reserved {
 		return Err(format!("the search input has the key {key:?}, {reason}"));
 	}
@@ -592,67 +593,32 @@ fn check_search_keys<'a>(
 fn resolve_search<State>(
 	node: &ViewNode<State>,
 	target: &PageTarget,
-	reserved_deployment_query_key: Option<&str>,
 ) -> Result<Vec<(String, String)>, String> {
-	let input = match &target.input {
-		None => None,
-		Some(Ok(input)) => Some(input),
-		Some(Err(error)) => return Err(format!("the search input cannot be serialized: {error}")),
-	};
-	if node.search_owners.is_empty() {
-		return match input {
-			None => Ok(Vec::new()),
-			Some(_) => Err("no loader at or above this pattern declares search input".to_owned()),
-		};
-	}
-	let empty = Map::new();
-	let object = match input {
-		// An omitted search is an empty one; each owner decides whether that
-		// satisfies it.
-		None => &empty,
-		Some(Value::Object(object)) => object,
-		Some(_) => return Err("the search input is not an object".to_owned()),
-	};
-	let owners = || {
-		node.search_owners
-			.iter()
-			.filter_map(|owner| Some((owner, owner.search.as_ref()?)))
-	};
-	check_search_keys(
-		object,
-		owners().map(|(_, shape)| shape),
-		SearchKeyRules {
-			kind: PatternKind::View,
-			reserved_deployment_query_key,
-			unread_by: "no loader at or above this pattern reads",
-		},
-	)?;
-	let mut search = Map::new();
-	for (_, shape) in owners() {
-		search.extend(project_search(shape, object));
-	}
-	let entries = spell_search(&Value::Object(search))?;
-	let query = QueryIndex::new(&entries);
-	let mut received = Vec::new();
-	for (owner, shape) in owners() {
-		let parsed = query
-			.parse_search(shape)
-			.ok()
-			.filter(|value| (owner.server.is_search_input_valid_fn)(value.clone()))
-			.ok_or_else(|| {
-				format!(
+	let owners: Vec<SearchOwner<'_>> = node
+		.search_owners
+		.iter()
+		.filter_map(|owner| {
+			let shape = owner.search.as_ref()?;
+			Some(SearchOwner {
+				shape,
+				validate_fn: owner.server.is_search_input_valid_fn,
+				invalid_message: format!(
 					"the search input does not satisfy the input of the view loader {:?}",
-					owner.declaration.pattern
-				)
-			})?;
-		received.push(spell_search(&parsed)?);
-	}
-	check_entries_received(
-		&entries,
-		&received,
-		"no loader at or above this pattern receives in its input",
-	)?;
-	Ok(entries)
+					owner.pattern
+				),
+			})
+		})
+		.collect();
+	resolve_target_search(
+		&target.input,
+		&owners,
+		PatternKind::View,
+		ResolveSearchMessages {
+			no_owner: "no loader at or above this pattern declares search input",
+			unread_by: "no loader at or above this pattern reads",
+			missed_by: "no loader at or above this pattern receives in its input",
+		},
+	)
 }
 
 /// Which grammar a pattern uses: nested view patterns or flat endpoint
@@ -665,6 +631,7 @@ enum PatternKind {
 
 struct HrefParts<'a> {
 	kind: PatternKind,
+	compiled_pattern: &'a Pattern,
 	pattern: &'a str,
 	params: &'a [(String, String)],
 	splat_values: &'a [String],
@@ -673,63 +640,47 @@ struct HrefParts<'a> {
 	hash: Option<&'a str>,
 }
 
-/// The path of an href from a pattern, its params, and its splat values, by the rules of the
-/// client's href builder (`packages/vorma-client/src/protocol/href.ts`). A `:name`
+/// The path of an href from a pattern, its params, and its splat values,
+/// matching the `@vorma/client` href builder. A `:name`
 /// segment takes the param of that name and `*` takes the splat values. In a
 /// view pattern, a trailing `_index` names its parent path and is omitted, and a
 /// non-root splat needs a value. An API pattern keeps its trailing slash,
 /// and an empty splat after other segments becomes a trailing slash.
 fn build_path(parts: &HrefParts<'_>) -> Result<String, String> {
-	let spelled = canonicalize_pattern(parts.pattern).map_err(|error| error.to_string())?;
-	let has_trailing_slash =
-		parts.kind == PatternKind::ApiEndpoint && spelled.len() > 1 && spelled.ends_with('/');
-	let pattern_segments: Vec<&str> = if spelled == "/" {
-		Vec::new()
-	} else if has_trailing_slash {
-		spelled[1..spelled.len() - 1].split('/').collect()
-	} else {
-		spelled[1..].split('/').collect()
-	};
-	let mut trailing_slash = has_trailing_slash;
+	let pattern_segments = parts.compiled_pattern.segments();
+	let mut trailing_slash = parts.compiled_pattern.has_trailing_slash();
 	let mut segments = Vec::with_capacity(pattern_segments.len());
-	let mut has_splat = false;
-	for (index, segment) in pattern_segments.iter().enumerate() {
-		let is_last = index + 1 == pattern_segments.len();
-		if parts.kind == PatternKind::View && is_last && *segment == INDEX_SEGMENT {
-			continue;
-		}
-		if segment.len() == SPLAT_SEGMENT.len_utf8() && segment.starts_with(SPLAT_SEGMENT) {
-			has_splat = true;
-			if parts.splat_values.is_empty() {
-				match parts.kind {
-					PatternKind::View if pattern_segments.len() > 1 => {
-						return Err(format!(
-							"the view pattern {:?} cannot select its non-root splat with no values",
-							parts.pattern
-						));
-					}
-					PatternKind::ApiEndpoint if !segments.is_empty() => trailing_slash = true,
-					PatternKind::View | PatternKind::ApiEndpoint => {}
-				}
-			}
-			for value in parts.splat_values {
+	for segment in pattern_segments {
+		match segment {
+			Segment::Index => {}
+			Segment::Static { value } => segments.push(value.clone()),
+			Segment::Dynamic { param_name } => {
+				let (_, value) = parts
+					.params
+					.iter()
+					.find(|(name, _)| name == param_name)
+					.ok_or_else(|| format!("the parameter {param_name} is missing"))?;
 				segments.push(encode_path_segment(value).map_err(|error| error.to_string())?);
 			}
-			continue;
+			Segment::Splat => {
+				if parts.splat_values.is_empty() && !segments.is_empty() {
+					match parts.kind {
+						PatternKind::View => {
+							return Err(format!(
+								"the view pattern {:?} cannot select its non-root splat with no values",
+								parts.pattern
+							));
+						}
+						PatternKind::ApiEndpoint => trailing_slash = true,
+					}
+				}
+				for value in parts.splat_values {
+					segments.push(encode_path_segment(value).map_err(|error| error.to_string())?);
+				}
+			}
 		}
-		if let Some(name) = segment.strip_prefix(DYNAMIC_PARAM_PREFIX) {
-			let value = parts
-				.params
-				.iter()
-				.find(|(param, _)| param == name)
-				.map(|(_, value)| value)
-				.ok_or_else(|| format!("the parameter {name} is missing"))?;
-			segments.push(encode_path_segment(value).map_err(|error| error.to_string())?);
-			continue;
-		}
-		segments.push((*segment).to_owned());
 	}
-	if !has_splat && !parts.splat_values.is_empty() {
+	if !matches!(pattern_segments.last(), Some(Segment::Splat)) && !parts.splat_values.is_empty() {
 		return Err(format!(
 			"the pattern {:?} does not accept splat values",
 			parts.pattern

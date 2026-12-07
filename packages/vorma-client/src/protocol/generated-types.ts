@@ -1,4 +1,4 @@
-import type { PATTERN_PROTOCOL } from "./constants.js";
+import type { PATTERN_PROTOCOL } from "./contract.ts";
 
 /*
 Type-level readers of the application's generated types. The build writes a
@@ -40,12 +40,21 @@ type UntypedApiEndpoint = {
 	readonly error: any;
 };
 
+/** The application's client Effect services from the client entry's default export; `never` when absent. */
+export type ClientServices = VormaGeneratedTypes extends {
+	readonly services: infer Services;
+}
+	? Services
+	: never;
+
+/** Generated map of route patterns to their view loader contracts, falling back to untyped views before the first build. */
 export type ViewContracts = VormaGeneratedTypes extends {
 	readonly views: infer Views;
 }
 	? Views
 	: Readonly<Record<string, UntypedView>>;
 
+/** Generated map of `"METHOD /pattern"` keys to their API endpoint contracts, falling back to untyped endpoints before the first build. */
 export type ApiEndpointContracts = VormaGeneratedTypes extends {
 	readonly apiEndpoints: infer ApiEndpoints;
 }
@@ -59,8 +68,10 @@ export type StaticPublicAssetName = VormaGeneratedTypes extends {
 	? Asset
 	: string;
 
+/** Union of declared route pattern strings in the application, or `string` before the first build. */
 export type ViewPattern = Extract<keyof ViewContracts, string>;
 
+/** Union of dynamic parameter names extracted from a route pattern string. */
 export type ParamName<Pattern extends string> =
 	Pattern extends `${infer Segment}/${infer Rest}`
 		? SegmentParamName<Segment> | ParamName<Rest>
@@ -75,10 +86,17 @@ type ViewParamsOf<Pattern extends string> = string extends Pattern
 
 /** The `params` field, required exactly when the pattern declares dynamic params. */
 type ParamsField<Pattern extends string> = string extends Pattern
-	? { readonly params?: Readonly<Record<string, string>> }
+	? {
+			/** Dynamic path parameter values keyed by parameter name. */
+			readonly params?: Readonly<Record<string, string>>;
+		}
 	: [ParamName<Pattern>] extends [never]
-		? { readonly params?: never }
+		? {
+				/** Disallowed when the route pattern declares no dynamic parameters. */
+				readonly params?: never;
+			}
 		: {
+				/** Required dynamic path parameter values declared by the route pattern. */
 				readonly params: {
 					readonly [Name in ParamName<Pattern>]: string;
 				};
@@ -86,10 +104,19 @@ type ParamsField<Pattern extends string> = string extends Pattern
 
 /** The `splatValues` field, required exactly when the pattern ends in a splat. */
 type SplatField<Pattern extends string> = string extends Pattern
-	? { readonly splatValues?: ReadonlyArray<string> }
+	? {
+			/** Trailing path segments matching a splat route segment. */
+			readonly splatValues?: ReadonlyArray<string>;
+		}
 	: Pattern extends `${string}/${SplatSegment}`
-		? { readonly splatValues: ReadonlyArray<string> }
-		: { readonly splatValues?: never };
+		? {
+				/** Required trailing path segments matching the route pattern's splat segment. */
+				readonly splatValues: ReadonlyArray<string>;
+			}
+		: {
+				/** Disallowed when the route pattern has no trailing splat segment. */
+				readonly splatValues?: never;
+			};
 
 /** The patterns that address a page: an explicit index page is also addressed by its layout's pattern. */
 type DestinationPattern<Pattern extends string> =
@@ -108,12 +135,24 @@ type IsAny<Value> = 0 extends 1 & Value ? true : false;
 /** The `input` field: absent for a page without search input, and optional for an application without generated types. */
 type InputField<Search> =
 	IsAny<Search> extends true
-		? { readonly input?: unknown }
+		? {
+				/** Search-parameter input encoded into the destination query string. */
+				readonly input?: unknown;
+			}
 		: [Search] extends [undefined]
-			? { readonly input?: never }
+			? {
+					/** Disallowed when the destination declares no search input. */
+					readonly input?: never;
+				}
 			: RequiredKeys<Search> extends never
-				? { readonly input?: Search }
-				: { readonly input: Search };
+				? {
+						/** Optional search-parameter input encoded into the destination query string. */
+						readonly input?: Search;
+					}
+				: {
+						/** Required search-parameter input encoded into the destination query string. */
+						readonly input: Search;
+					};
 
 /**
  * The search input of a whole page: the composed input of every loader at or
@@ -186,15 +225,21 @@ export type ViewChildDeclaredErrorOf<Pattern extends ViewPattern> = {
 
 /** One page's facts as a view or the state reads them. */
 export type PatternMatch<Pattern extends ViewPattern = ViewPattern> = {
+	/** Route pattern of this matched position. */
 	readonly pattern: Pattern;
+	/** Decoded dynamic path parameters declared by this position's pattern. */
 	readonly params: ViewParamsOf<Pattern>;
+	/** Decoded trailing splat segments captured by this position, or an empty array. */
 	readonly splatValues: ReadonlyArray<string>;
+	/** Decoded search input for this position's own loader contract, or `undefined` when none is declared. */
 	readonly input: ViewInputOf<Pattern>;
+	/** Output returned by this position's server loader, or `undefined` when the route has no server loader. */
 	readonly serverOutput: ViewServerOutputOf<Pattern>;
 	/** Undefined when the view has no client loader, or its loader failed or did not run. */
 	readonly clientOutput: OrUndefined<ViewClientOutputOf<Pattern>>;
 };
 
+/** Discriminated union of `PatternMatch` across every route pattern declared in the application. */
 export type AnyPatternMatch = {
 	[Pattern in ViewPattern]: PatternMatch<Pattern>;
 }[ViewPattern];
@@ -203,8 +248,11 @@ export type AnyPatternMatch = {
 export type PageTarget<Pattern extends ViewPattern = ViewPattern> =
 	Pattern extends string
 		? {
+				/** Disallowed on typed pattern targets; use `HrefTarget` for raw URLs. */
 				readonly href?: never;
+				/** Target route pattern, including a layout pattern addressing its explicit index route. */
 				readonly pattern: DestinationPattern<Pattern>;
+				/** Optional URL fragment identifier, with or without a leading `#`. */
 				readonly hash?: string;
 			} & ParamsField<Pattern> &
 				SplatField<Pattern> &
@@ -213,11 +261,17 @@ export type PageTarget<Pattern extends ViewPattern = ViewPattern> =
 
 /** A target given by a raw href, which the build does not check. */
 export type HrefTarget = {
+	/** Raw URL or relative path string. */
 	readonly href: string;
+	/** Disallowed on raw href targets. */
 	readonly pattern?: never;
+	/** Disallowed on raw href targets. */
 	readonly params?: never;
+	/** Disallowed on raw href targets. */
 	readonly splatValues?: never;
+	/** Disallowed on raw href targets. */
 	readonly input?: never;
+	/** Disallowed on raw href targets. */
 	readonly hash?: never;
 };
 
@@ -265,8 +319,9 @@ type ApiEndpointInputField<Contract, Method extends string> = Contract extends {
 		: { readonly input?: never; readonly formInput?: never };
 
 type ApiEndpointCommon = {
-	readonly signal?: AbortSignal;
+	/** When true, excludes this endpoint call from the client work indicator. */
 	readonly skipWorkIndicator?: boolean;
+	/** Native Fetch request options merged into the endpoint request. */
 	readonly requestOptions?: ApiEndpointRequestOptions;
 	/** A later call with the same key cancels this call while it is unfinished. */
 	readonly supersedeKey?: string;
@@ -275,15 +330,25 @@ type ApiEndpointCommon = {
 type ApiEndpointCallFor<Kind extends ApiEndpointKind> =
 	string extends Extract<keyof ApiEndpointContracts, string>
 		? ApiEndpointCommon & {
+				/** Endpoint category (`"query"` or `"mutation"`). */
 				readonly kind: Kind;
+				/** HTTP method declared by the endpoint. */
 				readonly method: string;
+				/** Route pattern declared by the endpoint. */
 				readonly pattern: string;
+				/** Dynamic path parameters for the endpoint pattern. */
 				readonly params?: Readonly<Record<string, string>>;
+				/** Trailing splat segments for the endpoint pattern. */
 				readonly splatValues?: ReadonlyArray<string>;
+				/** Structured query or JSON request payload for the endpoint. */
 				readonly input?: unknown;
+				/** Form or multipart request payload for form endpoints. */
 				readonly formInput?: unknown;
 			} & (Kind extends "mutation"
-					? { readonly skipAutoRevalidate?: boolean }
+					? {
+							/** When true, prevents this mutation from scheduling automatic post-dispatch revalidation. */
+							readonly skipAutoRevalidate?: boolean;
+						}
 					: {})
 		: {
 				[
@@ -309,8 +374,11 @@ type ApiEndpointCallFor<Kind extends ApiEndpointKind> =
 					: never;
 			}[Extract<keyof ApiEndpointContracts, string>];
 
+/** Typed descriptor for invoking a declared query API endpoint. */
 export type QueryApiEndpointCall = ApiEndpointCallFor<"query">;
+/** Typed descriptor for invoking a declared mutation API endpoint. */
 export type MutationApiEndpointCall = ApiEndpointCallFor<"mutation">;
+/** Union of all declared query and mutation API endpoint call descriptors. */
 export type AnyApiEndpointCall = QueryApiEndpointCall | MutationApiEndpointCall;
 
 /**
@@ -361,10 +429,12 @@ type ContractOf<Call extends { method: string; pattern: string }> =
 		? ApiEndpointContracts[Identity]
 		: never;
 
+/** Resolved output type for an API endpoint call descriptor, or `any` before the first build. */
 export type ApiEndpointOutputOf<
 	Call extends { method: string; pattern: string },
 > = ContractOf<Call> extends { readonly output: infer Output } ? Output : any;
 
+/** Resolved declared domain error type for an API endpoint call descriptor, or `any` before the first build. */
 export type ApiEndpointDeclaredErrorOf<
 	Call extends { method: string; pattern: string },
 > =

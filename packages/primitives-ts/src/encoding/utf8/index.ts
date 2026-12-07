@@ -1,16 +1,28 @@
-import type { Result } from "../../results/index.ts";
-import { createErrorResult, createSuccessResult } from "../../results/index.ts";
+import * as Result from "effect/Result";
+
+const UTF8_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /** A malformed UTF-8 byte sequence or an unpaired JavaScript surrogate. */
 export type Utf8Error =
-	| { readonly kind: "invalid-utf8"; readonly byteIndex: number }
-	| { readonly kind: "unpaired-surrogate"; readonly codeUnitIndex: number };
+	/** Input contains an invalid UTF-8 byte sequence starting at `byteIndex`. */
+	| {
+			readonly kind: "invalid-utf8";
+			/** Zero-based byte offset of the first invalid UTF-8 sequence. */
+			readonly byteIndex: number;
+	  }
+	/** Input contains an unpaired UTF-16 surrogate code unit at `codeUnitIndex`. */
+	| {
+			readonly kind: "unpaired-surrogate";
+			/** Zero-based UTF-16 code-unit offset of the unpaired surrogate. */
+			readonly codeUnitIndex: number;
+	  };
 
 /** Encodes JavaScript text as UTF-8, with explicit handling of unpaired surrogates. */
 export function encodeUtf8(
 	text: string,
 	options: { readonly invalidText: "reject" | "replace" },
-): Result<Uint8Array, Utf8Error> {
+): Result.Result<Uint8Array, Utf8Error> {
 	if (options.invalidText === "reject") {
 		for (let index = 0; index < text.length; index++) {
 			const code = text.charCodeAt(index);
@@ -22,13 +34,13 @@ export function encodeUtf8(
 				index++;
 				continue;
 			}
-			return createErrorResult({
+			return Result.fail({
 				kind: "unpaired-surrogate",
 				codeUnitIndex: index,
 			});
 		}
 	}
-	return createSuccessResult(new TextEncoder().encode(text));
+	return Result.succeed(UTF8_ENCODER.encode(text));
 }
 
 /**
@@ -39,7 +51,7 @@ export function encodeUtf8(
 export function decodeUtf8(
 	bytes: Uint8Array,
 	options: { readonly invalidBytes: "reject" | "replace" },
-): Result<string, Utf8Error> {
+): Result.Result<string, Utf8Error> {
 	if (options.invalidBytes === "reject") {
 		for (let index = 0; index < bytes.length;) {
 			const first = bytes[index]!;
@@ -56,7 +68,7 @@ export function decodeUtf8(
 							? 4
 							: 0;
 			if (size === 0 || index + size > bytes.length) {
-				return createErrorResult({
+				return Result.fail({
 					kind: "invalid-utf8",
 					byteIndex: index,
 				});
@@ -68,7 +80,7 @@ export function decodeUtf8(
 				(first === 0xf0 && second < 0x90) ||
 				(first === 0xf4 && second >= 0x90)
 			) {
-				return createErrorResult({
+				return Result.fail({
 					kind: "invalid-utf8",
 					byteIndex: index,
 				});
@@ -76,7 +88,7 @@ export function decodeUtf8(
 			for (let offset = 1; offset < size; offset++) {
 				const byte = bytes[index + offset]!;
 				if (byte < 0x80 || byte > 0xbf) {
-					return createErrorResult({
+					return Result.fail({
 						kind: "invalid-utf8",
 						byteIndex: index,
 					});
@@ -85,7 +97,5 @@ export function decodeUtf8(
 			index += size;
 		}
 	}
-	return createSuccessResult(
-		new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes),
-	);
+	return Result.succeed(UTF8_DECODER.decode(bytes));
 }

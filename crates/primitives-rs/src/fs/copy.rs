@@ -149,9 +149,7 @@ impl Dir {
 		source: &Dir,
 		options: CopyDirOptions,
 	) -> Result<CopyDirOutcome, CopyDirError> {
-		options.file.write.permissions.check_supported()?;
-		options.file.write.durability.check_supported()?;
-		options.file.write.mode.check_supported()?;
+		options.file.write.check_supported()?;
 		options.dir.permissions.check_supported()?;
 		if options.dir.synchronize {
 			super::Durability::FileAndDir.check_supported()?;
@@ -236,32 +234,39 @@ impl Dir {
 			files_published: 0,
 			files_unchanged: 0,
 		};
-		for entry in inventory {
-			match entry {
-				CopyEntry::Dir(path) => {
-					self.create_dir_all_with_deferred(&path, options.dir, &mut deferred_dirs)?;
-				}
-				CopyEntry::File(path) => {
-					match self
-						.copy_file(
-							&path,
-							FileCopySource {
-								dir: source,
-								path: &path,
-							},
-							options.file,
-						)
-						.map_err(|source| CopyDirError::File {
-							path: path.clone(),
-							source,
-						})? {
-						WriteOutcome::Published => result.files_published += 1,
-						WriteOutcome::Unchanged => result.files_unchanged += 1,
+		let copy_result: Result<(), CopyDirError> = (|| {
+			for entry in inventory {
+				match entry {
+					CopyEntry::Dir(path) => {
+						self.create_dir_all_with_deferred(&path, options.dir, &mut deferred_dirs)?;
+					}
+					CopyEntry::File(path) => {
+						match self
+							.copy_file(
+								&path,
+								FileCopySource {
+									dir: source,
+									path: &path,
+								},
+								options.file,
+							)
+							.map_err(|source| CopyDirError::File {
+								path: path.clone(),
+								source,
+							})? {
+							WriteOutcome::Published => result.files_published += 1,
+							WriteOutcome::Unchanged => result.files_unchanged += 1,
+						}
 					}
 				}
 			}
+			Ok(())
+		})();
+		let finalize_result = finalize_deferred_dirs(deferred_dirs, options.dir);
+		match (copy_result, finalize_result) {
+			(Ok(()), Ok(())) => Ok(result),
+			(Err(error), _) => Err(error),
+			(Ok(()), Err(error)) => Err(error.into()),
 		}
-		finalize_deferred_dirs(deferred_dirs, options.dir)?;
-		Ok(result)
 	}
 }

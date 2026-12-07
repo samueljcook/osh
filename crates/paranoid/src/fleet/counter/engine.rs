@@ -13,10 +13,11 @@ use crate::db::{
 	run_transaction_write,
 };
 use crate::fleet::scalar_codec::ValueError;
+use crate::records::postgres::v10::PgV10PointSourceStorage;
 use crate::records::postgres::v10::relocating_point::{
-	PgRelocatingPointStorage, RelocatingPointBinding, RelocatingPointError,
+	RelocatingPointBinding, RelocatingPointError,
 };
-use crate::records::postgres::v10::source_point::{PgSourcePointStorage, SourcePointError};
+use crate::records::postgres::v10::source_point::SourcePointError;
 use crate::records::postgres::{PgPointStorage, StateStorageError};
 use crate::records::{RecordIdentity, RecordNamespace};
 use crate::runtime::admission::bindings::InstallationStorageRoute;
@@ -28,28 +29,10 @@ use super::state::{CounterComponent, CounterOperationError, CounterRepresentatio
 pub(crate) struct NativeCounterBindings {
 	pub(crate) component: CounterComponent,
 	pub(crate) storage: PgPointStorage,
-	pub(crate) source: Option<NativeCounterSourceStorage>,
+	pub(crate) source: Option<PgV10PointSourceStorage>,
 	pub(crate) admission: PgOperationAdmission,
 	pub(crate) conflict_attempts: NonZeroU32,
 	pub(crate) namespace: RecordNamespace,
-}
-
-/// Source and relocation operations derive from one exact catalog-validated relation pair.
-pub(crate) struct NativeCounterSourceStorage {
-	source: PgSourcePointStorage,
-	relocation: PgRelocatingPointStorage,
-}
-
-impl NativeCounterSourceStorage {
-	pub(crate) fn relocation(&self) -> &PgRelocatingPointStorage {
-		&self.relocation
-	}
-	pub(crate) fn new(relocation: PgRelocatingPointStorage) -> Self {
-		Self {
-			source: relocation.source_point_storage(),
-			relocation,
-		}
-	}
 }
 
 /// A configured logical identity, without a copy of private participation authority.
@@ -66,7 +49,7 @@ impl PgNativeCounter {
 
 	fn source(
 		&self,
-	) -> Result<(&NativeCounterSourceStorage, RelocatingPointBinding), NativeCounterError> {
+	) -> Result<(&PgV10PointSourceStorage, RelocatingPointBinding), NativeCounterError> {
 		let source = self
 			.bindings
 			.source
@@ -78,7 +61,7 @@ impl PgNativeCounter {
 			.counter_source_binding(&self.identity)
 			.map_err(NativeCounterError::Admission)?;
 		if !source
-			.relocation
+			.relocation()
 			.native_storage()
 			.shares_container(&self.bindings.storage)
 		{
@@ -86,7 +69,7 @@ impl PgNativeCounter {
 		}
 		self.bindings
 			.admission
-			.verify_counter_source_storage(&source.relocation, &binding)
+			.verify_counter_source_storage(source.relocation(), &binding)
 			.map_err(NativeCounterError::Admission)?;
 		Ok((source, binding))
 	}
@@ -95,54 +78,59 @@ impl PgNativeCounter {
 		&self,
 		database: impl Database,
 	) -> Result<i64, NativeCounterError> {
-		run_transaction_read(database, "fleet.native_counter.fetch_value", async |tx| {
-			let handle = self.clone();
-			self.bindings
-				.admission
-				.execute_read_with_contracts(tx, async move |contracts, tx| {
-					let declaration = handle.bindings.component.declaration();
-					let contract = contracts
-						.bind(&declaration)
-						.map_err(NativeOperationError::Admission)?;
-					let result = async {
-						let schema = contract.transitions().bind_schema(&contract)?;
-						match contracts.storage_route() {
-							InstallationStorageRoute::NativeFresh
-							| InstallationStorageRoute::NativeImported => {
-								schema.require_native_writer()?;
-								let snapshot =
-									handle.bindings.storage.read(tx, &handle.identity).await?;
-								contract
-									.transitions()
-									.decode_value(&snapshot, &schema)
-									.map_err(NativeCounterError::Read)
-							}
-							InstallationStorageRoute::SourceCoexistence => {
-								schema.require_source_writer()?;
-								let (source, binding) = handle.source()?;
-								let snapshot = source.source.read(tx, binding.source_key()).await?;
-								contract
-									.transitions()
-									.decode_source_value(&snapshot, &schema)
-									.map_err(NativeCounterError::Read)
-							}
-							InstallationStorageRoute::SourceRelocation => {
-								schema.require_native_writer()?;
-								let (source, binding) = handle.source()?;
-								let snapshot = source.relocation.read(tx, &binding).await?;
-								contract
-									.transitions()
-									.decode_relocated_value(&snapshot, &schema)
-									.map_err(NativeCounterError::Read)
+		run_transaction_read(
+			database,
+			crate::contract::constants::FLEET_NATIVE_COUNTER_FETCH_VALUE_LABEL,
+			async |tx| {
+				let handle = self.clone();
+				self.bindings
+					.admission
+					.execute_read_with_contracts(tx, async move |contracts, tx| {
+						let declaration = handle.bindings.component.declaration();
+						let contract = contracts
+							.bind(&declaration)
+							.map_err(NativeOperationError::Admission)?;
+						let result = async {
+							let schema = contract.transitions().bind_schema(&contract)?;
+							match contracts.storage_route() {
+								InstallationStorageRoute::NativeFresh
+								| InstallationStorageRoute::NativeImported => {
+									schema.require_native_writer()?;
+									let snapshot =
+										handle.bindings.storage.read(tx, &handle.identity).await?;
+									contract
+										.transitions()
+										.decode_value(&snapshot, &schema)
+										.map_err(NativeCounterError::Read)
+								}
+								InstallationStorageRoute::SourceCoexistence => {
+									schema.require_source_writer()?;
+									let (source, binding) = handle.source()?;
+									let snapshot =
+										source.source().read(tx, binding.source_key()).await?;
+									contract
+										.transitions()
+										.decode_source_value(&snapshot, &schema)
+										.map_err(NativeCounterError::Read)
+								}
+								InstallationStorageRoute::SourceRelocation => {
+									schema.require_native_writer()?;
+									let (source, binding) = handle.source()?;
+									let snapshot = source.relocation().read(tx, &binding).await?;
+									contract
+										.transitions()
+										.decode_relocated_value(&snapshot, &schema)
+										.map_err(NativeCounterError::Read)
+								}
 							}
 						}
-					}
-					.await;
-					result.map_err(NativeOperationError::Operation)
-				})
-				.await
-				.map_err(NativeCounterError::from_operation)
-		})
+						.await;
+						result.map_err(NativeOperationError::Operation)
+					})
+					.await
+					.map_err(NativeCounterError::from_operation)
+			},
+		)
 		.await
 	}
 
@@ -151,70 +139,78 @@ impl PgNativeCounter {
 		database: impl WriteDatabase,
 		delta: i64,
 	) -> Result<i64, NativeCounterError> {
-		run_transaction_write(database, "fleet.native_counter.add", async |tx| {
-			let handle = self.clone();
-			self.bindings
-				.admission
-				.execute_write_with_contracts(tx, async move |contracts, tx| {
-					let declaration = handle.bindings.component.declaration();
-					let contract = contracts
-						.bind(&declaration)
-						.map_err(NativeOperationError::Admission)?;
-					let result = async {
-						let schema = contract.transitions().bind_schema(&contract)?;
-						match contracts.storage_route() {
-							InstallationStorageRoute::NativeFresh
-							| InstallationStorageRoute::NativeImported => {
-								schema.require_native_writer()?;
-								let lock = handle
-									.bindings
-									.storage
-									.lock(tx, &handle.identity, handle.bindings.conflict_attempts)
-									.await?;
-								contract
-									.transitions()
-									.add(lock, delta, &schema)
-									.await
-									.map_err(mutation_error)
-							}
-							InstallationStorageRoute::SourceCoexistence => {
-								schema.require_source_writer()?;
-								let (source, binding) = handle.source()?;
-								let lock = source
-									.source
-									.lock(
-										tx,
-										binding.source_key(),
-										handle.bindings.conflict_attempts,
-									)
-									.await?;
-								contract
-									.transitions()
-									.add_source(lock, delta, &schema)
-									.await
-									.map_err(mutation_error)
-							}
-							InstallationStorageRoute::SourceRelocation => {
-								schema.require_native_writer()?;
-								let (source, binding) = handle.source()?;
-								let lock = source
-									.relocation
-									.lock(tx, &binding, handle.bindings.conflict_attempts)
-									.await?;
-								contract
-									.transitions()
-									.add_relocated(lock, delta, &schema)
-									.await
-									.map_err(mutation_error)
+		run_transaction_write(
+			database,
+			crate::contract::constants::FLEET_NATIVE_COUNTER_ADD_LABEL,
+			async |tx| {
+				let handle = self.clone();
+				self.bindings
+					.admission
+					.execute_write_with_contracts(tx, async move |contracts, tx| {
+						let declaration = handle.bindings.component.declaration();
+						let contract = contracts
+							.bind(&declaration)
+							.map_err(NativeOperationError::Admission)?;
+						let result = async {
+							let schema = contract.transitions().bind_schema(&contract)?;
+							match contracts.storage_route() {
+								InstallationStorageRoute::NativeFresh
+								| InstallationStorageRoute::NativeImported => {
+									schema.require_native_writer()?;
+									let lock = handle
+										.bindings
+										.storage
+										.lock(
+											tx,
+											&handle.identity,
+											handle.bindings.conflict_attempts,
+										)
+										.await?;
+									contract
+										.transitions()
+										.add(lock, delta, &schema)
+										.await
+										.map_err(mutation_error)
+								}
+								InstallationStorageRoute::SourceCoexistence => {
+									schema.require_source_writer()?;
+									let (source, binding) = handle.source()?;
+									let lock = source
+										.source()
+										.lock(
+											tx,
+											binding.source_key(),
+											handle.bindings.conflict_attempts,
+										)
+										.await?;
+									contract
+										.transitions()
+										.add_source(lock, delta, &schema)
+										.await
+										.map_err(mutation_error)
+								}
+								InstallationStorageRoute::SourceRelocation => {
+									schema.require_native_writer()?;
+									let (source, binding) = handle.source()?;
+									let lock = source
+										.relocation()
+										.lock(tx, &binding, handle.bindings.conflict_attempts)
+										.await?;
+									contract
+										.transitions()
+										.add_relocated(lock, delta, &schema)
+										.await
+										.map_err(mutation_error)
+								}
 							}
 						}
-					}
-					.await;
-					Ok(result)
-				})
-				.await
-				.map_err(NativeCounterError::from_operation)?
-		})
+						.await;
+						Ok(result)
+					})
+					.await
+					.map_err(NativeCounterError::from_operation)?
+			},
+		)
 		.await
 	}
 
@@ -223,70 +219,78 @@ impl PgNativeCounter {
 		database: impl WriteDatabase,
 		value: i64,
 	) -> Result<(), NativeCounterError> {
-		run_transaction_write(database, "fleet.native_counter.set_value", async |tx| {
-			let handle = self.clone();
-			self.bindings
-				.admission
-				.execute_write_with_contracts(tx, async move |contracts, tx| {
-					let declaration = handle.bindings.component.declaration();
-					let contract = contracts
-						.bind(&declaration)
-						.map_err(NativeOperationError::Admission)?;
-					let result = async {
-						let schema = contract.transitions().bind_schema(&contract)?;
-						match contracts.storage_route() {
-							InstallationStorageRoute::NativeFresh
-							| InstallationStorageRoute::NativeImported => {
-								schema.require_native_writer()?;
-								let lock = handle
-									.bindings
-									.storage
-									.lock(tx, &handle.identity, handle.bindings.conflict_attempts)
-									.await?;
-								contract
-									.transitions()
-									.set_value(lock, value, &schema)
-									.await
-									.map_err(mutation_error)
-							}
-							InstallationStorageRoute::SourceCoexistence => {
-								schema.require_source_writer()?;
-								let (source, binding) = handle.source()?;
-								let lock = source
-									.source
-									.lock(
-										tx,
-										binding.source_key(),
-										handle.bindings.conflict_attempts,
-									)
-									.await?;
-								contract
-									.transitions()
-									.set_source_value(lock, value, &schema)
-									.await
-									.map_err(mutation_error)
-							}
-							InstallationStorageRoute::SourceRelocation => {
-								schema.require_native_writer()?;
-								let (source, binding) = handle.source()?;
-								let lock = source
-									.relocation
-									.lock(tx, &binding, handle.bindings.conflict_attempts)
-									.await?;
-								contract
-									.transitions()
-									.set_relocated_value(lock, value, &schema)
-									.await
-									.map_err(mutation_error)
+		run_transaction_write(
+			database,
+			crate::contract::constants::FLEET_NATIVE_COUNTER_SET_VALUE_LABEL,
+			async |tx| {
+				let handle = self.clone();
+				self.bindings
+					.admission
+					.execute_write_with_contracts(tx, async move |contracts, tx| {
+						let declaration = handle.bindings.component.declaration();
+						let contract = contracts
+							.bind(&declaration)
+							.map_err(NativeOperationError::Admission)?;
+						let result = async {
+							let schema = contract.transitions().bind_schema(&contract)?;
+							match contracts.storage_route() {
+								InstallationStorageRoute::NativeFresh
+								| InstallationStorageRoute::NativeImported => {
+									schema.require_native_writer()?;
+									let lock = handle
+										.bindings
+										.storage
+										.lock(
+											tx,
+											&handle.identity,
+											handle.bindings.conflict_attempts,
+										)
+										.await?;
+									contract
+										.transitions()
+										.set_value(lock, value, &schema)
+										.await
+										.map_err(mutation_error)
+								}
+								InstallationStorageRoute::SourceCoexistence => {
+									schema.require_source_writer()?;
+									let (source, binding) = handle.source()?;
+									let lock = source
+										.source()
+										.lock(
+											tx,
+											binding.source_key(),
+											handle.bindings.conflict_attempts,
+										)
+										.await?;
+									contract
+										.transitions()
+										.set_source_value(lock, value, &schema)
+										.await
+										.map_err(mutation_error)
+								}
+								InstallationStorageRoute::SourceRelocation => {
+									schema.require_native_writer()?;
+									let (source, binding) = handle.source()?;
+									let lock = source
+										.relocation()
+										.lock(tx, &binding, handle.bindings.conflict_attempts)
+										.await?;
+									contract
+										.transitions()
+										.set_relocated_value(lock, value, &schema)
+										.await
+										.map_err(mutation_error)
+								}
 							}
 						}
-					}
-					.await;
-					Ok(result)
-				})
-				.await
-				.map_err(NativeCounterError::from_operation)?
-		})
+						.await;
+						Ok(result)
+					})
+					.await
+					.map_err(NativeCounterError::from_operation)?
+			},
+		)
 		.await
 	}
 }

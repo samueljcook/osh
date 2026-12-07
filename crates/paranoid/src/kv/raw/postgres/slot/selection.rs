@@ -9,11 +9,13 @@ use super::super::{
 	owned_portable_query_as,
 };
 use super::{RawSlotStorageError, SlotOwner};
+use crate::contract::constants::{
+	DB_STATE_STORAGE_RAW_SLOT_LOCK_NATIVE_CANDIDATE_LABEL as LOCK_NATIVE_CANDIDATE_LABEL,
+	DB_STATE_STORAGE_RAW_SLOT_LOCK_SOURCE_CANDIDATE_LABEL as LOCK_SOURCE_CANDIDATE_LABEL,
+};
 use crate::db::{AuditedSql, AuditedSqlBuilder};
 use crate::records::{RecordKey, RecordMetadata, StateTimestampMicros};
 use std::collections::BTreeSet;
-const LOCK_NATIVE_CANDIDATE_LABEL: &str = "db.state_storage.raw_slot.lock_native_candidate";
-const LOCK_SOURCE_CANDIDATE_LABEL: &str = "db.state_storage.raw_slot.lock_source_candidate";
 pub(super) struct Selected {
 	pub(super) index: usize,
 	pub(super) observed_at: StateTimestampMicros,
@@ -195,9 +197,9 @@ async fn lock_one(
 }
 fn native_query(table: &crate::db::PgQualifiedTableName) -> AuditedSql {
 	let mut sql = AuditedSqlBuilder::new();
-	sql.push_text("WITH locked_native AS MATERIALIZED (SELECT namespace,key,body,expires_at,updated_at,index_fields FROM ONLY ");
+	sql.push_text("WITH locked_native AS MATERIALIZED (SELECT namespace,key,body IS NOT NULL AS body_present,expires_at,updated_at,index_fields FROM ONLY ");
 	sql.push_argument(table);
-	sql.push_text(" WHERE namespace OPERATOR(pg_catalog.=) $1::pg_catalog.bytea AND key OPERATOR(pg_catalog.=) ANY($2::pg_catalog.bytea[]) AND body IS NOT NULL AND expires_at OPERATOR(pg_catalog.<=) (EXTRACT(EPOCH FROM pg_catalog.statement_timestamp()) OPERATOR(pg_catalog.*) 1000000) ORDER BY key USING OPERATOR(pg_catalog.<) LIMIT 1 FOR UPDATE SKIP LOCKED) SELECT 2::pg_catalog.int8,key,NULL::pg_catalog.int8,TRUE,TRUE,namespace,body IS NOT NULL,expires_at,updated_at,index_fields::pg_catalog.text,NULL::pg_catalog.bool,NULL::pg_catalog.bool,NULL::pg_catalog.int8 FROM locked_native");
+	sql.push_text(" WHERE namespace OPERATOR(pg_catalog.=) $1::pg_catalog.bytea AND key OPERATOR(pg_catalog.=) ANY($2::pg_catalog.bytea[]) AND body IS NOT NULL AND expires_at OPERATOR(pg_catalog.<=) (EXTRACT(EPOCH FROM pg_catalog.statement_timestamp()) OPERATOR(pg_catalog.*) 1000000) ORDER BY key USING OPERATOR(pg_catalog.<) LIMIT 1 FOR UPDATE SKIP LOCKED) SELECT 2::pg_catalog.int8,key,NULL::pg_catalog.int8,TRUE,TRUE,namespace,body_present,expires_at,updated_at,index_fields::pg_catalog.text,NULL::pg_catalog.bool,NULL::pg_catalog.bool,NULL::pg_catalog.int8 FROM locked_native");
 	acquire::append_clock(&mut sql);
 	sql.finish()
 }

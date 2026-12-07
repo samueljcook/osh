@@ -4,7 +4,7 @@ use primitives_rs::serialization::json::JsonDecodeFailureSummary;
 use serde_json::value::RawValue;
 
 use super::{
-	Cow, Deserialize, DocumentRoleSupport, DocumentRoleWire, IndexWire, ScopeIdentityWire,
+	Cow, Deserialize, DocumentRole, DocumentRoleSupport, IndexWire, ScopeIdentityWire,
 	ScopeWireError, Serialize, SupportedRepresentation, SupportedRepresentationWire, VersionHeader,
 	WIRE_VERSION, require_version,
 };
@@ -19,7 +19,7 @@ pub(crate) struct SupportWire<'a> {
 	version: u32,
 	scope: ScopeIdentityWire<'a>,
 	schema: Cow<'a, str>,
-	role: DocumentRoleWire,
+	role: DocumentRole,
 	representations: Vec<SupportedRepresentationWire<'a>>,
 	query_indexes: Vec<IndexWire<'a>>,
 }
@@ -29,7 +29,7 @@ impl<'a> DocumentRoleSupportWire<'a> {
 			version: WIRE_VERSION,
 			scope: ScopeIdentityWire::from_identity(support.identity()),
 			schema: Cow::Borrowed(&support.schema_identifier),
-			role: support.role.into(),
+			role: support.role,
 			representations: support
 				.representations
 				.iter()
@@ -57,7 +57,7 @@ impl<'a> DocumentRoleSupportWire<'a> {
 				Ok(DocumentRoleSupport::parse_parts(
 					wire.scope.into_identity()?,
 					wire.schema.into_owned(),
-					wire.role.into(),
+					wire.role,
 					wire.representations
 						.into_iter()
 						.map(|supported| {

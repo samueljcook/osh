@@ -13,18 +13,83 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+pub mod contract;
+
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::LazyLock;
+
+use primitives_rs::path_matcher::{
+	FlatPattern, FlatPatternLanguage, FlatPatternOptions, NestedPattern, NestedPatternLanguage,
+	NestedPatternOptions, Segment,
+};
 
 const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
-/// Prefix of a dynamic segment in Vorma's patterns, as in `/users/:user_id`.
-pub const DYNAMIC_PARAM_PREFIX: char = ':';
+pub use contract::{DYNAMIC_PARAM_PREFIX, INDEX_SEGMENT, SPLAT_SEGMENT};
 
-/// A complete splat segment in Vorma's patterns, as in `/files/*`.
-pub const SPLAT_SEGMENT: char = '*';
+/// Compiles a view declaration using Vorma's nested route syntax.
+pub fn compile_view_pattern(pattern: &str) -> Result<NestedPattern, String> {
+	static LANGUAGE: LazyLock<NestedPatternLanguage> = LazyLock::new(|| {
+		NestedPatternLanguage::new(NestedPatternOptions {
+			dynamic_param_prefix: DYNAMIC_PARAM_PREFIX,
+			splat_segment_identifier: SPLAT_SEGMENT,
+			explicit_index_segment_identifier: INDEX_SEGMENT.to_owned(),
+		})
+		.expect("Vorma's nested pattern language is valid")
+	});
+	let wire = canonicalize_pattern(pattern).map_err(|error| error.to_string())?;
+	LANGUAGE
+		.compile_pattern(&wire)
+		.map_err(|error| error.to_string())
+}
 
-/// A complete final segment that identifies a view pattern's index, as in `/_index`.
-pub const INDEX_SEGMENT: &str = "_index";
+/// Compiles an API endpoint or middleware filter using Vorma's flat route syntax.
+pub fn compile_api_pattern(pattern: &str) -> Result<FlatPattern, String> {
+	static LANGUAGE: LazyLock<FlatPatternLanguage> = LazyLock::new(|| {
+		FlatPatternLanguage::new(FlatPatternOptions {
+			dynamic_param_prefix: DYNAMIC_PARAM_PREFIX,
+			splat_segment_identifier: SPLAT_SEGMENT,
+		})
+		.expect("Vorma's flat pattern language is valid")
+	});
+	let wire = canonicalize_pattern(pattern).map_err(|error| error.to_string())?;
+	LANGUAGE
+		.compile_pattern(&wire)
+		.map_err(|error| error.to_string())
+}
+
+/// Returns each declared view's chain of positions, including itself, in
+/// outermost-to-innermost order. Each index refers to the input order.
+/// Index and splat views terminate a chain and can never be ancestors.
+pub fn view_ancestor_chains<'a>(
+	patterns: impl Iterator<Item = &'a NestedPattern> + Clone,
+) -> Vec<Vec<usize>> {
+	let branches: HashMap<_, _> = patterns
+		.clone()
+		.enumerate()
+		.filter_map(|(index, pattern)| {
+			let segments = pattern.as_pattern().segments();
+			(!matches!(segments.last(), Some(Segment::Index | Segment::Splat)))
+				.then_some((segments, index))
+		})
+		.collect();
+	patterns
+		.enumerate()
+		.map(|(index, pattern)| {
+			let segments = pattern.as_pattern().segments();
+			let terminal = matches!(segments.last(), Some(Segment::Index | Segment::Splat));
+			let depth = segments.len() - usize::from(terminal);
+			let mut chain: Vec<_> = (0..=depth)
+				.filter_map(|end| branches.get(&segments[..end]).copied())
+				.collect();
+			if terminal {
+				chain.push(index);
+			}
+			chain
+		})
+		.collect()
+}
 
 /// Convert an absolute request pathname into Vorma's canonical matcher wire space.
 ///
@@ -185,6 +250,11 @@ impl fmt::Display for PathWireError {
 }
 
 impl std::error::Error for PathWireError {}
+
+/// Strictly percent-decodes a UTF-8 string without splitting on `/`.
+pub fn decode_percent_str(text: &str) -> Result<String, PathWireError> {
+	decode_percent_segment(text)
+}
 
 fn decode_percent_segment(segment: &str) -> Result<String, PathWireError> {
 	let bytes = segment.as_bytes();

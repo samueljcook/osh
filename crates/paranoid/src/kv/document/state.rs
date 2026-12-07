@@ -18,9 +18,7 @@ pub use slot::{
 
 use std::{convert::Infallible, fmt};
 
-use crate::records::metadata_mutation::{
-	PointRecordMetadataMutationLock, RecordMetadataMutationLock,
-};
+use crate::records::metadata_mutation::RecordMetadataMutationLock;
 use metadata::{DocumentMetadataChangeFields, prepare_document_metadata_change};
 
 use crate::scope::{
@@ -310,11 +308,7 @@ where
 	L: PointRecordLock,
 {
 	if let Err(error) = reader.require_matching_producer(producer) {
-		return Err(reject(
-			PointRecordMetadataMutationLock::new(lock),
-			DocumentMutationError::Scope(error),
-		)
-		.await);
+		return Err(reject(lock, DocumentMutationError::Scope(error)).await);
 	}
 	mutate_with_codecs(
 		lock,
@@ -345,16 +339,12 @@ where
 	L: PointRecordLock,
 {
 	if let Err(error) = reader.require_matching_producer(producer) {
-		return Err(reject(
-			PointRecordMetadataMutationLock::new(lock),
-			DocumentMutationError::Scope(error),
-		)
-		.await);
+		return Err(reject(lock, DocumentMutationError::Scope(error)).await);
 	}
 	let current_result = decode_scoped_document(lock.snapshot(), reader)
 		.map_err(|error| DocumentMutationError::Read(error.0));
 	mutate_prepared_document_live_or_init(DocumentPreparedLiveOrInitFields {
-		lock: PointRecordMetadataMutationLock::new(lock),
+		lock,
 		current_result,
 		encode_fn: |value: &T, metadata| {
 			producer
@@ -473,11 +463,7 @@ where
 {
 	let snapshot = lock.snapshot();
 	let Some(record) = snapshot.live_record() else {
-		return Err(reject(
-			PointRecordMetadataMutationLock::new(lock),
-			DocumentMutationError::NotLive,
-		)
-		.await);
+		return Err(reject(lock, DocumentMutationError::NotLive).await);
 	};
 	let metadata = match prepare_document_metadata_change(DocumentMetadataChangeFields {
 		current_metadata: record.metadata(),
@@ -486,21 +472,13 @@ where
 	}) {
 		Ok(metadata) => metadata,
 		Err(source) => {
-			return Err(reject(
-				PointRecordMetadataMutationLock::new(lock),
-				preparation_error(source),
-			)
-			.await);
+			return Err(reject(lock, preparation_error(source)).await);
 		}
 	};
 	let prepared = match maintenance.prepare_metadata_update(record, metadata) {
 		Ok(prepared) => prepared,
 		Err(source) => {
-			return Err(reject(
-				PointRecordMetadataMutationLock::new(lock),
-				DocumentMutationError::Projection(source),
-			)
-			.await);
+			return Err(reject(lock, DocumentMutationError::Projection(source)).await);
 		}
 	};
 	lock.update_metadata(prepared)
@@ -631,7 +609,7 @@ where
 	let current_result =
 		decode_live_document(lock.snapshot(), decode_fn).map_err(DocumentMutationError::Read);
 	mutate_prepared_document(DocumentPreparedMutationFields {
-		lock: PointRecordMetadataMutationLock::new(lock),
+		lock,
 		current_result,
 		encode_fn: |value: &T, metadata| {
 			encode_fn(value, metadata).map_err(DocumentMutationError::Projection)

@@ -22,11 +22,12 @@ impl fmt::Debug for QueuePauseScope {
 }
 impl QueuePauseScope {
 	pub(in crate::queue) fn key(&self) -> RecordKey {
+		use crate::contract::constants as c;
 		let mut bytes = vec![
-			1,
+			c::QUEUE_PAUSE_KEY_VERSION,
 			match self {
-				Self::Global => 0,
-				Self::Task(_) => 1,
+				Self::Global => c::QUEUE_PAUSE_KEY_GLOBAL_TAG,
+				Self::Task(_) => c::QUEUE_PAUSE_KEY_TASK_TAG,
 			},
 		];
 		if let Self::Task(task) = self {
@@ -57,7 +58,7 @@ impl AuxiliaryRecord for QueuePauseState {
 		let mut fields = IndexFields::new();
 		if let QueuePauseScope::Task(task) = &self.scope {
 			fields.insert(
-				"task_name".to_owned(),
+				crate::contract::constants::QUEUE_FIELD_TASK_NAME.to_owned(),
 				IndexScalar::BytewiseText(task.as_str().to_owned()),
 			);
 		}

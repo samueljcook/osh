@@ -164,10 +164,17 @@ impl SecurityHeadersLayer {
 	/// Compile the supplied application policy.
 	pub fn new(config: SecurityHeadersConfig) -> Self {
 		let mut headers = vec![
-			(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
 			(
-				HeaderName::from_static("x-permitted-cross-domain-policies"),
-				HeaderValue::from_static("none"),
+				X_CONTENT_TYPE_OPTIONS,
+				HeaderValue::from_static(crate::contract::HTTP_X_CONTENT_TYPE_OPTIONS_NOSNIFF),
+			),
+			(
+				HeaderName::from_static(
+					crate::contract::HTTP_HEADER_X_PERMITTED_CROSS_DOMAIN_POLICIES,
+				),
+				HeaderValue::from_static(
+					crate::contract::HTTP_PERMITTED_CROSS_DOMAIN_POLICIES_NONE,
+				),
 			),
 		];
 		for (name, value) in [
@@ -181,19 +188,19 @@ impl SecurityHeadersLayer {
 			),
 			(X_FRAME_OPTIONS, config.frame_options.map(HeaderValue::from)),
 			(
-				HeaderName::from_static("cross-origin-opener-policy"),
+				HeaderName::from_static(crate::contract::HTTP_HEADER_CROSS_ORIGIN_OPENER_POLICY),
 				config.coop.map(HeaderValue::from),
 			),
 			(
-				HeaderName::from_static("cross-origin-embedder-policy"),
+				HeaderName::from_static(crate::contract::HTTP_HEADER_CROSS_ORIGIN_EMBEDDER_POLICY),
 				config.coep.map(HeaderValue::from),
 			),
 			(
-				HeaderName::from_static("cross-origin-resource-policy"),
+				HeaderName::from_static(crate::contract::HTTP_HEADER_CROSS_ORIGIN_RESOURCE_POLICY),
 				config.corp.map(HeaderValue::from),
 			),
 			(
-				HeaderName::from_static("permissions-policy"),
+				HeaderName::from_static(crate::contract::HTTP_HEADER_PERMISSIONS_POLICY),
 				config.permissions_policy,
 			),
 		] {
@@ -220,7 +227,7 @@ impl SecurityHeadersLayer {
 			}
 		}
 		headers.remove(SERVER);
-		headers.remove("x-powered-by");
+		headers.remove(crate::contract::HTTP_HEADER_X_POWERED_BY);
 	}
 }
 

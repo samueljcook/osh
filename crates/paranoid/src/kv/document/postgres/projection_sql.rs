@@ -2,6 +2,9 @@
 
 use std::fmt;
 
+use crate::contract::constants::{
+	PROJECTION_WIRE_HEX_FORMAT, PROJECTION_WIRE_TRUE_COVERAGE_JSONB_SQL, PROJECTION_WIRE_VALUE_KEY,
+};
 use crate::db::AuditedSqlBuilder;
 use crate::kv::document::schema::IndexScalarType;
 use crate::records::{IndexFields, IndexScalar};
@@ -19,12 +22,18 @@ impl ProjectionFieldKey {
 	pub(super) fn append_json_lookup(&self, sql: &mut AuditedSqlBuilder) {
 		sql.push_text("pg_catalog.jsonb_extract_path(index_fields, pg_catalog.encode(");
 		sql.push_argument(self.0.as_bytes());
-		sql.push_text(", 'hex'))");
+		sql.push_text(", '");
+		sql.push_text(PROJECTION_WIRE_HEX_FORMAT);
+		sql.push_text("'))");
 	}
 	pub(super) fn append_value_lookup(&self, sql: &mut AuditedSqlBuilder) {
 		sql.push_text("pg_catalog.jsonb_extract_path_text(index_fields, pg_catalog.encode(");
 		sql.push_argument(self.0.as_bytes());
-		sql.push_text(", 'hex'), 'value')");
+		sql.push_text(", '");
+		sql.push_text(PROJECTION_WIRE_HEX_FORMAT);
+		sql.push_text("'), '");
+		sql.push_text(PROJECTION_WIRE_VALUE_KEY);
+		sql.push_text("')");
 	}
 }
 
@@ -55,7 +64,9 @@ pub(super) fn append_scalar_literal(
 		IndexScalar::BytewiseText(value) => {
 			sql.push_text("(pg_catalog.encode(");
 			sql.push_argument(value.as_bytes());
-			sql.push_text(", 'hex') COLLATE pg_catalog.\"C\")");
+			sql.push_text(", '");
+			sql.push_text(PROJECTION_WIRE_HEX_FORMAT);
+			sql.push_text("') COLLATE pg_catalog.\"C\")");
 		}
 		IndexScalar::Bytes(value) => sql.push_argument(value),
 	}
@@ -63,5 +74,5 @@ pub(super) fn append_scalar_literal(
 }
 
 pub(super) fn append_true_coverage(sql: &mut AuditedSqlBuilder) {
-	sql.push_text("'{\"kind\":\"boolean\",\"value\":true}'::pg_catalog.jsonb");
+	sql.push_text(PROJECTION_WIRE_TRUE_COVERAGE_JSONB_SQL);
 }

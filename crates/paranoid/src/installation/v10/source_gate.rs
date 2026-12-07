@@ -20,13 +20,16 @@ use crate::installation::protocol::{
 use crate::installation::protocol_schema::record_activation;
 use crate::installation::{Protocol, ProtocolError};
 
-const PIN_SOURCE_SAVEPOINT_CREATE_LABEL: &str = "db.native_source_gate.pin_savepoint_create";
-const PIN_SOURCE_SAVEPOINT_CREATE_SQL: &str = "SAVEPOINT paranoid_v10_source_pin";
-const PIN_SOURCE_SAVEPOINT_ROLLBACK_LABEL: &str = "db.native_source_gate.pin_savepoint_rollback";
-const PIN_SOURCE_SAVEPOINT_ROLLBACK_SQL: &str =
-	"ROLLBACK TO SAVEPOINT paranoid_v10_source_pin; RELEASE SAVEPOINT paranoid_v10_source_pin";
-const PIN_SOURCE_SAVEPOINT_RELEASE_LABEL: &str = "db.native_source_gate.pin_savepoint_release";
-const PIN_SOURCE_SAVEPOINT_RELEASE_SQL: &str = "RELEASE SAVEPOINT paranoid_v10_source_pin";
+use crate::contract::constants::{
+	DB_NATIVE_SOURCE_GATE_LOCK_RETIREMENT_LABEL,
+	DB_NATIVE_SOURCE_GATE_PIN_SAVEPOINT_CREATE_LABEL as PIN_SOURCE_SAVEPOINT_CREATE_LABEL,
+	DB_NATIVE_SOURCE_GATE_PIN_SAVEPOINT_RELEASE_LABEL as PIN_SOURCE_SAVEPOINT_RELEASE_LABEL,
+	DB_NATIVE_SOURCE_GATE_PIN_SAVEPOINT_ROLLBACK_LABEL as PIN_SOURCE_SAVEPOINT_ROLLBACK_LABEL,
+	PROTOCOL_NATIVE_SOURCE_RETIRED_V1_FINGERPRINT,
+	V10_PIN_SOURCE_SAVEPOINT_CREATE_SQL as PIN_SOURCE_SAVEPOINT_CREATE_SQL,
+	V10_PIN_SOURCE_SAVEPOINT_RELEASE_SQL as PIN_SOURCE_SAVEPOINT_RELEASE_SQL,
+	V10_PIN_SOURCE_SAVEPOINT_ROLLBACK_SQL as PIN_SOURCE_SAVEPOINT_ROLLBACK_SQL,
+};
 
 async fn execute_pin_savepoint(
 	tx: &mut Tx<'_>,
@@ -44,7 +47,7 @@ async fn execute_pin_savepoint(
 /// This exact definition excludes Paranoid 0.0.0-pre.10 source mutators after retirement.
 /// It describes source exclusion, not the selected native document representation.
 const RETIRED_SOURCE_PROTOCOL: ProtocolDef =
-	ProtocolDef::new(3, "paranoid.protocol.native-source-retired.v1");
+	ProtocolDef::new(3, PROTOCOL_NATIVE_SOURCE_RETIRED_V1_FINGERPRINT);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NativeSourceGatePhase {
@@ -123,7 +126,11 @@ impl PgNativeSourceGate {
 		let mut completion = tx.track_state_mutation();
 		let active = self
 			.protocol
-			.read_def(tx, ProtocolLock::Shared, "db.native_source_gate.pin_shared")
+			.read_def(
+				tx,
+				ProtocolLock::Shared,
+				crate::contract::constants::DB_NATIVE_SOURCE_GATE_PIN_SHARED_LABEL,
+			)
 			.await
 			.map_err(schema_admission_error)?;
 		let phase = self.phase(&active)?;
@@ -147,7 +154,11 @@ impl PgNativeSourceGate {
 		.await?;
 		match self
 			.protocol
-			.read_def(tx, ProtocolLock::Shared, "db.native_source_gate.pin_shared")
+			.read_def(
+				tx,
+				ProtocolLock::Shared,
+				crate::contract::constants::DB_NATIVE_SOURCE_GATE_PIN_SHARED_LABEL,
+			)
 			.await
 		{
 			Ok(active) => {
@@ -267,7 +278,7 @@ impl PgNativeSourceGate {
 			self.protocol.read_def(
 				tx,
 				ProtocolLock::Exclusive,
-				"db.native_source_gate.lock_retirement",
+				DB_NATIVE_SOURCE_GATE_LOCK_RETIREMENT_LABEL,
 			),
 		)
 		.await

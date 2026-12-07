@@ -8,9 +8,11 @@ pub use acquisition::{HeldNativeRow, ReservationOwnership};
 pub mod attempt_boundary;
 pub mod group;
 pub mod group_attempt;
+mod metadata_mutation;
 mod point_header;
 pub mod projection;
 mod record_batch_write;
+pub mod record_expiry;
 pub mod record_many;
 pub mod record_set;
 pub mod reservation_cleanup;
@@ -38,25 +40,24 @@ use group::PreparedPgRecordGroupMutation;
 use projection::decode_index_fields;
 pub use projection::encode_index_fields;
 
-const CREATE_FRESH_LABEL: &str = "db.state_storage.create_fresh";
-const VALIDATE_TABLE_LABEL: &str = "db.state_storage.validate_table";
-const VALIDATE_COLUMNS_LABEL: &str = "db.state_storage.validate_columns";
-const VALIDATE_IDENTITY_LABEL: &str = "db.state_storage.validate_identity";
-const VALIDATE_CHECKS_LABEL: &str = "db.state_storage.validate_checks";
-const READ_POINT_LABEL: &str = "db.state_storage.read_point";
-const READ_LOCKED_POINT_LABEL: &str = "db.state_storage.read_locked_point";
-const LOCK_POINT_LABEL: &str = "db.state_storage.lock_point";
-const RESERVE_POINT_LABEL: &str = "db.state_storage.reserve_point";
-const OBSERVE_TIME_LABEL: &str = "db.state_storage.observe_time";
-const WRITE_POINT_LABEL: &str = "db.state_storage.write_point";
-const UPDATE_METADATA_LABEL: &str = "db.state_storage.update_metadata";
-const DELETE_POINT_LABEL: &str = "db.state_storage.delete_point";
-const CLEANUP_RESERVATION_LABEL: &str = "db.state_storage.cleanup_reservation";
+use crate::contract::constants::{
+	DB_STATE_STORAGE_CLEANUP_RESERVATION_LABEL as CLEANUP_RESERVATION_LABEL,
+	DB_STATE_STORAGE_CREATE_FRESH_LABEL as CREATE_FRESH_LABEL,
+	DB_STATE_STORAGE_DELETE_POINT_LABEL as DELETE_POINT_LABEL,
+	DB_STATE_STORAGE_LOCK_POINT_LABEL as LOCK_POINT_LABEL,
+	DB_STATE_STORAGE_OBSERVE_TIME_LABEL as OBSERVE_TIME_LABEL,
+	DB_STATE_STORAGE_READ_LOCKED_POINT_LABEL as READ_LOCKED_POINT_LABEL,
+	DB_STATE_STORAGE_READ_POINT_LABEL as READ_POINT_LABEL,
+	DB_STATE_STORAGE_RESERVE_POINT_LABEL as RESERVE_POINT_LABEL,
+	DB_STATE_STORAGE_UPDATE_METADATA_LABEL as UPDATE_METADATA_LABEL,
+	DB_STATE_STORAGE_VALIDATE_CHECKS_LABEL as VALIDATE_CHECKS_LABEL,
+	DB_STATE_STORAGE_VALIDATE_COLUMNS_LABEL as VALIDATE_COLUMNS_LABEL,
+	DB_STATE_STORAGE_VALIDATE_IDENTITY_LABEL as VALIDATE_IDENTITY_LABEL,
+	DB_STATE_STORAGE_VALIDATE_TABLE_LABEL as VALIDATE_TABLE_LABEL,
+	DB_STATE_STORAGE_WRITE_POINT_LABEL as WRITE_POINT_LABEL,
+};
 
-const OBSERVE_TIME_SQL: &str = r#"
-SELECT pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp())
-    OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8
-"#;
+use crate::contract::constants::PG_OBSERVE_TIME_SQL as OBSERVE_TIME_SQL;
 
 const TABLE_SHAPE_SQL: &str = r#"
 SELECT relation.relkind::pg_catalog.text, relation.relpersistence::pg_catalog.text,
@@ -991,6 +992,3 @@ pub fn decode_physical_record(
 		StoredRecord::from_storage(body.0, header.metadata, header.index_fields)
 	}))
 }
-
-mod metadata_mutation;
-pub mod record_expiry;

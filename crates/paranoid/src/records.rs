@@ -6,6 +6,9 @@
 mod batch;
 pub use batch::check_many_record_keys;
 pub use batch::{MAX_MANY_RECORD_ENTRIES, ManyRecordRequestError};
+pub mod metadata_mutation;
+pub mod postgres;
+pub mod state_schema;
 pub mod v10_key;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -737,9 +740,5 @@ pub trait RelocatingPointRecordLock: Sized + Send {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("KV expiration exceeds the timestamp domain")]
+#[error("record expiration exceeds the timestamp domain")]
 pub struct RecordExpirationOverflowError;
-
-pub mod metadata_mutation;
-pub mod postgres;
-pub mod state_schema;

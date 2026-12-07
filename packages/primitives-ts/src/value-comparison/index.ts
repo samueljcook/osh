@@ -1,4 +1,4 @@
-import { callWithResult } from "../results/index.ts";
+import * as Result from "effect/Result";
 
 type ValuePair = {
 	readonly left: unknown;
@@ -87,17 +87,17 @@ export function compareValuesForStructuralEquality(input: {
 				return false;
 			}
 		} else if (prototype !== Object.prototype && prototype !== null) {
-			const compared = callWithResult(() =>
+			const compared = Result.try(() =>
 				compareBuiltInState({ prototype, left, right, pending }),
 			);
 			// Native methods reject objects that inherit a built-in prototype without its internal slots.
-			if (compared.kind === "error" || compared.value === undefined) {
+			if (Result.isFailure(compared) || compared.success === undefined) {
 				if (!sameIdentity) {
 					return false;
 				}
 				continue;
 			}
-			if (!compared.value) {
+			if (!compared.success) {
 				return false;
 			}
 		}
@@ -160,8 +160,8 @@ function compareBuiltInState({
 		prototype === Headers.prototype ||
 		prototype === FormData.prototype
 	) {
-		const leftEntries = readEntryList(left as EntryList);
-		const rightEntries = readEntryList(right as EntryList);
+		const leftEntries = readEntryList(prototype, left);
+		const rightEntries = readEntryList(prototype, right);
 		if (leftEntries.length !== rightEntries.length) {
 			return false;
 		}
@@ -249,17 +249,18 @@ function compareBuiltInState({
 	return true;
 }
 
-type EntryList = URLSearchParams | Headers | FormData;
-
-/** The entries of search parameters, headers, or form data, in iteration order, through the built-in method of the value's own type. */
-function readEntryList(value: EntryList): Array<readonly [string, unknown]> {
+/** The entries of search parameters, headers, or form data, in iteration order, through the built-in method of the value's own prototype. */
+function readEntryList(
+	prototype: object,
+	value: object,
+): Array<readonly [string, unknown]> {
 	const entries: Array<readonly [string, unknown]> = [];
 	function collect(entryValue: unknown, name: string): void {
 		entries.push([name, entryValue]);
 	}
-	if (value instanceof URLSearchParams) {
+	if (prototype === URLSearchParams.prototype) {
 		URLSearchParams.prototype.forEach.call(value, collect);
-	} else if (value instanceof Headers) {
+	} else if (prototype === Headers.prototype) {
 		Headers.prototype.forEach.call(value, collect);
 	} else {
 		FormData.prototype.forEach.call(value, collect);

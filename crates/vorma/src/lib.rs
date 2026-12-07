@@ -3,7 +3,7 @@
 //! application-owned HTTP server.
 //!
 //! An application creates its [`App`] from declarations and calls
-//! [`App::load`] on the first line of `main`, which reads the build directory.
+//! [`App::load`] to read the build directory when its server starts.
 //! In production, the build never changes; in development, Vorma reads the
 //! build's metadata again for each request. The application creates a
 //! [`memoized_tasks::TaskRuntime`] that holds its state, creates an
@@ -31,17 +31,16 @@
 
 mod app;
 mod build_output;
-mod contract;
 mod csp;
 mod ctx;
 mod declarations;
-mod dev;
+mod declarations_export;
 mod document;
 mod execution;
 mod finalize;
 mod form;
 mod href;
-mod inputs;
+mod json_objects;
 mod outcome;
 mod pattern;
 mod payload;
@@ -49,12 +48,11 @@ mod plan;
 mod result;
 mod search;
 mod service;
-mod skew_protection;
 mod static_public_asset;
 
-pub use app::{App, AppBuilder, LoadedApp, StartupError, StartupErrorKind};
+pub use app::{App, AppBuilder, LoadedApp, StartupError, StartupErrorKind, is_dev};
 pub use build_output::{CspSources, StaticPublicAssets, TestBuild};
-pub use csp::CspPolicy;
+pub use csp::{CspPolicy, CspPolicyError};
 pub use ctx::{
 	ApiEndpointCtx, MatchedApiEndpoint, MatchedPage, PatternMatch, RequestMatch, TaskMiddlewareCtx,
 	ViewLoaderCtx,
@@ -63,15 +61,13 @@ pub use declarations::{
 	ApiEndpoint, ApiEndpointInput, ApiEndpointKind, FormInputLimits, TaskMiddleware, UploadDir,
 	ViewLoader,
 };
-pub use dev::is_dev;
 pub use document::{
 	AttrMatch, AttrValue, HeadChild, HeadDedupeRule, HeadEl, HeadItem, HeadReplacement,
 };
+pub use finalize::VormaBody;
 pub use form::{FormInput, UploadedFile};
 pub use href::{HrefError, PageHrefs};
-pub use pattern::{
-	ApiPatternParams, MissingParamError, ParamDecodeError, ViewPatternParams, ViewPatternSearch,
-};
+pub use pattern::{ApiPatternParams, ParamDecodeError, ViewPatternParams, ViewPatternSearch};
 pub use plan::UnavailableBuildError;
 pub use primitives_rs::async_work::memoized_tasks;
 pub use primitives_rs::http::cross_origin_protection::{TrustedOrigin, TrustedOriginError};
@@ -81,10 +77,12 @@ pub use result::{
 	RedirectTarget, Render, RequestRejected, Respond, TerminalOutcome,
 };
 pub use service::{AppService, NotFound, StaticPublicAssetsLayer, StaticPublicAssetsService};
-pub use skew_protection::{DeploymentId, SkewProtection, vercel};
 pub use static_public_asset::StaticPublicAssetBody;
 pub use tsgen::TsGen;
 pub use vorma_macros::{api_pattern, view_pattern};
+pub use vorma_path_wire::contract::{
+	DEV_SERVER_PORT_ENV_VAR, DeclarationContract, EXPORT_CONTRACT_ARG,
+};
 
 /// TypeScript generation: the [`TsGen`](trait@tsgen::TsGen) trait that
 /// declared inputs, outputs, and errors implement, the types that describe
@@ -100,11 +98,27 @@ pub mod tsgen {
 	pub use vorma_macros::TsGen;
 }
 
-/// Items that generated code and declaration internals name. They are not
-/// application APIs.
+/// Internal protocol constants, macro support items, and wire types shared with
+/// generated code, workspace tests, and sibling crates. They are not part of
+/// Vorma's stable application API.
 #[doc(hidden)]
-pub mod __private {
+pub mod __internal {
 	pub use crate::declarations::{ApiEndpointInputKind, ApiEndpointInputSource, InputError};
 	pub use crate::form::FormBody;
 	pub use crate::pattern::DecodedMatch;
+	pub use crate::payload::create_destination_key;
+
+	/// Shared Vorma protocol constants, filename helpers, and wire types.
+	pub mod contract {
+		pub use vorma_path_wire::contract::*;
+	}
+
+	/// Search parameter contract and parsing internals for workspace tests.
+	pub mod search {
+		pub use crate::search::{
+			PermittedStrings, QueryIndex, SearchField, SearchParamsError, SearchScalar,
+			SearchScalarKind, SearchSerializeError, SearchShape, SearchShapeError,
+			derive_search_shape, serialize_search_params,
+		};
+	}
 }

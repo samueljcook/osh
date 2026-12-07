@@ -1,7 +1,6 @@
 //! Fixed synchronous native payload conversion through the actual retained family and schema.
 
 use super::cache::CacheEntryScopeWriteFields;
-use super::retained::RetainedPayloadCode;
 use super::topic::TopicEventScopeWriteFields;
 use super::{PayloadScopeError, PayloadScopeRecordFields};
 use crate::fleet::primitive_scope::ManagedPrimitiveRegistration;
@@ -29,7 +28,7 @@ impl ManagedPrimitiveRegistration {
 		&self,
 		fields: &NativePayloadConversionFields<'_>,
 	) -> Result<EncodedRecord, NativePayloadConversionCauseError> {
-		let Some(RetainedPayloadCode::Schema(payload)) = self.payload_code() else {
+		let Some(payload) = self.payload_code() else {
 			return Err(NativePayloadConversionCauseError::TypedPayloadCodeRequired);
 		};
 		match self {

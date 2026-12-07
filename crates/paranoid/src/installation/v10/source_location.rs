@@ -12,33 +12,17 @@ use super::{
 };
 use crate::db::{PgIdentifier, PgQualifiedTableName, PgSchemaName};
 
-/// The schema-local name of the protocol table that a v10 `BootstrapConfig` creates.
-pub(crate) const BOOTSTRAP_PROTOCOL_TABLE_NAME: &str = "protocol";
-
-/// The schema-local name of the schema ledger table that a v10 `BootstrapConfig` creates.
-const BOOTSTRAP_SCHEMA_LEDGER_TABLE_NAME: &str = "schema_ledger";
-
-/// The schema-local name of the KV table that a v10 `BootstrapConfig` creates.
-const BOOTSTRAP_KV_TABLE_NAME: &str = "kv_store";
-
-/// The schema-local name of the Fleet state table that a v10 `BootstrapConfig` creates.
-const BOOTSTRAP_FLEET_STATE_TABLE_NAME: &str = "fleet_state";
-
-/// The schema-local name of the Fleet coordination table that a v10 `BootstrapConfig` creates.
-const BOOTSTRAP_FLEET_COORDINATION_TABLE_NAME: &str = "fleet_coordination";
-
-/// The schema-local name of the Fleet fencing counter table that a v10 `BootstrapConfig`
-/// creates.
-const BOOTSTRAP_FLEET_FENCING_COUNTER_TABLE_NAME: &str = "fleet_fencing_counters";
-
-/// The schema-local name of the Queue jobs table that a v10 `BootstrapConfig` creates.
-const BOOTSTRAP_QUEUE_JOBS_TABLE_NAME: &str = "queue_jobs";
-
-/// The schema-local name of the Queue dead-letter table that a v10 `BootstrapConfig` creates.
-const BOOTSTRAP_QUEUE_DEAD_LETTER_TABLE_NAME: &str = "queue_dead_letters";
-
-/// The schema-local name of the Queue pause table that a v10 `BootstrapConfig` creates.
-const BOOTSTRAP_QUEUE_PAUSE_TABLE_NAME: &str = "queue_pauses";
+pub(crate) use crate::contract::constants::V10_BOOTSTRAP_PROTOCOL_TABLE as BOOTSTRAP_PROTOCOL_TABLE_NAME;
+use crate::contract::constants::{
+	V10_BOOTSTRAP_FLEET_COORDINATION_TABLE as BOOTSTRAP_FLEET_COORDINATION_TABLE_NAME,
+	V10_BOOTSTRAP_FLEET_FENCING_COUNTER_TABLE as BOOTSTRAP_FLEET_FENCING_COUNTER_TABLE_NAME,
+	V10_BOOTSTRAP_FLEET_STATE_TABLE as BOOTSTRAP_FLEET_STATE_TABLE_NAME,
+	V10_BOOTSTRAP_KV_TABLE as BOOTSTRAP_KV_TABLE_NAME,
+	V10_BOOTSTRAP_QUEUE_DEAD_LETTER_TABLE as BOOTSTRAP_QUEUE_DEAD_LETTER_TABLE_NAME,
+	V10_BOOTSTRAP_QUEUE_JOBS_TABLE as BOOTSTRAP_QUEUE_JOBS_TABLE_NAME,
+	V10_BOOTSTRAP_QUEUE_PAUSE_TABLE as BOOTSTRAP_QUEUE_PAUSE_TABLE_NAME,
+	V10_BOOTSTRAP_SCHEMA_LEDGER_TABLE as BOOTSTRAP_SCHEMA_LEDGER_TABLE_NAME,
+};
 
 /// The configuration of a Paranoid 0.0.0-pre.10 installation, as its `BootstrapConfig` stated it.
 /// A 0.0.0-pre.10 `BootstrapConfig` always used the Fleet root `__paranoid_fleet`.

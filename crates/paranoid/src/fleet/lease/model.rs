@@ -1,7 +1,6 @@
 use super::{
-	ClaimDurationError, CoordinationKeyError, HolderIdError, HolderPrefixError,
-	LEASE_KEY_SEPARATOR, LEASE_TOKEN_LEN, MAX_HOLDER_ID_LEN, MAX_LEASE_KEY_LEN, MIN_CLAIM_DURATION,
-	PersistedLeaseError, RandomnessError, StdDuration,
+	ClaimDurationError, CoordinationKeyError, HolderIdError, HolderPrefixError, LEASE_TOKEN_LEN,
+	MAX_HOLDER_ID_LEN, MIN_CLAIM_DURATION, PersistedLeaseError, RandomnessError, StdDuration,
 };
 use primitives_rs::crypto::algorithms::blake3;
 use primitives_rs::encoding::binary_to_text::ByteEncoding;
@@ -165,8 +164,7 @@ impl HolderPrefix {
 	}
 }
 
-/// Separates a holder prefix from the sortable identifier of one acquisition.
-const HOLDER_SEPARATOR: &str = ":";
+use crate::contract::constants::HOLDER_SEPARATOR;
 
 /// Maximum accepted holder prefix length, in bytes.
 pub const MAX_HOLDER_PREFIX_LEN: usize =
@@ -295,43 +293,22 @@ where
 	S: AsRef<str>,
 	I: IntoIterator<Item = S>,
 {
-	let mut parts = parts.into_iter();
-	let first = parts.next().ok_or(CoordinationKeyError::Empty)?;
-	let first = first.as_ref();
-	validate_key_part(first)?;
-	let mut key = first.to_owned();
-
-	for part in parts {
-		let part = part.as_ref();
-		validate_key_part(part)?;
-		key.push_str(LEASE_KEY_SEPARATOR);
-		key.push_str(part);
-	}
-
-	key.push_str(LEASE_KEY_SEPARATOR);
-	validate_key_length(&key)?;
-	Ok(key)
-}
-
-fn validate_key_part(part: &str) -> Result<(), CoordinationKeyError> {
-	if part.is_empty() {
-		return Err(CoordinationKeyError::EmptyPart);
-	}
-	if part.as_bytes().contains(&b':') {
-		return Err(CoordinationKeyError::PartContainsSeparatorByte);
-	}
-	if part.as_bytes().contains(&0) {
-		return Err(CoordinationKeyError::PartContainsNullByte);
-	}
-	Ok(())
-}
-
-fn validate_key_length(key: &str) -> Result<(), CoordinationKeyError> {
-	let actual = key.len();
-	if actual > MAX_LEASE_KEY_LEN {
-		return Err(CoordinationKeyError::too_long(actual));
-	}
-	Ok(())
+	crate::records::v10_key::build_key_from_parts(parts).map_err(|error| match error {
+		crate::records::v10_key::KeyError::Empty => CoordinationKeyError::Empty,
+		crate::records::v10_key::KeyError::EmptyPart => CoordinationKeyError::EmptyPart,
+		crate::records::v10_key::KeyError::PartContainsSeparatorByte => {
+			CoordinationKeyError::PartContainsSeparatorByte
+		}
+		crate::records::v10_key::KeyError::PartContainsNullByte => {
+			CoordinationKeyError::PartContainsNullByte
+		}
+		crate::records::v10_key::KeyError::TooLong { actual, .. } => {
+			CoordinationKeyError::too_long(actual)
+		}
+		crate::records::v10_key::KeyError::MissingFinalSeparator => {
+			unreachable!("build_key_from_parts always appends the final separator")
+		}
+	})
 }
 
 fn validate_holder_id(holder_id: &str) -> Result<(), HolderIdError> {

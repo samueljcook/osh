@@ -7,11 +7,18 @@
 //! containers use the host's network and listen on reserved loopback ports. On Linux the harness
 //! draws those ports from outside the range that the kernel assigns automatically
 //! (`net.ipv4.ip_local_port_range`) so that only a socket that names such a port can take it
-//! before the server listens. Harnesses of different processes exclude each other's ports only
-//! when the processes share the system's temporary directory, where the reservations are files.
+//! before the server listens, and the harness claims each reserved port in the Linux network
+//! namespace through an abstract Unix domain socket so that concurrent harnesses exclude each
+//! other's ports even when they use separate temporary directories. On other operating systems,
+//! harnesses of different processes exclude each other's ports only when the processes share the
+//! system's temporary directory, where the reservations are files. Leftover container recovery
+//! always scopes to the reservation directory of the starting process.
 //! The container runtime must support host networking, and its containers must share the
 //! network of the process that runs the tests because the harness connects to them on
-//! `127.0.0.1`. On a runtime that does not meet this requirement, startup fails.
+//! `127.0.0.1`. On a runtime that does not meet this requirement, startup fails. Because the
+//! PostgreSQL container is ephemeral, the harness mounts `tmpfs` at `/var/lib/postgresql` and
+//! configures non-durable server settings (`fsync=off`, `synchronous_commit=off`,
+//! `full_page_writes=off`, `checkpoint_timeout=1h`, and `max_wal_size=2GB`).
 //!
 //! The harness offers three endpoints ([`PgTestHarnessEndpoint`]: PostgreSQL itself,
 //! PgBouncer in transaction pooling, and PgBouncer in statement pooling) and four roles
@@ -142,11 +149,46 @@
 mod client;
 mod config;
 mod containers;
+mod contract;
 mod database;
 mod error;
 mod harness;
 mod port;
 mod registry;
+
+/// Non-public contract constants and test hooks re-exported for harness tests and sibling
+/// verification suites.
+#[doc(hidden)]
+pub mod __internal {
+	/// Shared container runtime, role, and port-reservation constants.
+	pub mod contract {
+		pub use crate::contract::*;
+		pub use paranoid::__internal::contract::{
+			PGDATA_ENV_VAR, PGOPTIONS_ENV_VAR, PGPASSWORD_ENV_VAR,
+		};
+	}
+
+	/// Starts a harness while attempting `preferred_pg_port` first for PostgreSQL before falling
+	/// back to normal port selection if another harness already holds or uses that port.
+	pub async fn start_with_preferred_port(
+		config: crate::PgTestHarnessConfig,
+		preferred_pg_port: u16,
+	) -> Result<crate::PgTestHarness, crate::PgTestHarnessError> {
+		crate::PgTestHarness::start_with_preferred_port(config, preferred_pg_port).await
+	}
+
+	/// Finds an unclaimed and unbound unprivileged loopback TCP port outside Linux's automatic
+	/// port range when Linux provides one.
+	pub fn find_free_unprivileged_port() -> Result<u16, crate::PgTestHarnessError> {
+		crate::port::find_free_unprivileged_port()
+	}
+
+	/// Resolves the container runtime URL using the harness's exact environment and default-socket
+	/// discovery order.
+	pub fn resolve_runtime_url() -> Result<String, crate::PgTestHarnessError> {
+		crate::containers::resolve_runtime_address().map(|address| address.url().to_owned())
+	}
+}
 
 pub use config::PgTestHarnessConfig;
 pub use database::{

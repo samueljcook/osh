@@ -17,31 +17,23 @@ pub trait RecordMetadataMutationLock: Sized + Send {
 	fn keep(self) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
-pub struct PointRecordMetadataMutationLock<L>(L);
-
-impl<L: PointRecordLock> PointRecordMetadataMutationLock<L> {
-	pub fn new(lock: L) -> Self {
-		Self(lock)
-	}
-}
-
-impl<L: PointRecordLock> RecordMetadataMutationLock for PointRecordMetadataMutationLock<L> {
+impl<L: PointRecordLock> RecordMetadataMutationLock for L {
 	type Error = L::Error;
 	fn current(&self) -> RecordMutationCurrentMetadata {
-		let snapshot = self.0.snapshot();
+		let snapshot = self.snapshot();
 		RecordMutationCurrentMetadata {
 			live_metadata: snapshot.live_record().map(|record| record.metadata()),
 			observed_at: snapshot.observed_at(),
 		}
 	}
 	fn write(self, record: EncodedRecord) -> impl Future<Output = Result<(), Self::Error>> + Send {
-		self.0.write(record)
+		PointRecordLock::write(self, record)
 	}
 	fn delete(self) -> impl Future<Output = Result<bool, Self::Error>> + Send {
-		self.0.delete()
+		PointRecordLock::delete(self)
 	}
 	fn keep(self) -> impl Future<Output = Result<(), Self::Error>> + Send {
-		self.0.keep()
+		PointRecordLock::keep(self)
 	}
 }
 

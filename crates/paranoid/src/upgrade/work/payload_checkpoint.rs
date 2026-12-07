@@ -1,11 +1,10 @@
 //! Pure native payload conversion progress bound to complete current Primitive writer stages.
 
 use super::{
-	CompleteUpgradeTarget, PgUpgradeStatus, UpgradeSourceOrigin, UpgradeWork,
-	UpgradeWorkCheckpointContext, UpgradeWorkError,
+	CompleteUpgradeTarget, PgUpgradeStatus, ScanCursorError, ScanProgress, ScanUpdate,
+	UpgradeSourceOrigin, UpgradeWork, UpgradeWorkCheckpointContext, UpgradeWorkError,
 };
 use crate::installation::control_state::InstallationControlState;
-use crate::records::RecordKey;
 use crate::scope::{
 	PrimitivePayloadPolicy, ScopeIdentity, ScopeOwner, ScopePolicy, ScopePolicySet,
 };
@@ -16,19 +15,10 @@ use crate::upgrade::policy::payload_stage::PrimitivePayloadWriterStage;
 pub(in crate::upgrade) enum PayloadCheckpointProcedure {
 	PrimitivePayloadSelectedWriterConversionV1,
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(in crate::upgrade) enum PayloadScanProgress {
-	Scanning { after_key: Option<RecordKey> },
-	Scanned { last_key: Option<RecordKey> },
-}
-pub(in crate::upgrade) enum PayloadScanUpdate {
-	Advance { after_key: RecordKey },
-	Scanned { last_key: Option<RecordKey> },
-}
 pub(in crate::upgrade) struct PayloadConversionCheckpoint {
 	pub(super) invariant: ScopePolicy,
 	pub(super) procedure: PayloadCheckpointProcedure,
-	pub(super) progress: PayloadScanProgress,
+	pub(super) progress: ScanProgress,
 }
 impl PayloadConversionCheckpoint {
 	pub(crate) fn invariant(&self) -> &ScopePolicy {
@@ -37,7 +27,7 @@ impl PayloadConversionCheckpoint {
 	pub(crate) fn procedure(&self) -> PayloadCheckpointProcedure {
 		self.procedure
 	}
-	pub(crate) fn progress(&self) -> &PayloadScanProgress {
+	pub(crate) fn progress(&self) -> &ScanProgress {
 		&self.progress
 	}
 }
@@ -105,7 +95,7 @@ impl UpgradeWork {
 		&mut self,
 		context: PayloadCheckpointContext<'_>,
 		stage: &PrimitivePayloadWriterStage<'_>,
-		update: PayloadScanUpdate,
+		update: ScanUpdate,
 	) -> Result<(), UpgradeWorkError> {
 		self.require_payload_context(&context, stage)?;
 		let position = self
@@ -119,28 +109,16 @@ impl UpgradeWork {
 				if !stage.matches_policy(&checkpoint.invariant) {
 					return Err(PayloadCheckpointError::StoredInvariantMismatch.into());
 				}
-				let PayloadScanProgress::Scanning { after_key } = &checkpoint.progress else {
+				let ScanProgress::Scanning { after_key } = &checkpoint.progress else {
 					return Err(PayloadCheckpointError::AlreadyScanned.into());
 				};
 				after_key.as_ref()
 			}
 		};
-		let next = match update {
-			PayloadScanUpdate::Advance { after_key } => {
-				if previous.is_some_and(|prior| after_key <= *prior) {
-					return Err(PayloadCheckpointError::CursorNotAdvanced.into());
-				}
-				PayloadScanProgress::Scanning {
-					after_key: Some(after_key),
-				}
-			}
-			PayloadScanUpdate::Scanned { last_key } => {
-				if previous.is_some_and(|prior| last_key.as_ref().is_none_or(|last| last < prior)) {
-					return Err(PayloadCheckpointError::CursorRewind.into());
-				}
-				PayloadScanProgress::Scanned { last_key }
-			}
-		};
+		let next = update.apply_after(previous).map_err(|error| match error {
+			ScanCursorError::NotAdvanced => PayloadCheckpointError::CursorNotAdvanced,
+			ScanCursorError::Rewind => PayloadCheckpointError::CursorRewind,
+		})?;
 		let progress = self.building_progress_mut()?;
 		match position {
 			Some(index) => progress.payload_checkpoints[index].progress = next,

@@ -1,8 +1,8 @@
-//! Production build ownership and publication.
+//! Atomic file writes, build locking, and production staging promotion.
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 use primitives_rs::fs::{
@@ -10,15 +10,52 @@ use primitives_rs::fs::{
 	WriteOptions,
 };
 use primitives_rs::processes::local_locks::{LockOptions, ProcessLock};
-use serde::Deserialize;
 
+use crate::contract::{
+	BUILD_METADATA_FILE_NAME, BUILD_METADATA_FORMAT_VERSION, BUILD_PUBLIC_DIR_NAME, RuntimeMode,
+};
 use crate::error::BuildError;
 use crate::metadata::{
-	BUILD_METADATA_FORMAT_VERSION, ServerBuildMetadata, validate_published_file_name,
+	ServerBuildMetadata, serialize_metadata_pretty, validate_published_file_name,
 };
 
 fn publication_error(err: impl std::fmt::Display) -> BuildError {
 	BuildError::Publication(err.to_string())
+}
+
+/// Creates any missing parent directories and writes `bytes` to `path` atomically.
+pub(crate) fn write_file_atomically(
+	path: &Path,
+	bytes: &[u8],
+	mode: WriteMode,
+	make_err: fn(String) -> BuildError,
+) -> Result<(), BuildError> {
+	let parent = path
+		.parent()
+		.filter(|p| !p.as_os_str().is_empty())
+		.unwrap_or_else(|| Path::new("."));
+	fs::create_dir_all(parent).map_err(|err| BuildError::io(parent, err))?;
+	let file_name = path
+		.file_name()
+		.ok_or_else(|| make_err(format!("path must name a file: {}", path.display())))?;
+	let dir = Dir::open(parent).map_err(|err| make_err(err.to_string()))?;
+	let rel = RelativePath::new(file_name).map_err(|err| make_err(err.to_string()))?;
+	dir.write_file_atomically(
+		&rel,
+		bytes,
+		WriteOptions {
+			permissions: Permissions::PlatformDefault,
+			mode,
+			durability: Durability::None,
+		},
+	)
+	.map_err(|err| {
+		make_err(format!(
+			"could not atomically write {}: {err}",
+			path.display()
+		))
+	})?;
+	Ok(())
 }
 
 pub(crate) fn lock_output(dist: &Path, name: &str) -> Result<ProcessLock, BuildError> {
@@ -38,24 +75,13 @@ pub(crate) fn lock_output(dist: &Path, name: &str) -> Result<ProcessLock, BuildE
 	})
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PublishedManifest {
-	format_version: u32,
-	runtime_mode: String,
-	client_build_id: String,
-	static_public_asset_file_names: BTreeSet<String>,
-	#[serde(default)]
-	root_public_file_names: BTreeSet<String>,
-}
-
 pub(crate) fn promote_staged_build(
 	stage: &Path,
 	target: &Path,
 	metadata: &ServerBuildMetadata,
 ) -> Result<(), BuildError> {
-	let manifest_path = RelativePath::new("metadata.json").expect("literal file name");
-	let assets_path = RelativePath::new("public").expect("literal directory name");
+	let manifest_path = RelativePath::new(BUILD_METADATA_FILE_NAME).expect("literal file name");
+	let assets_path = RelativePath::new(BUILD_PUBLIC_DIR_NAME).expect("literal directory name");
 	let stage_dir = Dir::open(stage).map_err(publication_error)?;
 	let source = stage_dir
 		.open_dir(&assets_path)
@@ -63,24 +89,28 @@ pub(crate) fn promote_staged_build(
 	let names: BTreeSet<_> = metadata
 		.static_public_asset_file_names
 		.iter()
-		.chain(&metadata.root_public_file_names)
 		.cloned()
 		.collect();
 
 	// The verifier can inspect the staging directory. Only the verified manifest and its files may be published.
-	let manifest: serde_json::Value = serde_json::from_reader(
-		stage_dir
-			.open_file(&manifest_path)
-			.map_err(publication_error)?,
-	)
-	.map_err(publication_error)?;
-	if manifest != serde_json::to_value(metadata).map_err(publication_error)? {
+	let mut staged_manifest = Vec::new();
+	stage_dir
+		.open_file(&manifest_path)
+		.map_err(publication_error)?
+		.read_to_end(&mut staged_manifest)
+		.map_err(publication_error)?;
+	let expected_manifest = serialize_metadata_pretty(metadata)?;
+	if staged_manifest != expected_manifest.as_bytes() {
 		return Err(publication_error(
 			"staged metadata differs from the build output",
 		));
 	}
 	let mut staged_names = BTreeSet::new();
-	collect_staged_names(&stage.join("public"), Path::new(""), &mut staged_names)?;
+	collect_staged_names(
+		&stage.join(BUILD_PUBLIC_DIR_NAME),
+		Path::new(""),
+		&mut staged_names,
+	)?;
 	if staged_names != names {
 		return Err(publication_error(
 			"staged public files differ from the build manifest",
@@ -104,10 +134,10 @@ pub(crate) fn promote_staged_build(
 	let mut owned = BTreeSet::new();
 	match target_dir.open_file(&manifest_path) {
 		Ok(file) => {
-			let old: PublishedManifest =
+			let old: ServerBuildMetadata =
 				serde_json::from_reader(file).map_err(publication_error)?;
 			if old.format_version != BUILD_METADATA_FORMAT_VERSION
-				|| old.runtime_mode != "prod"
+				|| old.runtime_mode != RuntimeMode::Prod
 				|| old.client_build_id.is_empty()
 			{
 				return Err(publication_error(
@@ -115,7 +145,6 @@ pub(crate) fn promote_staged_build(
 				));
 			}
 			owned.extend(old.static_public_asset_file_names);
-			owned.extend(old.root_public_file_names);
 			for name in &owned {
 				validate_published_file_name(name)?;
 			}
@@ -135,7 +164,7 @@ pub(crate) fn promote_staged_build(
 			fs::remove_dir(target).map_err(|err| BuildError::io(target, err))?;
 			return fs::rename(stage, target).map_err(|err| BuildError::io(target, err));
 		}
-		Err(err) => return Err(BuildError::io(target.join("metadata.json"), err)),
+		Err(err) => return Err(BuildError::io(target.join(BUILD_METADATA_FILE_NAME), err)),
 	}
 	// Validate every unowned destination conflict before mutating `target/public`.
 	let mut already_present = BTreeSet::new();
@@ -226,12 +255,7 @@ pub(crate) fn promote_staged_build(
 			write,
 		)
 		.map_err(publication_error)?;
-	// Update unhashed root passthrough copies after `metadata.json` swaps. Vorma serves root
-	// files from their hashed copies, so this avoids mutating live unhashed files on failure.
-	for name in &metadata.root_public_file_names {
-		move_into_public(name)?;
-	}
-	let public_root = target.join("public");
+	let public_root = target.join(BUILD_PUBLIC_DIR_NAME);
 	for name in owned.difference(&names) {
 		let path = RelativePath::new(name).map_err(publication_error)?;
 		if let Err(err) = destination.remove_file(&path)
@@ -255,6 +279,76 @@ fn prune_empty_ancestors(public_root: &Path, relative_file: &Path) {
 		}
 		cursor = dir.parent();
 	}
+}
+
+/// Removes files under a development `public/` directory that are no longer
+/// listed in `metadata` and prunes subdirectories that become empty.
+pub(crate) fn prune_obsolete_dev_public_files(
+	public_root: &Path,
+	metadata: &ServerBuildMetadata,
+) -> Result<(), BuildError> {
+	let keep: BTreeSet<&str> = metadata
+		.static_public_asset_file_names
+		.iter()
+		.map(String::as_str)
+		.collect();
+	prune_unlisted_dev_entries(public_root, Path::new(""), &keep)?;
+	Ok(())
+}
+
+fn prune_unlisted_dev_entries(
+	public_root: &Path,
+	rel_dir: &Path,
+	keep: &BTreeSet<&str>,
+) -> Result<bool, BuildError> {
+	let dir_path = if rel_dir.as_os_str().is_empty() {
+		public_root.to_path_buf()
+	} else {
+		public_root.join(rel_dir)
+	};
+	let entries = match fs::read_dir(&dir_path) {
+		Ok(entries) => entries,
+		Err(err) if err.kind() == ErrorKind::NotFound => return Ok(true),
+		Err(err) => return Err(BuildError::io(&dir_path, err)),
+	};
+	let mut has_remaining = false;
+	for entry in entries {
+		let entry = entry.map_err(|err| BuildError::io(&dir_path, err))?;
+		let full_path = entry.path();
+		let rel_path = if rel_dir.as_os_str().is_empty() {
+			std::path::PathBuf::from(entry.file_name())
+		} else {
+			rel_dir.join(entry.file_name())
+		};
+		let kind = entry
+			.file_type()
+			.map_err(|err| BuildError::io(&full_path, err))?;
+		if kind.is_dir() {
+			let child_empty = prune_unlisted_dev_entries(public_root, &rel_path, keep)?;
+			if child_empty {
+				if let Err(err) = fs::remove_dir(&full_path)
+					&& err.kind() != ErrorKind::NotFound
+				{
+					return Err(BuildError::io(&full_path, err));
+				}
+			} else {
+				has_remaining = true;
+			}
+		} else {
+			let keep_file = rel_path.to_str().is_some_and(|raw| {
+				let posix = raw.replace(std::path::MAIN_SEPARATOR, "/");
+				keep.contains(posix.as_str())
+			});
+			if keep_file {
+				has_remaining = true;
+			} else if let Err(err) = fs::remove_file(&full_path)
+				&& err.kind() != ErrorKind::NotFound
+			{
+				return Err(BuildError::io(&full_path, err));
+			}
+		}
+	}
+	Ok(!has_remaining)
 }
 
 fn collect_staged_names(

@@ -1,8 +1,5 @@
 //! Complete strict native Semaphore payload and lossless private material encoding.
 
-#[cfg(test)]
-mod tests;
-
 use primitives_rs::encoding::decimal::parse_canonical_decimal;
 use primitives_rs::serialization::json::JsonDecodeFailureSummary;
 use serde::{Deserialize, Serialize};

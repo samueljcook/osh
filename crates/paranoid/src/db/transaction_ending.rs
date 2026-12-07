@@ -4,7 +4,7 @@ use std::{
 	fmt,
 	sync::{
 		Arc, Mutex,
-		atomic::{AtomicU8, Ordering},
+		atomic::{AtomicBool, Ordering},
 	},
 };
 use tokio::sync::Notify;
@@ -12,7 +12,7 @@ use tokio::sync::Notify;
 use super::{DatabaseError, TransactionPhase};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RequestedTransactionEnding {
+pub(crate) enum RequestedTransactionEnding {
 	Commit,
 	Rollback,
 }
@@ -26,40 +26,26 @@ impl RequestedTransactionEnding {
 	}
 }
 
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum CommitAttemptState {
-	NotAttempted,
-	Attempted,
-}
-
 /// Records the driver COMMIT call; the receipt separately records its observed outcome.
 #[derive(Clone)]
-pub(super) struct CommitAttemptMarker(Arc<AtomicU8>);
+pub(super) struct CommitAttemptMarker(Arc<AtomicBool>);
 
 impl CommitAttemptMarker {
 	pub(super) fn new() -> Self {
-		Self(Arc::new(AtomicU8::new(
-			CommitAttemptState::NotAttempted as u8,
-		)))
+		Self(Arc::new(AtomicBool::new(false)))
 	}
 
 	pub(super) fn mark_attempted(&self) {
-		self.0
-			.store(CommitAttemptState::Attempted as u8, Ordering::Release);
+		self.0.store(true, Ordering::Release);
 	}
 
 	pub(super) fn was_attempted(&self) -> bool {
-		match self.0.load(Ordering::Acquire) {
-			value if value == CommitAttemptState::NotAttempted as u8 => false,
-			value if value == CommitAttemptState::Attempted as u8 => true,
-			_ => unreachable!("commit attempts have only NotAttempted and Attempted states"),
-		}
+		self.0.load(Ordering::Acquire)
 	}
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TransactionEndingDisposition {
+pub(crate) enum TransactionEndingDisposition {
 	KnownCommit,
 	KnownRollback,
 	UnconfirmedDisposal,
@@ -68,7 +54,7 @@ pub enum TransactionEndingDisposition {
 }
 
 /// The terminal outcome of one transaction's ending, with the data of each disposition.
-pub enum TransactionEndingResult {
+pub(crate) enum TransactionEndingResult {
 	/// The `COMMIT` that Paranoid sent succeeded.
 	KnownCommit,
 	/// The `ROLLBACK` succeeded. The error is the failure that the ending reports when the
@@ -88,7 +74,7 @@ pub enum TransactionEndingResult {
 	},
 }
 impl TransactionEndingResult {
-	pub fn disposition(&self) -> TransactionEndingDisposition {
+	pub(crate) fn disposition(&self) -> TransactionEndingDisposition {
 		match self {
 			Self::KnownCommit => TransactionEndingDisposition::KnownCommit,
 			Self::KnownRollback { .. } => TransactionEndingDisposition::KnownRollback,
@@ -97,7 +83,7 @@ impl TransactionEndingResult {
 			Self::TaskAbandoned { .. } => TransactionEndingDisposition::TaskAbandoned,
 		}
 	}
-	pub fn commit_attempted(&self) -> bool {
+	pub(crate) fn commit_attempted(&self) -> bool {
 		match self {
 			Self::KnownCommit | Self::Unknown { .. } => true,
 			Self::KnownRollback { .. } | Self::UnconfirmedDisposal { .. } => false,
@@ -106,7 +92,7 @@ impl TransactionEndingResult {
 			} => *commit_attempted,
 		}
 	}
-	pub fn error(&self) -> Option<&DatabaseError> {
+	pub(crate) fn error(&self) -> Option<&DatabaseError> {
 		match self {
 			Self::KnownCommit => None,
 			Self::KnownRollback { error } | Self::UnconfirmedDisposal { error } => error.as_ref(),
@@ -125,7 +111,7 @@ impl fmt::Debug for TransactionEndingResult {
 }
 
 #[derive(Clone, Debug)]
-pub enum TransactionEndingSnapshot {
+pub(crate) enum TransactionEndingSnapshot {
 	Open,
 	Pending {
 		requested: RequestedTransactionEnding,
@@ -216,7 +202,7 @@ impl PendingTransactionEnding {
 				primary
 					.shared()
 					.with_rollback_error(DatabaseError::for_transaction(
-						"db.tx.rollback",
+						crate::contract::constants::DB_TX_ROLLBACK_LABEL,
 						TransactionPhase::Rollback,
 						None,
 						driver_error,
@@ -263,15 +249,15 @@ struct SharedEnding {
 
 /// A receipt grants no transaction, SQL, mutation, or cleanup authority.
 #[derive(Clone)]
-pub struct TransactionEndingReceipt {
+pub(crate) struct TransactionEndingReceipt {
 	shared: Arc<SharedEnding>,
 }
 impl TransactionEndingReceipt {
-	pub fn shares_ending(&self, other: &Self) -> bool {
+	pub(crate) fn shares_ending(&self, other: &Self) -> bool {
 		Arc::ptr_eq(&self.shared, &other.shared)
 	}
 
-	pub fn snapshot(&self) -> TransactionEndingSnapshot {
+	pub(crate) fn snapshot(&self) -> TransactionEndingSnapshot {
 		match &*self
 			.shared
 			.state
@@ -288,7 +274,7 @@ impl TransactionEndingReceipt {
 		}
 	}
 	/// Registers its waiter before observing the level, so terminal publication cannot be missed.
-	pub async fn wait_until_terminal(&self) -> Arc<TransactionEndingResult> {
+	pub(crate) async fn wait_until_terminal(&self) -> Arc<TransactionEndingResult> {
 		loop {
 			let changed = self.shared.changed.notified();
 			tokio::pin!(changed);
@@ -420,7 +406,7 @@ impl TestTransactionEnding {
 	pub(crate) fn complete_with_unknown_commit(&self) {
 		self.0.complete(TransactionEndingResult::Unknown {
 			error: DatabaseError::for_transaction(
-				"db.tx.commit",
+				crate::contract::constants::DB_TX_COMMIT_LABEL,
 				TransactionPhase::Commit,
 				None,
 				sqlx::Error::Io(std::io::Error::other("test")),

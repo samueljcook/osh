@@ -56,12 +56,6 @@ impl NativeUpgradeIndexPlacementError {
 		}
 	}
 
-	pub(crate) fn involves_database_failure(&self) -> bool {
-		match self {
-			Self::Ledger { source, .. } => source.involves_database_failure(),
-			_ => false,
-		}
-	}
 	pub(crate) fn commit_outcome_is_unknown(&self) -> bool {
 		match self {
 			Self::Ledger { source, .. } => source.commit_outcome_is_unknown(),

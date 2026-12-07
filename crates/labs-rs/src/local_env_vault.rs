@@ -31,18 +31,20 @@
 //! Vault creation publishes the first file only if no file exists at that moment.
 //! Only vault creation needs this create-only publication, which Primitives
 //! supports on Linux, Android, Apple platforms, and Redox; on other platforms,
-//! vault creation fails. Storage requires effective-user ownership and applies mode `0700` to the vault
-//! directory and `0600` to its files, including during read operations. Applications
+//! vault creation fails. Creation applies mode `0700` to the vault directory and
+//! `0600` to its files, while read and edit operations verify effective-user
+//! ownership and owner-only permissions and fail closed on drift without modifying
+//! permissions. Applications
 //! must keep the vault directory and persistent lock entry stable
 //! while cooperating processes use them. File authentication cannot detect
 //! restoration of a complete previously valid file.
 //!
-//! Each operation that takes the writer lock creates a `.gitignore` file that
-//! contains `*` in the vault directory when no entry with that name exists, so that
-//! Git does not track the vault file, its lock file, or the ignore file. An existing
-//! `.gitignore` entry is left unchanged.
+//! Vault creation writes a `.gitignore` file that contains `*` in the vault
+//! directory when no entry with that name exists, so that Git does not track the
+//! vault file, its lock file, or the ignore file. An existing `.gitignore` entry
+//! is left unchanged.
 //!
-//! The `cli` feature adds `VaultCmdRunner`. It provides
+//! The `local-env-vault-cli` feature adds `VaultCmdRunner`. It provides
 //! `configure`, `check PROFILE`, and `run PROFILE -- COMMAND [ARG ...]`.
 //!
 //! ```no_run
@@ -331,7 +333,7 @@ impl LocalEnvVault {
 	/// operation, are never replaced by this operation.
 	pub fn create(&self, password: &[u8]) -> Result<VaultEditSession<'_>, VaultError> {
 		self.password_options.check_new_password(password)?;
-		let (dir, lock) = self.lock_dir()?;
+		let (dir, lock) = self.create_and_lock_dir()?;
 		match self.read_record(&dir) {
 			Err(VaultError::MissingVault) => {}
 			Ok(_) => return Err(VaultError::VaultAlreadyExists),
@@ -357,8 +359,10 @@ impl LocalEnvVault {
 		})
 	}
 	/// Locks and authenticates an existing vault before returning an editor.
+	/// Returns `VaultError::MissingVault` without creating directories or lock files
+	/// when no vault exists.
 	pub fn edit(&self, password: &[u8]) -> Result<VaultEditSession<'_>, VaultError> {
-		let (dir, lock) = self.lock_dir()?;
+		let (dir, lock) = self.lock_existing_dir()?;
 		let record = self.read_record(&dir)?;
 		self.edit_locked(dir, lock, record, password)
 	}

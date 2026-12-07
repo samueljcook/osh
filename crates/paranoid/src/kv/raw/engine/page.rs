@@ -11,9 +11,8 @@ use crate::kv::raw::postgres::page::{
 	RawPhysicalPageRequest,
 };
 use crate::records::RecordIdentity;
-use crate::records::postgres::PgPointStorage;
-use crate::runtime::admission::{NativeOperationError, PgNativeAdmission};
-use crate::scope::{RawRole, RawScopeDeclaration};
+use crate::runtime::admission::NativeOperationError;
+use crate::scope::RawRole;
 
 use super::error::{NativeRawError, RawOperationFailure};
 use super::store::{NativeRawKvBindings, RawSourceRouteError};
@@ -92,8 +91,10 @@ pub(super) struct Values;
 impl RawPageProjection for Values {
 	type Physical = RawPhysicalPage;
 	type Page = RawValuePage;
-	const CORE_OPERATION: &'static str = "kv.native_store.read_page";
-	const SCOPE_OPERATION: &'static str = "kv.native_scope.read_page";
+	const CORE_OPERATION: &'static str =
+		crate::contract::constants::KV_NATIVE_STORE_READ_PAGE_LABEL;
+	const SCOPE_OPERATION: &'static str =
+		crate::contract::constants::KV_NATIVE_SCOPE_READ_PAGE_LABEL;
 	async fn read<'a>(
 		location: RawDeleteLayout<'a>,
 		tx: &'a mut Tx<'_>,
@@ -119,8 +120,10 @@ pub(super) struct Keys;
 impl RawPageProjection for Keys {
 	type Physical = KeyHeaderPage;
 	type Page = RecordKeyPage;
-	const CORE_OPERATION: &'static str = "kv.native_store.read_keys";
-	const SCOPE_OPERATION: &'static str = "kv.native_scope.read_keys";
+	const CORE_OPERATION: &'static str =
+		crate::contract::constants::KV_NATIVE_STORE_READ_KEYS_LABEL;
+	const SCOPE_OPERATION: &'static str =
+		crate::contract::constants::KV_NATIVE_SCOPE_READ_KEYS_LABEL;
 	async fn read<'a>(
 		location: RawDeleteLayout<'a>,
 		tx: &'a mut Tx<'_>,
@@ -190,13 +193,8 @@ pub(super) async fn read_core<P: RawPageProjection>(
 	.await
 }
 
-pub(super) struct NativeRawScopePageFields<'a> {
-	pub(super) declaration: &'a RawScopeDeclaration,
-	pub(super) storage: &'a PgPointStorage,
-	pub(super) admission: &'a PgNativeAdmission,
-}
 pub(super) async fn read_scope<P: RawPageProjection>(
-	fields: NativeRawScopePageFields<'_>,
+	fields: super::NativeRawScopeTarget<'_>,
 	database: impl Database,
 	request: &RecordPageRequest,
 ) -> Result<P::Page, NativeRawPageError> {

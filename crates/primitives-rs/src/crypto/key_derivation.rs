@@ -6,15 +6,17 @@
 //! establish that assumption. SHA-2 and Keccak provide distinct hash families.
 //! This protocol does not stretch passwords or add entropy to weak input keys.
 
+use crate::contract::{CRYPTO_FRAMED_FIELDS_LABEL, CRYPTO_KEY_DERIVATION_V1_DOMAIN};
 use crate::crypto::{
 	Key32, OutputLengthError,
 	algorithms::{hkdf_sha512, kmac256},
 };
 use crate::secret_bytes::SecretBytes;
 use cshake::digest::XofReader;
+use std::num::NonZeroUsize;
 use zeroize::Zeroizing;
 
-const DOMAIN: &[u8] = b"primitives-rs/key-derivation/v1";
+const DOMAIN: &[u8] = CRYPTO_KEY_DERIVATION_V1_DOMAIN;
 /// The maximum derived output size in bytes.
 pub const MAX_OUTPUT_LEN: usize = hkdf_sha512::MAX_OUTPUT_LEN;
 
@@ -59,10 +61,11 @@ pub fn derive_key(master_key: &Key32, context: Context<'_>) -> Key32 {
 pub fn derive_bytes(
 	master_key: &Key32,
 	context: Context<'_>,
-	output_len: usize,
+	output_len: NonZeroUsize,
 ) -> Result<SecretBytes, DeriveBytesError> {
-	check_output_len(output_len)?;
-	let mut output = SecretBytes::zeroed(output_len).map_err(DeriveBytesError::AllocationFailed)?;
+	check_output_len(output_len.get())?;
+	let mut output =
+		SecretBytes::zeroed(output_len.get()).map_err(DeriveBytesError::AllocationFailed)?;
 	derive_into(master_key, context, output.expose_secret_mut())?;
 	Ok(output)
 }
@@ -76,7 +79,7 @@ pub fn derive_into(
 	context: Context<'_>,
 	output: &mut [u8],
 ) -> Result<(), OutputLengthError> {
-	check_output_len(output.len())?;
+	let output_len = check_output_len(output.len())?;
 	// A fixed-size digest encodes arbitrary field counts without an allocation.
 	// Each branch hashes the framing with its own hash family.
 	let mut sha = crate::crypto::algorithms::sha512::Hasher::new();
@@ -98,7 +101,7 @@ pub fn derive_into(
 			sha.update(bytes);
 			keccak.update(bytes);
 		},
-		b"fields",
+		CRYPTO_FRAMED_FIELDS_LABEL,
 		context.fields,
 	);
 	// The transcript digests depend on the fields, which can be secret.
@@ -117,7 +120,7 @@ pub fn derive_into(
 	let mut kmac = kmac256::Authenticator::new(master_key, DOMAIN);
 	kmac.update(keccak_context.as_slice());
 	let mut reader = kmac
-		.finalize_reader(output.len())
+		.finalize_reader(output_len)
 		.expect("HKDF's limit fits KMAC's limit");
 	let mut block = Zeroizing::new([0_u8; 64]);
 	for chunk in output.chunks_mut(block.len()) {
@@ -129,14 +132,20 @@ pub fn derive_into(
 	Ok(())
 }
 
-fn check_output_len(actual: usize) -> Result<(), OutputLengthError> {
+fn check_output_len(actual: usize) -> Result<NonZeroUsize, OutputLengthError> {
+	let Some(non_zero) = NonZeroUsize::new(actual) else {
+		return Err(OutputLengthError {
+			actual: 0,
+			max: MAX_OUTPUT_LEN,
+		});
+	};
 	if actual > MAX_OUTPUT_LEN {
 		Err(OutputLengthError {
 			actual,
 			max: MAX_OUTPUT_LEN,
 		})
 	} else {
-		Ok(())
+		Ok(non_zero)
 	}
 }
 

@@ -1,15 +1,20 @@
-import { callWithResult } from "../results/index.ts";
+import * as Result from "effect/Result";
 
 /** A published change retains the values supplied to the observable value. */
 export type ObservableValueChange<Value> = {
+	/** New value that triggered the notification. */
 	readonly value: Value;
+	/** Prior value before the write. */
 	readonly previousValue: Value;
 };
 
 /** A value with synchronous writes and ordered change notifications. */
 export type ObservableValue<Value> = {
+	/** Returns the latest stored value synchronously. */
 	readonly getValue: () => Value;
+	/** Replaces the stored value and notifies listeners when the equality comparator reports a change. */
 	readonly setValue: (value: Value) => void;
+	/** Computes a replacement value from the latest stored value and writes it. */
 	readonly updateValue: (updateFn: (value: Value) => Value) => void;
 	/**
 	 * Subscribes to future changes without an initial notification and returns an
@@ -92,15 +97,15 @@ export function createObservableValue<Value>(input: {
 					continue;
 				}
 				const { listener } = registration.state;
-				const result = callWithResult(() =>
+				const result = Result.try(() =>
 					listener(currentNotification.change),
 				);
-				if (result.kind === "error") {
-					const reported = callWithResult(() =>
-						onListenerErrorFn(result.error),
+				if (Result.isFailure(result)) {
+					const reported = Result.try(() =>
+						onListenerErrorFn(result.failure),
 					);
-					if (reported.kind === "error") {
-						reportingErrors.push(reported.error);
+					if (Result.isFailure(reported)) {
+						reportingErrors.push(reported.failure);
 					}
 				}
 			}

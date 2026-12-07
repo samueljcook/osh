@@ -3,7 +3,6 @@ use std::collections::HashSet;
 use std::fmt;
 
 use serde::Serialize;
-use serde::ser::{SerializeStruct, Serializer};
 
 use super::language::{FlatPatternOptions, is_javascript_whitespace};
 
@@ -11,11 +10,21 @@ use super::language::{FlatPatternOptions, is_javascript_whitespace};
 ///
 /// A pattern is flat or nested, and only a flat pattern has a trailing-slash
 /// marker. Only a pattern language's compilation constructs a pattern.
-#[derive(Clone, Debug)]
+///
+/// Serializes as the compiled-pattern format that the module documentation
+/// describes: `kind`, `pattern`, `segments`, and, for a flat pattern only,
+/// `hasTrailingSlash`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(transparent)]
 pub struct Pattern(PatternKind);
 
 /// The two kinds of pattern, each with its own data.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
+#[serde(
+	tag = "kind",
+	rename_all = "camelCase",
+	rename_all_fields = "camelCase"
+)]
 enum PatternKind {
 	Flat {
 		pattern: String,
@@ -26,35 +35,6 @@ enum PatternKind {
 		pattern: String,
 		segments: Vec<Segment>,
 	},
-}
-
-/// Serializes as the compiled-pattern format that the module documentation
-/// describes: `kind`, `pattern`, `segments`, and, for a flat pattern only,
-/// `hasTrailingSlash`.
-impl Serialize for Pattern {
-	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-		match &self.0 {
-			PatternKind::Flat {
-				pattern,
-				segments,
-				has_trailing_slash,
-			} => {
-				let mut fields = serializer.serialize_struct("Pattern", 4)?;
-				fields.serialize_field("kind", "flat")?;
-				fields.serialize_field("pattern", pattern)?;
-				fields.serialize_field("segments", segments)?;
-				fields.serialize_field("hasTrailingSlash", has_trailing_slash)?;
-				fields.end()
-			}
-			PatternKind::Nested { pattern, segments } => {
-				let mut fields = serializer.serialize_struct("Pattern", 3)?;
-				fields.serialize_field("kind", "nested")?;
-				fields.serialize_field("pattern", pattern)?;
-				fields.serialize_field("segments", segments)?;
-				fields.end()
-			}
-		}
-	}
 }
 
 /// One checked segment of a pattern.

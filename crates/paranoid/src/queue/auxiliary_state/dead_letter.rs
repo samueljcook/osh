@@ -75,17 +75,18 @@ impl AuxiliaryRecord for NativeDeadLetterState {
 		Ok(())
 	}
 	fn project(&self) -> IndexFields {
+		use crate::contract::constants as c;
 		let mut fields = IndexFields::new();
 		fields.insert(
-			"task_name".to_owned(),
+			c::QUEUE_FIELD_TASK_NAME.to_owned(),
 			IndexScalar::BytewiseText(self.dead_letter.task_name.as_str().to_owned()),
 		);
 		fields.insert(
-			"original_job_id".to_owned(),
+			c::QUEUE_FIELD_ORIGINAL_JOB_ID.to_owned(),
 			IndexScalar::Bytes(self.dead_letter.original_job_id.as_bytes().to_vec()),
 		);
 		fields.insert(
-			"dead_lettered_at".to_owned(),
+			c::QUEUE_FIELD_DEAD_LETTERED_AT.to_owned(),
 			IndexScalar::Timestamp(StateTimestampMicros::new(
 				self.dead_letter.dead_lettered_at_unix_micros,
 			)),

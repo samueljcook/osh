@@ -141,7 +141,7 @@ impl SecretVerifier {
 			key,
 			key_derivation::Context {
 				salt: b"",
-				purpose: b"primitives-rs/secret-verifier/v1",
+				purpose: crate::contract::CRYPTO_SECRET_VERIFIER_V1_PURPOSE,
 				fields: &[input.context, input.secret],
 			},
 			&mut out[1..],

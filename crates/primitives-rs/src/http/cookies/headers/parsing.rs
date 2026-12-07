@@ -111,15 +111,7 @@ impl fmt::Debug for RequestCookies<'_> {
 	}
 }
 
-fn trim_spaces_and_tabs(bytes: &[u8]) -> &[u8] {
-	let is_kept = |byte: &u8| !matches!(byte, b' ' | b'\t');
-	let start = bytes.iter().position(is_kept).unwrap_or(bytes.len());
-	let end = bytes
-		.iter()
-		.rposition(is_kept)
-		.map_or(start, |index| index + 1);
-	&bytes[start..end]
-}
+use crate::http::syntax::trim_ows_bytes as trim_spaces_and_tabs;
 
 fn parse_value(bytes: &[u8]) -> RequestCookieValue<'_> {
 	let unquoted = match bytes {

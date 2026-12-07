@@ -11,9 +11,13 @@ use super::{
 };
 use crate::records::InvalidGroupMutationError;
 
-const CREATE_ATTEMPT_SQL: &str = "SAVEPOINT \"paranoid_record_group_attempt\"";
-const RESTORE_ATTEMPT_SQL: &str = "ROLLBACK TO SAVEPOINT \"paranoid_record_group_attempt\"; RELEASE SAVEPOINT \"paranoid_record_group_attempt\"";
-const RELEASE_ATTEMPT_SQL: &str = "RELEASE SAVEPOINT \"paranoid_record_group_attempt\"";
+use crate::contract::constants::{
+	DB_STATE_STORAGE_GROUP_ATTEMPT_CREATE_LABEL, DB_STATE_STORAGE_GROUP_ATTEMPT_RELEASE_LABEL,
+	DB_STATE_STORAGE_GROUP_ATTEMPT_RESTORE_AND_RELEASE_LABEL,
+	RECORD_GROUP_ATTEMPT_CREATE_SAVEPOINT_SQL as CREATE_ATTEMPT_SQL,
+	RECORD_GROUP_ATTEMPT_RELEASE_SAVEPOINT_SQL as RELEASE_ATTEMPT_SQL,
+	RECORD_GROUP_ATTEMPT_RESTORE_SAVEPOINT_SQL as RESTORE_ATTEMPT_SQL,
+};
 
 /// Explicit materialization and acquisition budgets; database waits remain interruptible.
 #[derive(Clone, Copy)]
@@ -49,9 +53,9 @@ impl GroupAttemptBoundaryPhase {
 	}
 	fn operation(self) -> &'static str {
 		match self {
-			Self::Create => "db.state_storage.group_attempt.create",
-			Self::RestoreAndRelease => "db.state_storage.group_attempt.restore_and_release",
-			Self::Release => "db.state_storage.group_attempt.release",
+			Self::Create => DB_STATE_STORAGE_GROUP_ATTEMPT_CREATE_LABEL,
+			Self::RestoreAndRelease => DB_STATE_STORAGE_GROUP_ATTEMPT_RESTORE_AND_RELEASE_LABEL,
+			Self::Release => DB_STATE_STORAGE_GROUP_ATTEMPT_RELEASE_LABEL,
 		}
 	}
 }

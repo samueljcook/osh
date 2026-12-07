@@ -1,8 +1,9 @@
 import { defineRule, type ESTree, type SourceCode } from "@oxlint/plugins";
+import { MESSAGE_IDS, RULE_NAMES } from "../../contract.ts";
 
-export const RULE_NAME = "no-complex-implicit-return";
+export const RULE_NAME = RULE_NAMES.noComplexImplicitReturn;
 
-const MSG_ID = "use_braces";
+const MSG_ID = MESSAGE_IDS.noComplexImplicitReturn.useBraces;
 
 function findReturnedObjectLiteral(
 	node: ESTree.Expression,

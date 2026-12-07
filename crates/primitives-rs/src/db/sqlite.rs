@@ -185,8 +185,8 @@ impl Connection {
 		}
 		let (connection, path) = open_database(path.as_ref(), flags, options.busy_timeout)?;
 		let (journal_mode, synchronization) = match options.journal_mode {
-			JournalMode::Wal => ("wal", 2i32),
-			JournalMode::Rollback => ("delete", 3i32),
+			JournalMode::Wal => (crate::contract::SQLITE_JOURNAL_MODE_WAL, 2i32),
+			JournalMode::Rollback => (crate::contract::SQLITE_JOURNAL_MODE_DELETE, 3i32),
 		};
 		#[cfg(target_vendor = "apple")]
 		{
@@ -389,9 +389,9 @@ impl Connection {
 		let begin = self.with_library_control(|connection| {
 			connection.pragma_update(None, "query_only", !writable)?;
 			connection.execute_batch(if writable {
-				"BEGIN IMMEDIATE"
+				crate::contract::SQLITE_SQL_BEGIN_IMMEDIATE
 			} else {
-				"BEGIN DEFERRED"
+				crate::contract::SQLITE_SQL_BEGIN_DEFERRED
 			})
 		});
 		if let Err(source) = begin {
@@ -430,9 +430,9 @@ impl Connection {
 			return Err(TransactionError::Operation { source, completion });
 		}
 		transaction.state = TransactionState::Committing;
-		let commit = transaction
-			.owner
-			.with_library_control(|connection| connection.execute_batch("COMMIT"));
+		let commit = transaction.owner.with_library_control(|connection| {
+			connection.execute_batch(crate::contract::SQLITE_SQL_COMMIT)
+		});
 		match commit {
 			Ok(()) => {
 				transaction.state = TransactionState::Finished;
@@ -490,7 +490,9 @@ impl Connection {
 				cleanup_error: None,
 			};
 		}
-		let result = self.with_library_control(|connection| connection.execute_batch("ROLLBACK"));
+		let result = self.with_library_control(|connection| {
+			connection.execute_batch(crate::contract::SQLITE_SQL_ROLLBACK)
+		});
 		let ended = self.raw().is_autocommit();
 		if result.is_err() || !ended {
 			self.ownership = ConnectionOwnership::Discarded;
@@ -511,7 +513,7 @@ fn open_database(
 	flags: OpenFlags,
 	busy_timeout: Duration,
 ) -> Result<(rusqlite::Connection, std::path::PathBuf), OpenError> {
-	if path.as_os_str().is_empty() || path == Path::new(":memory:") {
+	if path.as_os_str().is_empty() || path == Path::new(crate::contract::SQLITE_IN_MEMORY_PATH) {
 		return Err(OpenError::NonPersistentPath);
 	}
 	if busy_timeout.as_millis() > i32::MAX as u128 {

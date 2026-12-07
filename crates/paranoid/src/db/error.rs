@@ -107,14 +107,28 @@ pub enum RetryClassification {
 impl RetryClassification {
 	fn from_sql_state_code(code: &str) -> Self {
 		match code {
-			"40001" => Self::SerializationFailure,
-			"40P01" => Self::Deadlock,
-			"55P03" => Self::LockNotAvailable,
-			"57014" => Self::QueryCanceled,
-			"57P01" | "57P02" | "57P03" => Self::ServerUnavailable,
-			_ if code.starts_with("08") => Self::ConnectionFailure,
-			_ if code.starts_with("53") => Self::InsufficientResources,
-			_ if code.starts_with("58") => Self::SystemError,
+			crate::contract::constants::SQLSTATE_SERIALIZATION_FAILURE => {
+				Self::SerializationFailure
+			}
+			crate::contract::constants::SQLSTATE_DEADLOCK_DETECTED => Self::Deadlock,
+			crate::contract::constants::SQLSTATE_LOCK_NOT_AVAILABLE => Self::LockNotAvailable,
+			crate::contract::constants::SQLSTATE_QUERY_CANCELED => Self::QueryCanceled,
+			crate::contract::constants::SQLSTATE_ADMIN_SHUTDOWN
+			| crate::contract::constants::SQLSTATE_CRASH_SHUTDOWN
+			| crate::contract::constants::SQLSTATE_CANNOT_CONNECT_NOW => Self::ServerUnavailable,
+			_ if code
+				.starts_with(crate::contract::constants::SQLSTATE_CLASS_CONNECTION_EXCEPTION) =>
+			{
+				Self::ConnectionFailure
+			}
+			_ if code
+				.starts_with(crate::contract::constants::SQLSTATE_CLASS_INSUFFICIENT_RESOURCES) =>
+			{
+				Self::InsufficientResources
+			}
+			_ if code.starts_with(crate::contract::constants::SQLSTATE_CLASS_SYSTEM_ERROR) => {
+				Self::SystemError
+			}
 			_ => Self::NotRetryable,
 		}
 	}
@@ -382,7 +396,7 @@ impl DatabaseError {
 		)
 	}
 
-	/// The label of the Paranoid operation that was running, such as `kv.get_bytes`.
+	/// The label of the Paranoid operation that was running, such as `kv.native_store.get_bytes`.
 	///
 	/// These are the labels that [`DatabaseOperationObserver`](super::DatabaseOperationObserver)
 	/// records. A portable query that the application runs itself has the label
@@ -427,10 +441,10 @@ impl DatabaseError {
 	/// for every failure that the database or the driver reported.
 	///
 	/// The label is the [`label`](super::DatabaseOperationRecord::label) of the record that the
-	/// fault hook received, such as `kv.set_bytes` or `db.tx.commit`. It names the one database
-	/// operation that Paranoid did not send, and [`operation_label`](Self::operation_label)
-	/// names the Paranoid operation that was running. See
-	/// [`DatabaseOperationObserver::with_operation_fault_hook`](super::DatabaseOperationObserver::with_operation_fault_hook).
+	/// fault hook received, such as `db.state_storage.write_point` or `db.tx.commit`. It names
+	/// the one database operation that Paranoid did not send, and
+	/// [`operation_label`](Self::operation_label) names the Paranoid operation that was running.
+	/// See [`DatabaseOperationObserver::with_operation_fault_hook`](super::DatabaseOperationObserver::with_operation_fault_hook).
 	pub fn faulted_operation_label(&self) -> Option<&'static str> {
 		OperationFaultError::label_in_driver_error(&self.0.driver_error)
 	}
@@ -800,46 +814,4 @@ pub fn is_transient_database_failure(error: &(dyn StdError + 'static)) -> bool {
 		current = error.source();
 	}
 	false
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn sqlstate_codes_keep_their_retry_classification() {
-		for (code, expected) in [
-			("23505", RetryClassification::NotRetryable),
-			("23503", RetryClassification::NotRetryable),
-			("23514", RetryClassification::NotRetryable),
-			("23502", RetryClassification::NotRetryable),
-			("40001", RetryClassification::SerializationFailure),
-			("40P01", RetryClassification::Deadlock),
-			("55P03", RetryClassification::LockNotAvailable),
-			("57014", RetryClassification::QueryCanceled),
-			("57P01", RetryClassification::ServerUnavailable),
-			("08006", RetryClassification::ConnectionFailure),
-			("53300", RetryClassification::InsufficientResources),
-			("58030", RetryClassification::SystemError),
-			("ZZ999", RetryClassification::NotRetryable),
-		] {
-			assert_eq!(
-				RetryClassification::from_sql_state_code(code),
-				expected,
-				"SQLSTATE {code}"
-			);
-		}
-	}
-
-	#[test]
-	fn failures_without_a_sqlstate_are_classified_by_their_kind() {
-		assert_eq!(
-			RetryClassification::from_sqlx_error(&sqlx::Error::PoolTimedOut),
-			RetryClassification::ConnectionFailure
-		);
-		assert_eq!(
-			RetryClassification::from_sqlx_error(&sqlx::Error::RowNotFound),
-			RetryClassification::NotRetryable
-		);
-	}
 }

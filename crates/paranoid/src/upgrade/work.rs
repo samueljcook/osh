@@ -10,6 +10,50 @@ use primitives_rs::id::time_sortable::SortableId;
 use serde_json::value::RawValue;
 
 use crate::installation::control_state::InstallationControlState;
+use crate::records::RecordKey;
+
+/// Cursor progress for an ordered key-range conversion scan.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::upgrade) enum ScanProgress {
+	Scanning { after_key: Option<RecordKey> },
+	Scanned { last_key: Option<RecordKey> },
+}
+
+/// Requested monotonic cursor transition for an ordered key-range conversion scan.
+pub(in crate::upgrade) enum ScanUpdate {
+	Advance { after_key: RecordKey },
+	Scanned { last_key: Option<RecordKey> },
+}
+
+/// Reason a [`ScanUpdate`] failed to advance monotonically past the previous cursor.
+pub(in crate::upgrade) enum ScanCursorError {
+	NotAdvanced,
+	Rewind,
+}
+
+impl ScanUpdate {
+	pub(super) fn apply_after(
+		self,
+		previous: Option<&RecordKey>,
+	) -> Result<ScanProgress, ScanCursorError> {
+		match self {
+			Self::Advance { after_key } => {
+				if previous.is_some_and(|prior| after_key <= *prior) {
+					return Err(ScanCursorError::NotAdvanced);
+				}
+				Ok(ScanProgress::Scanning {
+					after_key: Some(after_key),
+				})
+			}
+			Self::Scanned { last_key } => {
+				if previous.is_some_and(|prior| last_key.as_ref().is_none_or(|last| last < prior)) {
+					return Err(ScanCursorError::Rewind);
+				}
+				Ok(ScanProgress::Scanned { last_key })
+			}
+		}
+	}
+}
 
 use super::policy::InstallationUpgradeCandidate;
 use super::policy::request::{
@@ -46,6 +90,20 @@ pub enum SourceGoal {
 pub(crate) enum UpgradeSourceOrigin {
 	Fresh,
 	Imported,
+}
+
+impl UpgradeSourceOrigin {
+	pub(crate) fn from_route(
+		route: crate::runtime::admission::bindings::InstallationStorageRoute,
+	) -> Self {
+		use crate::runtime::admission::bindings::InstallationStorageRoute;
+		match route {
+			InstallationStorageRoute::NativeFresh => Self::Fresh,
+			InstallationStorageRoute::SourceCoexistence
+			| InstallationStorageRoute::SourceRelocation
+			| InstallationStorageRoute::NativeImported => Self::Imported,
+		}
+	}
 }
 
 impl SourceGoal {

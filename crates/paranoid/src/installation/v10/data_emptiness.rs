@@ -14,7 +14,7 @@ use crate::db::{
 
 use super::{PgV10SourceDescriptor, PgV10SourceRole};
 
-const READ_DATA_EMPTINESS_LABEL: &str = "db.v10_source_binding.read_data_emptiness";
+use crate::contract::constants::DB_V10_SOURCE_BINDING_READ_DATA_EMPTINESS_LABEL as READ_DATA_EMPTINESS_LABEL;
 
 // These markers identify this closed operation's actual physical roles, independently of
 // result order. Protocol and ledgers are retained metadata and are excluded from this query.

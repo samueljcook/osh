@@ -13,9 +13,11 @@ use super::{
 	decode_physical_record, owned_portable_query_as,
 };
 
-const READ_PAGE_LABEL: &str = "db.state_storage.read_page";
-const READ_VERIFICATION_PAGE_LABEL: &str = "db.state_storage.read_verification_page";
-const READ_MAXIMUM_VALUED_KEY_LABEL: &str = "db.state_storage.read_maximum_valued_key";
+use crate::contract::constants::{
+	DB_STATE_STORAGE_READ_MAXIMUM_VALUED_KEY_LABEL as READ_MAXIMUM_VALUED_KEY_LABEL,
+	DB_STATE_STORAGE_READ_PAGE_LABEL as READ_PAGE_LABEL,
+	DB_STATE_STORAGE_READ_VERIFICATION_PAGE_LABEL as READ_VERIFICATION_PAGE_LABEL,
+};
 
 type PageRow = (
 	Option<Bytea>,
@@ -103,7 +105,7 @@ impl PgPointStorage {
 			 ORDER BY key USING OPERATOR(pg_catalog.<) LIMIT $3",
 			table = &self.table,
 		);
-		const LABEL: &str = "db.state_storage.read_conversion_keys";
+		const LABEL: &str = crate::contract::constants::DB_STATE_STORAGE_READ_CONVERSION_KEYS_LABEL;
 		tx.record_database_operation(DatabaseOperationKind::FetchAll, LABEL, Some(query.as_str()));
 		let rows = owned_portable_query_as::<(Bytea,)>(query)
 			.bind_validated(request.namespace().as_bytes())

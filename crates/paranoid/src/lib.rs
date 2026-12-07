@@ -26,8 +26,7 @@
 //! cache off in its pools, so Paranoid does not depend on the `max_prepared_statements` setting of
 //! a PgBouncer in front of the pools. The verified PgBouncer releases are 1.21.0, 1.23.1,
 //! 1.26.0, and 1.26.1 with PostgreSQL 16, with `max_prepared_statements` at 0 and at 200.
-//! Earlier verification with the value at 200 also covered PgBouncer 1.22.0, 1.22.1, 1.23.0, 1.24.0, 1.24.1, and
-//! 1.25.2. No other PgBouncer version was tested. The documentation of the [`db`] module describes
+//! No other PgBouncer version was tested. The documentation of the [`db`] module describes
 //! how an application's own `sqlx` queries behave through a pooler.
 //!
 //! # Obligations of an application
@@ -41,7 +40,8 @@
 //! - Connect Paranoid's operations to PostgreSQL directly or through a pooler in transaction
 //!   pooling mode: [`db`](db#pooler-independence).
 //! - Leave the `PGOPTIONS`, `PGSSLCERT`, `PGSSLKEY`, and `PGSSLROOTCERT` environment variables
-//!   unset, and `PGPASSWORD` too when the database URL has no password:
+//!   unset, leave `PGPASSWORD` unset when the database URL has no password, and leave `PGHOSTADDR`
+//!   unset when the database URL has no `hostaddr` parameter:
 //!   [`PoolConfig`](db::PoolConfig).
 //! - Run extended-protocol SQL inside an owned transaction. A pool accepts simple-protocol
 //!   queries and rejects extended-protocol queries before acquiring a connection:
@@ -71,6 +71,10 @@
 //!
 //! ## The installation and its upgrades
 //!
+//! - Treat every table, column, namespace, and index inside Paranoid's installation schema as
+//!   owned exclusively by Paranoid, and interact with Paranoid storage only through Paranoid's
+//!   Rust APIs so that Paranoid can evolve internal representations online without downtime:
+//!   [`installation`].
 //! - Open the same schema in every process, and name the Paranoid 0.0.0-pre.10 installation in
 //!   the release that moves from it:
 //!   [`PgOpenInstallationFields`](installation::PgOpenInstallationFields).
@@ -150,7 +154,9 @@
 //! - Await explicit harness shutdown to observe cleanup completion and failure.
 //! - Remove the containers that a killed test process leaves behind.
 //! - Set every harness setting, and grant each scenario role the privileges that its test needs.
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
+#![deny(rustdoc::broken_intra_doc_links)]
 #![deny(clippy::mod_module_files)]
 
 /// The `sqlx` crate that Paranoid's handles use. Paranoid's [`db::Pool`], [`db::WritePool`],
@@ -217,18 +223,28 @@ pub use sqlx;
 #[macro_export]
 macro_rules! audited_sql {
 	($($input:tt)*) => {
-		$crate::__private::audited_sql!($crate, $($input)*)
+		$crate::__internal::audited_sql!($crate, $($input)*)
 	};
 }
 
-/// Support for the expansion of [`audited_sql!`]. Not part of the API.
+/// Non-public macro support and protocol constants re-exported for expansions, tests, and sibling
+/// workspace crates. Not part of the public API.
 #[doc(hidden)]
-pub mod __private {
+pub mod __internal {
 	pub use crate::db::audited_sql::AuditedSqlBuilder;
 	pub use paranoid_macros::audited_sql;
 
+	pub const fn audited_sql_static(sql: &'static str) -> crate::db::AuditedSql {
+		crate::db::AuditedSql::from_static(sql)
+	}
+
 	pub fn audited_sql_argument<A: crate::db::AuditedSqlArgument + ?Sized>(argument: &A) -> &A {
 		argument
+	}
+
+	/// Shared PostgreSQL environment variables, SQLSTATE codes, operation labels, and SQL fragments.
+	pub mod contract {
+		pub use crate::contract::constants::*;
 	}
 }
 

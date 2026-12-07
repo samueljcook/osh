@@ -1,3 +1,4 @@
+use crate::contract::{SSE_FIELD_DATA, SSE_FIELD_EVENT, SSE_FIELD_ID};
 use std::fmt;
 
 /// An SSE data event. Empty data still produces an event.
@@ -80,17 +81,20 @@ pub fn encode_event(event: &Event, max_size: usize) -> Result<Vec<u8>, EncodeErr
 	}
 	let mut out = Vec::new();
 	if !event.event_type.is_empty() {
-		append(&mut out, b"event: ", max_size)?;
+		append(&mut out, SSE_FIELD_EVENT.as_bytes(), max_size)?;
+		append(&mut out, b": ", max_size)?;
 		append(&mut out, event.event_type.as_bytes(), max_size)?;
 		append(&mut out, b"\n", max_size)?;
 	}
 	if let Some(id) = &event.id {
-		append(&mut out, b"id: ", max_size)?;
+		append(&mut out, SSE_FIELD_ID.as_bytes(), max_size)?;
+		append(&mut out, b": ", max_size)?;
 		append(&mut out, id.as_bytes(), max_size)?;
 		append(&mut out, b"\n", max_size)?;
 	}
 	for line in lines(&event.data) {
-		append(&mut out, b"data: ", max_size)?;
+		append(&mut out, SSE_FIELD_DATA.as_bytes(), max_size)?;
+		append(&mut out, b": ", max_size)?;
 		append(&mut out, line.as_bytes(), max_size)?;
 		append(&mut out, b"\n", max_size)?;
 	}

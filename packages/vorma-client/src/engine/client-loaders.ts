@@ -1,24 +1,29 @@
+import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
+import * as Result from "effect/Result";
+import * as Scope from "effect/Scope";
 import type { CompiledNestedPattern } from "primitives-ts/path-matcher";
-import { callWithResult } from "primitives-ts/results";
-import { PATTERN_PROTOCOL } from "../protocol/constants.js";
-import { canonicalizeRequestPath } from "../protocol/path.js";
-import type { PatternMatchSummary, VormaClient } from "../protocol/results.js";
-import { parseSearch, type SearchShape } from "../protocol/search.js";
+import { PATTERN_PROTOCOL } from "../protocol/contract.ts";
+import { canonicalizeRequestPath } from "../protocol/path.ts";
+import type { SearchShape } from "../protocol/search.ts";
+import { parseSearch } from "../protocol/search.ts";
+import type { RouteRecord } from "../protocol/wire.ts";
 import type {
-	ClientLoaderCtx,
-	RendererNeutralViewDef,
-} from "../protocol/views.js";
-import type { RouteRecord } from "../protocol/wire.js";
-import {
-	createClientOutputResources,
-	type ClientOutputResources,
-	type KeyedResourceRecord,
-} from "./client-output-resources.js";
+	ClientOutputResources,
+	KeyedResourceRecord,
+} from "./client-output-resources.ts";
+import { createClientOutputResources } from "./client-output-resources.ts";
 import type {
 	createLearnedMatcher,
 	LearnedMatcher,
-} from "./learned-matching.js";
-import { awaitWithAbort, type ClientScope } from "./runtime.js";
+} from "./learned-matching.ts";
+import type { ClientRuntime } from "./runtime.ts";
+import { addSyncFinalizer, closeScope } from "./runtime.ts";
+import type { PatternMatchSummary } from "./types.ts";
+import type { ClientLoaderCtx, RendererNeutralViewDef } from "./views.ts";
 
 /*
 Client loaders can start before server confirmation for a recently confirmed
@@ -79,9 +84,6 @@ function checkPatternStatic(record: RouteRecord): boolean {
 }
 
 export type ClientLoaderRegistry = {
-	readonly replaceViews: (
-		replacements: ReadonlyMap<unknown, unknown>,
-	) => void;
 	/** Records the chain that the server confirmed for a URL. */
 	readonly recordConfirmedChain: (input: {
 		readonly url: URL;
@@ -139,18 +141,18 @@ export function createClientLoaderRegistry(
 			});
 			const created =
 				matching.implementation.createLearnedMatcher(compiledEntries);
-			if (created.kind === "error") {
+			if (Result.isFailure(created)) {
 				matching = {
 					kind: "unmatchable",
 					implementation: matching.implementation,
 				};
-				reportMatchingFailure(created.error);
+				reportMatchingFailure(created.failure);
 				return null;
 			}
 			matching = {
 				kind: "ready",
 				implementation: matching.implementation,
-				matcher: created.value,
+				matcher: created.success,
 			};
 		}
 		return matching.matcher;
@@ -256,15 +258,6 @@ export function createClientLoaderRegistry(
 	}
 
 	return {
-		replaceViews: (replacements) => {
-			for (const own of facts.values()) {
-				if (own.view !== undefined && replacements.has(own.view)) {
-					own.view = replacements.get(own.view) as
-						| RendererNeutralViewDef
-						| undefined;
-				}
-			}
-		},
 		recordConfirmedChain: ({ url, positions }) => {
 			const proven: Array<ProvenMatch> = [];
 			const ancestorsSoFar: Array<PatternFacts> = [];
@@ -310,8 +303,8 @@ export function createClientLoaderRegistry(
 				});
 			}
 			const path = canonicalizeRequestPath(url.pathname);
-			if (path.kind === "ok") {
-				recordConfirmedPath(path.value, proven);
+			if (Result.isSuccess(path)) {
+				recordConfirmedPath(path.success, proven);
 			}
 		},
 		installMatching: (installed) => {
@@ -322,16 +315,16 @@ export function createClientLoaderRegistry(
 				return [];
 			}
 			const path = canonicalizeRequestPath(url.pathname);
-			if (path.kind === "error") {
+			if (Result.isFailure(path)) {
 				return [];
 			}
-			const proved = callWithResult(() => proveChain(path.value));
-			if (proved.kind === "error") {
-				reportMatchingFailure(proved.error);
+			const proved = Result.try(() => proveChain(path.success));
+			if (Result.isFailure(proved)) {
+				reportMatchingFailure(proved.failure);
 				return [];
 			}
 			const eligible: Array<EligibleMatch> = [];
-			for (const match of proved.value) {
+			for (const match of proved.success) {
 				let input: unknown;
 				if (match.facts.searchShape !== undefined) {
 					// The parser refuses input that the contract does not describe.
@@ -339,10 +332,10 @@ export function createClientLoaderRegistry(
 						shape: match.facts.searchShape,
 						params: url.searchParams,
 					});
-					if (parsed.kind === "error") {
+					if (Result.isFailure(parsed)) {
 						break;
 					}
-					input = parsed.value;
+					input = parsed.success;
 				}
 				eligible.push({
 					positionIndex: match.positionIndex,
@@ -361,14 +354,19 @@ export function createClientLoaderRegistry(
 }
 
 /** The one server result that every client loader of a candidate selects from. */
-type Confirmation = {
-	readonly records: Promise<ReadonlyArray<RouteRecord>>;
+export type Confirmation = {
+	readonly records: Deferred.Deferred<ReadonlyArray<RouteRecord>>;
 	readonly confirm: (records: ReadonlyArray<RouteRecord>) => void;
 };
 
 export function createConfirmation(): Confirmation {
-	const deferred = Promise.withResolvers<ReadonlyArray<RouteRecord>>();
-	return { records: deferred.promise, confirm: deferred.resolve };
+	const records = Deferred.makeUnsafe<ReadonlyArray<RouteRecord>>();
+	return {
+		records,
+		confirm: (confirmed) => {
+			Deferred.doneUnsafe(records, Effect.succeed(confirmed));
+		},
+	};
 }
 
 export function toKnownMatch(record: RouteRecord): PatternMatchSummary {
@@ -383,7 +381,7 @@ export function toKnownMatch(record: RouteRecord): PatternMatchSummary {
 	};
 }
 
-type LoaderOutcome =
+export type LoaderOutcome =
 	| { readonly kind: "success"; readonly value: unknown }
 	| { readonly kind: "failure"; readonly cause: unknown }
 	/** The loader's work was cancelled, so it says nothing about the page. */
@@ -392,18 +390,18 @@ type LoaderOutcome =
 export type RunningLoader = {
 	readonly positionIndex: number;
 	readonly pattern: string;
-	readonly scope: ClientScope;
-	readonly outcome: Promise<LoaderOutcome>;
+	readonly scope: Scope.Closeable;
+	readonly outcome: Effect.Effect<LoaderOutcome>;
 	readonly outputResources: ClientOutputResources;
 };
 
 /**
  * Starts one client loader, joined to its candidate's server confirmation. The
- * loader's scope is a child of `parentScope`; closing it aborts the loader's
- * signal and makes its outcome `no-result`.
+ * loader's scope is a child of `parentScope`; closing it interrupts the loader's
+ * fiber and makes its outcome `no-result`.
  */
 export function startClientLoader(input: {
-	readonly client: VormaClient;
+	readonly runtime: ClientRuntime;
 	readonly view: RendererNeutralViewDef;
 	readonly positionIndex: number;
 	readonly href: string;
@@ -411,13 +409,15 @@ export function startClientLoader(input: {
 	readonly match: PatternMatchSummary;
 	readonly known: ReadonlyArray<PatternMatchSummary>;
 	readonly confirmation: Confirmation;
-	readonly parentScope: ClientScope;
-	readonly outputParentScope: ClientScope;
+	readonly parentScope: Scope.Closeable;
+	readonly outputParentScope: Scope.Closeable;
 	readonly retainedResources: Map<string, KeyedResourceRecord>;
+	readonly onCleanupErrorFn: (cause: unknown) => void;
+	readonly onFailureFn?: () => void;
 }): RunningLoader {
 	const { match, positionIndex } = input;
+	const recordsEffect = Deferred.await(input.confirmation.records);
 	const context = {
-		client: input.client,
 		href: input.href,
 		historyState: input.historyState,
 		pattern: match.pattern,
@@ -425,87 +425,120 @@ export function startClientLoader(input: {
 		splatValues: match.splatValues,
 		input: match.input,
 		knownPatternMatches: input.known,
-		serverConfirmedPatternMatches: input.confirmation.records.then(
-			(records) => records.map(toKnownMatch),
+		serverConfirmedPatternMatches: Effect.map(recordsEffect, (records) =>
+			records.map(toKnownMatch),
 		),
-		serverOutput: input.confirmation.records.then((records) => {
+		serverOutput: Effect.flatMap(recordsEffect, (records) => {
 			const record = records[positionIndex];
-			// A position that the server did not confirm is aborted by reconciliation.
+			// A position that the server did not confirm is interrupted by reconciliation.
 			if (record?.pattern !== match.pattern) {
-				return new Promise<never>(() => undefined);
+				return Effect.never;
 			}
-			return record.loaderOutput.kind === "present"
-				? record.loaderOutput.value
-				: undefined;
+			return Effect.succeed(
+				record.loaderOutput.kind === "present"
+					? record.loaderOutput.value
+					: undefined,
+			);
 		}),
-		getServerOutput: (pattern) => {
-			return input.confirmation.records.then((records) => {
+		getServerOutput: (pattern: string) => {
+			return Effect.map(recordsEffect, (records) => {
 				const record = records.find((candidate) => {
 					return candidate.pattern === pattern;
 				});
 				return record?.loaderOutput.kind === "present"
-					? record.loaderOutput.value
-					: undefined;
+					? Option.some(record.loaderOutput.value)
+					: Option.none();
 			});
 		},
-	} as Omit<ClientLoaderCtx, "signal" | "outputScope" | "retainResource">;
+	} as Omit<ClientLoaderCtx, "retainResource">;
 	return invokeClientLoader({ ...input, context });
 }
 
-/** Invokes a loader with separate preparation and output lifetimes. */
-export function invokeClientLoader(input: {
+/** Invokes a loader with separate preparation and output Effect `Scope` lifetimes. */
+function invokeClientLoader(input: {
+	readonly runtime: ClientRuntime;
 	readonly view: RendererNeutralViewDef;
 	readonly positionIndex: number;
-	readonly context: Omit<
-		ClientLoaderCtx,
-		"signal" | "outputScope" | "retainResource"
-	>;
-	readonly parentScope: ClientScope;
-	readonly outputParentScope: ClientScope;
+	readonly context: Omit<ClientLoaderCtx, "retainResource">;
+	readonly parentScope: Scope.Closeable;
+	readonly outputParentScope: Scope.Closeable;
 	readonly retainedResources: Map<string, KeyedResourceRecord>;
+	readonly onCleanupErrorFn: (cause: unknown) => void;
+	readonly onFailureFn?: () => void;
 }): RunningLoader {
-	const scope = input.parentScope.createChild();
+	const scope = Scope.forkUnsafe(input.parentScope, "sequential");
 	const outputResources = createClientOutputResources({
 		preparationScope: scope,
 		documentScope: input.outputParentScope,
 		retainedResources: input.retainedResources,
+		onCleanupErrorFn: input.onCleanupErrorFn,
 	});
 	const clientLoaderCtx: ClientLoaderCtx = {
 		...input.context,
-		signal: scope.signal,
-		get outputScope() {
-			return outputResources.outputScope;
-		},
 		retainResource: outputResources.retainResource,
 	};
 	const { clientLoader } = input.view;
-	// A loader that was cancelled and ignores its signal never delays the page.
-	const outcome: Promise<LoaderOutcome> =
-		clientLoader === undefined
-			? Promise.resolve({ kind: "no-result" })
-			: awaitWithAbort({
-					signal: scope.signal,
-					operationFn: () => clientLoader(clientLoaderCtx),
-				}).then((result) => {
-					if (result.kind === "ok") {
-						return {
-							kind: "success",
-							value: result.value,
-						} as const;
+	const settled = Deferred.makeUnsafe<LoaderOutcome>();
+	let settledWithExplicitOutcome = false;
+	addSyncFinalizer(scope, () => {
+		if (!settledWithExplicitOutcome) {
+			Deferred.doneUnsafe(settled, Effect.succeed({ kind: "no-result" }));
+		}
+	});
+	// A cancelled loader never delays the page; finalizers registered on
+	// `outputResources.outputScope` outlive preparation until departing views unmount.
+	if (clientLoader === undefined) {
+		settledWithExplicitOutcome = true;
+		Deferred.doneUnsafe(settled, Effect.succeed({ kind: "no-result" }));
+	} else {
+		input.runtime.forkInScope(
+			scope,
+			Effect.suspend(() => {
+				return Scope.provide(outputResources.outputScope)(
+					clientLoader(clientLoaderCtx),
+				);
+			}),
+			{
+				onExit: (exit) => {
+					if (Exit.isSuccess(exit)) {
+						settledWithExplicitOutcome = true;
+						Deferred.doneUnsafe(
+							settled,
+							Effect.succeed({
+								kind: "success",
+								value: exit.value,
+							}),
+						);
+						return;
 					}
-					scope.dispose();
-					return result.error.kind === "aborted"
-						? ({ kind: "no-result" } as const)
-						: ({
-								kind: "failure",
-								cause: result.error.cause,
-							} as const);
-				});
+					if (Cause.hasInterruptsOnly(exit.cause)) {
+						settledWithExplicitOutcome = true;
+						closeScope(scope, input.onCleanupErrorFn);
+						Deferred.doneUnsafe(
+							settled,
+							Effect.succeed({ kind: "no-result" }),
+						);
+						return;
+					}
+					settledWithExplicitOutcome = true;
+					closeScope(scope, input.onCleanupErrorFn);
+					input.onFailureFn?.();
+					Deferred.doneUnsafe(
+						settled,
+						Effect.succeed({
+							kind: "failure",
+							cause: Cause.squash(exit.cause),
+						}),
+					);
+				},
+			},
+		);
+	}
 	return {
 		positionIndex: input.positionIndex,
 		pattern: input.context.pattern,
 		scope,
-		outcome,
+		outcome: Deferred.await(settled),
 		outputResources,
 	};
 }

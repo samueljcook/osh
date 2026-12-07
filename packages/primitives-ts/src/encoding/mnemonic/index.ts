@@ -1,23 +1,29 @@
 import { blake3 } from "@noble/hashes/blake3.js";
-import type { Result } from "../../results/index.ts";
-import { createErrorResult, createSuccessResult } from "../../results/index.ts";
+import * as Result from "effect/Result";
+import { MNEMONIC_CHECKSUM_DOMAIN } from "../../contract.ts";
 import type { ByteDecodeError } from "../binary-to-text/index.ts";
-import { ENGLISH_WORDS } from "../english-words/index.ts";
+import { ENGLISH_WORDS } from "../english-words.ts";
 
 /** Failures contain no mnemonic words or decoded bytes. */
 export type MnemonicDecodeError =
 	| ByteDecodeError
 	| {
+			/** Format, version, padding, or checksum failure category. */
 			readonly kind:
 				| "invalid-mnemonic-format"
 				| "unsupported-version"
 				| "nonzero-padding"
 				| "checksum-mismatch";
 	  }
-	| { readonly kind: "unknown-word"; readonly wordIndex: number };
+	/** Word at `wordIndex` is not in the BIP39 English word list. */
+	| {
+			readonly kind: "unknown-word";
+			/** Zero-based index of the unrecognized word in the mnemonic phrase. */
+			readonly wordIndex: number;
+	  };
 
 const WORD_INDICES = new Map(ENGLISH_WORDS.map((word, index) => [word, index]));
-const CHECKSUM_DOMAIN = new TextEncoder().encode("mnemonic-codec/v1/checksum");
+const CHECKSUM_DOMAIN = new TextEncoder().encode(MNEMONIC_CHECKSUM_DOMAIN);
 
 /**
  * Encodes arbitrary bytes in the Primitives mnemonic byte format. This is not
@@ -61,18 +67,18 @@ export function encodeBytesAsMnemonic(bytes: Uint8Array): string {
 export function decodeMnemonicToBytes(
 	text: string,
 	options: { readonly maxDecodedSize: number },
-): Result<Uint8Array, MnemonicDecodeError> {
+): Result.Result<Uint8Array, MnemonicDecodeError> {
 	const parsed = parseMnemonicWords(text, options.maxDecodedSize);
-	if (parsed.kind === "error") {
-		return parsed;
+	if (Result.isFailure(parsed)) {
+		return Result.fail(parsed.failure);
 	}
-	const output = new Uint8Array(parsed.value.size);
-	const result = decodeWordsInto(parsed.value, output);
-	if (result.kind === "error") {
+	const output = new Uint8Array(parsed.success.size);
+	const result = decodeWordsInto(parsed.success, output);
+	if (Result.isFailure(result)) {
 		output.fill(0);
-		return result;
+		return Result.fail(result.failure);
 	}
-	return createSuccessResult(output);
+	return Result.succeed(output);
 }
 
 /**
@@ -83,13 +89,14 @@ export function decodeMnemonicToBytes(
 export function decodeMnemonicIntoBytes(
 	text: string,
 	options: { readonly output: Uint8Array },
-): Result<number, MnemonicDecodeError> {
+): Result.Result<number, MnemonicDecodeError> {
 	const parsed = parseMnemonicWords(text, options.output.length);
-	const result =
-		parsed.kind === "error"
-			? parsed
-			: decodeWordsInto(parsed.value, options.output);
-	if (result.kind === "error") {
+	if (Result.isFailure(parsed)) {
+		options.output.fill(0);
+		return Result.fail(parsed.failure);
+	}
+	const result = decodeWordsInto(parsed.success, options.output);
+	if (Result.isFailure(result)) {
 		options.output.fill(0);
 	}
 	return result;
@@ -102,37 +109,37 @@ type ParsedMnemonic = {
 function parseMnemonicWords(
 	text: string,
 	limit: number,
-): Result<ParsedMnemonic, MnemonicDecodeError> {
+): Result.Result<ParsedMnemonic, MnemonicDecodeError> {
 	if (!Number.isSafeInteger(limit) || limit < 0) {
-		return createErrorResult({ kind: "invalid-limit" });
+		return Result.fail({ kind: "invalid-limit" });
 	}
 	if (text.length > (Math.ceil((limit * 8) / 11) + 3) * 9 - 1) {
-		return createErrorResult({ kind: "output-too-small" });
+		return Result.fail({ kind: "output-too-small" });
 	}
 	const words = text.split(" ");
 	if (words.length < 3 || words.some((word) => word.length === 0)) {
-		return createErrorResult({ kind: "invalid-mnemonic-format" });
+		return Result.fail({ kind: "invalid-mnemonic-format" });
 	}
 	const header = WORD_INDICES.get(words[0]!);
 	if (header === undefined) {
-		return createErrorResult({ kind: "unknown-word", wordIndex: 0 });
+		return Result.fail({ kind: "unknown-word", wordIndex: 0 });
 	}
 	if (header >= 11) {
-		return createErrorResult({ kind: "unsupported-version" });
+		return Result.fail({ kind: "unsupported-version" });
 	}
 	const bits = (words.length - 3) * 11 - header;
 	if (bits < 0 || bits % 8 !== 0 || (bits === 0 && header !== 0)) {
-		return createErrorResult({ kind: "invalid-mnemonic-format" });
+		return Result.fail({ kind: "invalid-mnemonic-format" });
 	}
 	if (bits / 8 > limit) {
-		return createErrorResult({ kind: "output-too-small" });
+		return Result.fail({ kind: "output-too-small" });
 	}
-	return createSuccessResult({ words, size: bits / 8 });
+	return Result.succeed({ words, size: bits / 8 });
 }
 function decodeWordsInto(
 	parsed: ParsedMnemonic,
 	output: Uint8Array,
-): Result<number, MnemonicDecodeError> {
+): Result.Result<number, MnemonicDecodeError> {
 	let accumulator = 0;
 	let bits = 0;
 	let written = 0;
@@ -140,7 +147,7 @@ function decodeWordsInto(
 	for (let index = 1; index < parsed.words.length; index++) {
 		const value = WORD_INDICES.get(parsed.words[index]!);
 		if (value === undefined) {
-			return createErrorResult({
+			return Result.fail({
 				kind: "unknown-word",
 				wordIndex: index,
 			});
@@ -158,12 +165,12 @@ function decodeWordsInto(
 		accumulator &= (1 << bits) - 1;
 	}
 	if (accumulator !== 0) {
-		return createErrorResult({ kind: "nonzero-padding" });
+		return Result.fail({ kind: "nonzero-padding" });
 	}
 	if (computeChecksum(output.subarray(0, parsed.size)) !== checksum) {
-		return createErrorResult({ kind: "checksum-mismatch" });
+		return Result.fail({ kind: "checksum-mismatch" });
 	}
-	return createSuccessResult(parsed.size);
+	return Result.succeed(parsed.size);
 }
 function computeChecksum(bytes: Uint8Array): number {
 	const size = new Uint8Array(8);

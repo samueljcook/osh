@@ -61,11 +61,11 @@ use crate::crypto::{
 };
 use zeroize::Zeroizing;
 
-const DOMAIN: &[u8] = b"primitives-rs/signature/v1";
-const SLH_DOMAIN: &[u8] = b"primitives-rs/signature/v1/slh-dsa-sha2-256f";
-const ML_DOMAIN: &[u8] = b"primitives-rs/signature/v1/ml-dsa-87";
-const KEY_HEADER: &[u8; 5] = b"SPKY\x01";
-const SIGNATURE_HEADER: &[u8; 5] = b"SIGN\x01";
+const DOMAIN: &[u8] = crate::contract::CRYPTO_SIGNATURE_V1_DOMAIN;
+const SLH_DOMAIN: &[u8] = crate::contract::CRYPTO_SIGNATURE_V1_SLH_DOMAIN;
+const ML_DOMAIN: &[u8] = crate::contract::CRYPTO_SIGNATURE_V1_ML_DOMAIN;
+const KEY_HEADER: &[u8; 5] = crate::contract::CRYPTO_SIGNATURE_V1_KEY_HEADER;
+const SIGNATURE_HEADER: &[u8; 5] = crate::contract::CRYPTO_SIGNATURE_V1_SIGNATURE_HEADER;
 const ML_KEY_OFFSET: usize = 5 + slh_dsa_sha2_256f::PUBLIC_KEY_LEN;
 const ML_SIGNATURE_OFFSET: usize = 5 + slh_dsa_sha2_256f::SIGNATURE_LEN;
 /// The encoded combined public-key length in bytes.

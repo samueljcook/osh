@@ -1,5 +1,27 @@
 import type { ESTree } from "@oxlint/plugins";
 
+export type NamedIdentifier =
+	| ESTree.IdentifierName
+	| ESTree.IdentifierReference
+	| ESTree.BindingIdentifier
+	| ESTree.LabelIdentifier
+	| ESTree.TSIndexSignatureName
+	| ESTree.TSThisParameter
+	| ESTree.PrivateIdentifier;
+
+export function getPropertyName(
+	key: ESTree.PropertyKey,
+	computed: boolean,
+): ESTree.IdentifierName | ESTree.PrivateIdentifier | undefined {
+	if (
+		computed ||
+		(key.type !== "Identifier" && key.type !== "PrivateIdentifier")
+	) {
+		return undefined;
+	}
+	return key;
+}
+
 /**
  * Tests whether a node is inside `declare global` or inside a module declaration
  * with a string name. Those declarations augment or describe declarations that

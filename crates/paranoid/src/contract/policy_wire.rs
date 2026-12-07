@@ -45,7 +45,7 @@ pub(crate) struct SchemaPolicyWire<'a> {
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct RepresentationPolicyWire {
+pub(crate) struct RepresentationPolicyWire {
 	version: u32,
 	envelope: EnvelopeWire,
 }
@@ -108,12 +108,12 @@ impl<'a> SchemaPolicyWire<'a> {
 	pub(crate) fn from_policy(policy: &'a SchemaPolicy) -> Self {
 		Self {
 			identifier: Cow::Borrowed(policy.identifier()),
-			writer: representation_wire(policy.writer()),
+			writer: policy.writer().into(),
 			required_readers: policy
 				.required_readers()
 				.iter()
 				.copied()
-				.map(representation_wire)
+				.map(Into::into)
 				.collect(),
 		}
 	}
@@ -121,31 +121,32 @@ impl<'a> SchemaPolicyWire<'a> {
 	pub(crate) fn into_policy(self) -> Result<SchemaPolicy, StateContractError> {
 		SchemaPolicy::new(
 			self.identifier.into_owned(),
-			representation_policy(self.writer),
-			self.required_readers
-				.into_iter()
-				.map(representation_policy)
-				.collect(),
+			self.writer.into(),
+			self.required_readers.into_iter().map(Into::into).collect(),
 		)
 	}
 }
 
-fn representation_policy(wire: RepresentationPolicyWire) -> RepresentationPolicy {
-	RepresentationPolicy {
-		version: wire.version,
-		envelope: match wire.envelope {
-			EnvelopeWire::SourceBytes => StateStorageEnvelope::SourceBytes,
-			EnvelopeWire::NativeJson => StateStorageEnvelope::NativeJson,
-		},
+impl From<RepresentationPolicyWire> for RepresentationPolicy {
+	fn from(wire: RepresentationPolicyWire) -> Self {
+		Self {
+			version: wire.version,
+			envelope: match wire.envelope {
+				EnvelopeWire::SourceBytes => StateStorageEnvelope::SourceBytes,
+				EnvelopeWire::NativeJson => StateStorageEnvelope::NativeJson,
+			},
+		}
 	}
 }
 
-fn representation_wire(policy: RepresentationPolicy) -> RepresentationPolicyWire {
-	RepresentationPolicyWire {
-		version: policy.version,
-		envelope: match policy.envelope {
-			StateStorageEnvelope::SourceBytes => EnvelopeWire::SourceBytes,
-			StateStorageEnvelope::NativeJson => EnvelopeWire::NativeJson,
-		},
+impl From<RepresentationPolicy> for RepresentationPolicyWire {
+	fn from(policy: RepresentationPolicy) -> Self {
+		Self {
+			version: policy.version,
+			envelope: match policy.envelope {
+				StateStorageEnvelope::SourceBytes => EnvelopeWire::SourceBytes,
+				StateStorageEnvelope::NativeJson => EnvelopeWire::NativeJson,
+			},
+		}
 	}
 }

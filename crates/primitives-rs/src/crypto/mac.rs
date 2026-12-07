@@ -51,7 +51,7 @@ impl Authenticator {
 	pub fn new(keyset: &Keyset) -> Self {
 		Self(CombinedMacState::new(
 			keyset.latest_key(),
-			b"primitives-rs/mac/v1/bytes",
+			crate::contract::CRYPTO_MAC_V1_BYTES_DOMAIN,
 		))
 	}
 	/// Appends bytes; chunk boundaries do not affect the result.
@@ -79,7 +79,10 @@ impl Verifier {
 			.try_reserve_exact(keyset.key_count())
 			.map_err(|_| crate::secret_bytes::AllocationFailedError)?;
 		for key in keyset.latest_first_keys() {
-			states.push(CombinedMacState::new(key, b"primitives-rs/mac/v1/bytes"));
+			states.push(CombinedMacState::new(
+				key,
+				crate::contract::CRYPTO_MAC_V1_BYTES_DOMAIN,
+			));
 		}
 		Ok(Self(states))
 	}
@@ -148,8 +151,12 @@ pub(crate) fn authenticate_fields_with_key_into(
 	fields: &[&[u8]],
 	output: &mut [u8; TAG_LEN],
 ) {
-	let mut state = CombinedMacState::new(key, b"primitives-rs/mac/v1/fields");
-	crate::crypto::framing::update_fields(&mut |bytes| state.update(bytes), b"fields", fields);
+	let mut state = CombinedMacState::new(key, crate::contract::CRYPTO_MAC_V1_FIELDS_DOMAIN);
+	crate::crypto::framing::update_fields(
+		&mut |bytes| state.update(bytes),
+		crate::contract::CRYPTO_FRAMED_FIELDS_LABEL,
+		fields,
+	);
 	state.finalize_into(output);
 }
 
@@ -173,11 +180,14 @@ impl CombinedMacState {
 			.expect("32 bytes fit the derivation limit");
 			derived
 		};
-		let hmac_key = derive(b"primitives-rs/mac/v1/hmac-sha512");
-		let kmac_key = derive(b"primitives-rs/mac/v1/kmac256");
+		let hmac_key = derive(crate::contract::CRYPTO_MAC_V1_HMAC_SHA512_PURPOSE);
+		let kmac_key = derive(crate::contract::CRYPTO_MAC_V1_KMAC256_PURPOSE);
 		let mut state = Self {
 			hmac: hmac_sha512::Authenticator::new(hmac_key.as_ref()),
-			kmac: kmac256::Authenticator::new_from_bytes(&kmac_key, b"primitives-rs/mac/v1"),
+			kmac: kmac256::Authenticator::new_from_bytes(
+				&kmac_key,
+				crate::contract::CRYPTO_MAC_V1_DOMAIN,
+			),
 		};
 		crate::crypto::framing::update_fields(&mut |bytes| state.update(bytes), domain, &[]);
 		state

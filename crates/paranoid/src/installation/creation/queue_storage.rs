@@ -96,19 +96,26 @@ impl PgNativeQueueStorage {
 		}
 	}
 	pub(super) fn frame_index_fingerprint(&self, hasher: &mut blake3::Hasher) {
-		super::frame_fingerprint_input(hasher, b"queue-selection-indexes.v1");
+		super::frame_fingerprint_input(
+			hasher,
+			crate::contract::constants::QUEUE_SELECTION_INDEXES_FINGERPRINT_DOMAIN,
+		);
 		super::frame_fingerprint_input(hasher, self.due_jobs_index.as_str().as_bytes());
 		super::frame_fingerprint_input(hasher, self.running_jobs_index.as_str().as_bytes());
 		super::frame_fingerprint_input(hasher, self.finished_jobs_index.as_str().as_bytes());
 		super::frame_fingerprint_input(hasher, self.dead_letters_index.as_str().as_bytes());
 	}
 	pub(super) fn roles(&self) -> [BindingRole<'_>; 5] {
+		use crate::contract::constants as c;
 		[
-			("Queue jobs", self.jobs()),
-			("Queue active dedupe", self.active_dedupe()),
-			("Queue dead letters", self.dead_letters()),
-			("Queue dead-letter originals", self.dead_letter_originals()),
-			("Queue pauses", self.pauses()),
+			(c::BINDING_ROLE_QUEUE_JOBS, self.jobs()),
+			(c::BINDING_ROLE_QUEUE_ACTIVE_DEDUPE, self.active_dedupe()),
+			(c::BINDING_ROLE_QUEUE_DEAD_LETTERS, self.dead_letters()),
+			(
+				c::BINDING_ROLE_QUEUE_DEAD_LETTER_ORIGINALS,
+				self.dead_letter_originals(),
+			),
+			(c::BINDING_ROLE_QUEUE_PAUSES, self.pauses()),
 		]
 		.map(|(name, namespace)| BindingRole {
 			name,

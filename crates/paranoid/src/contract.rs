@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+pub(crate) mod constants;
 pub(crate) mod policy_wire;
 pub(crate) mod role_binding;
 pub(crate) mod settings;
@@ -388,12 +389,7 @@ impl<'d, Transitions> ComponentDeclaration<'d, Transitions> {
 				.iter()
 				.find(|schema| schema.identifier() == required.identifier)
 				.ok_or(StateContractError::UnknownPolicySchema { policy_index })?;
-			if access == ComponentBindingAccess::Complete {
-				check_representation(schema, required.writer, policy_index, true)?;
-			}
-			for reader in &required.required_readers {
-				check_representation(schema, *reader, policy_index, false)?;
-			}
+			check_schema_policy_representations(schema, required, policy_index, access)?;
 		}
 		for (declaration_index, declared) in self.schemas.iter().enumerate() {
 			if !policy
@@ -762,6 +758,21 @@ pub(crate) enum ContractStateReadError<E> {
 	Policy(#[source] StateContractError),
 	#[error("state representation parsing failed")]
 	Representation(#[source] StateSchemaError<E>),
+}
+
+fn check_schema_policy_representations(
+	schema: &StateSchemaCapabilities<'_>,
+	policy: &SchemaPolicy,
+	policy_index: usize,
+	access: ComponentBindingAccess,
+) -> Result<(), StateContractError> {
+	if access == ComponentBindingAccess::Complete {
+		check_representation(schema, policy.writer, policy_index, true)?;
+	}
+	for reader in &policy.required_readers {
+		check_representation(schema, *reader, policy_index, false)?;
+	}
+	Ok(())
 }
 
 fn check_representation(

@@ -110,18 +110,14 @@ impl<'bindings> PgControlProgressStorage<'bindings> {
 		conflict_attempts: NonZeroU32,
 		control_pin_wait_timeout: Duration,
 	) -> Result<PgControlProgressLock<'a, 'tx>, ControlProgressError> {
-		if control_pin_wait_timeout.is_zero() {
-			return Err(ControlProgressError::InvalidPinWaitTimeout);
-		}
-		let deadline = Deadline::new_from_base(
-			tokio::time::Instant::now().into_std(),
+		let deadline = super::wait::deadline_after_positive_wait(
 			control_pin_wait_timeout,
-		)
-		.map_err(|_| ControlProgressError::InvalidPinWaitTimeout)?;
+			ControlProgressError::InvalidPinWaitTimeout,
+		)?;
 		let completion = tx.track_state_mutation();
 		let interruption = tx.statement_interruption_marker();
 		let (phase, physical) =
-			tokio::time::timeout_at(tokio::time::Instant::from_std(deadline.instant()), async {
+			tokio::time::timeout_at(super::wait::tokio_instant(deadline), async {
 				let phase = self.installation.pin_source_if_present(tx).await?;
 				let physical = self.storage.lock_progress(tx, conflict_attempts).await?;
 				Ok::<_, ControlProgressError>((phase, physical))
@@ -135,12 +131,7 @@ impl<'bindings> PgControlProgressStorage<'bindings> {
 			Ok(value) => value,
 			Err(error) => return Err(cleanup_rejection(physical, error).await),
 		};
-		let origin = match route {
-			InstallationStorageRoute::NativeFresh => UpgradeSourceOrigin::Fresh,
-			InstallationStorageRoute::SourceCoexistence
-			| InstallationStorageRoute::SourceRelocation
-			| InstallationStorageRoute::NativeImported => UpgradeSourceOrigin::Imported,
-		};
+		let origin = UpgradeSourceOrigin::from_route(route);
 		Ok(PgControlProgressLock {
 			progress_storage: self,
 			physical,
@@ -164,29 +155,25 @@ impl<'bindings> PgControlProgressStorage<'bindings> {
 		),
 		ControlProgressError,
 	> {
-		let decoded = self
-			.administration
-			.control_component()
-			.decode_record(self.storage.identity(), snapshot)?
-			.ok_or(ControlProgressError::ControlAbsent)?;
-		let declaration = self.administration.declaration();
-		let policy = decoded
-			.state()
-			.component(declaration.identifier())
-			.ok_or(ControlProgressError::AdministrativePolicyAbsent)?;
-		let bound = declaration.bind(policy)?;
-		self.administration.require_bound_policy(&bound)?;
-		let schema = bound.bind_schema(self.administration.control_component().schema())?;
-		self.administration
-			.control_component()
-			.require_bound_reader(&decoded, &schema)?;
-		let registration = self.installation.verify_control_with_registration(
-			decoded.state(),
+		use super::observation::{ControlDecodeError, decode_control_observation};
+		let observed = decode_control_observation(
+			self.administration,
+			self.storage,
+			self.installation,
+			snapshot,
 			phase,
-			&bound.bind_schema(self.administration.backend_schema().schema())?,
-		)?;
-		let (route, backend) = registration.into_parts();
-		Ok((decoded, route, backend))
+		)
+		.map_err(|error| match error {
+			ControlDecodeError::ControlAbsent => ControlProgressError::ControlAbsent,
+			ControlDecodeError::AdministrativePolicyAbsent => {
+				ControlProgressError::AdministrativePolicyAbsent
+			}
+			ControlDecodeError::Control(error) => error.into(),
+			ControlDecodeError::Contract(error) => error.into(),
+			ControlDecodeError::Administration(error) => error.into(),
+			ControlDecodeError::InstallationBinding(error) => error.into(),
+		})?;
+		Ok((observed.decoded, observed.route, observed.backend))
 	}
 }
 

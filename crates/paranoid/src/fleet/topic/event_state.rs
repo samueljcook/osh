@@ -23,7 +23,7 @@ use crate::records::{
 
 mod wire;
 
-const SEMANTICS: &str = "paranoid.topic-event.v1";
+use crate::contract::constants::TOPIC_EVENT_SEMANTICS_V1 as SEMANTICS;
 const NATIVE_REPRESENTATION_VERSION: u32 = 1;
 
 pub(crate) struct TopicEventIdentityFields {
@@ -106,7 +106,7 @@ pub(crate) struct TopicEventComponent {
 }
 impl TopicEventComponent {
 	pub(crate) fn component_identifier() -> &'static str {
-		"paranoid.topic-event"
+		crate::contract::constants::TOPIC_EVENT_SCHEMA
 	}
 	/// Registers the actual intrinsic codecs with the explicitly selected local access.
 	pub(crate) fn new(fields: TopicEventComponentFields) -> Self {

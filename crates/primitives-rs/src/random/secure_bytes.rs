@@ -1,6 +1,6 @@
 //! Cryptographically secure bytes from the platform's random source.
 //!
-//! Browser WASM applications must enable `getrandom` 0.3's `wasm_js` feature
+//! Browser WASM applications must enable `getrandom` 0.4's `wasm_js` feature
 //! to select its Web Crypto backend.
 //!
 //! ```
@@ -78,47 +78,4 @@ pub(crate) fn fill_random_bytes_with_source(
 		return Err(error);
 	}
 	Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn partial_entropy_failure_clears_the_entire_destination() {
-		let mut destination = [0x55_u8; 32];
-		let source = RandomError::new(getrandom::Error::UNSUPPORTED);
-		let result = fill_random_bytes_with_source(&mut destination, &mut |bytes| {
-			bytes[..7].fill(0xa5);
-			Err(source)
-		});
-
-		assert_eq!(result, Err(source));
-		assert_eq!(destination, [0_u8; 32]);
-	}
-
-	#[test]
-	fn successful_entropy_is_returned_without_alteration() {
-		let mut destination = [0_u8; 9];
-		fill_random_bytes_with_source(&mut destination, &mut |bytes| {
-			for (index, byte) in bytes.iter_mut().enumerate() {
-				*byte = index as u8;
-			}
-			Ok(())
-		})
-		.expect("entropy");
-
-		assert_eq!(destination, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
-	}
-
-	#[test]
-	fn empty_destination_succeeds_without_calling_random_source() {
-		let mut called = false;
-		fill_random_bytes_with_source(&mut [], &mut |_| {
-			called = true;
-			Err(RandomError::new(getrandom::Error::UNSUPPORTED))
-		})
-		.expect("empty slice succeeds without entropy");
-		assert!(!called);
-	}
 }

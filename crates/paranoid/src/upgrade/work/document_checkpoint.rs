@@ -3,7 +3,6 @@
 //! A cursor records progress metadata; it proves no page, writer barrier, coverage, or readiness.
 
 use crate::installation::control_state::InstallationControlState;
-use crate::records::RecordKey;
 use crate::scope::{ScopeError, ScopeIdentity, ScopeOwner, ScopePolicy};
 use crate::upgrade::policy::InstallationUpgradeCandidate;
 use crate::upgrade::policy::document_readiness::DocumentReadinessStage;
@@ -12,8 +11,8 @@ use crate::upgrade::policy::request::matches_document_scope;
 
 use super::document_verification::{DocumentVerificationError, DocumentVerificationProgress};
 use super::{
-	CompleteUpgradeTarget, PgUpgradeStatus, UpgradeSourceOrigin, UpgradeWork,
-	UpgradeWorkCheckpointContext, UpgradeWorkError,
+	CompleteUpgradeTarget, PgUpgradeStatus, ScanCursorError, ScanProgress, ScanUpdate,
+	UpgradeSourceOrigin, UpgradeWork, UpgradeWorkCheckpointContext, UpgradeWorkError,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -21,21 +20,10 @@ pub(in crate::upgrade) enum DocumentCheckpointProcedure {
 	DocumentSelectedWriterConversionV1,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(in crate::upgrade) enum DocumentScanProgress {
-	Scanning { after_key: Option<RecordKey> },
-	Scanned { last_key: Option<RecordKey> },
-}
-
-pub(in crate::upgrade) enum DocumentScanUpdate {
-	Advance { after_key: RecordKey },
-	Scanned { last_key: Option<RecordKey> },
-}
-
 pub(in crate::upgrade) struct DocumentConversionCheckpoint {
 	pub(super) invariant: ScopePolicy,
 	pub(super) procedure: DocumentCheckpointProcedure,
-	pub(super) progress: DocumentScanProgress,
+	pub(super) progress: ScanProgress,
 }
 impl DocumentConversionCheckpoint {
 	pub(crate) fn invariant(&self) -> &ScopePolicy {
@@ -44,7 +32,7 @@ impl DocumentConversionCheckpoint {
 	pub(crate) fn procedure(&self) -> DocumentCheckpointProcedure {
 		self.procedure
 	}
-	pub(crate) fn progress(&self) -> &DocumentScanProgress {
+	pub(crate) fn progress(&self) -> &ScanProgress {
 		&self.progress
 	}
 	fn matches(&self, other: &Self) -> bool {
@@ -91,7 +79,7 @@ impl UpgradeWork {
 		if !stage.writer_stage().matches_policy(&checkpoint.invariant) {
 			return Err(DocumentCheckpointError::CurrentInvariantMismatch.into());
 		}
-		if !matches!(checkpoint.progress, DocumentScanProgress::Scanned { .. }) {
+		if !matches!(checkpoint.progress, ScanProgress::Scanned { .. }) {
 			return Err(DocumentCheckpointError::ReadinessRequiresScanned.into());
 		}
 		let verification_position = self
@@ -134,7 +122,7 @@ impl UpgradeWork {
 		progress.document_conversion_checkpoints[position] = DocumentConversionCheckpoint {
 			invariant: stage.policy().clone(),
 			procedure: DocumentCheckpointProcedure::DocumentSelectedWriterConversionV1,
-			progress: DocumentScanProgress::Scanned {
+			progress: ScanProgress::Scanned {
 				last_key: verified_last_key,
 			},
 		};
@@ -216,7 +204,7 @@ impl UpgradeWork {
 		&mut self,
 		context: DocumentCheckpointContext<'_>,
 		stage: &DocumentWriterStage,
-		update: DocumentScanUpdate,
+		update: ScanUpdate,
 	) -> Result<(), UpgradeWorkError> {
 		self.require_document_context(&context, stage)?;
 		let position = self
@@ -230,30 +218,16 @@ impl UpgradeWork {
 				if !stage.matches_policy(&checkpoint.invariant) {
 					return Err(DocumentCheckpointError::CurrentInvariantMismatch.into());
 				}
-				let DocumentScanProgress::Scanning { after_key } = &checkpoint.progress else {
+				let ScanProgress::Scanning { after_key } = &checkpoint.progress else {
 					return Err(DocumentCheckpointError::AlreadyScanned.into());
 				};
 				after_key.as_ref()
 			}
 		};
-		let next = match update {
-			DocumentScanUpdate::Advance { after_key: next } => {
-				if after_key.is_some_and(|previous| next <= *previous) {
-					return Err(DocumentCheckpointError::CursorNotAdvanced.into());
-				}
-				DocumentScanProgress::Scanning {
-					after_key: Some(next),
-				}
-			}
-			DocumentScanUpdate::Scanned { last_key } => {
-				if after_key
-					.is_some_and(|previous| last_key.as_ref().is_none_or(|last| last < previous))
-				{
-					return Err(DocumentCheckpointError::CursorRewind.into());
-				}
-				DocumentScanProgress::Scanned { last_key }
-			}
-		};
+		let next = update.apply_after(after_key).map_err(|error| match error {
+			ScanCursorError::NotAdvanced => DocumentCheckpointError::CursorNotAdvanced,
+			ScanCursorError::Rewind => DocumentCheckpointError::CursorRewind,
+		})?;
 		match position {
 			Some(index) => {
 				self.building_progress_mut()?

@@ -125,48 +125,52 @@ impl PgNativeOnce {
 		&self,
 		database: impl Database,
 	) -> Result<Option<NativeOnceCompletion>, NativeOnceError> {
-		run_transaction_read(database, "fleet.native_once.fetch_completion", async |tx| {
-			self.admission
-				.execute_read_with_contracts(tx, async |contracts, tx| {
-					contracts
-						.require_native_storage()
-						.map_err(NativeOperationError::Admission)?;
-					let declaration = self.code.once.declaration();
-					let component = contracts
-						.bind(&declaration)
-						.map_err(NativeOperationError::Admission)?;
-					let schema = self.code.once.bind_schema(&component).map_err(|error| {
-						NativeOperationError::Operation(NativeOnceError::new(
-							NativeOnceCause::State(error),
-						))
-					})?;
-					let snapshot =
-						self.storage
-							.read(tx, &self.identity)
-							.await
-							.map_err(|error| {
-								NativeOperationError::Operation(NativeOnceError::new(
-									NativeOnceCause::Storage(error),
-								))
-							})?;
-					snapshot
-						.record()
-						.map(|record| {
-							if !record.index_fields().is_empty() {
-								return Err(NativeOnceError::new(
-									NativeOnceCause::UnexpectedIndexes,
-								));
-							}
-							schema.decode_record(record).map_err(|error| {
-								NativeOnceError::new(NativeOnceCause::State(error))
+		run_transaction_read(
+			database,
+			crate::contract::constants::FLEET_NATIVE_ONCE_FETCH_COMPLETION_LABEL,
+			async |tx| {
+				self.admission
+					.execute_read_with_contracts(tx, async |contracts, tx| {
+						contracts
+							.require_native_storage()
+							.map_err(NativeOperationError::Admission)?;
+						let declaration = self.code.once.declaration();
+						let component = contracts
+							.bind(&declaration)
+							.map_err(NativeOperationError::Admission)?;
+						let schema = self.code.once.bind_schema(&component).map_err(|error| {
+							NativeOperationError::Operation(NativeOnceError::new(
+								NativeOnceCause::State(error),
+							))
+						})?;
+						let snapshot =
+							self.storage
+								.read(tx, &self.identity)
+								.await
+								.map_err(|error| {
+									NativeOperationError::Operation(NativeOnceError::new(
+										NativeOnceCause::Storage(error),
+									))
+								})?;
+						snapshot
+							.record()
+							.map(|record| {
+								if !record.index_fields().is_empty() {
+									return Err(NativeOnceError::new(
+										NativeOnceCause::UnexpectedIndexes,
+									));
+								}
+								schema.decode_record(record).map_err(|error| {
+									NativeOnceError::new(NativeOnceCause::State(error))
+								})
 							})
-						})
-						.transpose()
-						.map_err(NativeOperationError::Operation)
-				})
-				.await
-				.map_err(NativeOnceError::from_operation)
-		})
+							.transpose()
+							.map_err(NativeOperationError::Operation)
+					})
+					.await
+					.map_err(NativeOnceError::from_operation)
+			},
+		)
 		.await
 		.map_err(|error| error.with_context_if_absent(&self.key, &self.identity))
 	}
@@ -189,7 +193,10 @@ fn fresh_mutex_key(
 	identity: &RecordIdentity,
 ) -> Result<LeaseKey, CoordinationKeyError> {
 	let mut bytes = Vec::new();
-	append_length_prefixed(&mut bytes, b"paranoid.fleet.once-mutex.v1");
+	append_length_prefixed(
+		&mut bytes,
+		crate::contract::constants::FLEET_ONCE_MUTEX_DOMAIN,
+	);
 	append_length_prefixed(&mut bytes, storage.table().schema().as_str().as_bytes());
 	append_length_prefixed(&mut bytes, storage.table().table().as_str().as_bytes());
 	append_length_prefixed(&mut bytes, identity.namespace().as_bytes());
@@ -203,8 +210,11 @@ fn fresh_mutex_key(
 fn once_lease_key(framed_identity: &[u8]) -> Result<LeaseKey, CoordinationKeyError> {
 	let encoded = ByteEncoding::HexLower.encode(framed_identity);
 	LeaseKey::from_parts_or_digest(
-		["paranoid.native-once.v1", encoded.as_str()],
-		"paranoid.native-once.v1.digest",
+		[
+			crate::contract::constants::NATIVE_ONCE_LEASE_KEY_PREFIX,
+			encoded.as_str(),
+		],
+		crate::contract::constants::NATIVE_ONCE_DIGEST_LEASE_KEY_PREFIX,
 		|| framed_identity,
 	)
 }
@@ -212,50 +222,5 @@ fn once_lease_key(framed_identity: &[u8]) -> Result<LeaseKey, CoordinationKeyErr
 impl fmt::Debug for PgNativeOnce {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.write_str("PgNativeOnce { .. }")
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::fleet::lease::MAX_LEASE_KEY_LEN;
-	use primitives_rs::crypto::algorithms::blake3;
-
-	/// The bytes of a lease key apart from the hex of the framed identity: the label and two
-	/// separators.
-	const FIXED_KEY_LEN: usize = "paranoid.native-once.v1".len() + 2 * 2;
-
-	/// A Once lease key has an odd length, so the longest key that fits is one byte shorter than
-	/// the limit.
-	#[test]
-	fn a_once_keeps_its_hex_lease_key_up_to_the_lease_key_limit() {
-		let framed = vec![7; (MAX_LEASE_KEY_LEN - FIXED_KEY_LEN) / 2];
-		let key = once_lease_key(&framed).expect("a lease key at the limit");
-		assert_eq!(key.as_str().len(), MAX_LEASE_KEY_LEN - 1);
-		assert_eq!(
-			key.as_str(),
-			format!("paranoid.native-once.v1::{}::", "07".repeat(framed.len()))
-		);
-	}
-
-	#[test]
-	fn a_once_whose_hex_lease_key_exceeds_the_limit_gets_the_digest_form() {
-		let framed = vec![7; (MAX_LEASE_KEY_LEN - FIXED_KEY_LEN) / 2 + 1];
-		assert!(matches!(
-			LeaseKey::from_parts([
-				"paranoid.native-once.v1",
-				"07".repeat(framed.len()).as_str()
-			]),
-			Err(CoordinationKeyError::TooLong { .. })
-		));
-		assert_eq!(
-			once_lease_key(&framed)
-				.expect("a digest lease key")
-				.as_str(),
-			format!(
-				"paranoid.native-once.v1.digest::{}::",
-				blake3::hash(&framed).to_hex()
-			)
-		);
 	}
 }

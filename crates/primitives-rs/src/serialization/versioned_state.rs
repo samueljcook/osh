@@ -195,8 +195,8 @@ pub enum StateSchemaError<E> {
 		column: usize,
 	},
 	/// The app's decoder or encoder returned an error.
-	#[error(transparent)]
-	Codec(E),
+	#[error("state codec failed")]
+	Codec(#[source] E),
 }
 
 /// The stored formats of one app value type: an identifier and its versions.

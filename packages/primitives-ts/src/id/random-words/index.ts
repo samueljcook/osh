@@ -1,18 +1,9 @@
-import type { RandomBytesError } from "../../random/secure-bytes/index.ts";
+import type * as Result from "effect/Result";
 import { fillRandomBytes } from "../../random/secure-bytes/index.ts";
-import type { Result } from "../../results/index.ts";
 import { generateRandomWordIdWithSource } from "./generation.ts";
+import type { RandomWordIdError, RandomWordIdOptions } from "./generation.ts";
 
-/** A malformed word count or a secure-randomness failure. */
-export type RandomWordIdError =
-	| { readonly kind: "invalid-length" }
-	| RandomBytesError;
-
-/** Explicit word count for a hyphen-separated English identifier. */
-export type RandomWordIdOptions = {
-	/** A positive integer at most 4,294,967,295, the JavaScript array length limit. */
-	readonly wordCount: number;
-};
+export type { RandomWordIdError, RandomWordIdOptions };
 
 /**
  * Generates lowercase English words separated by single hyphens. Each word is
@@ -26,6 +17,6 @@ export type RandomWordIdOptions = {
  */
 export function generateRandomWordId(
 	options: RandomWordIdOptions,
-): Result<string, RandomWordIdError> {
+): Result.Result<string, RandomWordIdError> {
 	return generateRandomWordIdWithSource(options, fillRandomBytes);
 }

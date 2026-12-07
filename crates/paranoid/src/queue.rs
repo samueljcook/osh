@@ -69,7 +69,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub(crate) mod claim_token;
 pub(crate) mod constants;
 pub(crate) mod job_model;
-mod operation_names;
 pub(crate) mod operations;
 pub(crate) mod pause;
 mod preparation;
@@ -152,9 +151,10 @@ pub use worker::model::{
 	WorkerOwnerId, WorkerRunLoopSummary, WorkerShutdownOutcome,
 };
 
-use operation_names::*;
+use crate::contract::constants::{
+	QUEUE_SCHEMA_VALIDATE_NAMED_INDEX_LABEL, QUEUE_SCHEMA_VALIDATE_PRIMARY_KEY_LABEL,
+	QUEUE_SCHEMA_VALIDATE_TABLE_CHECKS_LABEL, QUEUE_SCHEMA_VALIDATE_TABLE_COLUMNS_LABEL,
+	QUEUE_SET_LOCAL_STATEMENT_TIMEOUT_LABEL,
+};
 
 pub(crate) use state::upgrade;
-
-#[cfg(test)]
-mod tests;

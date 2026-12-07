@@ -2,19 +2,24 @@
 //! retry delay is jittered and doubles up to the waiting policy's maximum. After each denial,
 //! the fetch reads the entry again so that a value that another holder stored ends the wait.
 
+use crate::fleet::RandomnessError;
 use crate::fleet::lease::PgNativeLease;
-use crate::fleet::lease::owned_driver::options::NativeLeaseWaitingPolicy;
-use crate::fleet::lease::owned_driver::{
-	NativeLeaseDriverError, NativeLeaseOwnedStartFields, NativeOwnedLeaseClient,
-	close::NativeLeaseCloseObserver, denial::NativeLeaseOwnedStart,
+use crate::fleet::lease::owned_driver::acquire::{
+	NativeLeaseAcquireWithCheckFields, NativeLeaseCheckedAcquireError,
+	NativeLeaseCheckedAcquisition,
 };
-use crate::fleet::{RandomnessError, generate_jittered_acquire_retry_delay};
-use std::{fmt, sync::Arc};
-use tokio::time::{Instant, sleep_until};
+use crate::fleet::lease::owned_driver::options::{
+	NativeLeaseAcquisitionChoice, NativeLeaseOwnerOptions, NativeLeaseWaitingPolicy,
+};
+use crate::fleet::lease::owned_driver::{
+	NativeLeaseDriverError, NativeOwnedLeaseClient, close::NativeLeaseCloseObserver,
+};
+use std::{fmt, future::Future, sync::Arc};
+use tokio::time::Instant;
 
 pub(super) struct CacheAcquireFields<'a, ReadFresh> {
 	pub(super) lease: &'a PgNativeLease,
-	pub(super) options: &'a crate::fleet::lease::owned_driver::options::NativeLeaseOwnerOptions,
+	pub(super) options: &'a NativeLeaseOwnerOptions,
 	pub(super) deadline: Instant,
 	pub(super) waiting: NativeLeaseWaitingPolicy,
 	pub(super) read_fresh: ReadFresh,
@@ -49,64 +54,58 @@ pub(super) struct CacheAcquireFailure {
 // closure that returns a future and not an async closure: rustc cannot prove that the futures of
 // an async closure that captures references are `Send` for every lifetime.
 pub(super) async fn acquire<V, E, ReadFresh, ReadFuture>(
-	mut fields: CacheAcquireFields<'_, ReadFresh>,
+	fields: CacheAcquireFields<'_, ReadFresh>,
 ) -> Result<CacheAcquisition<V>, CacheAcquireError<E>>
 where
 	ReadFresh: FnMut() -> ReadFuture,
 	ReadFuture: Future<Output = Result<Option<V>, E>>,
 {
-	let mut last_denial = None;
-	let mut retry_interval = fields.waiting.acquire_retry_interval;
-	loop {
-		if Instant::now() >= fields.deadline {
-			return Err(CacheAcquireError::Acquire(CacheAcquireFailure {
+	match fields
+		.lease
+		.acquire_owned_with_check(NativeLeaseAcquireWithCheckFields {
+			options: fields.options,
+			acquisition: NativeLeaseAcquisitionChoice::Waiting(fields.waiting),
+			deadline: Some(fields.deadline),
+			after_denial: fields.read_fresh,
+		})
+		.await
+	{
+		Ok(NativeLeaseCheckedAcquisition::Acquired(client)) => {
+			Ok(CacheAcquisition::Acquired(client))
+		}
+		Ok(NativeLeaseCheckedAcquisition::ShortCircuited { value, observer }) => {
+			Ok(CacheAcquisition::Fresh { value, observer })
+		}
+		Ok(NativeLeaseCheckedAcquisition::Denied(_)) => {
+			unreachable!("cache acquisition always uses Waiting")
+		}
+		Err(NativeLeaseCheckedAcquireError::AfterDenial { source, observer }) => {
+			Err(CacheAcquireError::Read { source, observer })
+		}
+		Err(NativeLeaseCheckedAcquireError::Deadline { observer }) => {
+			Err(CacheAcquireError::Acquire(CacheAcquireFailure {
 				source: NativeCacheAcquireCauseError::Deadline,
-				observer: last_denial,
-			}));
+				observer,
+			}))
 		}
-		match fields
-			.lease
-			.start_owned(NativeLeaseOwnedStartFields {
-				options: fields.options.clone(),
-				delivery_deadline: Some(fields.deadline),
-			})
-			.await
-		{
-			Ok(NativeLeaseOwnedStart::Acquired(client)) => {
-				return Ok(CacheAcquisition::Acquired(client));
-			}
-			Ok(NativeLeaseOwnedStart::Denied(denial)) => {
-				let observer = denial.close_observer();
-				match (fields.read_fresh)().await {
-					Ok(Some(value)) => return Ok(CacheAcquisition::Fresh { value, observer }),
-					Ok(None) => {}
-					Err(source) => return Err(CacheAcquireError::Read { source, observer }),
-				}
-				last_denial = Some(observer);
-			}
-			Err(failure) => {
-				return Err(CacheAcquireError::Acquire(CacheAcquireFailure {
-					source: NativeCacheAcquireCauseError::Lease(failure.source),
-					observer: failure.observer,
-				}));
-			}
+		Err(NativeLeaseCheckedAcquireError::Start { source, observer }) => {
+			Err(CacheAcquireError::Acquire(CacheAcquireFailure {
+				source: NativeCacheAcquireCauseError::Lease(source),
+				observer,
+			}))
 		}
-		let delay = generate_jittered_acquire_retry_delay(retry_interval).map_err(|error| {
-			CacheAcquireError::Acquire(CacheAcquireFailure {
-				source: NativeCacheAcquireCauseError::Randomness(error),
-				observer: last_denial.clone(),
-			})
-		})?;
-		let retry_at = Instant::now().checked_add(delay).ok_or_else(|| {
-			CacheAcquireError::Acquire(CacheAcquireFailure {
+		Err(NativeLeaseCheckedAcquireError::Randomness { source, observer }) => {
+			Err(CacheAcquireError::Acquire(CacheAcquireFailure {
+				source: NativeCacheAcquireCauseError::Randomness(source),
+				observer,
+			}))
+		}
+		Err(NativeLeaseCheckedAcquireError::LocalClockDomain { observer }) => {
+			Err(CacheAcquireError::Acquire(CacheAcquireFailure {
 				source: NativeCacheAcquireCauseError::LocalClockDomain,
-				observer: last_denial.clone(),
-			})
-		})?;
-		sleep_until(retry_at.min(fields.deadline)).await;
-		retry_interval = retry_interval
-			.saturating_mul(2)
-			.min(fields.waiting.max_acquire_retry_interval);
+				observer,
+			}))
+		}
 	}
 }
 impl fmt::Display for NativeCacheAcquireCauseError {

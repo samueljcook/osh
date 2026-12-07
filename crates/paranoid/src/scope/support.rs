@@ -10,7 +10,8 @@ use super::{
 	ScopeIdentity, ScopeOwner, ScopePolicy, check_indexes, require_identifier,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum DocumentRole {
 	Reader,
 	Producer,

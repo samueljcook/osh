@@ -9,32 +9,29 @@ use primitives_rs::async_work::memoized_tasks::TaskRuntime;
 use primitives_rs::http::cross_origin_protection::{CrossOriginProtection, TrustedOrigin};
 
 use crate::build_output::{
-	BuildOutput, BuildSnapshot, ClientBuildId, RuntimeMode, StaticPublicAssets, TestBuild,
+	BuildOutput, BuildSnapshot, ClientBuildId, ClientModule, DeclarationsHash, RuntimeMode,
+	StaticPublicAssets, TestBuild,
 };
-use crate::contract::{ContractError, DeclarationDescription, describe, write_contract_file};
 use crate::declarations::{ApiEndpoint, TaskMiddleware, ViewLoader};
-use crate::dev::is_dev;
+use crate::declarations_export::{
+	ContractError, DeclarationDescription, describe, write_contract_file,
+};
 use crate::document::{HeadDedupeRule, HeadRules};
 use crate::href::{CurrentPlanTargetResolver, PageHrefs};
 use crate::plan::{CurrentPlan, Declarations, Plan, PlanError, UnavailableBuildError};
 use crate::service::{AppService, AppServiceInner, StaticPublicAssetsLayer};
-use crate::skew_protection::SkewProtection;
+use vorma_path_wire::contract::{DEV_BUILD_DIR_NAME, DEV_DIST_DIR_ENV_VAR, PROD_BUILD_DIR_NAME};
 
-/// The environment variable in which `vorma dev` names the dist directory,
-/// which only `vorma.config.ts` knows, for the server that it starts.
-const DEV_DIST_DIR_ENV_VAR: &str = "VORMA_DIST_DIR";
-
-/// Inside the dist directory: the build directory that `vorma build` writes.
-const PROD_BUILD_DIR_NAME: &str = "prod";
-
-/// Inside the dist directory: the build directory that `vorma dev` writes.
-const DEV_BUILD_DIR_NAME: &str = "dev";
+/// Whether `vorma dev` started this process.
+pub fn is_dev() -> bool {
+	std::env::var_os(DEV_DIST_DIR_ENV_VAR).is_some()
+}
 
 /// The Vorma app: the application's declarations and its dist directory in
 /// production. Creating it starts nothing and reads no files. [`App::load`]
 /// reads a build directory in the dist directory.
 pub struct App<State> {
-	/// The dist directory in production: the directory that `core.distDir` of
+	/// The dist directory in production: the directory that `dist_dir` in
 	/// the Vorma configuration names, or a copy of it. `vorma build` writes the
 	/// production build to the build directory `prod` in it, which the server
 	/// reads in production. A relative path resolves against the process's
@@ -52,7 +49,7 @@ pub struct App<State> {
 	pub view_loaders: Vec<ViewLoader<State>>,
 	/// API endpoints.
 	pub api_endpoints: Vec<ApiEndpoint<State>>,
-	/// Head identities in addition to the built-in identities.
+	/// Application head identities evaluated before the built-in identities.
 	pub head_dedupe_rules: Vec<HeadDedupeRule>,
 	/// The largest request body, in bytes, that Vorma reads for an API
 	/// endpoint with JSON or form input, including uploaded files.
@@ -85,42 +82,30 @@ pub struct App<State> {
 	/// [`ApiEndpoint::allow_cross_origin`]. Non-browser requests that omit both
 	/// `Sec-Fetch-Site` and `Origin` are allowed.
 	pub trusted_origins: Vec<TrustedOrigin>,
-	/// Optional deployment skew-protection configuration (defaults to
-	/// [`SkewProtection::Off`]). For Vercel deployments, pass
-	/// `vorma::vercel::from_env()?` explicitly.
-	pub skew_protection: SkewProtection,
 }
 
 /// Default maximum request body size (1 MiB) for [`AppBuilder`].
 const DEFAULT_MAX_REQUEST_BODY_SIZE: usize = 1024 * 1024;
 
-/// Fluent builder for [`App`] with sensible defaults (`max_request_body_size = 1 MiB`,
-/// empty head deduplication rules, empty cross-origin trust list, and
-/// [`SkewProtection::Off`]).
+/// Builds an [`App`] with a 1 MiB body limit and empty registrations.
 #[must_use]
 pub struct AppBuilder<State> {
-	dist_dir: PathBuf,
-	task_middlewares: Vec<TaskMiddleware<State>>,
-	view_loaders: Vec<ViewLoader<State>>,
-	api_endpoints: Vec<ApiEndpoint<State>>,
-	head_dedupe_rules: Vec<HeadDedupeRule>,
-	max_request_body_size: usize,
-	trusted_origins: Vec<TrustedOrigin>,
-	skew_protection: SkewProtection,
+	app: App<State>,
 }
 
 impl<State> App<State> {
-	/// Starts building an [`App`] targeting `dist_dir` with sensible defaults.
+	/// Starts building an [`App`] targeting `dist_dir`.
 	pub fn builder(dist_dir: impl Into<PathBuf>) -> AppBuilder<State> {
 		AppBuilder {
-			dist_dir: dist_dir.into(),
-			task_middlewares: Vec::new(),
-			view_loaders: Vec::new(),
-			api_endpoints: Vec::new(),
-			head_dedupe_rules: Vec::new(),
-			max_request_body_size: DEFAULT_MAX_REQUEST_BODY_SIZE,
-			trusted_origins: Vec::new(),
-			skew_protection: SkewProtection::Off,
+			app: App {
+				dist_dir: dist_dir.into(),
+				task_middlewares: Vec::new(),
+				view_loaders: Vec::new(),
+				api_endpoints: Vec::new(),
+				head_dedupe_rules: Vec::new(),
+				max_request_body_size: DEFAULT_MAX_REQUEST_BODY_SIZE,
+				trusted_origins: Vec::new(),
+			},
 		}
 	}
 }
@@ -128,31 +113,31 @@ impl<State> App<State> {
 impl<State> AppBuilder<State> {
 	/// Registers one [`ViewLoader`].
 	pub fn view(mut self, loader: ViewLoader<State>) -> Self {
-		self.view_loaders.push(loader);
+		self.app.view_loaders.push(loader);
 		self
 	}
 
 	/// Registers multiple [`ViewLoader`]s.
 	pub fn views(mut self, loaders: impl IntoIterator<Item = ViewLoader<State>>) -> Self {
-		self.view_loaders.extend(loaders);
+		self.app.view_loaders.extend(loaders);
 		self
 	}
 
 	/// Registers one [`ApiEndpoint`].
 	pub fn endpoint(mut self, endpoint: ApiEndpoint<State>) -> Self {
-		self.api_endpoints.push(endpoint);
+		self.app.api_endpoints.push(endpoint);
 		self
 	}
 
 	/// Registers multiple [`ApiEndpoint`]s.
 	pub fn endpoints(mut self, endpoints: impl IntoIterator<Item = ApiEndpoint<State>>) -> Self {
-		self.api_endpoints.extend(endpoints);
+		self.app.api_endpoints.extend(endpoints);
 		self
 	}
 
 	/// Registers one [`TaskMiddleware`] in commit order.
 	pub fn middleware(mut self, middleware: TaskMiddleware<State>) -> Self {
-		self.task_middlewares.push(middleware);
+		self.app.task_middlewares.push(middleware);
 		self
 	}
 
@@ -161,68 +146,51 @@ impl<State> AppBuilder<State> {
 		mut self,
 		middlewares: impl IntoIterator<Item = TaskMiddleware<State>>,
 	) -> Self {
-		self.task_middlewares.extend(middlewares);
+		self.app.task_middlewares.extend(middlewares);
 		self
 	}
 
 	/// Registers one additional [`HeadDedupeRule`].
 	pub fn head_dedupe_rule(mut self, rule: HeadDedupeRule) -> Self {
-		self.head_dedupe_rules.push(rule);
+		self.app.head_dedupe_rules.push(rule);
 		self
 	}
 
 	/// Registers multiple additional [`HeadDedupeRule`]s.
 	pub fn head_dedupe_rules(mut self, rules: impl IntoIterator<Item = HeadDedupeRule>) -> Self {
-		self.head_dedupe_rules.extend(rules);
+		self.app.head_dedupe_rules.extend(rules);
 		self
 	}
 
 	/// Sets [`App::max_request_body_size`].
 	pub fn max_request_body_size(mut self, bytes: usize) -> Self {
-		self.max_request_body_size = bytes;
+		self.app.max_request_body_size = bytes;
 		self
 	}
 
 	/// Adds one cross-origin [`TrustedOrigin`] allowed to call mutation endpoints.
 	pub fn trusted_origin(mut self, origin: TrustedOrigin) -> Self {
-		self.trusted_origins.push(origin);
+		self.app.trusted_origins.push(origin);
 		self
 	}
 
 	/// Adds multiple cross-origin [`TrustedOrigin`]s allowed to call mutation endpoints.
 	pub fn trusted_origins(mut self, origins: impl IntoIterator<Item = TrustedOrigin>) -> Self {
-		self.trusted_origins.extend(origins);
-		self
-	}
-
-	/// Sets deployment skew protection (for example `vorma::vercel::from_env()?`).
-	pub fn skew_protection(mut self, skew_protection: SkewProtection) -> Self {
-		self.skew_protection = skew_protection;
+		self.app.trusted_origins.extend(origins);
 		self
 	}
 
 	/// Finishes constructing the [`App`].
 	pub fn build(self) -> App<State> {
-		App {
-			dist_dir: self.dist_dir,
-			task_middlewares: self.task_middlewares,
-			view_loaders: self.view_loaders,
-			api_endpoints: self.api_endpoints,
-			head_dedupe_rules: self.head_dedupe_rules,
-			max_request_body_size: self.max_request_body_size,
-			trusted_origins: self.trusted_origins,
-			skew_protection: self.skew_protection,
-		}
+		self.app
 	}
 }
 
 /// The app cannot load: `dist_dir` is empty, `vorma dev` did not name
 /// the dist directory, the build directory's contents are missing or
 /// unreadable, the build directory holds a build of the other mode than the
-/// process runs in, the build directory was built for other declarations, the
-/// declarations are invalid, `VERCEL_SKEW_PROTECTION_ENABLED` is set to a
-/// value that is not a boolean, or it enables skew protection without a
-/// `VERCEL_DEPLOYMENT_ID`.
+/// process runs in, the build directory was built for other declarations, or
+/// the declarations are invalid.
 ///
 /// Its message is the whole text of the failure, and its source is the cause
 /// below that failure, such as the I/O error of a file that could not be read,
@@ -266,11 +234,8 @@ impl StdError for StartupError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum StartupErrorKind {
-	/// The app's configuration is unusable: `dist_dir` is empty, `vorma
-	/// dev` did not name the dist directory,
-	/// `VERCEL_SKEW_PROTECTION_ENABLED` is set to a value that is not a
-	/// boolean, or it enables skew protection, and `VERCEL_DEPLOYMENT_ID` is
-	/// not set to a deployment ID of one or more visible ASCII characters.
+	/// The configuration is invalid, such as an empty build directory or a
+	/// malformed trusted origin.
 	Config,
 	/// The build directory's contents are missing, unreadable, or invalid,
 	/// such as a client build ID that is `_` or is not one or more visible
@@ -314,11 +279,11 @@ impl StartupError {
 }
 
 impl<State: Send + Sync + 'static> App<State> {
-	fn clone_declarations(&self) -> Declarations<State> {
+	fn take_declarations(&mut self) -> Declarations<State> {
 		Declarations {
-			task_middlewares: self.task_middlewares.clone(),
-			view_loaders: self.view_loaders.clone(),
-			api_endpoints: self.api_endpoints.clone(),
+			task_middlewares: std::mem::take(&mut self.task_middlewares),
+			view_loaders: std::mem::take(&mut self.view_loaders),
+			api_endpoints: std::mem::take(&mut self.api_endpoints),
 		}
 	}
 
@@ -327,19 +292,31 @@ impl<State: Send + Sync + 'static> App<State> {
 	/// `vorma-build` writes this hash into the build directory's metadata file,
 	/// and [`App::load`] verifies that the build directory matches this hash.
 	pub fn declarations_hash(&self) -> Result<String, StartupError> {
-		describe(&self.clone_declarations())
-			.map(|description| description.declarations_hash)
+		describe(&self.view_loaders, &self.api_endpoints)
+			.map(DeclarationDescription::into_declarations_hash)
+			.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
+	}
+
+	/// Builds the app's typed declaration contract synchronously without
+	/// serializing JSON, loading build output, or ending the process.
+	///
+	/// Applications that link their route declarations directly into a
+	/// `vorma-build` Rust entrypoint can pass this value directly to
+	/// `vorma_build::ContractSource::Inline`.
+	pub fn export_contract(&self) -> Result<crate::DeclarationContract, StartupError> {
+		describe(&self.view_loaders, &self.api_endpoints)
+			.map(DeclarationDescription::into_build_contract)
 			.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
 	}
 
 	/// Serializes the app's declaration contract JSON synchronously without
 	/// loading build output or ending the process.
 	///
-	/// Applications that link their route declarations directly into a
-	/// `vorma-build` Rust entrypoint can pass this JSON directly to the build.
+	/// Prefer [`App::export_contract`] when calling `vorma-build` in-process so
+	/// that declarations transfer directly without a JSON round-trip.
 	pub fn export_contract_json(&self) -> Result<String, StartupError> {
-		describe(&self.clone_declarations())
-			.map(|description| description.contract_json)
+		describe(&self.view_loaders, &self.api_endpoints)
+			.map(|description| description.to_json_string())
 			.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
 	}
 
@@ -353,30 +330,30 @@ impl<State: Send + Sync + 'static> App<State> {
 
 	/// Verifies a staged build directory against this app's declarations and
 	/// request plan without starting a server or ending the process.
-	pub async fn verify_build_dir(self, build_dir: &Path) -> Result<(), StartupError> {
-		let declarations = self.clone_declarations();
-		let description = describe(&declarations);
-		let _ = self
-			.load_from_explicit_build_dir(build_dir, declarations, description, false)
+	pub async fn verify_build_dir(mut self, build_dir: &Path) -> Result<(), StartupError> {
+		let declarations = self.take_declarations();
+		let description = describe(&declarations.view_loaders, &declarations.api_endpoints);
+		self.load_from_explicit_build_dir(build_dir, declarations, description, None)
 			.await?;
 		Ok(())
 	}
 
 	/// The build directory to read: `dev` in the dist directory that `vorma dev`
 	/// names in development, and `prod` in `dist_dir` otherwise.
-	fn build_dir_to_read(&self) -> Result<PathBuf, StartupError> {
-		if is_dev() {
-			return match std::env::var_os(DEV_DIST_DIR_ENV_VAR) {
-				Some(value) if !value.is_empty() => {
-					Ok(PathBuf::from(value).join(DEV_BUILD_DIR_NAME))
-				}
-				_ => Err(StartupError::from_message(
+	fn build_dir_to_read(&self) -> Result<(PathBuf, RuntimeMode), StartupError> {
+		if let Some(value) = std::env::var_os(DEV_DIST_DIR_ENV_VAR) {
+			if value.is_empty() {
+				return Err(StartupError::from_message(
 					StartupErrorKind::Config,
 					format!(
-						"`vorma dev` started this process without naming the dist directory in {DEV_DIST_DIR_ENV_VAR}"
+						"`vorma dev` started this process with an empty {DEV_DIST_DIR_ENV_VAR}"
 					),
-				)),
-			};
+				));
+			}
+			return Ok((
+				PathBuf::from(value).join(DEV_BUILD_DIR_NAME),
+				RuntimeMode::Dev,
+			));
 		}
 		if self.dist_dir.as_os_str().is_empty() {
 			return Err(StartupError::from_message(
@@ -385,7 +362,7 @@ impl<State: Send + Sync + 'static> App<State> {
 					.to_owned(),
 			));
 		}
-		Ok(self.dist_dir.join(PROD_BUILD_DIR_NAME))
+		Ok((self.dist_dir.join(PROD_BUILD_DIR_NAME), RuntimeMode::Prod))
 	}
 
 	/// Reads the build directory and returns the [`LoadedApp`] that makes the
@@ -397,13 +374,13 @@ impl<State: Send + Sync + 'static> App<State> {
 	/// declarations that the build directory was built for, and it reports
 	/// every problem.
 	///
-	/// Unlike earlier versions, `App::load` never calls `std::process::exit`:
-	/// use [`App::export_contract_json`] or [`App::verify_build_dir`] directly
-	/// in a Cargo build entrypoint.
-	pub async fn load(self) -> Result<LoadedApp<State>, StartupError> {
-		let declarations = self.clone_declarations();
-		let description = describe(&declarations);
-		let build_dir = match self.build_dir_to_read() {
+	/// A build entry point can call [`App::export_contract`],
+	/// [`App::export_contract_json`], or [`App::verify_build_dir`] without
+	/// starting the server.
+	pub async fn load(mut self) -> Result<LoadedApp<State>, StartupError> {
+		let declarations = self.take_declarations();
+		let description = describe(&declarations.view_loaders, &declarations.api_endpoints);
+		let (build_dir, mode) = match self.build_dir_to_read() {
 			Ok(dir) => dir,
 			Err(config_err) => {
 				if let Err(desc_err) = description {
@@ -412,7 +389,7 @@ impl<State: Send + Sync + 'static> App<State> {
 				return Err(config_err);
 			}
 		};
-		self.load_from_explicit_build_dir(&build_dir, declarations, description, true)
+		self.load_from_explicit_build_dir(&build_dir, declarations, description, Some(mode))
 			.await
 	}
 
@@ -421,56 +398,58 @@ impl<State: Send + Sync + 'static> App<State> {
 		build_dir: &Path,
 		declarations: Declarations<State>,
 		description: Result<DeclarationDescription, ContractError>,
-		enforce_runtime_mode: bool,
+		expected_mode: Option<RuntimeMode>,
 	) -> Result<LoadedApp<State>, StartupError> {
 		let description = match description {
 			Ok(description) => description,
 			Err(error) => {
-				let snapshot = async {
-					let (_, snapshot) = BuildOutput::load(build_dir).await.ok()?;
-					Some(snapshot)
-				}
-				.await;
-				return Err(report_description_error(error, &declarations, snapshot));
+				let snapshot = BuildOutput::load(build_dir)
+					.await
+					.ok()
+					.map(|(_, snapshot)| snapshot);
+				return Err(report_description_error(
+					error,
+					&declarations,
+					snapshot
+						.as_ref()
+						.map(|snapshot| &snapshot.metadata.client_views),
+				));
 			}
 		};
 		let (build, snapshot) = BuildOutput::load(build_dir)
 			.await
 			.map_err(|error| StartupError::from_error(StartupErrorKind::BuildOutput, error))?;
-		if enforce_runtime_mode {
-			match (snapshot.metadata.runtime_mode, is_dev()) {
-				(RuntimeMode::Dev, false) => {
-					return Err(StartupError::from_message(
-						StartupErrorKind::BuildOutput,
-						format!(
-							"the build directory {} holds a development build, but `vorma dev` did not start this process, so it runs production builds only. Run `vorma build`, which writes the production build to `prod` in the dist directory.",
-							build_dir.display()
-						),
-					));
-				}
-				(RuntimeMode::Prod, true) => {
-					return Err(StartupError::from_message(
-						StartupErrorKind::BuildOutput,
-						format!(
-							"the build directory {} holds a production build, but `vorma dev` started this process, so it runs development builds only. `vorma dev` writes the development build to `dev` in the dist directory that it names.",
-							build_dir.display()
-						),
-					));
-				}
-				(RuntimeMode::Dev, true) | (RuntimeMode::Prod, false) => {}
+		match (snapshot.metadata.runtime_mode, expected_mode) {
+			(RuntimeMode::Dev, Some(RuntimeMode::Prod)) => {
+				return Err(StartupError::from_message(
+					StartupErrorKind::BuildOutput,
+					format!(
+						"the build directory {} holds a development build, but `vorma dev` did not start this process, so it runs production builds only. Run `vorma build`, which writes the production build to `{PROD_BUILD_DIR_NAME}` in the dist directory.",
+						build_dir.display()
+					),
+				));
 			}
+			(RuntimeMode::Prod, Some(RuntimeMode::Dev)) => {
+				return Err(StartupError::from_message(
+					StartupErrorKind::BuildOutput,
+					format!(
+						"the build directory {} holds a production build, but `vorma dev` started this process, so it runs development builds only. `vorma dev` writes the development build to `{DEV_BUILD_DIR_NAME}` in the dist directory that it names.",
+						build_dir.display()
+					),
+				));
+			}
+			_ => {}
 		}
-		if snapshot.metadata.declarations_hash != description.declarations_hash {
+		if snapshot.metadata.declarations_hash.as_str() != description.declarations_hash() {
 			return Err(StartupError::from_message(
 				StartupErrorKind::DeclarationsMismatch,
 				format!(
-					"the build directory {} was built for other declarations than this binary has. Rebuild with `vorma-build` against these declarations, and deploy the resulting build directory together with the binary.",
+					"the build directory {} was built for other declarations than this binary has. Rebuild with `vorma build` against these declarations, and deploy the resulting build directory together with the binary.",
 					build_dir.display()
 				),
 			));
 		}
-		let skew_protection = self.skew_protection.clone();
-		self.finish_load(declarations, build, snapshot, skew_protection)
+		self.finish_load(declarations, build, snapshot)
 	}
 
 	/// Loads the application for a test with a stand-in for the client build,
@@ -485,17 +464,15 @@ impl<State: Send + Sync + 'static> App<State> {
 	/// problem, including the problems that otherwise appear only when
 	/// `vorma build` reads the declarations.
 	///
-	/// The stand-in build has no client views, so a page has the positions of
-	/// the declared view loaders only, and a pattern that only a client view
-	/// has matches no page. The documents that the service renders name a
-	/// client entry module that does not exist, so they cannot run in a
-	/// browser. Use [`App::load`] in the application's `main`.
+	/// The stand-in uses the application’s declared browser views, including
+	/// client-only routes. Browser module URLs are placeholders, so documents
+	/// from these tests cannot run in a browser. Use [`App::load`] to serve
+	/// the built application.
 	///
-	/// This does not read the build's, the development session's, or Vercel's
-	/// environment variables: it never writes declarations for a build, never
-	/// ends the process, always loads the stand-in as a production build, and
-	/// takes skew protection from the [`TestBuild`].
-	pub fn load_for_tests(self, build: TestBuild) -> Result<LoadedApp<State>, StartupError> {
+	/// This does not read the build's or the development session's environment
+	/// variables: it never writes declarations for a build, never ends the
+	/// process, and always loads the stand-in as a production build.
+	pub fn load_for_tests(mut self, build: TestBuild) -> Result<LoadedApp<State>, StartupError> {
 		let client_build_id =
 			ClientBuildId::parse(build.client_build_id.clone()).map_err(|problem| {
 				StartupError::from_message(
@@ -503,63 +480,59 @@ impl<State: Send + Sync + 'static> App<State> {
 					format!("the test build is invalid: {problem}"),
 				)
 			})?;
-		let skew_protection = build.skew_protection.clone();
-		let declarations = self.clone_declarations();
-		let (declarations_hash, description_error) = match describe(&declarations) {
-			Ok(description) => (description.declarations_hash, None),
-			Err(error) => (String::new(), Some(error)),
+		let declarations = self.take_declarations();
+		let client_view_patterns = || {
+			declarations
+				.view_loaders
+				.iter()
+				.filter(|view| view.client_view_file().is_some())
+				.map(|view| view.pattern)
 		};
-		let snapshot = Arc::new(BuildSnapshot::new(
-			build.into_metadata(client_build_id, declarations_hash),
-		));
-		if let Some(error) = description_error {
-			return Err(report_description_error(
-				error,
-				&declarations,
-				Some(snapshot),
-			));
-		}
+		let description = match describe(&declarations.view_loaders, &declarations.api_endpoints) {
+			Ok(description) => description,
+			Err(error) => {
+				let client_views = TestBuild::client_views(client_view_patterns());
+				return Err(report_description_error(
+					error,
+					&declarations,
+					Some(&client_views),
+				));
+			}
+		};
+		let declarations_hash = DeclarationsHash::parse(description.into_declarations_hash())
+			.map_err(|problem| {
+				StartupError::from_message(
+					StartupErrorKind::BuildOutput,
+					format!("the test build is invalid: {problem}"),
+				)
+			})?;
+		let snapshot = Arc::new(BuildSnapshot::new(build.into_metadata(
+			client_build_id,
+			declarations_hash,
+			client_view_patterns(),
+		)));
 		let build = BuildOutput::from_snapshot(Arc::clone(&snapshot));
-		self.finish_load(declarations, build, snapshot, skew_protection)
+		self.finish_load(declarations, build, snapshot)
 	}
 
-	/// Compiles the request plan for a build that matches the declarations,
-	/// and reports the plan's problems together with the search contracts
-	/// that skew protection rejects.
+	/// Compiles the request plan for a build that matches the declarations.
 	fn finish_load(
 		self,
 		declarations: Declarations<State>,
 		build: BuildOutput,
 		snapshot: Arc<BuildSnapshot>,
-		skew_protection: SkewProtection,
 	) -> Result<LoadedApp<State>, StartupError> {
-		let contract_version = snapshot.metadata.declarations_hash.clone();
-		let plan = Plan::compile(&declarations, snapshot);
-		let skew_protection_problems = match skew_protection.reserved_query_key() {
-			None => Vec::new(),
-			Some(reserved_key) => declarations.find_skew_protection_search_problems(reserved_key),
-		};
-		let plan = match (plan, skew_protection_problems.is_empty()) {
-			(Ok(plan), true) => plan,
-			(plan, _) => {
-				let mut problems = plan.err().map_or_else(Vec::new, |error| error.problems);
-				problems.extend(skew_protection_problems);
-				return Err(StartupError::from_error(
-					StartupErrorKind::Plan,
-					PlanError { problems },
-				));
-			}
-		};
+		let contract_version = snapshot.metadata.declarations_hash.as_str().to_owned();
+		let plan = Plan::compile(&declarations, snapshot)
+			.map_err(|error| StartupError::from_error(StartupErrorKind::Plan, error))?;
 		let cross_origin_protection = CrossOriginProtection::new(self.trusted_origins)
 			.map_err(|error| StartupError::from_error(StartupErrorKind::Config, error))?;
 		Ok(LoadedApp {
-			declarations: Arc::new(declarations),
 			contract_version,
 			head_rules: Arc::new(HeadRules::new(&self.head_dedupe_rules)),
 			build: Arc::new(build),
-			plan: Arc::new(CurrentPlan::new(Arc::new(plan))),
+			plan: Arc::new(CurrentPlan::new(Arc::new(plan), declarations)),
 			max_request_body_size: self.max_request_body_size,
-			skew_protection,
 			cross_origin_protection: Arc::new(cross_origin_protection),
 		})
 	}
@@ -572,9 +545,10 @@ impl<State: Send + Sync + 'static> App<State> {
 fn report_description_error<State: Send + Sync + 'static>(
 	error: ContractError,
 	declarations: &Declarations<State>,
-	snapshot: Option<Arc<BuildSnapshot>>,
+	client_views: Option<&std::collections::BTreeMap<String, ClientModule>>,
 ) -> StartupError {
-	let plan_error = snapshot.and_then(|snapshot| Plan::compile(declarations, snapshot).err());
+	let plan_error =
+		client_views.and_then(|views| Plan::check_declarations(declarations, views).err());
 	let mut message = error.to_string();
 	if let Some(plan_error) = plan_error {
 		let unreported: Vec<String> = plan_error
@@ -602,13 +576,11 @@ fn report_description_error<State: Send + Sync + 'static>(
 /// An [`App`] that has read its build directory. It makes the service and the
 /// static public assets layer that the application mounts.
 pub struct LoadedApp<State> {
-	declarations: Arc<Declarations<State>>,
 	contract_version: String,
 	head_rules: Arc<HeadRules>,
 	build: Arc<BuildOutput>,
 	plan: Arc<CurrentPlan<State>>,
 	max_request_body_size: usize,
-	skew_protection: SkewProtection,
 	cross_origin_protection: Arc<CrossOriginProtection>,
 }
 
@@ -631,13 +603,11 @@ impl<State: Send + Sync + 'static> LoadedApp<State> {
 	/// calls [`TaskRuntime::close`].
 	pub fn service(&self, task_runtime: TaskRuntime<State>) -> AppService<State> {
 		AppService::new(AppServiceInner {
-			declarations: Arc::clone(&self.declarations),
 			head_rules: Arc::clone(&self.head_rules),
 			build: Arc::clone(&self.build),
 			plan: Arc::clone(&self.plan),
 			max_request_body_size: self.max_request_body_size,
 			tasks: task_runtime,
-			skew_protection: self.skew_protection.clone(),
 			cross_origin_protection: Arc::clone(&self.cross_origin_protection),
 		})
 	}
@@ -651,10 +621,6 @@ impl<State: Send + Sync + 'static> LoadedApp<State> {
 	pub fn page_hrefs(&self) -> PageHrefs {
 		PageHrefs::new(Arc::new(CurrentPlanTargetResolver {
 			plan: Arc::clone(&self.plan),
-			reserved_deployment_query_key: self
-				.skew_protection
-				.reserved_query_key()
-				.map(str::to_owned),
 		}))
 	}
 

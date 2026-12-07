@@ -1,4 +1,4 @@
-import { callWithResult } from "../results/index.ts";
+import * as Result from "effect/Result";
 
 /**
  * This operation reads a thrown string or an object's string-valued message.
@@ -18,11 +18,11 @@ export function getErrorMsg(value: unknown): string | undefined {
 		value !== null &&
 		(typeof value === "object" || typeof value === "function")
 	) {
-		const property = callWithResult(() => Reflect.get(value, "message"));
-		if (property.kind === "error") {
+		const property = Result.try(() => Reflect.get(value, "message"));
+		if (Result.isFailure(property)) {
 			return undefined;
 		}
-		message = property.value;
+		message = property.success;
 	}
 	return typeof message === "string" && message.trim().length !== 0
 		? message

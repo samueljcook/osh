@@ -51,7 +51,7 @@ impl NativeLeaseOnceCompletion {
 			deadline,
 			bindings.control_pool.begin_registered_transaction(
 				registration,
-				"fleet.native_once.complete_and_release",
+				crate::contract::constants::FLEET_NATIVE_ONCE_COMPLETE_AND_RELEASE_LABEL,
 			),
 		)
 		.await
@@ -72,11 +72,11 @@ impl NativeLeaseOnceCompletion {
 			}
 		};
 		finish_pool_owned_write_transaction_and_preserve_rollback_error(
-			"fleet.native_once.complete_and_release",
+			crate::contract::constants::FLEET_NATIVE_ONCE_COMPLETE_AND_RELEASE_LABEL,
 			tx,
 			result,
 			Error::from_database_error,
-			|_, operation, rollback| Error::from_rollback_failure(operation, rollback),
+			Error::from_rollback_failure,
 		)
 		.await
 	}

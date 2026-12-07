@@ -12,10 +12,8 @@ use crate::runtime::admission::bindings::InstallationStorageRoute;
 use crate::runtime::admission::upgrade::{NativeUpgradeAdmissionError, NativeUpgradeInvocation};
 use crate::runtime::targets::ResolvedNativeRuntimeTarget;
 use crate::upgrade::policy::UpgradeCompatibilityError;
-use crate::upgrade::work::queue_checkpoint::{
-	QueueJobCheckpointContext, QueueJobCheckpointError, QueueJobScanProgress,
-};
-use crate::upgrade::work::{UpgradeWork, UpgradeWorkError};
+use crate::upgrade::work::queue_checkpoint::{QueueJobCheckpointContext, QueueJobCheckpointError};
+use crate::upgrade::work::{ScanProgress, UpgradeWork, UpgradeWorkError};
 use std::{collections::BTreeSet, num::NonZeroU32};
 
 pub(in crate::upgrade) struct QueueJobConversionPageFields<'a> {
@@ -135,8 +133,8 @@ impl PgControlProgressLock<'_, '_> {
 			QueueJobCheckpointError::CheckpointAbsent,
 		))?;
 		let after_key = match checkpoint.progress() {
-			QueueJobScanProgress::Scanning { after_key } => after_key.clone(),
-			QueueJobScanProgress::Scanned { .. } => {
+			ScanProgress::Scanning { after_key } => after_key.clone(),
+			ScanProgress::Scanned { .. } => {
 				let observed = self.keep_observed().await?;
 				return Ok(QueueJobConversionPageResult { observed, work });
 			}
@@ -201,9 +199,9 @@ impl PgControlProgressLock<'_, '_> {
 			}
 		}
 		let progress = if scanned {
-			QueueJobScanProgress::Scanned { last_key }
+			ScanProgress::Scanned { last_key }
 		} else {
-			QueueJobScanProgress::Scanning {
+			ScanProgress::Scanning {
 				after_key: last_key,
 			}
 		};

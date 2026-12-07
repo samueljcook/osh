@@ -9,9 +9,11 @@ use super::{
 	is_concurrent_schema_ledger_create_race,
 };
 
-const CREATE_SAVEPOINT_SQL: &str = "SAVEPOINT __paranoid_schema_ledger_create";
-const RESTORE_SAVEPOINT_SQL: &str = "ROLLBACK TO SAVEPOINT __paranoid_schema_ledger_create";
-const RELEASE_SAVEPOINT_SQL: &str = "RELEASE SAVEPOINT __paranoid_schema_ledger_create";
+use crate::contract::constants::{
+	SCHEMA_LEDGER_CREATE_SAVEPOINT_SQL as CREATE_SAVEPOINT_SQL,
+	SCHEMA_LEDGER_RELEASE_SAVEPOINT_SQL as RELEASE_SAVEPOINT_SQL,
+	SCHEMA_LEDGER_RESTORE_SAVEPOINT_SQL as RESTORE_SAVEPOINT_SQL,
+};
 
 pub(super) struct SchemaLedgerCreateAttempt<'a, 'tx> {
 	tx: &'a mut Tx<'tx>,

@@ -46,20 +46,23 @@ pub(super) enum GroupOperation<'a> {
 
 impl GroupOperation<'_> {
 	pub(super) fn name(&self) -> &'static str {
+		use crate::contract::constants::*;
 		match self {
 			Self::OperatorAction(request) => request.action.operation_name(),
-			Self::Relocate(_) => "queue.native_group.relocate_source_record",
-			Self::Owned { .. } => "queue.native_group.reconcile_owned",
-			Self::RecoverStaleClaim(_) => "queue.native_group.recover_stale_claim",
-			Self::MoveToDeadLetter(_) => "queue.native_group.move_to_dead_letter",
-			Self::DeleteDeadLetter(_) => "queue.native_group.delete_dead_letter",
-			Self::DeleteFinished { .. } => "queue.native_group.delete_finished_job",
-			Self::DeleteExpiredDeadLetter { .. } => "queue.native_group.delete_expired_dead_letter",
-			Self::RequeueDeadLetter(_) => "queue.native_group.requeue_dead_letter",
-			Self::Pause(_) => "queue.native_group.change_pause",
-			Self::Enqueue { .. } => "queue.native_group.enqueue",
-			Self::Claim { .. } => "queue.native_group.claim",
-			Self::ClaimCheck(_) => "queue.native_group.check_claim",
+			Self::Relocate(_) => QUEUE_NATIVE_GROUP_RELOCATE_SOURCE_RECORD_LABEL,
+			Self::Owned { .. } => QUEUE_NATIVE_GROUP_RECONCILE_OWNED_LABEL,
+			Self::RecoverStaleClaim(_) => QUEUE_NATIVE_GROUP_RECOVER_STALE_CLAIM_LABEL,
+			Self::MoveToDeadLetter(_) => QUEUE_NATIVE_GROUP_MOVE_TO_DEAD_LETTER_LABEL,
+			Self::DeleteDeadLetter(_) => QUEUE_NATIVE_GROUP_DELETE_DEAD_LETTER_LABEL,
+			Self::DeleteFinished { .. } => QUEUE_NATIVE_GROUP_DELETE_FINISHED_JOB_LABEL,
+			Self::DeleteExpiredDeadLetter { .. } => {
+				QUEUE_NATIVE_GROUP_DELETE_EXPIRED_DEAD_LETTER_LABEL
+			}
+			Self::RequeueDeadLetter(_) => QUEUE_NATIVE_GROUP_REQUEUE_DEAD_LETTER_LABEL,
+			Self::Pause(_) => QUEUE_NATIVE_GROUP_CHANGE_PAUSE_LABEL,
+			Self::Enqueue { .. } => QUEUE_NATIVE_GROUP_ENQUEUE_LABEL,
+			Self::Claim { .. } => QUEUE_NATIVE_GROUP_CLAIM_LABEL,
+			Self::ClaimCheck(_) => QUEUE_NATIVE_GROUP_CHECK_CLAIM_LABEL,
 		}
 	}
 	pub(super) fn requires_source_relocation(&self) -> bool {
@@ -225,32 +228,65 @@ impl NativeQueueGroupInner {
 		// On native storage a pause is always a native record, so enqueue and claim read pauses
 		// without holding them, and concurrent enqueues and claims do not wait for each other.
 		let unlocked;
-		let operation = match operation {
+		let (operation, initial_identities) = match operation {
 			GroupOperation::Enqueue { request, .. } => {
 				let (queue_paused, task_paused) =
 					self.observe_enqueue_pauses(tx, bound, request).await?;
+				if queue_paused {
+					return Ok(Ok(NativeQueueGroupOutcome::EnqueueRejected(
+						crate::queue::group_state::NativeEnqueueRejection::QueuePaused,
+					)));
+				}
+				if task_paused {
+					return Ok(Ok(NativeQueueGroupOutcome::EnqueueRejected(
+						crate::queue::group_state::NativeEnqueueRejection::TaskPaused,
+					)));
+				}
 				unlocked = GroupOperation::Enqueue {
 					request,
 					pauses: crate::queue::group_state::EnqueuePauses::Observed {
-						queue_paused,
-						task_paused,
+						queue_paused: false,
+						task_paused: false,
 					},
 				};
-				&unlocked
+				let mut identities = BTreeSet::new();
+				if let Some(dedupe) = &request.dedupe_key {
+					identities.insert(
+						bound
+							.active_dedupe_identity(&request.task_name, dedupe)
+							.map_err(NativeQueueGroupError::PolicyBinding)?,
+					);
+				} else {
+					identities.insert(identity);
+					if bound
+						.writes_separate_payload(request.job_id)
+						.map_err(NativeQueueGroupError::PolicyBinding)?
+					{
+						identities.insert(bound.payload_identity(request.job_id));
+					}
+				}
+				(&unlocked, identities)
 			}
 			GroupOperation::Claim { request, .. } => {
 				unlocked = GroupOperation::Claim {
 					request,
 					pauses: crate::queue::group_state::ClaimPauses::ExcludedBySelection,
 				};
-				&unlocked
+				let mut identities = BTreeSet::from([identity]);
+				if bound
+					.writes_separate_payload(request.job_id)
+					.map_err(NativeQueueGroupError::PolicyBinding)?
+				{
+					identities.insert(bound.payload_identity(request.job_id));
+				}
+				(&unlocked, identities)
 			}
-			operation => operation,
+			operation => (operation, BTreeSet::from([identity])),
 		};
 		let mut attempt = match PgRecordGroupAttempt::acquire(
 			self.bindings.storage.storage(),
 			tx,
-			BTreeSet::from([identity]),
+			initial_identities,
 			self.bindings.attempt_budget,
 		)
 		.await?

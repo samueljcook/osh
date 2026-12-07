@@ -1,14 +1,15 @@
-import type { Result } from "../../results/index.ts";
-import {
-	callWithResult,
-	createErrorResult,
-	createSuccessResult,
-} from "../../results/index.ts";
+import * as Result from "effect/Result";
 
 /** A failure to obtain secure randomness from Web Crypto. */
 export type RandomBytesError =
+	/** Runtime does not expose `globalThis.crypto.getRandomValues`. */
 	| { readonly kind: "random-unavailable" }
-	| { readonly kind: "random-failed"; readonly cause: unknown };
+	/** Underlying `crypto.getRandomValues` call threw an error. */
+	| {
+			readonly kind: "random-failed";
+			/** Underlying exception thrown by `crypto.getRandomValues`. */
+			readonly cause: unknown;
+	  };
 
 /**
  * Fills the entire array using Web Crypto in browsers or Node.js. Requests are
@@ -18,27 +19,34 @@ export type RandomBytesError =
  */
 export function fillRandomBytes(
 	output: Uint8Array<ArrayBuffer>,
-): Result<void, RandomBytesError> {
+): Result.Result<void, RandomBytesError> {
 	if (output.length === 0) {
-		return createSuccessResult(undefined);
+		return Result.succeed(undefined);
 	}
 	const crypto = globalThis.crypto;
 	if (crypto === undefined || typeof crypto.getRandomValues !== "function") {
 		output.fill(0);
-		return createErrorResult({ kind: "random-unavailable" });
+		return Result.fail({ kind: "random-unavailable" });
 	}
 	// Web Crypto reports platform failures by throwing; this adapter returns them.
-	const filled = callWithResult(() => {
-		for (let offset = 0; offset < output.length; offset += 65_536) {
-			crypto.getRandomValues(output.subarray(offset, offset + 65_536));
-		}
+	const filled = Result.try({
+		try: () => {
+			for (let offset = 0; offset < output.length; offset += 65_536) {
+				crypto.getRandomValues(
+					output.subarray(offset, offset + 65_536),
+				);
+			}
+		},
+		catch: (cause): RandomBytesError => {
+			return {
+				kind: "random-failed",
+				cause,
+			};
+		},
 	});
-	if (filled.kind === "error") {
+	if (Result.isFailure(filled)) {
 		output.fill(0);
-		return createErrorResult({
-			kind: "random-failed",
-			cause: filled.error,
-		});
+		return filled;
 	}
-	return createSuccessResult(undefined);
+	return Result.succeed(undefined);
 }

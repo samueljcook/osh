@@ -11,7 +11,7 @@ use crate::upgrade::policy::document_reader::{
 };
 use crate::upgrade::policy::document_readiness::DocumentReadinessStage;
 use crate::upgrade::policy::document_stage::{DocumentWriterStage, RetainedDocumentScopeCandidate};
-use crate::upgrade::work::document_checkpoint::DocumentScanProgress;
+use crate::upgrade::work::ScanProgress;
 use crate::upgrade::work::document_verification::DocumentVerificationProgress;
 use crate::upgrade::work::v10::source_checkpoint::PgV10ConversionProcedure;
 
@@ -149,9 +149,9 @@ pub(super) fn collect(
 		return;
 	}
 
-	if conversion.is_some_and(|checkpoint| {
-		matches!(checkpoint.progress(), DocumentScanProgress::Scanning { .. })
-	}) {
+	if conversion
+		.is_some_and(|checkpoint| matches!(checkpoint.progress(), ScanProgress::Scanning { .. }))
+	{
 		selection.steps.push(PgUpgradeStep::ConvertDocument {
 			scope: scope.clone(),
 		});

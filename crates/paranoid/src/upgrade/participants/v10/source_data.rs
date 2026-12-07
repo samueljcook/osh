@@ -397,7 +397,7 @@ impl PgNativeUpgradeParticipants {
 			.map_err(NativeSourceRetirementError::Controller)?;
 		let result = run_registered_transaction_write(
 			&self.config.control_pool,
-			"db.native_source_gate.retire_source_data",
+			crate::contract::constants::DB_NATIVE_SOURCE_GATE_RETIRE_SOURCE_DATA_LABEL,
 			registration,
 			async move |tx| {
 				request

@@ -3,11 +3,12 @@ use crate::db::{
 };
 use crate::kv::MAX_KEY_LEN;
 
-pub const EXPIRES_AT_INDEX_SUFFIX: &str = "expires_at";
-pub const KEY_PATTERN_INDEX_SUFFIX: &str = "key_pattern";
-pub const UPDATED_AT_INDEX_SUFFIX: &str = "updated_at";
-
-const INDEX_KIND: &str = "idx";
+use crate::contract::constants::MIGRATION_INDEX_KIND as INDEX_KIND;
+pub use crate::contract::constants::{
+	MIGRATION_EXPIRES_AT_INDEX_SUFFIX as EXPIRES_AT_INDEX_SUFFIX,
+	MIGRATION_KEY_PATTERN_INDEX_SUFFIX as KEY_PATTERN_INDEX_SUFFIX,
+	MIGRATION_UPDATED_AT_INDEX_SUFFIX as UPDATED_AT_INDEX_SUFFIX,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KvCatalog {

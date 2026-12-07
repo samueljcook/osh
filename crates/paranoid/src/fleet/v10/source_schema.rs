@@ -2,6 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::contract::constants::{
+	FLEET_SOURCE_COORDINATION_TABLE_KEY, FLEET_SOURCE_FENCING_COUNTER_TABLE_KEY,
+	FLEET_SOURCE_STATE_TABLE_KEY, FLEET_V8_SCHEMA_FINGERPRINT,
+};
 use crate::db::{PgQualifiedTableName, SchemaError, Tx};
 use crate::fleet::FLEET_SCHEMA_V1_TARGET;
 use crate::installation::schema_ledger::fetch_component_registration_in_current_transaction;
@@ -24,9 +28,12 @@ pub(crate) fn fleet_source_schema_instance_key(tables: FleetSourceSchemaTables<'
 		"root={};{}",
 		tables.root.as_str(),
 		schema_instance_key_for_parts([
-			("state_table", tables.state),
-			("coordination_table", tables.claim_table),
-			("fencing_counter_table", tables.fencing_counter_table),
+			(FLEET_SOURCE_STATE_TABLE_KEY, tables.state),
+			(FLEET_SOURCE_COORDINATION_TABLE_KEY, tables.claim_table),
+			(
+				FLEET_SOURCE_FENCING_COUNTER_TABLE_KEY,
+				tables.fencing_counter_table,
+			),
 		])
 	)
 }
@@ -73,7 +80,7 @@ pub(crate) async fn read_published_v10_layout_in_current_transaction(
 		ComponentSchemaRegistration::Recorded {
 			version: 8,
 			fingerprint,
-		} if fingerprint == "paranoid.fleet.v8" => PublishedV10FleetLayout::PreparedV8,
+		} if fingerprint == FLEET_V8_SCHEMA_FINGERPRINT => PublishedV10FleetLayout::PreparedV8,
 		_ => {
 			return Err(SchemaError::mismatch(
 				"published-v10 Fleet source registration is absent or unsupported",

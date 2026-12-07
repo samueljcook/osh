@@ -131,7 +131,7 @@ pub struct AllocationFailedError;
 
 impl fmt::Display for AllocationFailedError {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.write_str("primitives-rs: byte buffer allocation failed")
+		f.write_str("byte buffer allocation failed")
 	}
 }
 
@@ -151,7 +151,7 @@ impl fmt::Display for SecretBytesGenerationError {
 		match self {
 			Self::AllocationFailed(error) => error.fmt(f),
 			Self::Random(error) => {
-				write!(f, "primitives-rs: secret byte generation failed: {error}")
+				write!(f, "secret byte generation failed: {error}")
 			}
 		}
 	}
@@ -284,29 +284,4 @@ pub(crate) fn allocate_byte_buffer(capacity: usize) -> Result<Vec<u8>, Allocatio
 		.try_reserve_exact(capacity)
 		.map_err(|_| AllocationFailedError)?;
 	Ok(bytes)
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn secret_bytes_supports_constant_time_equality_and_zeroize_on_drop() {
-		fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
-		assert_zeroize_on_drop::<SecretBytes>();
-		assert_zeroize_on_drop::<SecretByteArray<32>>();
-
-		let left = SecretBytes::from_slice(b"secret").expect("alloc");
-		let same = SecretBytes::from_slice(b"secret").expect("alloc");
-		let different = SecretBytes::from_slice(b"secreT").expect("alloc");
-		assert!(bool::from(left.ct_eq(&same)));
-		assert!(!bool::from(left.ct_eq(&different)));
-
-		let mut buffer = Vec::with_capacity(64);
-		buffer.extend_from_slice(b"secret-payload");
-		buffer.truncate(6);
-		let mut wrapped = SecretBytes::from_vec(buffer);
-		wrapped.zeroize();
-		assert!(wrapped.is_empty());
-	}
 }

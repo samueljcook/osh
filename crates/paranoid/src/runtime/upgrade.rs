@@ -130,12 +130,13 @@ impl PgRuntime {
 	/// release that stops reading a version must therefore follow a release with a completed
 	/// upgrade.
 	///
-	/// Before starting the upgrade task, this method installs the additive Queue task-selection
-	/// index, the Queue job-listing index, and the Raw record expiry indexes through the
-	/// transactional schema ledger. Existing installations need this call to obtain those indexes.
-	/// Index creation can wait for writers and blocks writes to each table while PostgreSQL
-	/// builds the index; each lock wait is bounded to five seconds.
-	/// Each index and its ledger entry commit independently of later scope conversion.
+	/// Before starting the upgrade task, this method ensures that the additive Queue
+	/// task-selection index, the Queue job-listing index, and the Raw record expiry indexes
+	/// exist and are recorded in the schema ledger. Missing indexes are built online with
+	/// `CREATE INDEX CONCURRENTLY` outside a transaction so concurrent reads and writes on
+	/// populated tables are not blocked, and abandoned invalid indexes left by interrupted builds
+	/// are dropped with `DROP INDEX CONCURRENTLY` before rebuilding. Each index and its ledger
+	/// entry commit independently of later scope conversion.
 	///
 	/// The upgrade runs as a task of this runtime. Dropping the controller does not stop the
 	/// task; the Tokio runtime that started it must stay alive while the upgrade runs. The
@@ -216,10 +217,9 @@ impl PgRuntime {
 	}
 
 	async fn read_upgrade_slot(
-		&self,
+		services: &NativeUpgradeExecutionServices,
 	) -> Result<NativeUpgradeSlotObservation, NativeRuntimeUpgradeStartError> {
-		self.upgrade_services(self.upgrade_services_fields())
-			.map_err(|error| NativeRuntimeUpgradeStartError::Services(Box::new(error)))?
+		services
 			.requests
 			.read_upgrade_slot()
 			.await
@@ -230,7 +230,10 @@ impl PgRuntime {
 		&self,
 		kind: UpgradeKind,
 	) -> Result<PgUpgradeController, NativeRuntimeUpgradeStartError> {
-		let slot = self.read_upgrade_slot().await?;
+		let services = self
+			.upgrade_services(self.upgrade_services_fields())
+			.map_err(|error| NativeRuntimeUpgradeStartError::Services(Box::new(error)))?;
+		let slot = Self::read_upgrade_slot(&services).await?;
 		if slot.entry.as_ref().is_some_and(|entry| entry.unfinished) {
 			return Err(NativeRuntimeUpgradeStartError::Unfinished);
 		}
@@ -281,11 +284,14 @@ impl PgRuntime {
 		self.install_record_expiry_indexes()
 			.await
 			.map_err(|error| NativeRuntimeUpgradeStartError::RecordExpiryIndex(Box::new(error)))?;
-		self.start_driver(PgUpgradeRequest::Create(PgUpgradeCreateFields {
-			core,
-			scopes,
-			source_goal,
-		}))
+		self.start_driver(
+			services,
+			PgUpgradeRequest::Create(PgUpgradeCreateFields {
+				core,
+				scopes,
+				source_goal,
+			}),
+		)
 	}
 
 	async fn start_recorded(
@@ -293,7 +299,10 @@ impl PgRuntime {
 		request: RecordedRequest,
 		only_unfinished: bool,
 	) -> Result<Option<PgUpgradeController>, NativeRuntimeUpgradeStartError> {
-		let slot = self.read_upgrade_slot().await?;
+		let services = self
+			.upgrade_services(self.upgrade_services_fields())
+			.map_err(|error| NativeRuntimeUpgradeStartError::Services(Box::new(error)))?;
+		let slot = Self::read_upgrade_slot(&services).await?;
 		let Some(entry) = slot.entry else {
 			return Ok(None);
 		};
@@ -301,11 +310,14 @@ impl PgRuntime {
 			return Ok(None);
 		}
 		let identity = entry.identity;
-		self.start_driver(match request {
-			RecordedRequest::Resume => PgUpgradeRequest::Resume(identity),
-			RecordedRequest::Inspect => PgUpgradeRequest::Inspect(identity),
-			RecordedRequest::Cancel => PgUpgradeRequest::Cancel(identity),
-		})
+		self.start_driver(
+			services,
+			match request {
+				RecordedRequest::Resume => PgUpgradeRequest::Resume(identity),
+				RecordedRequest::Inspect => PgUpgradeRequest::Inspect(identity),
+				RecordedRequest::Cancel => PgUpgradeRequest::Cancel(identity),
+			},
+		)
 		.map(Some)
 	}
 
@@ -344,19 +356,18 @@ impl PgRuntime {
 
 	fn start_driver(
 		&self,
+		services: Arc<NativeUpgradeExecutionServices>,
 		request: PgUpgradeRequest,
 	) -> Result<PgUpgradeController, NativeRuntimeUpgradeStartError> {
-		let observer = self.start_upgrade_driver(request)?;
+		let observer = self.start_upgrade_driver(services, request)?;
 		Ok(PgUpgradeController::new(observer))
 	}
 
 	fn start_upgrade_driver(
 		&self,
+		services: Arc<NativeUpgradeExecutionServices>,
 		request: PgUpgradeRequest,
 	) -> Result<NativeUpgradeDriverObserver, NativeRuntimeUpgradeStartError> {
-		let services = self
-			.upgrade_services(self.upgrade_services_fields())
-			.map_err(|error| NativeRuntimeUpgradeStartError::Services(Box::new(error)))?;
 		let code = self
 			.target_code()
 			.map_err(|error| NativeRuntimeUpgradeStartError::Code(Box::new(error)))?;

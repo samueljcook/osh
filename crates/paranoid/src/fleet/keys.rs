@@ -1,3 +1,5 @@
+use crate::contract::constants::FLEET_KEY_VALIDATION_PART;
+
 use super::{
 	CoordinationKeyError, FLEET_MUTEX_KEY_PART, FLEET_ONCE_COMPLETION_KEY_PART,
 	FLEET_ONCE_KEY_PART, FLEET_SEMAPHORE_KEY_PART, FLEET_THROTTLER_KEY_PART,
@@ -54,12 +56,12 @@ impl RootKey {
 	pub fn new(input: impl AsRef<str>) -> Result<Self, KeyError> {
 		let input = input.as_ref();
 		let root_key = Self(input.to_owned());
-		let counter_key = CounterKey("validation".to_owned());
-		let cache_key = CoalescingCacheKey("validation".to_owned());
-		let topic_key = TopicKey("validation".to_owned());
-		let subscription_key = SubscriptionKey("validation".to_owned());
-		let cron_key = CronKey("validation".to_owned());
-		LeaseKey::from_parts([input, FLEET_MUTEX_KEY_PART, "validation"])
+		let counter_key = CounterKey(FLEET_KEY_VALIDATION_PART.to_owned());
+		let cache_key = CoalescingCacheKey(FLEET_KEY_VALIDATION_PART.to_owned());
+		let topic_key = TopicKey(FLEET_KEY_VALIDATION_PART.to_owned());
+		let subscription_key = SubscriptionKey(FLEET_KEY_VALIDATION_PART.to_owned());
+		let cron_key = CronKey(FLEET_KEY_VALIDATION_PART.to_owned());
+		LeaseKey::from_parts([input, FLEET_MUTEX_KEY_PART, FLEET_KEY_VALIDATION_PART])
 			.map_err(KeyError::Coordination)?;
 		build_counter_prefix(&root_key, &counter_key).map_err(KeyError::Stored)?;
 		build_coalescing_cache_entry_prefix(&root_key, &cache_key).map_err(KeyError::Stored)?;
@@ -71,15 +73,15 @@ impl RootKey {
 		build_subscription_cursor_prefix(&root_key, &topic_key, &subscription_key)
 			.map_err(KeyError::Stored)?;
 		build_cron_mutex_lease_key(&root_key, &cron_key).map_err(KeyError::Coordination)?;
-		KvKeyPrefix::from_parts([input, FLEET_SEMAPHORE_KEY_PART, "validation"])
+		KvKeyPrefix::from_parts([input, FLEET_SEMAPHORE_KEY_PART, FLEET_KEY_VALIDATION_PART])
 			.map_err(KeyError::Stored)?;
-		KvKeyPrefix::from_parts([input, FLEET_THROTTLER_KEY_PART, "validation"])
+		KvKeyPrefix::from_parts([input, FLEET_THROTTLER_KEY_PART, FLEET_KEY_VALIDATION_PART])
 			.map_err(KeyError::Stored)?;
 		KvKeyPrefix::from_parts([
 			input,
 			FLEET_ONCE_KEY_PART,
 			FLEET_ONCE_COMPLETION_KEY_PART,
-			"validation",
+			FLEET_KEY_VALIDATION_PART,
 		])
 		.map_err(KeyError::Stored)?;
 		Ok(root_key)
@@ -162,7 +164,7 @@ impl SubscriptionKey {
 		let input = input.as_ref();
 		let subscription_key = Self(input.to_owned());
 		let root_key = RootKey(KEY_VALIDATION_ROOT_KEY.to_owned());
-		let topic_key = TopicKey("validation".to_owned());
+		let topic_key = TopicKey(FLEET_KEY_VALIDATION_PART.to_owned());
 		build_subscription_cursor_prefix(&root_key, &topic_key, &subscription_key)
 			.map_err(KeyError::Stored)?;
 		build_subscription_polling_mutex_lease_key(&root_key, &topic_key, &subscription_key)

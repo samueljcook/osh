@@ -13,10 +13,9 @@ use crate::kv::raw::postgres::delete::{
 };
 use crate::kv::raw::postgres::slot::RawRejectionSettlement;
 use crate::records::RecordIdentity;
-use crate::records::postgres::PgPointStorage;
 use crate::runtime::admission::bindings::InstallationStorageRoute;
-use crate::runtime::admission::{NativeAdmittedContracts, NativeOperationError, PgNativeAdmission};
-use crate::scope::{RawRole, RawScopeDeclaration};
+use crate::runtime::admission::{NativeAdmittedContracts, NativeOperationError};
+use crate::scope::RawRole;
 pub(super) use cleanup::{cleanup_core, cleanup_scope};
 pub(in crate::kv) use namespace::{NativeRawSelectionDeleteError, RawSelectionDeleteFailure};
 pub(super) use namespace::{delete_selection_core, delete_selection_scope};
@@ -118,69 +117,75 @@ pub(super) async fn delete_core(
 	database: impl WriteDatabase,
 	request: &RecordDeleteBatchRequest,
 ) -> Result<RecordDeleteBatchResult, NativeRawDeleteError> {
-	run_transaction_write(database, "kv.native_store.delete_batch", async |tx| {
-		bindings
-			.admission
-			.execute_write_with_contracts(tx, async |contracts, tx| {
-				let declaration = bindings.component.declaration();
-				let _bound = contracts
-					.bind(&declaration)
-					.map_err(NativeOperationError::Admission)?;
-				let result = async {
-					let layout =
-						core_layout::<RawDeleteFailure>(bindings, &contracts, request.selection())?;
-					let guard = PgRawDeleteBatch::acquire(RawDeleteAcquisitionFields {
-						tx,
-						layout,
-						namespace: &bindings.namespace,
-						request,
-					})
-					.await?;
-					guard.delete().await.map_err(RawDeleteFailure::from)
-				}
-				.await;
-				Ok(result)
-			})
-			.await
-			.map_err(NativeRawDeleteError::from_operation)?
-			.map_err(NativeRawError::Operation)
-	})
+	run_transaction_write(
+		database,
+		crate::contract::constants::KV_NATIVE_STORE_DELETE_BATCH_LABEL,
+		async |tx| {
+			bindings
+				.admission
+				.execute_write_with_contracts(tx, async |contracts, tx| {
+					let declaration = bindings.component.declaration();
+					let _bound = contracts
+						.bind(&declaration)
+						.map_err(NativeOperationError::Admission)?;
+					let result = async {
+						let layout = core_layout::<RawDeleteFailure>(
+							bindings,
+							&contracts,
+							request.selection(),
+						)?;
+						let guard = PgRawDeleteBatch::acquire(RawDeleteAcquisitionFields {
+							tx,
+							layout,
+							namespace: &bindings.namespace,
+							request,
+						})
+						.await?;
+						guard.delete().await.map_err(RawDeleteFailure::from)
+					}
+					.await;
+					Ok(result)
+				})
+				.await
+				.map_err(NativeRawDeleteError::from_operation)?
+				.map_err(NativeRawError::Operation)
+		},
+	)
 	.await
 }
-pub(super) struct NativeRawScopeDeleteFields<'a> {
-	pub(super) declaration: &'a RawScopeDeclaration,
-	pub(super) storage: &'a PgPointStorage,
-	pub(super) admission: &'a PgNativeAdmission,
-}
 pub(super) async fn delete_scope(
-	fields: NativeRawScopeDeleteFields<'_>,
+	fields: super::NativeRawScopeTarget<'_>,
 	database: impl WriteDatabase,
 	request: &RecordDeleteBatchRequest,
 ) -> Result<RecordDeleteBatchResult, NativeRawDeleteError> {
-	run_transaction_write(database, "kv.native_scope.delete_batch", async |tx| {
-		fields
-			.admission
-			.execute_write_with_contracts(tx, async |contracts, tx| {
-				let declaration = fields.declaration.declaration();
-				let _bound = contracts
-					.bind_raw_scope(fields.declaration, &declaration, RawRole::Writer)
-					.map_err(NativeOperationError::Admission)?;
-				let result = async {
-					let guard = PgRawDeleteBatch::acquire(RawDeleteAcquisitionFields {
-						tx,
-						layout: RawDeleteLayout::Native(fields.storage),
-						namespace: fields.declaration.identity().namespace(),
-						request,
-					})
-					.await?;
-					guard.delete().await.map_err(RawDeleteFailure::from)
-				}
-				.await;
-				Ok(result)
-			})
-			.await
-			.map_err(NativeRawDeleteError::from_operation)?
-			.map_err(NativeRawError::Operation)
-	})
+	run_transaction_write(
+		database,
+		crate::contract::constants::KV_NATIVE_SCOPE_DELETE_BATCH_LABEL,
+		async |tx| {
+			fields
+				.admission
+				.execute_write_with_contracts(tx, async |contracts, tx| {
+					let declaration = fields.declaration.declaration();
+					let _bound = contracts
+						.bind_raw_scope(fields.declaration, &declaration, RawRole::Writer)
+						.map_err(NativeOperationError::Admission)?;
+					let result = async {
+						let guard = PgRawDeleteBatch::acquire(RawDeleteAcquisitionFields {
+							tx,
+							layout: RawDeleteLayout::Native(fields.storage),
+							namespace: fields.declaration.identity().namespace(),
+							request,
+						})
+						.await?;
+						guard.delete().await.map_err(RawDeleteFailure::from)
+					}
+					.await;
+					Ok(result)
+				})
+				.await
+				.map_err(NativeRawDeleteError::from_operation)?
+				.map_err(NativeRawError::Operation)
+		},
+	)
 	.await
 }

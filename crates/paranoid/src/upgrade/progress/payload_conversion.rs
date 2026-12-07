@@ -16,10 +16,10 @@ use crate::upgrade::policy::payload_stage::{
 	PrimitivePayloadWriterStageFields,
 };
 use crate::upgrade::policy::{InstallationUpgradeCandidate, UpgradeCompatibilityError};
-use crate::upgrade::work::payload_checkpoint::{
-	PayloadCheckpointContext, PayloadScanProgress, PayloadScanUpdate,
+use crate::upgrade::work::payload_checkpoint::PayloadCheckpointContext;
+use crate::upgrade::work::{
+	PgUpgradeStatus, ScanProgress, ScanUpdate, UpgradeWork, UpgradeWorkError,
 };
-use crate::upgrade::work::{PgUpgradeStatus, UpgradeWork, UpgradeWorkError};
 
 use super::{ControlProgressError, PgControlProgressLock};
 use crate::records::postgres::StateStorageError;
@@ -118,11 +118,10 @@ impl PayloadConversionPageError {
 }
 
 fn require_deadline(deadline: Deadline) -> Result<(), PayloadConversionPageError> {
-	if tokio::time::Instant::now().into_std() >= deadline.instant() {
-		Err(PayloadConversionPageError::DeadlineElapsed)
-	} else {
-		Ok(())
-	}
+	crate::upgrade::wait::require_before_deadline(
+		deadline,
+		PayloadConversionPageError::DeadlineElapsed,
+	)
 }
 
 impl PgControlProgressLock<'_, '_> {
@@ -214,7 +213,7 @@ impl PgControlProgressLock<'_, '_> {
 			if !stage.matches_policy(checkpoint.invariant()) {
 				return Err(PayloadConversionPageError::CheckpointInvariantMismatch);
 			}
-			if matches!(checkpoint.progress(), PayloadScanProgress::Scanned { .. }) {
+			if matches!(checkpoint.progress(), ScanProgress::Scanned { .. }) {
 				let observed = self.keep_observed().await?;
 				require_deadline(fields.deadline)?;
 				return Ok(PayloadConversionPageResult { observed, work });
@@ -222,8 +221,8 @@ impl PgControlProgressLock<'_, '_> {
 		}
 		let after_key = checkpoint
 			.and_then(|checkpoint| match checkpoint.progress() {
-				PayloadScanProgress::Scanning { after_key } => after_key.as_ref(),
-				PayloadScanProgress::Scanned { .. } => {
+				ScanProgress::Scanning { after_key } => after_key.as_ref(),
+				ScanProgress::Scanned { .. } => {
 					unreachable!("scanned checkpoint returned before discovery")
 				}
 			})
@@ -268,9 +267,9 @@ impl PgControlProgressLock<'_, '_> {
 			}
 		}
 		let update = if scanned {
-			PayloadScanUpdate::Scanned { last_key }
+			ScanUpdate::Scanned { last_key }
 		} else {
-			PayloadScanUpdate::Advance {
+			ScanUpdate::Advance {
 				after_key: last_key.expect("a full nonzero page has a last key"),
 			}
 		};

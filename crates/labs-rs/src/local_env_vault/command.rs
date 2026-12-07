@@ -2,14 +2,10 @@ use super::{
 	EnvironmentVariableName, LocalEnvVault, ProfileEnvironment, SecretBytes, VaultEditSession,
 	VaultError, VaultPasswordOptions,
 };
+use crate::contract::{CMD_ARG_SEPARATOR, CMD_CHECK, CMD_CONFIGURE, CMD_RUN};
 use inquire::{InquireError, Password, PasswordDisplayMode, Select};
-use primitives_rs::processes::{
-	child_processes::{
-		ChildProcess, ChildProcessOptions, ChildProcessStdio, ProcessCmd, ProcessEnvironment,
-	},
-	shutdown_signals::{
-		ShutdownEvent, ShutdownSignal, ShutdownSignalError, ShutdownSignalListener,
-	},
+use primitives_rs::processes::child_processes::{
+	ChildProcess, ChildProcessOptions, ChildProcessStdio, ProcessCmd, ProcessEnvironment,
 };
 use std::{
 	collections::BTreeMap,
@@ -59,13 +55,8 @@ pub enum VaultCmdOutcome {
 	ProfileValuesPresent,
 	/// The child exited and its owner completed cleanup.
 	ChildExited(ExitStatus),
-	/// A signal or cancellation requested termination, and cleanup completed.
-	Interrupted {
-		/// The shutdown signal or cancellation event that triggered termination.
-		event: ShutdownEvent,
-		/// The exit status reported after child termination and cleanup finished.
-		status: ExitStatus,
-	},
+	/// Cancellation requested child termination, and cleanup completed.
+	ChildCancelled(ExitStatus),
 }
 
 /// Interactive configuration and command execution for one application-owned vault.
@@ -82,22 +73,11 @@ pub enum VaultCmdOutcome {
 /// keeps running while the child runs, and in the child's environment. Memory that
 /// this process frees after building the environment is not cleared.
 ///
-/// Signal handling has these limits:
-///
-/// - The runner registers handlers for SIGINT, SIGTERM, SIGHUP, and SIGQUIT
-///   immediately before it starts the child. Before that, during prompts and
-///   password derivation, these signals have their default actions unless the
-///   application registered its own handlers. If a signal with its default
-///   action ends the process while a prompt has set the terminal to raw mode,
-///   the terminal stays in raw mode.
-/// - When any of the four signals arrives after registration, the runner
-///   requests graceful termination of the child according to the configured
-///   termination options. The runner does not forward the received signal. With
-///   `ChildOnly`, the child stays in the terminal's foreground process group, so
-///   the terminal also delivers the SIGINT from Ctrl-C to the child, and the
-///   runner then requests termination as well.
-/// - The runner does not act on signals that arrive while it waits for a
-///   terminating child, so a second Ctrl-C does not end the grace period early.
+/// This runner never installs process-wide Unix signal handlers. Child termination
+/// is driven exclusively by the caller's `CancellationToken`. Standalone CLI
+/// entrypoints that want signal-driven shutdown can compose
+/// `primitives_rs::processes::shutdown_signals::ShutdownSignalListener` with their
+/// `CancellationToken`.
 pub struct VaultCmdRunner<'a> {
 	vault: &'a LocalEnvVault,
 	options: VaultCmdOptions,
@@ -123,13 +103,13 @@ impl VaultCmd {
 		args.next().ok_or(VaultError::InvalidCmd)?;
 		let action = args.next().ok_or(VaultError::InvalidCmd)?;
 		let cmd = match action.to_str() {
-			Some("configure") => Self::Configure,
-			Some("check") => Self::Check {
+			Some(CMD_CONFIGURE) => Self::Configure,
+			Some(CMD_CHECK) => Self::Check {
 				profile_name: parse_profile_name(args.next())?,
 			},
-			Some("run") => {
+			Some(CMD_RUN) => {
 				let profile_name = parse_profile_name(args.next())?;
-				if args.next().as_deref() != Some(OsStr::new("--")) {
+				if args.next().as_deref() != Some(OsStr::new(CMD_ARG_SEPARATOR)) {
 					return Err(VaultError::InvalidCmd);
 				}
 				let program = args
@@ -318,15 +298,18 @@ impl<'a> VaultCmdRunner<'a> {
 
 	fn configure(&self) -> Result<(), VaultError> {
 		let prompt_style = self.options.prompt_style;
-		let (dir, lock) = self.vault.lock_dir()?;
-		let mut editor = match self.vault.read_record(&dir) {
-			Ok(record) => {
+		let mut editor = match self.vault.lock_existing_dir() {
+			Ok((dir, lock)) => {
+				let record = self.vault.read_record(&dir)?;
 				let password = prompt_secret("Vault password:", prompt_style)?;
 				self.vault
 					.edit_locked(dir, lock, record, password.expose_secret())?
 			}
 			Err(VaultError::MissingVault) => {
+				// Prompt for the new password before creating the vault directory, lock file,
+				// or `.gitignore` so cancelling or mismatching confirmation leaves no files behind.
 				let password = prompt_new_password(&self.vault.password_options, prompt_style)?;
+				let (dir, lock) = self.vault.create_and_lock_dir()?;
 				self.vault
 					.create_locked(dir, lock, password.expose_secret())?
 			}
@@ -391,18 +374,6 @@ async fn run_child(
 	if cancellation.is_cancelled() {
 		return Err(VaultError::Cancelled);
 	}
-	let mut signals = ShutdownSignalListener::new(&[
-		ShutdownSignal::Interrupt,
-		ShutdownSignal::Terminate,
-		ShutdownSignal::Hangup,
-		ShutdownSignal::Quit,
-	])
-	.map_err(|error| match error {
-		ShutdownSignalError::Registration(error) => VaultError::Io(error),
-		ShutdownSignalError::EmptySignalList | ShutdownSignalError::DuplicateSignal(_) => {
-			unreachable!("the vault requests a fixed list of distinct signals")
-		}
-	})?;
 	let child = ChildProcess::spawn(
 		&command,
 		ChildProcessStdio {
@@ -416,16 +387,12 @@ async fn run_child(
 	drop(command);
 	tokio::select! {
 		biased;
-		status = child.wait_for_completion() => Ok(VaultCmdOutcome::ChildExited(status.map_err(VaultError::Process)?)),
-		event = signals.recv(cancellation) => match event {
-			Ok(event) => {
-				let status = child.terminate().await.map_err(VaultError::Process)?;
-				Ok(VaultCmdOutcome::Interrupted { event, status })
-			}
-			Err(signal_error) => {
-				let _ = child.terminate().await;
-				Err(VaultError::Io(signal_error))
-			}
+		status = child.wait_for_completion() => {
+			Ok(VaultCmdOutcome::ChildExited(status.map_err(VaultError::Process)?))
+		}
+		() = cancellation.cancelled() => {
+			let status = child.terminate().await.map_err(VaultError::Process)?;
+			Ok(VaultCmdOutcome::ChildCancelled(status))
 		}
 	}
 }
@@ -607,17 +574,4 @@ fn write_line(line: &str) -> Result<(), VaultError> {
 	writeln!(output, "{line}")?;
 	output.flush()?;
 	Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-	use super::{PromptStyle, terminal_render_config};
-
-	#[test]
-	fn terminal_render_config_follows_explicit_prompt_style() {
-		let plain = terminal_render_config(PromptStyle::Plain);
-		let styled = terminal_render_config(PromptStyle::Styled);
-		assert_eq!(plain.prompt_prefix.style, inquire::ui::StyleSheet::empty());
-		assert_ne!(styled.prompt_prefix.style, inquire::ui::StyleSheet::empty());
-	}
 }

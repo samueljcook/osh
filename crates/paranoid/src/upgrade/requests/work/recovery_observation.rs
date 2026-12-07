@@ -123,7 +123,7 @@ impl PgNativeUpgradeRequests {
 		let registration = request.enrollment.prepare_transaction()?;
 		run_registered_transaction_write(
 			&self.config.control_pool,
-			"db.native_upgrade_requests.read_pending_work_recovery_observation",
+			crate::contract::constants::DB_NATIVE_UPGRADE_REQUESTS_READ_PENDING_WORK_RECOVERY_OBSERVATION_LABEL,
 			registration,
 			async |tx| {
 				request.enrollment.require_transaction(tx)?;

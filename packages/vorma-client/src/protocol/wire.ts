@@ -1,14 +1,12 @@
+import * as Result from "effect/Result";
 import type {
 	CompiledNestedPattern,
 	PatternSegment,
 } from "primitives-ts/path-matcher";
-import {
-	createErrorResult,
-	createSuccessResult,
-	type Result,
-} from "primitives-ts/results";
-import type { RedirectStatus } from "./constants.js";
-import { readSearchShape, type SearchShape } from "./search.js";
+import type { RedirectStatus } from "./contract.ts";
+import { HTTP_PROTOCOL } from "./contract.ts";
+import type { SearchShape } from "./search.ts";
+import { readSearchShape } from "./search.ts";
 
 /*
 The payloads that the server writes, read from `JSON.parse` output. Every
@@ -37,16 +35,12 @@ export type HeadEl = {
  */
 export type HeadRawHtml = { readonly rawHtml: string; readonly key: string };
 
-/** Whether the text has the form of a raw HTML item's key: 32 lowercase hexadecimal characters. */
-export function checkRawHtmlKey(text: string): boolean {
+/** Whether the text is a 32-character lowercase hexadecimal key. */
+export function checkHexKey32(text: string): boolean {
 	return /^[0-9a-f]{32}$/.test(text);
 }
 
-export type HeadSections = {
-	readonly title: HeadEl | undefined;
-	readonly meta: ReadonlyArray<HeadEl>;
-	readonly rest: ReadonlyArray<HeadEl | HeadRawHtml>;
-};
+export type HeadItem = HeadEl | HeadRawHtml;
 
 export type DocumentAttrs = {
 	readonly html: Readonly<Record<string, string>>;
@@ -100,29 +94,11 @@ export type PagePayload = {
 	readonly failure: PageServerFailure | undefined;
 };
 
-/** The request destination of a static public asset that a page preloads, as a preload link's `as` attribute spells it. */
-export type StaticPublicAssetDestination = "image" | "font";
-
-/** A static public asset that a page preloads: its URL and its request destination. */
-export type StaticPublicAssetPreload = {
-	readonly url: string;
-	readonly destination: StaticPublicAssetDestination;
-};
-
 export type NavPayload = PagePayload & {
-	readonly head: HeadSections;
+	readonly head: ReadonlyArray<HeadItem>;
 	readonly documentAttrs: DocumentAttrs;
 	readonly modulePreloadUrls: ReadonlyArray<string>;
 	readonly cssBundles: ReadonlyArray<string>;
-	/** The static public assets that the page preloads, in the page's order, each URL once. */
-	readonly staticPublicAssetPreloads: ReadonlyArray<StaticPublicAssetPreload>;
-};
-
-/** Deployment skew-protection parameters delivered in the initial bootstrap payload. */
-export type DeploymentSkewConfig = {
-	readonly id: string;
-	readonly queryParam: string;
-	readonly header: string | undefined;
 };
 
 export type BootstrapPayload = PagePayload & {
@@ -131,14 +107,13 @@ export type BootstrapPayload = PagePayload & {
 	readonly destinationKey: string | undefined;
 	readonly documentAttrs: DocumentAttrs;
 	readonly devMode: boolean;
-	readonly deployment: DeploymentSkewConfig | undefined;
 };
 
 function failRead(input: {
 	readonly path: string;
 	readonly expected: string;
-}): Result<never, PayloadReadError> {
-	return createErrorResult({
+}): Result.Result<never, PayloadReadError> {
+	return Result.fail({
 		kind: "payload-read-error",
 		path: input.path,
 		expected: input.expected,
@@ -150,34 +125,32 @@ type JsonRecord = Readonly<Record<string, unknown>>;
 function readRecord(
 	value: unknown,
 	path: string,
-): Result<JsonRecord, PayloadReadError> {
+): Result.Result<JsonRecord, PayloadReadError> {
 	return typeof value === "object" && value !== null && !Array.isArray(value)
-		? createSuccessResult(value as JsonRecord)
+		? Result.succeed(value as JsonRecord)
 		: failRead({ path, expected: "an object" });
 }
 
 function readStringRecord(
 	value: unknown,
 	path: string,
-): Result<Readonly<Record<string, string>>, PayloadReadError> {
+): Result.Result<Readonly<Record<string, string>>, PayloadReadError> {
 	const record = readRecord(value, path);
-	if (record.kind === "error") {
-		return record;
+	if (Result.isFailure(record)) {
+		return Result.fail(record.failure);
 	}
-	for (const [name, entry] of Object.entries(record.value)) {
+	for (const [name, entry] of Object.entries(record.success)) {
 		if (typeof entry !== "string") {
 			return failRead({ path: `${path}.${name}`, expected: "a string" });
 		}
 	}
-	return createSuccessResult(
-		record.value as Readonly<Record<string, string>>,
-	);
+	return Result.succeed(record.success as Readonly<Record<string, string>>);
 }
 
 function readStringArray(
 	value: unknown,
 	path: string,
-): Result<ReadonlyArray<string>, PayloadReadError> {
+): Result.Result<ReadonlyArray<string>, PayloadReadError> {
 	if (!Array.isArray(value)) {
 		return failRead({ path, expected: "an array" });
 	}
@@ -189,33 +162,30 @@ function readStringArray(
 			});
 		}
 	}
-	return createSuccessResult(value as ReadonlyArray<string>);
+	return Result.succeed(value as ReadonlyArray<string>);
 }
 
 function readOptionalStringArray(
 	record: JsonRecord,
 	name: string,
-): Result<ReadonlyArray<string>, PayloadReadError> {
+): Result.Result<ReadonlyArray<string>, PayloadReadError> {
 	return record[name] === undefined
-		? createSuccessResult([])
+		? Result.succeed([])
 		: readStringArray(record[name], `$.${name}`);
 }
 
-const REDIRECT_STATUSES: ReadonlyMap<string, RedirectStatus> = new Map([
-	["302", 302],
-	["303", 303],
-	["307", 307],
-	["308", 308],
-]);
+const REDIRECT_STATUSES: ReadonlyMap<string, RedirectStatus> = new Map(
+	HTTP_PROTOCOL.redirectStatuses.map((status) => [String(status), status]),
+);
 
 /** Reads the redirect status header, which the server writes as the status's decimal digits. */
 export function readRedirectStatus(
 	value: string | null,
-): Result<RedirectStatus, PayloadReadError> {
+): Result.Result<RedirectStatus, PayloadReadError> {
 	const status = value === null ? undefined : REDIRECT_STATUSES.get(value);
 	return status === undefined
 		? failRead({ path: "$", expected: "one of 302, 303, 307, or 308" })
-		: createSuccessResult(status);
+		: Result.succeed(status);
 }
 
 /**
@@ -226,7 +196,7 @@ export function readRedirectStatus(
 function readSegments(
 	value: unknown,
 	path: string,
-): Result<ReadonlyArray<PatternSegment>, PayloadReadError> {
+): Result.Result<ReadonlyArray<PatternSegment>, PayloadReadError> {
 	if (!Array.isArray(value)) {
 		return failRead({ path, expected: "an array" });
 	}
@@ -242,12 +212,12 @@ function readSegments(
 			});
 		}
 		const record = readRecord(entry, segmentPath);
-		if (record.kind === "error") {
-			return record;
+		if (Result.isFailure(record)) {
+			return Result.fail(record.failure);
 		}
-		const kind = record.value["kind"];
+		const kind = record.success["kind"];
 		if (kind === "static") {
-			const staticValue = record.value["value"];
+			const staticValue = record.success["value"];
 			if (typeof staticValue !== "string" || staticValue === "") {
 				return failRead({
 					path: `${segmentPath}.value`,
@@ -256,7 +226,7 @@ function readSegments(
 			}
 			segments.push({ kind, value: staticValue });
 		} else if (kind === "dynamic") {
-			const paramName = record.value["paramName"];
+			const paramName = record.success["paramName"];
 			if (
 				typeof paramName !== "string" ||
 				paramName === "" ||
@@ -279,35 +249,35 @@ function readSegments(
 			});
 		}
 	}
-	return createSuccessResult(segments);
+	return Result.succeed(segments);
 }
 
 function readRouteRecord(
 	value: unknown,
 	path: string,
-): Result<RouteRecord, PayloadReadError> {
+): Result.Result<RouteRecord, PayloadReadError> {
 	const record = readRecord(value, path);
-	if (record.kind === "error") {
-		return record;
+	if (Result.isFailure(record)) {
+		return Result.fail(record.failure);
 	}
-	const fields = record.value;
+	const fields = record.success;
 	const pattern = fields["pattern"];
 	if (typeof pattern !== "string") {
 		return failRead({ path: `${path}.pattern`, expected: "a string" });
 	}
 	const params =
 		fields["params"] === undefined
-			? createSuccessResult({} as Readonly<Record<string, string>>)
+			? Result.succeed({} as Readonly<Record<string, string>>)
 			: readStringRecord(fields["params"], `${path}.params`);
-	if (params.kind === "error") {
-		return params;
+	if (Result.isFailure(params)) {
+		return Result.fail(params.failure);
 	}
 	const splatValues =
 		fields["splatValues"] === undefined
-			? createSuccessResult([] as ReadonlyArray<string>)
+			? Result.succeed([] as ReadonlyArray<string>)
 			: readStringArray(fields["splatValues"], `${path}.splatValues`);
-	if (splatValues.kind === "error") {
-		return splatValues;
+	if (Result.isFailure(splatValues)) {
+		return Result.fail(splatValues.failure);
 	}
 	let compiledPattern: CompiledNestedPattern | undefined;
 	if (fields["compiledPattern"] !== undefined) {
@@ -315,10 +285,10 @@ function readRouteRecord(
 			fields["compiledPattern"],
 			`${path}.compiledPattern`,
 		);
-		if (compiled.kind === "error") {
-			return compiled;
+		if (Result.isFailure(compiled)) {
+			return Result.fail(compiled.failure);
 		}
-		const compiledPatternText = compiled.value["pattern"];
+		const compiledPatternText = compiled.success["pattern"];
 		if (
 			compiledPatternText !== undefined &&
 			typeof compiledPatternText !== "string"
@@ -329,16 +299,16 @@ function readRouteRecord(
 			});
 		}
 		const segments = readSegments(
-			compiled.value["segments"],
+			compiled.success["segments"],
 			`${path}.compiledPattern.segments`,
 		);
-		if (segments.kind === "error") {
-			return segments;
+		if (Result.isFailure(segments)) {
+			return Result.fail(segments.failure);
 		}
 		compiledPattern = {
 			kind: "nested",
 			pattern: compiledPatternText ?? pattern,
-			segments: segments.value,
+			segments: segments.success,
 		};
 	}
 	let searchShape: SearchShape | undefined;
@@ -347,13 +317,13 @@ function readRouteRecord(
 			fields["searchShape"],
 			`${path}.searchShape`,
 		);
-		if (shape.kind === "error") {
+		if (Result.isFailure(shape)) {
 			return failRead({
 				path: `${path}.searchShape`,
-				expected: shape.error,
+				expected: shape.failure,
 			});
 		}
-		searchShape = shape.value;
+		searchShape = shape.success;
 	}
 	const moduleUrl = fields["importUrl"];
 	if (moduleUrl !== null && typeof moduleUrl !== "string") {
@@ -364,22 +334,22 @@ function readRouteRecord(
 	}
 	const clientOnlySearchParams =
 		fields["clientOnlySearchParams"] === undefined
-			? createSuccessResult<ReadonlyArray<string>>([])
+			? Result.succeed<ReadonlyArray<string>>([])
 			: readStringArray(
 					fields["clientOnlySearchParams"],
 					`${path}.clientOnlySearchParams`,
 				);
-	if (clientOnlySearchParams.kind === "error") {
-		return clientOnlySearchParams;
+	if (Result.isFailure(clientOnlySearchParams)) {
+		return Result.fail(clientOnlySearchParams.failure);
 	}
-	return createSuccessResult({
+	return Result.succeed({
 		pattern,
-		params: params.value,
-		splatValues: splatValues.value,
+		params: params.success,
+		splatValues: splatValues.success,
 		compiledPattern,
 		searchShape,
 		searchInput: readRouteRecordField(fields, "searchInput"),
-		clientOnlySearchParams: clientOnlySearchParams.value,
+		clientOnlySearchParams: clientOnlySearchParams.success,
 		moduleUrl,
 		loaderOutput: readRouteRecordField(fields, "loaderOutput"),
 	});
@@ -397,7 +367,7 @@ function readRouteRecordField(
 function readFailureFields(
 	fields: JsonRecord,
 	path: string,
-): Result<ServerFailure, PayloadReadError> {
+): Result.Result<ServerFailure, PayloadReadError> {
 	const status = fields["status"];
 	if (
 		typeof status !== "number" ||
@@ -417,7 +387,7 @@ function readFailureFields(
 				expected: "at most one public error variant",
 			});
 		}
-		return createSuccessResult({
+		return Result.succeed({
 			kind: "declared-error",
 			status,
 			declaredError: fields["declaredError"],
@@ -425,24 +395,24 @@ function readFailureFields(
 	}
 	if (Object.hasOwn(fields, "rejection")) {
 		const rejection = readRecord(fields["rejection"], `${path}.rejection`);
-		if (rejection.kind === "error") {
-			return rejection;
+		if (Result.isFailure(rejection)) {
+			return Result.fail(rejection.failure);
 		}
-		const clientMsg = rejection.value["clientMsg"];
+		const clientMsg = rejection.success["clientMsg"];
 		if (typeof clientMsg !== "string") {
 			return failRead({
 				path: `${path}.rejection.clientMsg`,
 				expected: "a string",
 			});
 		}
-		return createSuccessResult({ kind: "rejection", status, clientMsg });
+		return Result.succeed({ kind: "rejection", status, clientMsg });
 	}
-	return createSuccessResult({ kind: "undeclared-failure", status });
+	return Result.succeed({ kind: "undeclared-failure", status });
 }
 
 function readPagePayload(
 	fields: JsonRecord,
-): Result<PagePayload, PayloadReadError> {
+): Result.Result<PagePayload, PayloadReadError> {
 	const rawRoutes = fields["routes"];
 	if (!Array.isArray(rawRoutes)) {
 		return failRead({ path: "$.routes", expected: "an array" });
@@ -450,20 +420,20 @@ function readPagePayload(
 	const routes: Array<RouteRecord> = [];
 	for (const [index, rawRoute] of rawRoutes.entries()) {
 		const route = readRouteRecord(rawRoute, `$.routes[${index}]`);
-		if (route.kind === "error") {
-			return route;
+		if (Result.isFailure(route)) {
+			return Result.fail(route.failure);
 		}
-		routes.push(route.value);
+		routes.push(route.success);
 	}
 	let failure: PageServerFailure | undefined;
 	if (fields["failure"] !== undefined) {
 		const record = readRecord(fields["failure"], "$.failure");
-		if (record.kind === "error") {
-			return record;
+		if (Result.isFailure(record)) {
+			return Result.fail(record.failure);
 		}
 		// The failing position follows the positions that rendered, so its
 		// index is at most the number of route records.
-		const index = record.value["index"];
+		const index = record.success["index"];
 		if (
 			typeof index !== "number" ||
 			!Number.isInteger(index) ||
@@ -475,118 +445,89 @@ function readPagePayload(
 				expected: `an integer from 0 to ${routes.length}`,
 			});
 		}
-		const read = readFailureFields(record.value, "$.failure");
-		if (read.kind === "error") {
-			return read;
+		const read = readFailureFields(record.success, "$.failure");
+		if (Result.isFailure(read)) {
+			return Result.fail(read.failure);
 		}
-		failure = { ...read.value, positionIndex: index };
+		failure = { ...read.success, positionIndex: index };
 	}
-	return createSuccessResult({ routes, failure });
+	return Result.succeed({ routes, failure });
 }
 
 function readElement(
 	value: unknown,
 	path: string,
-): Result<HeadEl, PayloadReadError> {
+): Result.Result<HeadEl, PayloadReadError> {
 	const record = readRecord(value, path);
-	if (record.kind === "error") {
-		return record;
+	if (Result.isFailure(record)) {
+		return Result.fail(record.failure);
 	}
-	const tag = record.value["tag"];
+	const tag = record.success["tag"];
 	if (typeof tag !== "string") {
 		return failRead({ path: `${path}.tag`, expected: "a string" });
 	}
-	const html = record.value["html"];
+	const html = record.success["html"];
 	if (html !== undefined && typeof html !== "string") {
 		return failRead({ path: `${path}.html`, expected: "a string" });
 	}
 	const attrs =
-		record.value["attrs"] === undefined
+		record.success["attrs"] === undefined
 			? undefined
-			: readStringRecord(record.value["attrs"], `${path}.attrs`);
-	if (attrs?.kind === "error") {
-		return attrs;
+			: readStringRecord(record.success["attrs"], `${path}.attrs`);
+	if (attrs !== undefined && Result.isFailure(attrs)) {
+		return Result.fail(attrs.failure);
 	}
-	return createSuccessResult({
+	return Result.succeed({
 		tag,
-		...(attrs === undefined ? {} : { attrs: attrs.value }),
+		...(attrs === undefined ? {} : { attrs: attrs.success }),
 		...(html === undefined ? {} : { html }),
 	});
 }
 
-function readHead(value: unknown): Result<HeadSections, PayloadReadError> {
-	const record = readRecord(value, "$.head");
-	if (record.kind === "error") {
-		return record;
+function readHead(
+	value: unknown,
+): Result.Result<ReadonlyArray<HeadItem>, PayloadReadError> {
+	if (!Array.isArray(value)) {
+		return failRead({ path: "$.head", expected: "an array" });
 	}
-	let title: HeadEl | undefined;
-	if (record.value["title"] !== undefined) {
-		const read = readElement(record.value["title"], "$.head.title");
-		if (read.kind === "error") {
-			return read;
-		}
-		title = read.value;
-	}
-	const meta: Array<HeadEl> = [];
-	if (record.value["meta"] !== undefined) {
-		if (!Array.isArray(record.value["meta"])) {
-			return failRead({ path: "$.head.meta", expected: "an array" });
-		}
-		for (const [index, entry] of record.value["meta"].entries()) {
-			const read = readElement(entry, `$.head.meta[${index}]`);
-			if (read.kind === "error") {
-				return read;
+	const items: Array<HeadItem> = [];
+	for (const [index, entry] of value.entries()) {
+		const path = `$.head[${index}]`;
+		if (typeof entry === "object" && entry !== null && "rawHtml" in entry) {
+			if (typeof entry.rawHtml !== "string") {
+				return failRead({
+					path: `${path}.rawHtml`,
+					expected: "a string",
+				});
 			}
-			meta.push(read.value);
-		}
-	}
-	const rest: Array<HeadEl | HeadRawHtml> = [];
-	if (record.value["rest"] !== undefined) {
-		if (!Array.isArray(record.value["rest"])) {
-			return failRead({ path: "$.head.rest", expected: "an array" });
-		}
-		for (const [index, entry] of record.value["rest"].entries()) {
-			const path = `$.head.rest[${index}]`;
-			if (
-				typeof entry === "object" &&
-				entry !== null &&
-				"rawHtml" in entry
-			) {
-				if (typeof entry.rawHtml !== "string") {
-					return failRead({
-						path: `${path}.rawHtml`,
-						expected: "a string",
-					});
-				}
-				const key = "key" in entry ? entry.key : undefined;
-				if (typeof key !== "string" || !checkRawHtmlKey(key)) {
-					return failRead({
-						path: `${path}.key`,
-						expected: "32 lowercase hexadecimal characters",
-					});
-				}
-				rest.push({ rawHtml: entry.rawHtml, key });
-				continue;
+			const key = "key" in entry ? entry.key : undefined;
+			if (typeof key !== "string" || !checkHexKey32(key)) {
+				return failRead({
+					path: `${path}.key`,
+					expected: "32 lowercase hexadecimal characters",
+				});
 			}
-			const read = readElement(entry, path);
-			if (read.kind === "error") {
-				return read;
-			}
-			rest.push(read.value);
+			items.push({ rawHtml: entry.rawHtml, key });
+			continue;
 		}
+		const read = readElement(entry, path);
+		if (Result.isFailure(read)) {
+			return Result.fail(read.failure);
+		}
+		items.push(read.success);
 	}
-	return createSuccessResult({ title, meta, rest });
+	return Result.succeed(items);
 }
 
 function readDocumentAttrs(
 	value: unknown,
-): Result<DocumentAttrs, PayloadReadError> {
+): Result.Result<DocumentAttrs, PayloadReadError> {
 	if (value === undefined) {
-		return createSuccessResult({ html: {}, head: {}, body: {} });
+		return Result.succeed({ html: {}, head: {}, body: {} });
 	}
 	const record = readRecord(value, "$.documentAttrs");
-	if (record.kind === "error") {
-		return record;
+	if (Result.isFailure(record)) {
+		return Result.fail(record.failure);
 	}
 	const sections = {} as Record<
 		"html" | "head" | "body",
@@ -594,205 +535,129 @@ function readDocumentAttrs(
 	>;
 	for (const name of ["html", "head", "body"] as const) {
 		const read =
-			record.value[name] === undefined
-				? createSuccessResult({} as Readonly<Record<string, string>>)
+			record.success[name] === undefined
+				? Result.succeed({} as Readonly<Record<string, string>>)
 				: readStringRecord(
-						record.value[name],
+						record.success[name],
 						`$.documentAttrs.${name}`,
 					);
-		if (read.kind === "error") {
-			return read;
+		if (Result.isFailure(read)) {
+			return Result.fail(read.failure);
 		}
-		sections[name] = read.value;
+		sections[name] = read.success;
 	}
-	return createSuccessResult(sections);
+	return Result.succeed(sections);
 }
 
-/**
- * Reads the static public assets that a page preloads: a list, in the page's
- * order, of records with a URL and a request destination. The server writes
- * each URL once, so a URL that an earlier record names is an error.
- */
-function readStaticPublicAssetPreloads(
-	value: unknown,
-): Result<ReadonlyArray<StaticPublicAssetPreload>, PayloadReadError> {
-	if (value === undefined) {
-		return createSuccessResult([]);
-	}
-	const path = "$.staticPublicAssetPreloads";
-	if (!Array.isArray(value)) {
-		return failRead({ path, expected: "an array" });
-	}
-	const preloads: Array<StaticPublicAssetPreload> = [];
-	const urls = new Set<string>();
-	for (const [index, entry] of value.entries()) {
-		const entryPath = `${path}[${index}]`;
-		const record = readRecord(entry, entryPath);
-		if (record.kind === "error") {
-			return record;
-		}
-		const { url, destination } = record.value;
-		if (typeof url !== "string" || urls.has(url)) {
-			return failRead({
-				path: `${entryPath}.url`,
-				expected: "a string that no earlier preload names",
-			});
-		}
-		if (destination !== "image" && destination !== "font") {
-			return failRead({
-				path: `${entryPath}.destination`,
-				expected: '"image" or "font"',
-			});
-		}
-		urls.add(url);
-		preloads.push({ url, destination });
-	}
-	return createSuccessResult(preloads);
-}
-
-function readDeploymentSkewConfig(
-	value: unknown,
-): Result<DeploymentSkewConfig | undefined, PayloadReadError> {
-	if (value === undefined) {
-		return createSuccessResult(undefined);
-	}
-	const record = readRecord(value, "$.deployment");
-	if (record.kind === "error") {
-		return record;
-	}
-	const id = record.value["id"];
-	if (typeof id !== "string" || id === "") {
-		return failRead({
-			path: "$.deployment.id",
-			expected: "a nonempty string",
-		});
-	}
-	const queryParam = record.value["queryParam"];
-	if (typeof queryParam !== "string" || queryParam === "") {
-		return failRead({
-			path: "$.deployment.queryParam",
-			expected: "a nonempty string",
-		});
-	}
-	const header = record.value["header"];
-	if (header !== undefined && (typeof header !== "string" || header === "")) {
-		return failRead({
-			path: "$.deployment.header",
-			expected: "a nonempty string",
-		});
-	}
-	return createSuccessResult({ id, queryParam, header });
+function checkVisibleAscii(value: unknown): value is string {
+	return (
+		typeof value === "string" && value.length > 0 && !/[^!-~]/.test(value)
+	);
 }
 
 /** Reads a navigation payload. */
 export function readNavPayload(
 	raw: unknown,
-): Result<NavPayload, PayloadReadError> {
+): Result.Result<NavPayload, PayloadReadError> {
 	const record = readRecord(raw, "$");
-	if (record.kind === "error") {
-		return record;
+	if (Result.isFailure(record)) {
+		return Result.fail(record.failure);
 	}
-	const routePayload = readPagePayload(record.value);
-	if (routePayload.kind === "error") {
-		return routePayload;
+	const routePayload = readPagePayload(record.success);
+	if (Result.isFailure(routePayload)) {
+		return Result.fail(routePayload.failure);
 	}
-	const head = readHead(record.value["head"]);
-	if (head.kind === "error") {
-		return head;
+	const head = readHead(record.success["head"]);
+	if (Result.isFailure(head)) {
+		return Result.fail(head.failure);
 	}
-	const documentAttrs = readDocumentAttrs(record.value["documentAttrs"]);
-	if (documentAttrs.kind === "error") {
-		return documentAttrs;
+	const documentAttrs = readDocumentAttrs(record.success["documentAttrs"]);
+	if (Result.isFailure(documentAttrs)) {
+		return Result.fail(documentAttrs.failure);
 	}
-	const modulePreloadUrls = readOptionalStringArray(record.value, "deps");
-	if (modulePreloadUrls.kind === "error") {
-		return modulePreloadUrls;
+	const modulePreloadUrls = readOptionalStringArray(record.success, "deps");
+	if (Result.isFailure(modulePreloadUrls)) {
+		return Result.fail(modulePreloadUrls.failure);
 	}
-	const cssBundles = readOptionalStringArray(record.value, "cssBundles");
-	if (cssBundles.kind === "error") {
-		return cssBundles;
+	const cssBundles = readOptionalStringArray(record.success, "cssBundles");
+	if (Result.isFailure(cssBundles)) {
+		return Result.fail(cssBundles.failure);
 	}
-	const staticPublicAssetPreloads = readStaticPublicAssetPreloads(
-		record.value["staticPublicAssetPreloads"],
-	);
-	if (staticPublicAssetPreloads.kind === "error") {
-		return staticPublicAssetPreloads;
-	}
-	return createSuccessResult({
-		...routePayload.value,
-		head: head.value,
-		documentAttrs: documentAttrs.value,
-		modulePreloadUrls: modulePreloadUrls.value,
-		cssBundles: cssBundles.value,
-		staticPublicAssetPreloads: staticPublicAssetPreloads.value,
+	return Result.succeed({
+		...routePayload.success,
+		head: head.success,
+		documentAttrs: documentAttrs.success,
+		modulePreloadUrls: modulePreloadUrls.success,
+		cssBundles: cssBundles.success,
 	});
 }
 
 /** Reads the initial document's payload. */
 export function readBootstrapPayload(
 	raw: unknown,
-): Result<BootstrapPayload, PayloadReadError> {
+): Result.Result<BootstrapPayload, PayloadReadError> {
 	const record = readRecord(raw, "$");
-	if (record.kind === "error") {
-		return record;
+	if (Result.isFailure(record)) {
+		return Result.fail(record.failure);
 	}
-	const routePayload = readPagePayload(record.value);
-	if (routePayload.kind === "error") {
-		return routePayload;
+	const routePayload = readPagePayload(record.success);
+	if (Result.isFailure(routePayload)) {
+		return Result.fail(routePayload.failure);
 	}
-	const clientBuildId = record.value["clientBuildId"];
-	if (typeof clientBuildId !== "string") {
-		return failRead({ path: "$.clientBuildId", expected: "a string" });
+	const clientBuildId = record.success["clientBuildId"];
+	if (
+		!checkVisibleAscii(clientBuildId) ||
+		clientBuildId === HTTP_PROTOCOL.unnamedBuildQueryValue
+	) {
+		return failRead({
+			path: "$.clientBuildId",
+			expected: `a visible ASCII build identifier other than ${HTTP_PROTOCOL.unnamedBuildQueryValue}`,
+		});
 	}
-	const contractVersion = record.value["contractVersion"];
+	const contractVersion = record.success["contractVersion"];
 	if (contractVersion !== undefined && typeof contractVersion !== "string") {
 		return failRead({ path: "$.contractVersion", expected: "a string" });
 	}
-	const destinationKey = record.value["destinationKey"];
+	const destinationKey = record.success["destinationKey"];
 	if (
 		destinationKey !== undefined &&
-		(typeof destinationKey !== "string" || !checkRawHtmlKey(destinationKey))
+		(typeof destinationKey !== "string" || !checkHexKey32(destinationKey))
 	) {
 		return failRead({
 			path: "$.destinationKey",
 			expected: "a 32-character lowercase hexadecimal string",
 		});
 	}
-	const documentAttrs = readDocumentAttrs(record.value["documentAttrs"]);
-	if (documentAttrs.kind === "error") {
-		return documentAttrs;
-	}
-	const deployment = readDeploymentSkewConfig(record.value["deployment"]);
-	if (deployment.kind === "error") {
-		return deployment;
+	const documentAttrs = readDocumentAttrs(record.success["documentAttrs"]);
+	if (Result.isFailure(documentAttrs)) {
+		return Result.fail(documentAttrs.failure);
 	}
 	// The server writes `isDev` only for a development document.
-	const isDev = record.value["isDev"];
+	const isDev = record.success["isDev"];
 	if (isDev !== undefined && typeof isDev !== "boolean") {
 		return failRead({ path: "$.isDev", expected: "a boolean" });
 	}
-	return createSuccessResult({
-		...routePayload.value,
+	return Result.succeed({
+		...routePayload.success,
 		clientBuildId,
 		contractVersion,
 		destinationKey,
-		documentAttrs: documentAttrs.value,
+		documentAttrs: documentAttrs.success,
 		devMode: isDev === true,
-		deployment: deployment.value,
 	});
 }
 
 /** An endpoint's failure envelope: `{ failure: { status, declaredError | rejection } }`. */
 export function readEndpointFailureEnvelope(
 	raw: unknown,
-): Result<ServerFailure, PayloadReadError> {
+): Result.Result<ServerFailure, PayloadReadError> {
 	const record = readRecord(raw, "$");
-	if (record.kind === "error") {
-		return record;
+	if (Result.isFailure(record)) {
+		return Result.fail(record.failure);
 	}
-	const failure = readRecord(record.value["failure"], "$.failure");
-	if (failure.kind === "error") {
-		return failure;
+	const failure = readRecord(record.success["failure"], "$.failure");
+	if (Result.isFailure(failure)) {
+		return Result.fail(failure.failure);
 	}
-	return readFailureFields(failure.value, "$.failure");
+	return readFailureFields(failure.success, "$.failure");
 }

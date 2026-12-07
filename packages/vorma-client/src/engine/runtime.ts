@@ -1,128 +1,126 @@
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import type * as Fiber from "effect/Fiber";
 import * as FiberHandle from "effect/FiberHandle";
-import * as FiberMap from "effect/FiberMap";
+import * as RcRef from "effect/RcRef";
+import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
-import {
-	callWithResult,
-	createErrorResult,
-	createSuccessResult,
-	type Result,
-} from "primitives-ts/results";
 
-/*
-Selective Effect v4 core runtime for `@vorma/client`. Imports only core
-concurrency, clock, and lifetime submodules (`Clock`, `Deferred`, `Duration`,
-`Effect`, `Exit`, `FiberHandle`, `FiberMap`, `Scope`) so `effect/Schema` and
-`effect/Stream` stay outside the browser bundle.
-*/
+export { MAX_TIMER_MILLIS } from "primitives-ts/__internal";
 
-export const MAX_TIMER_MILLIS = 2_147_483_647;
+function defaultCleanupErrorHandler(cause: unknown): void {
+	console.error("A Vorma cleanup failed.", cause);
+}
+
+/** Reports whether an Effect `Scope` has already closed. */
+export function checkScopeClosed(scope: Scope.Scope): boolean {
+	return scope.state._tag === "Closed";
+}
 
 /**
- * Synchronous scope backed by an Effect v4 `Scope.Closeable` and an
- * `AbortController` for DOM and Fetch cancellation. Cleanups run synchronously
- * in reverse registration order when `dispose()` is called or the parent closes.
+ * Registers a synchronous cleanup finalizer on `scope`, isolating any thrown
+ * error through `onCleanupErrorFn`. If `scope` is already closed, the cleanup
+ * runs immediately.
  */
-export type ClientScope = {
-	readonly signal: AbortSignal;
-	readonly effectScope: Scope.Closeable;
-	readonly addCleanup: <ReturnValue>(
-		cleanup: (() => ReturnValue) &
-			(Extract<ReturnValue, PromiseLike<unknown>> extends never
-				? unknown
-				: never),
-	) => () => void;
-	readonly createChild: () => ClientScope;
+export function addSyncFinalizer(
+	scope: Scope.Closeable,
+	cleanupFn: () => unknown,
+	onCleanupErrorFn: (cause: unknown) => void = defaultCleanupErrorHandler,
+): void {
+	function runCleanup(): void {
+		const outcome = Result.try(cleanupFn);
+		if (Result.isFailure(outcome)) {
+			onCleanupErrorFn(outcome.failure);
+		}
+	}
+	if (scope.state._tag === "Closed") {
+		runCleanup();
+		return;
+	}
+	Effect.runSync(Scope.addFinalizer(scope, Effect.sync(runCleanup)));
+}
+
+/**
+ * Closes a `Scope.Closeable`, running all synchronous finalizers synchronously
+ * and letting any asynchronous finalizers complete without throwing.
+ */
+export function closeScope(
+	scope: Scope.Closeable,
+	onCleanupErrorFn: (cause: unknown) => void = defaultCleanupErrorHandler,
+): void {
+	const closing = Scope.closeUnsafe(scope, Exit.void);
+	if (closing === undefined) {
+		return;
+	}
+	Effect.runCallback(closing, {
+		onExit: (exit) => {
+			if (Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause)) {
+				onCleanupErrorFn(Cause.squash(exit.cause));
+			}
+		},
+	});
+}
+
+/** Converts an `Effect<Exit<A, E>>` (such as `Deferred.await`) back into `Effect<A, E>`. */
+export function unwrapExitEffect<A, E, R = never>(
+	effect: Effect.Effect<Exit.Exit<A, E>, never, R>,
+): Effect.Effect<A, E, R> {
+	return Effect.flatMap(effect, (exit) => {
+		return Exit.match(exit, {
+			onSuccess: Effect.succeed,
+			onFailure: Effect.failCause,
+		});
+	});
+}
+
+/** Converts a `Deferred<Exit<A, E>>` into an interruptible `Effect<A, E>`. */
+export function awaitExitDeferred<A, E>(
+	deferred: Deferred.Deferred<Exit.Exit<A, E>>,
+): Effect.Effect<A, E> {
+	return unwrapExitEffect(Deferred.await(deferred));
+}
+
+/** An application resource ends when its last holder releases it or its owner closes. */
+export function createRetainedResource(input: {
+	readonly owner: Scope.Closeable;
 	readonly dispose: () => void;
-};
+}) {
+	const lifetime = Scope.forkUnsafe(input.owner, "sequential");
+	const shared = Effect.runSync(
+		Scope.provide(
+			RcRef.make({
+				acquire: Effect.addFinalizer(() => {
+					return Effect.andThen(
+						Scope.close(lifetime, Exit.void),
+						Effect.sync(input.dispose),
+					);
+				}),
+			}),
+			lifetime,
+		),
+	);
 
-export function createClientScope(input: {
-	readonly parent?: ClientScope;
-	readonly onCleanupErrorFn: (cause: unknown) => void;
-}): ClientScope {
-	const controller = new AbortController();
-	const effectScope =
-		input.parent === undefined
-			? Scope.makeUnsafe("sequential")
-			: Scope.forkUnsafe(input.parent.effectScope, "sequential");
-	type ScopeState =
-		| {
-				readonly kind: "open";
-				readonly cleanups: Map<symbol, () => void>;
-				detachFromParent: (() => void) | undefined;
-		  }
-		| { readonly kind: "disposed" };
-	let state: ScopeState = {
-		kind: "open",
-		cleanups: new Map(),
-		detachFromParent: undefined,
-	};
-
-	function runCleanupSafely(cleanup: () => void): void {
-		const result = callWithResult(cleanup);
-		if (result.kind === "error") {
-			input.onCleanupErrorFn(result.error);
+	function retain(): (() => void) | undefined {
+		if (lifetime.state._tag === "Closed") {
+			return undefined;
 		}
+		const lease = Scope.makeUnsafe("sequential");
+		Effect.runSync(Scope.provide(RcRef.get(shared), lease));
+		return () => {
+			closeScope(lease);
+		};
 	}
-
-	function dispose(): void {
-		if (state.kind === "disposed") {
-			return;
-		}
-		const previous = state;
-		state = { kind: "disposed" };
-		previous.detachFromParent?.();
-		controller.abort();
-		const pending = Array.from(previous.cleanups.values());
-		previous.cleanups.clear();
-		for (let index = pending.length - 1; index >= 0; index -= 1) {
-			const cleanup = pending[index];
-			if (cleanup !== undefined) {
-				runCleanupSafely(cleanup);
-			}
-		}
-		const closing = Scope.closeUnsafe(effectScope, Exit.void);
-		if (closing !== undefined) {
-			Effect.runFork(closing);
-		}
-	}
-
-	const scope: ClientScope = {
-		signal: controller.signal,
-		effectScope,
-		addCleanup: (cleanup) => {
-			if (state.kind === "disposed") {
-				runCleanupSafely(cleanup);
-				return () => undefined;
-			}
-			const { cleanups } = state;
-			const key = Symbol();
-			cleanups.set(key, cleanup);
-			return () => {
-				cleanups.delete(key);
-			};
+	return {
+		retain,
+		close: () => {
+			closeScope(lifetime);
 		},
-		createChild: () => {
-			return createClientScope({
-				parent: scope,
-				onCleanupErrorFn: input.onCleanupErrorFn,
-			});
-		},
-		dispose,
 	};
-
-	if (input.parent !== undefined) {
-		if (input.parent.signal.aborted) {
-			dispose();
-		} else {
-			state.detachFromParent = input.parent.addCleanup(dispose);
-		}
-	}
-	return scope;
 }
 
 /** A reusable single-slot Effect timer backed by `FiberHandle` and `Clock.sleep`. */
@@ -132,13 +130,31 @@ export type ClientTimerHandle = {
 	readonly checkPending: () => boolean;
 };
 
-/** Effect v4 structured concurrency handles and clock owned by one Vorma client instance. */
+/** Effect v4 structured concurrency runtime owned by one Vorma client instance. */
 export type ClientRuntime = {
-	readonly scope: Scope.Closeable;
+	readonly getServices: () => Context.Context<never>;
+	readonly provideServices: <A, E, R>(
+		effect: Effect.Effect<A, E, R>,
+	) => Effect.Effect<A, E>;
+	readonly runSync: <A, E>(effect: Effect.Effect<A, E, any>) => A;
+	readonly runFork: <A, E>(
+		effect: Effect.Effect<A, E, any>,
+	) => Fiber.Fiber<A, E>;
+	readonly runCallback: <A, E>(
+		effect: Effect.Effect<A, E, any>,
+		options?: { readonly onExit?: (exit: Exit.Exit<A, E>) => void },
+	) => () => void;
+	/**
+	 * Forks an Effect fiber tied to `ownerScope`. Closing `ownerScope`
+	 * interrupts the fiber synchronously.
+	 */
+	readonly forkInScope: <A, E>(
+		ownerScope: Scope.Closeable,
+		effect: Effect.Effect<A, E, any>,
+		options?: { readonly onExit?: (exit: Exit.Exit<A, E>) => void },
+	) => Fiber.Fiber<A, E> | undefined;
 	readonly currentTimeMillis: () => number;
-	readonly createTimerHandle: (
-		ownerScope?: Scope.Closeable,
-	) => ClientTimerHandle;
+	readonly createTimerHandle: (ownerScope?: Scope.Scope) => ClientTimerHandle;
 	readonly scheduleRevalidationDebounce: (
 		delayMillis: number,
 		onFire: () => void,
@@ -146,72 +162,87 @@ export type ClientRuntime = {
 	readonly cancelRevalidationDebounce: () => void;
 	readonly checkRevalidationDebouncePending: () => boolean;
 	readonly runRevalidationFiber: (
-		effect: Effect.Effect<void, never, never>,
+		effect: Effect.Effect<void, never, any>,
 	) => void;
 	readonly cancelRevalidationFiber: () => void;
-	readonly runDevUpdateFiber: (
-		effect: Effect.Effect<void, never, never>,
-	) => void;
-	readonly scheduleRetentionExpiry: (input: {
-		readonly key: string;
-		readonly delayMillis: number;
-		readonly onExpire: () => void;
-	}) => void;
-	readonly cancelRetentionExpiry: (key: string) => void;
-	readonly clearRetentionExpiries: () => void;
 	readonly close: () => void;
 };
 
-/**
- * Sleeps for `delayMillis` through Effect's active `Clock`, chunking waits
- * above the 32-bit browser timer limit. A zero delay still yields through
- * `Clock.sleep(Duration.zero)` so zero-delay work indicators and tests behave
- * deterministically.
- */
-function sleepMillis(delayMillis: number): Effect.Effect<void> {
-	if (delayMillis <= 0) {
-		return Effect.sleep(Duration.zero);
-	}
-	return Effect.gen(function* () {
-		let remaining = delayMillis;
-		while (remaining > 0) {
-			const step = Math.min(remaining, MAX_TIMER_MILLIS);
-			yield* Effect.sleep(Duration.millis(step));
-			remaining -= step;
-		}
-	});
-}
-
 export function createClientRuntime(
 	scope: Scope.Closeable,
-	clock?: Clock.Clock,
+	getServices: () => Context.Context<never>,
 ): ClientRuntime {
-	function provideClock<Value, Error, Requirements>(
-		effect: Effect.Effect<Value, Error, Requirements>,
-	): Effect.Effect<Value, Error, Exclude<Requirements, Clock.Clock>> {
-		return (
-			clock === undefined
-				? effect
-				: Effect.provideService(effect, Clock.Clock, clock)
-		) as Effect.Effect<Value, Error, Exclude<Requirements, Clock.Clock>>;
+	function runSync<A, E>(effect: Effect.Effect<A, E, any>): A {
+		return Effect.runSyncWith(getServices())(
+			effect as Effect.Effect<A, E, never>,
+		);
 	}
 
-	function runFork(effect: Effect.Effect<void, never, never>): void {
-		Effect.runFork(provideClock(effect));
+	function runFork<A, E>(
+		effect: Effect.Effect<A, E, any>,
+	): Fiber.Fiber<A, E> {
+		return Effect.runForkWith(getServices())(
+			effect as Effect.Effect<A, E, never>,
+		);
 	}
 
-	function createHandleRunner(ownerScope: Scope.Closeable) {
+	function runCallback<A, E>(
+		effect: Effect.Effect<A, E, any>,
+		options?: { readonly onExit?: (exit: Exit.Exit<A, E>) => void },
+	): () => void {
+		return Effect.runCallbackWith(getServices())(
+			effect as Effect.Effect<A, E, never>,
+			options?.onExit === undefined
+				? undefined
+				: { onExit: options.onExit },
+		);
+	}
+
+	function provideServices<A, E, R>(
+		effect: Effect.Effect<A, E, R>,
+	): Effect.Effect<A, E> {
+		return Effect.suspend(() => {
+			return Effect.provideContext(
+				effect as Effect.Effect<A, E, never>,
+				getServices(),
+			);
+		});
+	}
+
+	function forkInScope<A, E>(
+		ownerScope: Scope.Closeable,
+		effect: Effect.Effect<A, E, any>,
+		options?: { readonly onExit?: (exit: Exit.Exit<A, E>) => void },
+	): Fiber.Fiber<A, E> | undefined {
+		if (ownerScope.state._tag === "Closed") {
+			options?.onExit?.(Exit.interrupt());
+			return undefined;
+		}
+		const fiber = runFork(effect);
+		if (options?.onExit !== undefined) {
+			fiber.addObserver(options.onExit);
+		}
+		addSyncFinalizer(ownerScope, () => {
+			fiber.interruptUnsafe();
+		});
+		return fiber;
+	}
+
+	function createHandleRunner(ownerScope: Scope.Scope) {
 		const handle = Effect.runSync(
 			Scope.provide(ownerScope)(FiberHandle.make<void, never>()),
 		);
-		const run = Effect.runSync(
-			provideClock(FiberHandle.runtime(handle)<never>()),
-		);
-		return { handle, run };
+		return {
+			handle,
+			run: (effect: Effect.Effect<void, never, any>) => {
+				const runner = runSync(FiberHandle.runtime(handle)<never>());
+				runner(provideServices(effect));
+			},
+		};
 	}
 
 	function createTimerHandle(
-		ownerScope: Scope.Closeable = scope,
+		ownerScope: Scope.Scope = scope,
 	): ClientTimerHandle {
 		const { handle, run } = createHandleRunner(ownerScope);
 		let pending = false;
@@ -223,7 +254,7 @@ export function createClientRuntime(
 				const currentToken = token;
 				pending = true;
 				run(
-					sleepMillis(delayMillis).pipe(
+					Effect.sleep(Duration.millis(delayMillis)).pipe(
 						Effect.andThen(
 							Effect.sync(() => {
 								if (token !== currentToken) {
@@ -254,18 +285,16 @@ export function createClientRuntime(
 
 	const revalidationDebounce = createTimerHandle(scope);
 	const revalidationWork = createHandleRunner(scope);
-	const devUpdate = createHandleRunner(scope);
-	const retentionExpiryMap = Effect.runSync(
-		Scope.provide(scope)(FiberMap.make<string, void, never>()),
-	);
-	const runRetentionExpiry = Effect.runSync(
-		provideClock(FiberMap.runtime(retentionExpiryMap)<never>()),
-	);
 
 	return {
-		scope,
+		getServices,
+		provideServices,
+		runSync,
+		runFork,
+		runCallback,
+		forkInScope,
 		currentTimeMillis: () =>
-			clock === undefined ? Date.now() : clock.currentTimeMillisUnsafe(),
+			Context.get(getServices(), Clock.Clock).currentTimeMillisUnsafe(),
 		createTimerHandle,
 		scheduleRevalidationDebounce: revalidationDebounce.schedule,
 		cancelRevalidationDebounce: revalidationDebounce.cancel,
@@ -276,176 +305,9 @@ export function createClientRuntime(
 		cancelRevalidationFiber: () => {
 			runFork(FiberHandle.clear(revalidationWork.handle));
 		},
-		runDevUpdateFiber: (effect) => {
-			devUpdate.run(effect);
-		},
-		scheduleRetentionExpiry: ({ key, delayMillis, onExpire }) => {
-			runRetentionExpiry(
-				key,
-				sleepMillis(delayMillis).pipe(
-					Effect.andThen(Effect.sync(onExpire)),
-				),
-			);
-		},
-		cancelRetentionExpiry: (key) => {
-			runFork(FiberMap.remove(retentionExpiryMap, key));
-		},
-		clearRetentionExpiries: () => {
-			runFork(FiberMap.clear(retentionExpiryMap));
-		},
 		close: () => {
 			revalidationDebounce.cancel();
-			const closing = Scope.closeUnsafe(scope, Exit.void);
-			if (closing !== undefined) {
-				runFork(closing);
-			}
+			closeScope(scope);
 		},
-	};
-}
-
-/** One-shot async coordination cell built on Effect `Deferred`. */
-export type ClientDeferred<Value> = {
-	readonly promise: Promise<Value>;
-	readonly succeed: (value: Value) => void;
-	readonly checkDone: () => boolean;
-};
-
-export function createClientDeferred<Value>(): ClientDeferred<Value> {
-	const deferred = Deferred.makeUnsafe<Value>();
-	return {
-		promise: Effect.runPromise(Deferred.await(deferred)),
-		succeed: (value) => {
-			Deferred.doneUnsafe(deferred, Effect.succeed(value));
-		},
-		checkDone: () => Deferred.isDoneUnsafe(deferred),
-	};
-}
-
-/** Cancellation preserves the signal's reason; operation failure preserves its cause. */
-export type AbortableOperationError =
-	| { readonly kind: "aborted"; readonly reason: unknown }
-	| { readonly kind: "failed"; readonly cause: unknown };
-
-/**
- * Runs an operation and settles with its result or abort notification. The
- * first observed completion wins, and late rejections remain handled.
- */
-export function awaitWithAbort<Value>(input: {
-	readonly signal: AbortSignal;
-	readonly operationFn: (signal: AbortSignal) => Value;
-}): Promise<Result<Awaited<Value>, AbortableOperationError>> {
-	const { signal, operationFn } = input;
-	if (signal.aborted) {
-		return Promise.resolve(
-			createErrorResult({ kind: "aborted", reason: signal.reason }),
-		);
-	}
-	return new Promise((resolve) => {
-		type OperationResult = Result<Awaited<Value>, AbortableOperationError>;
-		let state:
-			| {
-					readonly kind: "waiting";
-					readonly resolve: (result: OperationResult) => void;
-			  }
-			| { readonly kind: "settled" } = { kind: "waiting", resolve };
-		function settle(result: OperationResult): void {
-			if (state.kind === "settled") {
-				return;
-			}
-			const waiting = state;
-			state = { kind: "settled" };
-			signal.removeEventListener("abort", handleAbort);
-			waiting.resolve(result);
-		}
-		function handleAbort(): void {
-			settle(
-				createErrorResult({ kind: "aborted", reason: signal.reason }),
-			);
-		}
-		signal.addEventListener("abort", handleAbort, { once: true });
-		const started = callWithResult(() => operationFn(signal));
-		if (started.kind === "error") {
-			settle(createErrorResult({ kind: "failed", cause: started.error }));
-			return;
-		}
-		void Promise.resolve(started.value).then(
-			(value) => settle(createSuccessResult(value)),
-			(cause: unknown) =>
-				settle(createErrorResult({ kind: "failed", cause })),
-		);
-	});
-}
-
-export type SharedResourceHold =
-	| { readonly kind: "held"; readonly release: () => void }
-	| {
-			readonly kind: "not-held";
-			readonly reason: "disposed" | "ended-without-disposal";
-	  };
-
-/** Reference-counted shared resource handle with explicit lifecycle states. */
-export type SharedResourceHandle = {
-	readonly hold: () => SharedResourceHold;
-	readonly endWithoutDisposal: () => void;
-};
-
-/**
- * Creates a reference-counted shared resource starting with the creator's hold.
- * Releasing the final hold transitions to `disposed` and runs `disposeFn` once.
- */
-export function createSharedHold<DisposeReturnValue>(input: {
-	readonly disposeFn: (() => DisposeReturnValue) &
-		(Extract<DisposeReturnValue, PromiseLike<unknown>> extends never
-			? unknown
-			: never);
-}): {
-	readonly resource: SharedResourceHandle;
-	readonly releaseCreatorHold: () => void;
-} {
-	type HoldState =
-		| { readonly kind: "held"; readonly holdCount: number }
-		| { readonly kind: "disposed" }
-		| { readonly kind: "ended-without-disposal" };
-	let state: HoldState = { kind: "held", holdCount: 1 };
-
-	function releaseOneHold(): void {
-		if (state.kind !== "held") {
-			return;
-		}
-		if (state.holdCount > 1) {
-			state = { kind: "held", holdCount: state.holdCount - 1 };
-			return;
-		}
-		state = { kind: "disposed" };
-		input.disposeFn();
-	}
-
-	function createRelease(): () => void {
-		let ownership: "holding" | "released" = "holding";
-		return () => {
-			if (ownership === "released") {
-				return;
-			}
-			ownership = "released";
-			releaseOneHold();
-		};
-	}
-
-	return {
-		resource: {
-			hold: () => {
-				if (state.kind !== "held") {
-					return { kind: "not-held", reason: state.kind };
-				}
-				state = { kind: "held", holdCount: state.holdCount + 1 };
-				return { kind: "held", release: createRelease() };
-			},
-			endWithoutDisposal: () => {
-				if (state.kind === "held") {
-					state = { kind: "ended-without-disposal" };
-				}
-			},
-		},
-		releaseCreatorHold: createRelease(),
 	};
 }

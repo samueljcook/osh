@@ -166,7 +166,7 @@ pub(super) async fn acquire(
 		.map_err(NativeLeaseError::Registered)?;
 	run_registered_transaction_write(
 		&lease.bindings.control_pool,
-		"fleet.native_lease.owned.acquire",
+		crate::contract::constants::FLEET_NATIVE_LEASE_OWNED_ACQUIRE_LABEL,
 		registration,
 		async |tx| {
 			let result = lease
@@ -202,7 +202,7 @@ pub(super) async fn renew(
 		.map_err(NativeLeaseError::Registered)?;
 	run_registered_transaction_write(
 		&lease.bindings.control_pool,
-		"fleet.native_lease.owned.renew",
+		crate::contract::constants::FLEET_NATIVE_LEASE_OWNED_RENEW_LABEL,
 		registration,
 		async |tx| {
 			lease
@@ -232,7 +232,7 @@ pub(super) async fn cleanup(
 		.map_err(NativeLeaseError::Registered)?;
 	run_registered_transaction_write(
 		&lease.bindings.control_pool,
-		"fleet.native_lease.owned.cleanup",
+		crate::contract::constants::FLEET_NATIVE_LEASE_OWNED_CLEANUP_LABEL,
 		registration,
 		async move |tx| {
 			let result = lease

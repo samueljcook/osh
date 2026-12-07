@@ -1,9 +1,5 @@
 {
 	"extends": "@sjcx/repo-tooling/tsconfig.package.json",
-	"compilerOptions": {
-		"emitDeclarationOnly": false,
-		"sourceMap": true
-	},
 	"files": [],
 	"references": [
 		{
@@ -11,9 +7,6 @@
 		},
 		{
 			"path": "./tsconfig.browser.json"
-		},
-		{
-			"path": "./tsconfig.node.json"
 		}
 	]
 }

@@ -21,12 +21,14 @@ use crate::records::{
 	RecordIdentity, RecordMetadata, SourcePointRecord, StateTimestampMicros, StoredRecord,
 };
 
-const VALIDATE_LABEL: &str = "db.state_storage.source_point.validate";
-const READ_LABEL: &str = "db.state_storage.source_point.read";
-const LOCK_LABEL: &str = "db.state_storage.source_point.lock";
-const WRITE_LABEL: &str = "db.state_storage.source_point.write";
-const UPDATE_METADATA_LABEL: &str = "db.state_storage.source_point.update_metadata";
-const DELETE_LABEL: &str = "db.state_storage.source_point.delete";
+use crate::contract::constants::{
+	DB_STATE_STORAGE_SOURCE_POINT_DELETE_LABEL as DELETE_LABEL,
+	DB_STATE_STORAGE_SOURCE_POINT_LOCK_LABEL as LOCK_LABEL,
+	DB_STATE_STORAGE_SOURCE_POINT_READ_LABEL as READ_LABEL,
+	DB_STATE_STORAGE_SOURCE_POINT_UPDATE_METADATA_LABEL as UPDATE_METADATA_LABEL,
+	DB_STATE_STORAGE_SOURCE_POINT_VALIDATE_LABEL as VALIDATE_LABEL,
+	DB_STATE_STORAGE_SOURCE_POINT_WRITE_LABEL as WRITE_LABEL,
+};
 
 const SOURCE_IDENTITY_SQL: &str = concat!(
 	r#"
@@ -334,12 +336,10 @@ SELECT key, value, expires_at, updated_at, TRUE AS inserted_reservation FROM ins
         SourceSnapshotQueryKind::LockOrReserveHeader => sql.push_text(
             "SELECT inserted_reservation, value IS NOT NULL, expiry_micros, update_micros, expiry_valid, update_valid FROM source_snapshot",
         ),
-		SourceSnapshotQueryKind::Read | SourceSnapshotQueryKind::ReadHeader => { sql.push_text(r#"
-, observation AS MATERIALIZED (
-    SELECT pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp())
-        OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8 AS observed_at
-)
-SELECT source_snapshot.key IS NOT NULL, "#);
+		SourceSnapshotQueryKind::Read | SourceSnapshotQueryKind::ReadHeader => {
+            sql.push_text("\n, observation AS MATERIALIZED (\n    SELECT ");
+            sql.push_text(crate::contract::constants::PG_CLOCK_TIMESTAMP_UNIX_MICROS_SQL);
+            sql.push_text(" AS observed_at\n)\nSELECT source_snapshot.key IS NOT NULL, ");
             sql.push_text(if header { "value IS NOT NULL" } else { "value" });
             sql.push_text(r#", expiry_micros, update_micros,
     COALESCE(expiry_valid, FALSE), COALESCE(update_valid, FALSE), observation.observed_at
@@ -359,8 +359,9 @@ SELECT native_snapshot.namespace IS NOT NULL, "#);
             sql.push_text(r#", source_snapshot.expiry_micros,
     source_snapshot.update_micros, COALESCE(source_snapshot.expiry_valid, FALSE),
     COALESCE(source_snapshot.update_valid, FALSE),
-    pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp())
-        OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8
+    "#);
+            sql.push_text(crate::contract::constants::PG_CLOCK_TIMESTAMP_UNIX_MICROS_SQL);
+            sql.push_text(r#"
 FROM (SELECT 1) observation
 LEFT JOIN native_snapshot ON TRUE
 LEFT JOIN source_snapshot ON TRUE

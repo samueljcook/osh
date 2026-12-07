@@ -2,83 +2,57 @@
 
 use super::driver::{DriverShared, NativeThrottlerObserver};
 use super::{Arc, NativeThrottlerDenial, NativeThrottlerError, ThrottlerTaskOutcome};
-use crate::runtime::local_admission::throttler_work::RuntimeThrottlerCallerWorkPermit;
-use std::{
-	future::Future,
-	pin::Pin,
-	task::{Context, Poll},
+use crate::fleet::resource_driver::{
+	CallerReceive, PendingDelivery, ResourceDriverShared, SupportedCallerFuture,
 };
+use crate::runtime::local_admission::throttler_work::RuntimeThrottlerCallerWorkPermit;
+use std::future::Future;
 use tokio::sync::oneshot;
+
+pub(super) type InitialDelivery =
+	crate::fleet::resource_driver::InitialDelivery<DriverShared, NativeThrottlerStartResult>;
+pub(super) type CallerDelivery = crate::fleet::resource_driver::CallerDelivery<DriverShared>;
+
+impl ResourceDriverShared for DriverShared {
+	type Error = NativeThrottlerError;
+
+	fn close(&self) {
+		DriverShared::close(self);
+	}
+
+	fn driver_closed_error() -> Arc<Self::Error> {
+		Arc::new(NativeThrottlerError::DriverClosed)
+	}
+
+	fn accept_initial(&self) -> Result<(), Arc<Self::Error>> {
+		DriverShared::accept_initial(self)
+	}
+}
 
 pub(crate) enum NativeThrottlerStartResult {
 	Acquired(NativeThrottlerClient),
 	Denied(NativeThrottlerDenial),
 }
+
 /// Receiving a queued acquisition is an ownership action, not a successful send acknowledgment.
-pub(crate) struct NativeThrottlerPendingDelivery {
-	pub(super) receiver: oneshot::Receiver<InitialDelivery>,
-	pub(super) shared: Arc<DriverShared>,
-	pub(super) acknowledgement: DeliveryAcknowledgement,
-}
+pub(crate) struct NativeThrottlerPendingDelivery(
+	PendingDelivery<DriverShared, NativeThrottlerStartResult>,
+);
+
 impl NativeThrottlerPendingDelivery {
+	pub(super) fn new(
+		receiver: oneshot::Receiver<InitialDelivery>,
+		shared: Arc<DriverShared>,
+	) -> Self {
+		Self(PendingDelivery::new(receiver, shared))
+	}
+
 	pub(crate) async fn receive(
-		mut self,
+		self,
 	) -> Result<NativeThrottlerStartResult, Arc<NativeThrottlerError>> {
-		let mut delivery = (&mut self.receiver)
+		self.0
+			.receive(|result| matches!(result, NativeThrottlerStartResult::Acquired(_)))
 			.await
-			.map_err(|_| Arc::new(NativeThrottlerError::DriverClosed))?;
-		let value = delivery.accept()?;
-		self.acknowledgement = DeliveryAcknowledgement::Accepted;
-		value
-	}
-}
-impl Drop for NativeThrottlerPendingDelivery {
-	fn drop(&mut self) {
-		if matches!(self.acknowledgement, DeliveryAcknowledgement::Awaiting) {
-			self.shared.close();
-		}
-	}
-}
-pub(super) enum DeliveryAcknowledgement {
-	Awaiting,
-	Accepted,
-}
-
-pub(super) enum InitialDeliveryState {
-	Queued(Result<NativeThrottlerStartResult, Arc<NativeThrottlerError>>),
-	Accepted,
-}
-
-pub(super) struct InitialDelivery {
-	pub(super) state: InitialDeliveryState,
-	pub(super) shared: Arc<DriverShared>,
-}
-impl InitialDelivery {
-	fn accept(
-		&mut self,
-	) -> Result<
-		Result<NativeThrottlerStartResult, Arc<NativeThrottlerError>>,
-		Arc<NativeThrottlerError>,
-	> {
-		if matches!(
-			&self.state,
-			InitialDeliveryState::Queued(Ok(NativeThrottlerStartResult::Acquired(_)))
-		) {
-			self.shared.accept_initial()?;
-		}
-		match std::mem::replace(&mut self.state, InitialDeliveryState::Accepted) {
-			InitialDeliveryState::Queued(value) => Ok(value),
-			InitialDeliveryState::Accepted => {
-				unreachable!("initial delivery is accepted exactly once")
-			}
-		}
-	}
-}
-impl Drop for InitialDelivery {
-	fn drop(&mut self) {
-		if matches!(self.state, InitialDeliveryState::Queued(_)) {
-			self.shared.close();
-		}
 	}
 }
 
@@ -104,17 +78,9 @@ impl NativeThrottlerClient {
 	{
 		let (sender, receiver) = oneshot::channel();
 		self.shared.request_caller(sender)?;
-		let mut receive = CallerReceive {
-			receiver,
-			shared: Arc::clone(&self.shared),
-			acknowledgement: DeliveryAcknowledgement::Awaiting,
-		};
-		let mut delivery = (&mut receive.receiver)
-			.await
-			.map_err(|_| Arc::new(NativeThrottlerError::DriverClosed))??;
-		let permit = self.shared.accept_caller()?;
-		delivery.acknowledgement = DeliveryAcknowledgement::Accepted;
-		receive.acknowledgement = DeliveryAcknowledgement::Accepted;
+		let permit = CallerReceive::new(receiver, Arc::clone(&self.shared))
+			.receive_and_accept(|| self.shared.accept_caller())
+			.await?;
 		let observer = self.observer();
 		// Install the established cancellation outcome before invoking application code.
 		let task = CallerTask {
@@ -157,29 +123,6 @@ pub(crate) struct NativeThrottlerTaskResult<T, E> {
 	pub(crate) local: super::driver::NativeThrottlerLocalObservation,
 	pub(crate) observer: NativeThrottlerObserver,
 }
-struct CallerReceive {
-	receiver: oneshot::Receiver<Result<CallerDelivery, Arc<NativeThrottlerError>>>,
-	shared: Arc<DriverShared>,
-	acknowledgement: DeliveryAcknowledgement,
-}
-impl Drop for CallerReceive {
-	fn drop(&mut self) {
-		if matches!(self.acknowledgement, DeliveryAcknowledgement::Awaiting) {
-			self.shared.close();
-		}
-	}
-}
-pub(super) struct CallerDelivery {
-	pub(super) shared: Arc<DriverShared>,
-	pub(super) acknowledgement: DeliveryAcknowledgement,
-}
-impl Drop for CallerDelivery {
-	fn drop(&mut self) {
-		if matches!(self.acknowledgement, DeliveryAcknowledgement::Awaiting) {
-			self.shared.close();
-		}
-	}
-}
 struct CallerTask {
 	shared: Arc<DriverShared>,
 	_permit: RuntimeThrottlerCallerWorkPermit,
@@ -188,16 +131,5 @@ struct CallerTask {
 impl Drop for CallerTask {
 	fn drop(&mut self) {
 		self.shared.finish_caller(self.outcome);
-	}
-}
-/// Drop destroys the caller future before releasing its actual caller-work count.
-struct SupportedCallerFuture<F> {
-	future: Pin<Box<F>>,
-	task: CallerTask,
-}
-impl<F: Future> Future for SupportedCallerFuture<F> {
-	type Output = F::Output;
-	fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-		self.get_mut().future.as_mut().poll(cx)
 	}
 }

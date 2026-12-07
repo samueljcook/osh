@@ -27,7 +27,7 @@ impl PgNativeUpgradeRequests {
 	) -> Result<NativeUpgradeSlotObservation, NativeUpgradeRequestError> {
 		run_transaction_read(
 			&self.config.control_pool,
-			"db.native_upgrade_requests.read_upgrade_slot",
+			crate::contract::constants::DB_NATIVE_UPGRADE_REQUESTS_READ_UPGRADE_SLOT_LABEL,
 			async |tx| {
 				let observed = self.read_control_observation(tx).await?;
 				let entry = match observed.decoded.state().pending_upgrade() {

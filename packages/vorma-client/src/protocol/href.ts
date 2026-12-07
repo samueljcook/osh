@@ -1,17 +1,12 @@
-import {
-	callWithResult,
-	createErrorResult,
-	createSuccessResult,
-	type Result,
-} from "primitives-ts/results";
-import { HTTP_PROTOCOL, PATTERN_PROTOCOL } from "./constants.js";
+import * as Result from "effect/Result";
+import { HTTP_PROTOCOL, PATTERN_PROTOCOL } from "./contract.ts";
+import type { PathWireError } from "./path.ts";
 import {
 	encodePathSegment,
 	encodeRoutePattern,
 	formatPathWireError,
-	type PathWireError,
-} from "./path.js";
-import { serializeSearch } from "./search.js";
+} from "./path.ts";
+import { serializeSearch } from "./search.ts";
 
 /*
 An href from a pattern literal and its params. The literal is split at
@@ -51,14 +46,12 @@ export function buildHref(input: {
 	readonly splatValues?: ReadonlyArray<string> | undefined;
 	readonly search: HrefSearch;
 	readonly hash?: string | undefined;
-	/** Optional query parameter name reserved by deployment skew protection. */
-	readonly reservedDeploymentQueryParam?: string | undefined;
-}): Result<string, HrefError> {
+}): Result.Result<string, HrefError> {
 	const encodedPattern = encodeRoutePattern(input.pattern);
-	if (encodedPattern.kind === "error") {
-		return failPathWire(encodedPattern.error);
+	if (Result.isFailure(encodedPattern)) {
+		return failPathWire(encodedPattern.failure);
 	}
-	const encodedPatternText = encodedPattern.value;
+	const encodedPatternText = encodedPattern.success;
 	const hasTrailingSlash =
 		input.kind === "endpoint" &&
 		encodedPatternText.length > 1 &&
@@ -97,10 +90,10 @@ export function buildHref(input: {
 			}
 			for (const splatValue of splatValues) {
 				const encoded = encodePathSegment(splatValue);
-				if (encoded.kind === "error") {
-					return failPathWire(encoded.error);
+				if (Result.isFailure(encoded)) {
+					return failPathWire(encoded.failure);
 				}
-				segments.push(encoded.value);
+				segments.push(encoded.success);
 			}
 			continue;
 		}
@@ -119,10 +112,10 @@ export function buildHref(input: {
 				);
 			}
 			const encoded = encodePathSegment(value);
-			if (encoded.kind === "error") {
-				return failPathWire(encoded.error);
+			if (Result.isFailure(encoded)) {
+				return failPathWire(encoded.failure);
 			}
-			segments.push(encoded.value);
+			segments.push(encoded.success);
 			continue;
 		}
 		segments.push(segment);
@@ -136,14 +129,11 @@ export function buildHref(input: {
 		segments.length === 0
 			? "/"
 			: `/${segments.join("/")}${trailingSlash ? "/" : ""}`;
-	const query = toQueryString(
-		input.search,
-		input.reservedDeploymentQueryParam,
-	);
-	if (query.kind === "error") {
-		return query;
+	const query = toQueryString(input.search);
+	if (Result.isFailure(query)) {
+		return Result.fail(query.failure);
 	}
-	return createSuccessResult(`${path}${query.value}${toHash(input.hash)}`);
+	return Result.succeed(`${path}${query.success}${toHash(input.hash)}`);
 }
 
 function toHash(hash: string | undefined): string {
@@ -159,96 +149,72 @@ function toHash(hash: string | undefined): string {
 }
 
 /**
- * The top-level search names that an application cannot use: Vorma's
- * `vorma-json`, and the configured deployment query key while deployment skew
- * protection is enabled.
- */
-function listReservedSearchNames(
-	reservedDeploymentQueryParam: string | undefined,
-): ReadonlyArray<string> {
-	return reservedDeploymentQueryParam !== undefined &&
-		reservedDeploymentQueryParam !== HTTP_PROTOCOL.queryKeys.viewPayload
-		? [HTTP_PROTOCOL.queryKeys.viewPayload, reservedDeploymentQueryParam]
-		: [HTTP_PROTOCOL.queryKeys.viewPayload];
-}
-
-/**
  * Query text is used as given. A search input is serialized in the search
  * grammar. A route search is a record of fields, and one with no fields
  * present is the absence of a query, not the grammar's spelling of an empty
- * record. A query that carries a reserved search name is an error, because the
- * server removes the key before an application reads it.
+ * record. A query that carries Vorma's reserved `vorma-json` parameter is an
+ * error, because the server removes that key before an application reads it.
  */
-function toQueryString(
-	search: HrefSearch,
-	reservedDeploymentQueryParam: string | undefined,
-): Result<string, HrefError> {
+function toQueryString(search: HrefSearch): Result.Result<string, HrefError> {
 	const query = serializeQuery(search);
-	if (query.kind === "error") {
-		return query;
+	if (Result.isFailure(query)) {
+		return Result.fail(query.failure);
 	}
-	const reservedNames = listReservedSearchNames(reservedDeploymentQueryParam);
-	const reserved = reservedNames.find((name) =>
-		new URLSearchParams(query.value).has(name),
-	);
-	if (reserved !== undefined) {
+	const reserved = HTTP_PROTOCOL.queryKeys.viewPayload;
+	if (new URLSearchParams(query.success).has(reserved)) {
 		return failHref(
-			`the search parameter ${JSON.stringify(reserved)} is reserved${
-				reserved === reservedDeploymentQueryParam
-					? " by deployment skew protection"
-					: " for Vorma's wire protocol"
-			}; the reserved names are ${reservedNames.map((name) => JSON.stringify(name)).join(" and ")}`,
+			`the search parameter ${JSON.stringify(reserved)} is reserved for Vorma's wire protocol`,
 		);
 	}
 	return query;
 }
 
-function serializeQuery(search: HrefSearch): Result<string, HrefError> {
+function serializeQuery(search: HrefSearch): Result.Result<string, HrefError> {
 	switch (search.kind) {
 		case "none":
-			return createSuccessResult("");
+			return Result.succeed("");
 		case "query-text":
-			return createSuccessResult(
-				search.text === "" ? "" : `?${search.text}`,
-			);
+			return Result.succeed(search.text === "" ? "" : `?${search.text}`);
 		case "input":
 			return serializeSearchInput(search.input);
 	}
 }
 
-function serializeSearchInput(input: unknown): Result<string, HrefError> {
+function serializeSearchInput(
+	input: unknown,
+): Result.Result<string, HrefError> {
 	if (input === undefined) {
-		return createSuccessResult("");
+		return Result.succeed("");
 	}
 	if (typeof input !== "object" || input === null || Array.isArray(input)) {
 		return failHref(
 			"a search input must be an object of fields or undefined",
 		);
 	}
-	const isEmpty = callWithResult(() =>
+	const isEmpty = Result.try(() =>
 		Object.values(input).every((field) => field === undefined),
 	);
-	if (isEmpty.kind === "error") {
+	if (Result.isFailure(isEmpty)) {
 		return failHref("the fields of the search input could not be read");
 	}
-	if (isEmpty.value) {
-		return createSuccessResult("");
+	if (isEmpty.success) {
+		return Result.succeed("");
 	}
 	const serialized = serializeSearch(input);
-	if (serialized.kind === "error") {
+	if (Result.isFailure(serialized)) {
 		return failHref(
-			`search parameters cannot be serialized: ${serialized.error.msg}`,
+			`search parameters cannot be serialized: ${serialized.failure.msg}`,
 		);
 	}
-	return createSuccessResult(
-		serialized.value === "" ? "" : `?${serialized.value}`,
+	return Result.succeed(
+		serialized.success === "" ? "" : `?${serialized.success}`,
 	);
 }
 
-function failHref(msg: string): Result<never, HrefError> {
-	return createErrorResult({ kind: "href-error", msg });
+function failHref(msg: string): Result.Result<never, HrefError> {
+	return Result.fail({ kind: "href-error", msg });
 }
 
-function failPathWire(cause: PathWireError): Result<never, HrefError> {
+function failPathWire(cause: PathWireError): Result.Result<never, HrefError> {
 	return failHref(formatPathWireError(cause));
 }

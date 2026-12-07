@@ -138,60 +138,47 @@ impl fmt::Display for Error {
 			Self::Cookie(err) => write!(f, "{err}"),
 			Self::EncryptedCookie(err) => write!(f, "{err}"),
 			Self::Crypto(err) => write!(f, "{err}"),
-			Self::AllocationFailed => write!(f, "primitives-rs: output allocation failed"),
-			Self::ClockBeforeUnixEpoch => {
-				write!(f, "primitives-rs: clock is before Unix epoch")
-			}
-			Self::ExpirationOverflow => {
-				write!(f, "primitives-rs: csrf expiration overflow")
-			}
+			Self::AllocationFailed => write!(f, "output allocation failed"),
+			Self::ClockBeforeUnixEpoch => write!(f, "clock is before Unix epoch"),
+			Self::ExpirationOverflow => write!(f, "csrf expiration overflow"),
 			Self::OriginParse { label, source } => {
-				write!(f, "primitives-rs: csrf {label} parse: {source}")
+				write!(f, "csrf {label} parse: {source}")
 			}
 			Self::OriginTooLarge { label, actual, max } => {
-				write!(f, "primitives-rs: csrf {label} length {actual}, max {max}")
+				write!(f, "csrf {label} length {actual}, max {max}")
 			}
 			Self::AllowedOriginCountTooLarge { actual, max } => {
-				write!(
-					f,
-					"primitives-rs: csrf allowed-origin count {actual}, max {max}"
-				)
+				write!(f, "csrf allowed-origin count {actual}, max {max}")
 			}
 			Self::OriginMissingHost { label } => {
-				write!(f, "primitives-rs: csrf {label} is missing host")
+				write!(f, "csrf {label} is missing host")
 			}
 			Self::OriginUnsupportedScheme { label, scheme } => {
-				write!(
-					f,
-					"primitives-rs: csrf {label} scheme must be http or https, got {scheme}"
-				)
+				write!(f, "csrf {label} scheme must be http or https, got {scheme}")
 			}
 			Self::OriginContainsNonOriginParts { label } => {
 				write!(
 					f,
-					"primitives-rs: csrf {label} must be an origin without path, query, fragment, username, or password"
+					"csrf {label} must be an origin without path, query, fragment, username, or password"
 				)
 			}
 			Self::DevModeNonLocalhostHost { host } => {
 				write!(
 					f,
-					"primitives-rs: development mode only accepts loopback request authorities, got {host}"
+					"development mode only accepts loopback request authorities, got {host}"
 				)
 			}
 			Self::DevModeDuplicateHostHeader => {
-				write!(
-					f,
-					"primitives-rs: development request has duplicate Host headers"
-				)
+				write!(f, "development request has duplicate Host headers")
 			}
 			Self::DevModeHostHeaderDecode(source) => {
-				write!(f, "primitives-rs: development Host header decode: {source}")
+				write!(f, "development Host header decode: {source}")
 			}
 			Self::DevModeRequestAuthorityMissing => {
-				write!(f, "primitives-rs: development request authority is missing")
+				write!(f, "development request authority is missing")
 			}
 			Self::DevModeInvalidRequestAuthority { label } => {
-				write!(f, "primitives-rs: development {label} authority is invalid")
+				write!(f, "development {label} authority is invalid")
 			}
 			Self::DevModeRequestAuthorityConflict {
 				host_header,
@@ -199,49 +186,38 @@ impl fmt::Display for Error {
 			} => {
 				write!(
 					f,
-					"primitives-rs: development Host header {host_header} conflicts with request URI authority {uri_authority}"
+					"development Host header {host_header} conflicts with request URI authority {uri_authority}"
 				)
 			}
 			Self::HeaderDecode { label, source } => {
-				write!(f, "primitives-rs: csrf {label} header decode: {source}")
+				write!(f, "csrf {label} header decode: {source}")
 			}
 			Self::EmptyHeader { label } => {
-				write!(f, "primitives-rs: csrf {label} header is empty")
+				write!(f, "csrf {label} header is empty")
 			}
 			Self::DuplicateHeader { label } => {
-				write!(
-					f,
-					"primitives-rs: csrf {label} header appeared more than once"
-				)
+				write!(f, "csrf {label} header appeared more than once")
 			}
 			Self::OriginNotAllowed { origin } => {
-				write!(f, "primitives-rs: csrf origin not allowed: {origin}")
+				write!(f, "csrf origin not allowed: {origin}")
 			}
 			Self::OriginAndRefererMissing => {
-				write!(f, "primitives-rs: csrf origin and referer are missing")
+				write!(f, "csrf origin and referer are missing")
 			}
-			Self::EmptyBinding => write!(f, "primitives-rs: csrf binding is empty"),
+			Self::EmptyBinding => write!(f, "csrf binding is empty"),
 			Self::BindingTooLarge { actual, max } => {
-				write!(f, "primitives-rs: csrf binding length {actual}, max {max}")
+				write!(f, "csrf binding length {actual}, max {max}")
 			}
 			Self::SubmittedTokenHeaderDecode(err) => {
-				write!(
-					f,
-					"primitives-rs: csrf submitted token header decode: {err}"
-				)
+				write!(f, "csrf submitted token header decode: {err}")
 			}
 			Self::SubmittedTokenTooLarge { actual, max } => {
-				write!(
-					f,
-					"primitives-rs: csrf submitted token length {actual}, max {max}"
-				)
+				write!(f, "csrf submitted token length {actual}, max {max}")
 			}
-			Self::TokenMissing => write!(f, "primitives-rs: csrf token missing"),
-			Self::TokenMismatch => write!(f, "primitives-rs: csrf token mismatch"),
-			Self::TokenInvalidOrExpired => {
-				write!(f, "primitives-rs: csrf token invalid or expired")
-			}
-			Self::BindingMismatch => write!(f, "primitives-rs: csrf binding mismatch"),
+			Self::TokenMissing => write!(f, "csrf token missing"),
+			Self::TokenMismatch => write!(f, "csrf token mismatch"),
+			Self::TokenInvalidOrExpired => write!(f, "csrf token invalid or expired"),
+			Self::BindingMismatch => write!(f, "csrf binding mismatch"),
 		}
 	}
 }

@@ -5,12 +5,14 @@ use super::records::{HeaderRow, PhysicalStatus, RawDeleteRecords};
 use super::{
 	Observation, PgRawDeleteBatch, RawDeleteLayout, RawDeleteStorageError, RecordDeletionStep,
 };
+use crate::contract::constants::{
+	DB_STATE_STORAGE_RAW_DELETE_ACQUIRE_NATIVE_LABEL as ACQUIRE_NATIVE_LABEL,
+	DB_STATE_STORAGE_RAW_DELETE_ACQUIRE_SOURCE_LABEL as ACQUIRE_SOURCE_LABEL,
+};
 use crate::db::{AuditedSql, AuditedSqlBuilder, PgQualifiedTableName};
 use crate::kv::raw::model::delete::RecordDeleteContention;
 use crate::records::{RecordKey, StateTimestampMicros};
 use std::collections::BTreeSet;
-const ACQUIRE_NATIVE_LABEL: &str = "db.state_storage.raw_delete.acquire_native";
-const ACQUIRE_SOURCE_LABEL: &str = "db.state_storage.raw_delete.acquire_source";
 pub(super) const NULL_HEADER_BODY_SQL: &str = "NULL::pg_catalog.bool";
 pub(super) const NATIVE_HEADER_BODY_SQL: &str =
 	"CASE WHEN h.key IS NOT NULL THEN h.body IS NOT NULL END";
@@ -245,7 +247,8 @@ pub(in crate::kv) fn parse_clock(
 pub(in crate::kv) fn append_clock(sql: &mut AuditedSqlBuilder) {
 	sql.push_text("; SELECT 4::pg_catalog.int8,NULL::pg_catalog.bytea,NULL::pg_catalog.int8,NULL::pg_catalog.bool,NULL::pg_catalog.bool,NULL::pg_catalog.bytea,");
 	sql.push_text(NULL_HEADER_BODY_SQL);
-	sql.push_text(",NULL::pg_catalog.int8,NULL::pg_catalog.int8,NULL::pg_catalog.text,NULL::pg_catalog.bool,NULL::pg_catalog.bool,pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp()) OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8");
+	sql.push_text(",NULL::pg_catalog.int8,NULL::pg_catalog.int8,NULL::pg_catalog.text,NULL::pg_catalog.bool,NULL::pg_catalog.bool,");
+	sql.push_text(crate::contract::constants::PG_CLOCK_TIMESTAMP_UNIX_MICROS_SQL);
 }
 pub(in crate::kv) fn receive_source_untimed(
 	records: &mut RawDeleteRecords,

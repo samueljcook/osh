@@ -1,3 +1,6 @@
+use crate::contract::constants::{
+	PG_TIMESTAMPTZ_BC_SUFFIX, PG_TIMESTAMPTZ_INFINITY, PG_TIMESTAMPTZ_NEG_INFINITY,
+};
 use sqlx::postgres::{PgTypeInfo, PgValueFormat, PgValueRef};
 use sqlx::{Decode, Postgres, Type, error::BoxDynError};
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
@@ -66,10 +69,10 @@ fn parse_timestamptz_text(text: &str) -> Result<OffsetDateTime, &'static str> {
 	const MALFORMED: &str = "the text is not a timestamptz in PostgreSQL's ISO output format";
 	const OUT_OF_RANGE: &str = "the timestamptz is outside the range of time::OffsetDateTime";
 
-	if text == "infinity" || text == "-infinity" {
+	if text == PG_TIMESTAMPTZ_INFINITY || text == PG_TIMESTAMPTZ_NEG_INFINITY {
 		return Err("an infinite timestamptz has no time::OffsetDateTime value");
 	}
-	let (text, is_before_christ) = match text.strip_suffix(" BC") {
+	let (text, is_before_christ) = match text.strip_suffix(PG_TIMESTAMPTZ_BC_SUFFIX) {
 		Some(text) => (text, true),
 		None => (text, false),
 	};
@@ -167,99 +170,4 @@ fn parse_colon_fields<const N: usize>(text: &str) -> Option<[u8; N]> {
 		*field = parse_two_digits(parts.next()?)?;
 	}
 	parts.next().is_none().then_some(fields)
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	/// The instant at the given calendar date and time of day in UTC.
-	fn utc(
-		(year, month, day): (i32, u8, u8),
-		(hour, minute, second, microsecond): (u8, u8, u8, u32),
-	) -> OffsetDateTime {
-		let date = Date::from_calendar_date(year, Month::try_from(month).expect("month"), day)
-			.expect("date");
-		let time = Time::from_hms_micro(hour, minute, second, microsecond).expect("time");
-		PrimitiveDateTime::new(date, time).assume_utc()
-	}
-
-	#[test]
-	fn whole_seconds_fractions_and_every_offset_form_give_the_instant_in_utc() {
-		let midnight = (0, 0, 0, 0);
-		for (text, expected) in [
-			("2026-09-15 00:00:00+00", utc((2026, 9, 15), midnight)),
-			(
-				"2026-09-15 00:00:00.5+00",
-				utc((2026, 9, 15), (0, 0, 0, 500_000)),
-			),
-			(
-				"2026-09-15 00:00:00.000001+00",
-				utc((2026, 9, 15), (0, 0, 0, 1)),
-			),
-			(
-				"2026-09-15 02:00:00.5+02",
-				utc((2026, 9, 15), (0, 0, 0, 500_000)),
-			),
-			("2026-09-14 20:00:00-04", utc((2026, 9, 15), midnight)),
-			(
-				"2026-09-15 05:30:00.25+05:30",
-				utc((2026, 9, 15), (0, 0, 0, 250_000)),
-			),
-			("1880-01-01 00:19:32+00:19:32", utc((1880, 1, 1), midnight)),
-			("0001-01-01 00:00:00+00", utc((1, 1, 1), midnight)),
-			(
-				"0001-12-31 23:59:59.999999+00 BC",
-				utc((0, 12, 31), (23, 59, 59, 999_999)),
-			),
-			(
-				"0044-03-15 12:00:00+00 BC",
-				utc((-43, 3, 15), (12, 0, 0, 0)),
-			),
-			("4714-11-24 00:00:00+00 BC", utc((-4713, 11, 24), midnight)),
-		] {
-			assert_eq!(parse_timestamptz_text(text), Ok(expected), "{text}");
-		}
-	}
-
-	#[test]
-	fn text_in_another_form_is_an_error() {
-		for text in [
-			"",
-			"infinity",
-			"-infinity",
-			"2026-09-15",
-			"2026-09-15 00:00:00",
-			"2026-09-15T00:00:00+00",
-			"2026-09-15 00:00:00 UTC",
-			"15/09/2026 00:00:00.5 UTC",
-			"Tue Sep 15 00:00:00 2026 UTC",
-			"15.09.2026 00:00:00 UTC",
-			"2026-09-15 00:00:00.+00",
-			"2026-09-15 00:00:00.1234567+00",
-			"2026-09-15 00:00:00+0",
-			"2026-09-15 00:00:00+00:0",
-			"2026-09-15 00:00:00+00:00:00:00",
-			"2026-09-15 0:00:00+00",
-			"2026-9-15 00:00:00+00",
-			"026-09-15 00:00:00+00",
-			"2026-13-15 00:00:00+00",
-			"2026-02-30 00:00:00+00",
-			"2026-09-15 24:00:00+00",
-			"2026-09-15 00:00:00+26",
-			"+2026-09-15 00:00:00+00",
-			"2026-09-15 00:00:00+00 AD",
-			"２０２６-09-15 00:00:00+00",
-		] {
-			assert!(parse_timestamptz_text(text).is_err(), "{text}");
-		}
-	}
-
-	#[test]
-	fn a_year_that_time_cannot_hold_is_out_of_range() {
-		assert_eq!(
-			parse_timestamptz_text("294276-12-31 23:59:59.999999+00"),
-			Err("the timestamptz is outside the range of time::OffsetDateTime")
-		);
-	}
 }

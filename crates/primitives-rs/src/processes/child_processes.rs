@@ -10,12 +10,13 @@
 //! remaining processes in the owned group. Unix groups do not contain descendants
 //! that deliberately change their group or session. Windows groups use job objects.
 //!
-//! A Tokio runtime with I/O and time enabled must be active. Unix exit observation
-//! installs Tokio's process-wide SIGCHLD handler. Applications must not reap these
-//! children themselves. Unix cleanup retains the unreaped child until the final
-//! group signal, so a reused process ID cannot receive that signal. Each Unix child
-//! has a dedicated OS thread that reaps it, from before the child starts until the
-//! child is reaped, so a thread or process limit can make spawning fail with an I/O
+//! A Tokio runtime with I/O and time enabled must be active. Each Unix child
+//! has a dedicated OS thread that observes exit without reaping (`waitid` with
+//! `WNOWAIT`) and then reaps the child after the final group signal, so Unix
+//! exit observation neither installs a process-wide `SIGCHLD` handler nor
+//! depends on Unix signal wakeup sockets, and a reused process ID cannot
+//! receive the final group signal. Applications must not reap these children
+//! themselves. A thread or process limit can make spawning fail with an I/O
 //! error before the child starts.
 //!
 //! Native arguments are passed without shell parsing. To run a shell program,

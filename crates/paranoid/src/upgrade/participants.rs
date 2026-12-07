@@ -118,6 +118,14 @@ pub(crate) struct PgNativeUpgradeParticipants {
 	config: PgNativeUpgradeParticipantsConfig,
 }
 
+struct LockedExclusiveControl<'a, 'tx> {
+	physical: control_lock::PgParticipantControlLock<'a, 'tx>,
+	current: InstallationControlState,
+	route: InstallationStorageRoute,
+	parsed_backend: PgBackendRegistration,
+	origin: crate::upgrade::work::UpgradeSourceOrigin,
+}
+
 impl PgNativeUpgradeParticipants {
 	pub(crate) fn new(
 		config: PgNativeUpgradeParticipantsConfig,
@@ -198,38 +206,76 @@ impl PgNativeUpgradeParticipants {
 		),
 		NativeUpgradeParticipantsError,
 	> {
-		let decoded = self
-			.config
-			.administration
-			.control_component()
-			.decode_record(self.config.control_storage.identity(), snapshot)?
-			.ok_or(NativeUpgradeParticipantsError::ControlAbsent)?;
-		let declaration = self.config.administration.declaration();
-		let policy = decoded
-			.state()
-			.component(declaration.identifier())
-			.ok_or(NativeUpgradeParticipantsError::AdministrativePolicyAbsent)?;
-		let administration = declaration.bind(policy)?;
-		self.config
-			.administration
-			.require_bound_policy(&administration)?;
-		let schema =
-			administration.bind_schema(self.config.administration.control_component().schema())?;
-		self.config
-			.administration
-			.control_component()
-			.require_bound_reader(&decoded, &schema)?;
-		let registration = self
-			.config
-			.installation_binding
-			.verify_control_with_registration(
-				decoded.state(),
-				source_phase,
-				&administration
-					.bind_schema(self.config.administration.backend_schema().schema())?,
-			)?;
-		let (route, backend) = registration.into_parts();
-		Ok((decoded, route, backend))
+		use super::observation::{ControlDecodeError, decode_control_observation};
+		let observed = decode_control_observation(
+			&self.config.administration,
+			&self.config.control_storage,
+			&self.config.installation_binding,
+			snapshot,
+			source_phase,
+		)
+		.map_err(|error| match error {
+			ControlDecodeError::ControlAbsent => NativeUpgradeParticipantsError::ControlAbsent,
+			ControlDecodeError::AdministrativePolicyAbsent => {
+				NativeUpgradeParticipantsError::AdministrativePolicyAbsent
+			}
+			ControlDecodeError::Control(error) => error.into(),
+			ControlDecodeError::Contract(error) => error.into(),
+			ControlDecodeError::Administration(error) => error.into(),
+			ControlDecodeError::InstallationBinding(error) => error.into(),
+		})?;
+		Ok((observed.decoded, observed.route, observed.backend))
+	}
+
+	async fn pin_and_lock_exclusive<'a, 'tx>(
+		&'a self,
+		tx: &'a mut WriteTx<'tx>,
+	) -> Result<
+		(
+			Option<NativeSourceGatePhase>,
+			control_lock::PgParticipantControlLock<'a, 'tx>,
+		),
+		NativeUpgradeParticipantsError,
+	> {
+		let pin_deadline = crate::upgrade::wait::deadline_after_positive_wait(
+			self.config.control_pin_wait_timeout,
+			NativeUpgradeParticipantsError::InvalidControlPinWaitTimeout,
+		)?;
+		let interruption = tx.statement_interruption_marker();
+		tokio::time::timeout_at(crate::upgrade::wait::tokio_instant(pin_deadline), async {
+			let source_phase = self
+				.config
+				.installation_binding
+				.pin_source_if_present(tx)
+				.await?;
+			let physical = self
+				.config
+				.control_storage
+				.lock_exclusive_for_participant_work(tx, self.config.conflict_attempts)
+				.await?;
+			Ok::<_, NativeUpgradeParticipantsError>((source_phase, physical))
+		})
+		.await
+		.map_err(|_| {
+			interruption.mark_interrupted();
+			NativeUpgradeParticipantsError::ControlPinWaitElapsed
+		})?
+	}
+
+	async fn lock_exclusive_control<'a, 'tx>(
+		&'a self,
+		tx: &'a mut WriteTx<'tx>,
+	) -> Result<LockedExclusiveControl<'a, 'tx>, NativeUpgradeParticipantsError> {
+		let (source_phase, physical) = self.pin_and_lock_exclusive(tx).await?;
+		let (decoded, route, parsed_backend) =
+			self.decode_control_with_registration(physical.snapshot(), source_phase)?;
+		Ok(LockedExclusiveControl {
+			physical,
+			current: decoded.into_state(),
+			origin: crate::upgrade::work::UpgradeSourceOrigin::from_route(route),
+			route,
+			parsed_backend,
+		})
 	}
 
 	/// Diagnostic inspection does not bind a pending request identity or base generation.
@@ -243,13 +289,28 @@ impl PgNativeUpgradeParticipants {
 		let mut tx = self
 			.config
 			.control_pool
-			.begin_labeled_transaction("db.native_upgrade_participants.inspect_and_fence")
+			.begin_labeled_transaction(
+				crate::contract::constants::DB_NATIVE_UPGRADE_PARTICIPANTS_INSPECT_AND_FENCE_LABEL,
+			)
 			.await
 			.map_err(NativeUpgradeParticipantsError::Begin)?;
 		let outcome = self
 			.inspect_in_transaction(&mut tx, candidate, budget)
 			.await;
-		finish_transaction(tx, outcome).await
+		let result = crate::db::finish_pool_owned_write_transaction_and_preserve_rollback_error(
+			crate::contract::constants::DB_NATIVE_UPGRADE_PARTICIPANTS_FINISH_LABEL,
+			tx,
+			outcome,
+			NativeUpgradeParticipantsError::Commit,
+			|operation, rollback| NativeUpgradeParticipantsError::RollbackFailed {
+				operation_error: Box::new(operation),
+				rollback_error: rollback,
+			},
+		)
+		.await?;
+		Ok(CommittedParticipantInspection {
+			expired_fenced_count: result.expired_fenced_count,
+		})
 	}
 
 	async fn inspect_in_transaction(
@@ -317,26 +378,6 @@ impl PgNativeUpgradeParticipants {
 				},
 			)?)
 	}
-}
-
-async fn finish_transaction(
-	tx: WriteTx<'_>,
-	outcome: Result<ParticipantInspectionSummary, NativeUpgradeParticipantsError>,
-) -> Result<CommittedParticipantInspection, NativeUpgradeParticipantsError> {
-	let result = crate::db::finish_pool_owned_write_transaction_and_preserve_rollback_error(
-		"db.native_upgrade_participants.finish",
-		tx,
-		outcome,
-		NativeUpgradeParticipantsError::Commit,
-		|_, operation, rollback| NativeUpgradeParticipantsError::RollbackFailed {
-			operation_error: Box::new(operation),
-			rollback_error: rollback,
-		},
-	)
-	.await?;
-	Ok(CommittedParticipantInspection {
-		expired_fenced_count: result.expired_fenced_count,
-	})
 }
 
 /// Typed errors expose no participant keys, private capabilities, or encoded records.

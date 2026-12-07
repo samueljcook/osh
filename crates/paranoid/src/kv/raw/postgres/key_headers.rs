@@ -13,7 +13,7 @@ use super::{
 	owned_portable_query_as,
 };
 
-const READ_KEY_HEADERS_LABEL: &str = "db.state_storage.read_key_headers";
+use crate::contract::constants::DB_STATE_STORAGE_READ_KEY_HEADERS_LABEL as READ_KEY_HEADERS_LABEL;
 type HeaderRow = (
 	Option<Bytea>,
 	Option<Bytea>,

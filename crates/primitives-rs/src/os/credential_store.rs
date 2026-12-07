@@ -62,10 +62,9 @@ use no_backend as platform;
 
 use zeroize::Zeroizing;
 
+use crate::contract::CREDENTIAL_STORE_RECORD_PREFIX as RECORD_PREFIX;
 use crate::encoding::binary_to_text::{ByteEncoding, DecodeError, DecodeOptions};
 use crate::secret_bytes::SecretBytes;
-
-const RECORD_PREFIX: &str = "primitives-rs:credential:v1:";
 
 /// An explicit OS backend. Entries retain shared ownership of their backend.
 pub struct Store {
@@ -161,15 +160,9 @@ impl Entry {
 		if secret.len() > self.max_secret_size {
 			return Err(Error::SecretTooLarge);
 		}
-		let remainder_chars = match secret.len() % 3 {
-			0 => 0,
-			1 => 2,
-			_ => 3,
-		};
-		let encoded_len = (secret.len() / 3)
-			.checked_mul(4)
-			.and_then(|full| full.checked_add(remainder_chars))
-			.ok_or(Error::AllocationFailed)?;
+		let encoded_len =
+			crate::encoding::binary_to_text::base64_unpadded_encoded_len(secret.len())
+				.ok_or(Error::AllocationFailed)?;
 		let size = RECORD_PREFIX
 			.len()
 			.checked_add(encoded_len)

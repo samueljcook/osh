@@ -11,8 +11,8 @@ use std::num::NonZeroU32;
 
 use crate::db::bytea::Bytea;
 use crate::db::{
-	AuditedSql, DatabaseError, DatabaseOperationKind, SchemaError, Tx, WriteTx,
-	owned_portable_query_as,
+	AuditedSql, AuditedSqlBuilder, DatabaseError, DatabaseOperationKind, PgQualifiedTableName,
+	SchemaError, Tx, WriteTx, owned_portable_query_as,
 };
 use crate::records::postgres::{
 	PgPinnedControlRowLock, PgPointStorage, StateMutationCompletion, StateStorageError,
@@ -20,12 +20,50 @@ use crate::records::postgres::{
 };
 use crate::records::{EncodedRecord, PointRecordRead, RecordIdentity, StateTimestampMicros};
 
-const READ_PINNED_SHARED_LABEL: &str = "db.state_storage.control.read_pinned_shared";
-const READ_PINNED_SHARED_WITH_POINT_LABEL: &str =
-	"db.state_storage.control.read_pinned_shared_with_point";
-const READ_PINNED_EXCLUSIVE_LABEL: &str = "db.state_storage.control.read_pinned_exclusive";
-const LOCK_EXCLUSIVE_LABEL: &str = "db.state_storage.control.lock_exclusive";
-const LOCK_PROGRESS_LABEL: &str = "db.state_storage.control.lock_progress";
+use crate::contract::constants::{
+	DB_STATE_STORAGE_CONTROL_LOCK_EXCLUSIVE_LABEL as LOCK_EXCLUSIVE_LABEL,
+	DB_STATE_STORAGE_CONTROL_LOCK_PROGRESS_LABEL as LOCK_PROGRESS_LABEL,
+	DB_STATE_STORAGE_CONTROL_READ_PINNED_EXCLUSIVE_LABEL as READ_PINNED_EXCLUSIVE_LABEL,
+	DB_STATE_STORAGE_CONTROL_READ_PINNED_SHARED_LABEL as READ_PINNED_SHARED_LABEL,
+	DB_STATE_STORAGE_CONTROL_READ_PINNED_SHARED_WITH_POINT_LABEL as READ_PINNED_SHARED_WITH_POINT_LABEL,
+	PG_CLOCK_TIMESTAMP_UNIX_MICROS_SQL, PG_ISOLATION_READ_COMMITTED,
+};
+
+fn build_control_pin_read_sql(table: &PgQualifiedTableName, lock_mode: &'static str) -> AuditedSql {
+	let mut sql = AuditedSqlBuilder::new();
+	sql.push_text("LOCK TABLE ONLY ");
+	sql.push_argument(table);
+	sql.push_text(" IN ");
+	sql.push_text(lock_mode);
+	sql.push_text(
+		" MODE;\nSELECT record.body, record.expires_at, record.updated_at, \
+		 record.index_fields::pg_catalog.text, record.namespace IS NOT NULL, ",
+	);
+	sql.push_text(PG_CLOCK_TIMESTAMP_UNIX_MICROS_SQL);
+	sql.push_text(
+		", pg_catalog.current_setting('transaction_isolation') \
+		 FROM (SELECT 1) observation LEFT JOIN ONLY ",
+	);
+	sql.push_argument(table);
+	sql.push_text(
+		" record ON record.namespace OPERATOR(pg_catalog.=) $1 \
+		 AND record.key OPERATOR(pg_catalog.=) $2 LIMIT 2",
+	);
+	sql.finish()
+}
+
+fn build_control_pin_acquisition_sql(
+	table: &PgQualifiedTableName,
+	lock_mode: &'static str,
+) -> AuditedSql {
+	let mut sql = AuditedSqlBuilder::new();
+	sql.push_text("LOCK TABLE ONLY ");
+	sql.push_argument(table);
+	sql.push_text(" IN ");
+	sql.push_text(lock_mode);
+	sql.push_text(" MODE; SELECT pg_catalog.current_setting('transaction_isolation')");
+	sql.finish()
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ControlAcquisitionPin {
@@ -170,48 +208,11 @@ impl PgControlStorage {
 	/// The relation is dedicated to control; effective changes use exclusive pins and pending-work
 	/// status updates use the restricted shared-pin progress boundary.
 	pub(crate) fn new(storage: PgPointStorage, identity: RecordIdentity) -> Self {
-		let shared = crate::audited_sql!(
-			r#"
-LOCK TABLE ONLY {table} IN ACCESS SHARE MODE;
-SELECT record.body, record.expires_at, record.updated_at,
-    record.index_fields::pg_catalog.text, record.namespace IS NOT NULL,
-    pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp())
-        OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8,
-    pg_catalog.current_setting('transaction_isolation')
-FROM (SELECT 1) observation
-LEFT JOIN ONLY {table} record
-    ON record.namespace OPERATOR(pg_catalog.=) $1
-   AND record.key OPERATOR(pg_catalog.=) $2
-LIMIT 2
-"#,
-			table = storage.table()
-		);
-		let exclusive = crate::audited_sql!(
-			r#"
-LOCK TABLE ONLY {table} IN ACCESS EXCLUSIVE MODE;
-SELECT record.body, record.expires_at, record.updated_at,
-    record.index_fields::pg_catalog.text, record.namespace IS NOT NULL,
-    pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp())
-        OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8,
-    pg_catalog.current_setting('transaction_isolation')
-FROM (SELECT 1) observation
-LEFT JOIN ONLY {table} record
-    ON record.namespace OPERATOR(pg_catalog.=) $1
-   AND record.key OPERATOR(pg_catalog.=) $2
-LIMIT 2
-"#,
-			table = storage.table()
-		);
-		let exclusive_acquisition = crate::audited_sql!(
-			"LOCK TABLE ONLY {table} IN ACCESS EXCLUSIVE MODE; \
-             SELECT pg_catalog.current_setting('transaction_isolation')",
-			table = storage.table()
-		);
-		let shared_acquisition = crate::audited_sql!(
-			"LOCK TABLE ONLY {table} IN ACCESS SHARE MODE; \
-             SELECT pg_catalog.current_setting('transaction_isolation')",
-			table = storage.table()
-		);
+		let table = storage.table();
+		let shared = build_control_pin_read_sql(table, "ACCESS SHARE");
+		let exclusive = build_control_pin_read_sql(table, "ACCESS EXCLUSIVE");
+		let exclusive_acquisition = build_control_pin_acquisition_sql(table, "ACCESS EXCLUSIVE");
+		let shared_acquisition = build_control_pin_acquisition_sql(table, "ACCESS SHARE");
 		Self {
 			native: storage,
 			identity,
@@ -314,7 +315,7 @@ LIMIT 2
 			.map_err(|error| error.with_operation_label(operation))?;
 		let [(isolation,)] = <[(String,); 1]>::try_from(rows)
 			.map_err(|_| ControlPinError::UnexpectedObservationCount)?;
-		if isolation != "read committed" {
+		if isolation != PG_ISOLATION_READ_COMMITTED {
 			return Err(ControlPinError::UnsupportedIsolation);
 		}
 		let point = self
@@ -368,7 +369,7 @@ FROM observed
 
 "#,
 			control = self.native.table(),
-			point_table = point_storage.table()
+			point_table = point_storage.table(),
 		);
 		PgSharedPinWithPoint { query, point }
 	}
@@ -504,7 +505,7 @@ FROM observed
 			.map_err(|_| ControlPinError::UnexpectedObservationCount)?;
 		let (body, expires_at, updated_at, index_fields, exists, observed_at, isolation) = row;
 		// An older transaction snapshot can predate a generation change that finished during the wait.
-		if isolation != "read committed" {
+		if isolation != PG_ISOLATION_READ_COMMITTED {
 			return Err(ControlPinError::UnsupportedIsolation);
 		}
 		let record = if exists {

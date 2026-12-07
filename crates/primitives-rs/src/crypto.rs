@@ -31,7 +31,7 @@
 //! [`primitives_rs::random::secure_bytes`] and [`primitives_rs::secret_bytes`] also provide entropy and
 //! secret buffers without requiring encryption.
 //!
-//! Browser WASM consumers must enable `getrandom` 0.3's `wasm_js` feature in
+//! Browser WASM consumers must enable `getrandom` 0.4's `wasm_js` feature in
 //! their application manifest. That backend uses Web Crypto; this crate does not
 //! select a JavaScript backend for native consumers.
 //!
@@ -483,9 +483,8 @@ impl Key32 {
 	/// Explicitly exposes this key as its canonical unpadded URL-safe Base64
 	/// text.
 	pub fn expose_secret_as_base64url_text(&self) -> SecretString {
-		ByteEncoding::Base64UrlUnpadded
-			.encode(self.as_bytes())
-			.into()
+		let mut encoded = ByteEncoding::Base64UrlUnpadded.encode_zeroizing(self.as_bytes());
+		SecretString::from(std::mem::take(&mut *encoded))
 	}
 
 	/// Returns this key as raw bytes.

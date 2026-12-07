@@ -21,6 +21,7 @@ pub use primitives_rs::html::{AttrValue, Child as HeadChild, El as HeadEl};
 pub(crate) use primitives_rs::html::{Attrs as AttrSettings, PreparedEl};
 use std::collections::HashMap;
 use std::fmt;
+use vorma_path_wire::contract::{RAW_HTML_MARKER_END, RAW_HTML_MARKER_START};
 
 /// One contribution to the head, as a result's `head_items` method returns
 /// it: what one call of `add_head_el`, `remove_head_el`, or
@@ -41,7 +42,7 @@ pub enum HeadItem {
 	/// item as the comment `<!--vorma-raw:KEY-->`, the markup unchanged, and
 	/// the comment `<!--/vorma-raw:KEY-->`, with nothing between the comments
 	/// and the markup, and a navigation payload carries the item as
-	/// `{"raw_html": "…", "key": "KEY"}`. The browser client recognizes the
+	/// `{"rawHtml": "…", "key": "KEY"}`. The browser client recognizes the
 	/// item by its key because a script in the markup can change the markup
 	/// in the browser's DOM.
 	DangerousRawHtml(String),
@@ -91,13 +92,15 @@ pub enum HeadReplacement {
 	LatestContribution,
 }
 
-/// One head identity in addition to the built-in identities. Structured
-/// elements with this tag and matching attributes occupy one position, and
-/// the rule's [`HeadReplacement`] says what a later element replaces there.
+/// One application head identity evaluated before the built-in identities.
+/// Structured elements with this tag and matching attributes occupy one
+/// position, and the rule's [`HeadReplacement`] says what a later element
+/// replaces there. Application rules run first so that an application can
+/// override any built-in identity.
 ///
 /// A handler removes an identity's elements with `remove_head_el`, which
-/// accepts only an element that matches a built-in identity or one of these
-/// rules.
+/// accepts only an element that matches an application rule or a built-in
+/// identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub struct HeadDedupeRule {
@@ -299,17 +302,13 @@ fn prepare_removal(
 	Ok(prepared)
 }
 
-pub(crate) fn render_el(el: &PreparedEl) -> String {
-	el.render()
-}
-
 /// A raw head HTML item is written between two comments that carry its key.
 pub(crate) fn render_head_item(item: &PreparedHeadItem) -> String {
 	match item {
-		PreparedHeadItem::El(el) => render_el(el),
+		PreparedHeadItem::El(el) => el.render(),
 		PreparedHeadItem::RawHtml(html) => {
 			let key = create_raw_head_html_key(html);
-			format!("<!--vorma-raw:{key}-->{html}<!--/vorma-raw:{key}-->")
+			format!("<!--{RAW_HTML_MARKER_START}{key}-->{html}<!--{RAW_HTML_MARKER_END}{key}-->")
 		}
 	}
 }
@@ -320,13 +319,10 @@ pub(crate) fn create_raw_head_html_key(html: &str) -> String {
 	blake3::hash(html.as_bytes()).to_hex()[..32].to_owned()
 }
 
-/// The deduplicated head: the title, the meta elements, and every other item
-/// in order.
+/// The deduplicated head items in authored order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PreparedHead {
-	pub(crate) title: Option<PreparedEl>,
-	pub(crate) meta: Vec<PreparedEl>,
-	pub(crate) rest: Vec<PreparedHeadItem>,
+	pub(crate) items: Vec<PreparedHeadItem>,
 }
 
 struct CompiledHeadRule {
@@ -335,18 +331,28 @@ struct CompiledHeadRule {
 	attrs: Vec<(String, AttrMatch)>,
 }
 
-/// The built-in head identities followed by the application's rules, by tag.
+/// The application's head identities followed by the built-in identities, by tag.
 pub(crate) struct HeadRules(HashMap<String, Vec<CompiledHeadRule>>);
 
 fn built_in_head_rules() -> Vec<HeadDedupeRule> {
 	use HeadReplacement::{LatestContribution, LatestEl};
 	let mut rules = vec![HeadDedupeRule::new("title", LatestEl)];
-	for name in ["description", "viewport", "robots"] {
+	for name in [
+		"description",
+		"viewport",
+		"robots",
+		"color-scheme",
+		"referrer",
+	] {
 		rules.push(
 			HeadDedupeRule::new("meta", LatestEl)
 				.set_attr("name", AttrMatch::Exact(name.to_owned())),
 		);
 	}
+	rules.push(
+		HeadDedupeRule::new("meta", LatestContribution)
+			.set_attr("name", AttrMatch::Exact("theme-color".to_owned())),
+	);
 	rules.push(HeadDedupeRule::new("meta", LatestEl).set_attr("charset", AttrMatch::Wildcard));
 	rules.push(
 		HeadDedupeRule::new("link", LatestContribution)
@@ -396,13 +402,15 @@ enum HeadSlot {
 }
 
 impl HeadRules {
-	/// Compiles the built-in rules and then the application's, preserving
-	/// priority within each tag.
+	/// Compiles the application's rules and then the built-in rules, preserving
+	/// priority within each tag so that application rules can override built-in
+	/// rules.
 	pub(crate) fn new(application_rules: &[HeadDedupeRule]) -> Self {
 		let mut by_tag: HashMap<String, Vec<CompiledHeadRule>> = HashMap::new();
-		let rules = built_in_head_rules()
-			.into_iter()
-			.chain(application_rules.iter().cloned());
+		let rules = application_rules
+			.iter()
+			.cloned()
+			.chain(built_in_head_rules());
 		for (priority, rule) in rules.enumerate() {
 			by_tag
 				.entry(rule.tag.to_ascii_lowercase())
@@ -434,7 +442,7 @@ impl HeadRules {
 		})
 	}
 
-	/// Applies the head changes in order, then classifies the result.
+	/// Applies the head changes in order and preserves authored order.
 	///
 	/// A structured element takes the position of its identity. A
 	/// `LatestEl` identity holds one element, which a later element
@@ -508,22 +516,17 @@ impl HeadRules {
 				}
 			}
 		}
-		let mut head = PreparedHead::default();
-		let items = slots.into_iter().flat_map(|slot| match slot {
-			HeadSlot::Raw(html) => vec![PreparedHeadItem::RawHtml(html)],
-			HeadSlot::Identity(IdentitySlot::Occupied { els, .. }) => {
-				els.into_iter().map(PreparedHeadItem::El).collect()
-			}
-			HeadSlot::Identity(IdentitySlot::Vacant) => Vec::new(),
-		});
-		for item in items {
-			match item {
-				PreparedHeadItem::El(el) if el.tag() == "title" => head.title = Some(el),
-				PreparedHeadItem::El(el) if el.tag() == "meta" => head.meta.push(el),
-				item => head.rest.push(item),
-			}
-		}
-		head
+		let items = slots
+			.into_iter()
+			.flat_map(|slot| match slot {
+				HeadSlot::Raw(html) => vec![PreparedHeadItem::RawHtml(html)],
+				HeadSlot::Identity(IdentitySlot::Occupied { els, .. }) => {
+					els.into_iter().map(PreparedHeadItem::El).collect()
+				}
+				HeadSlot::Identity(IdentitySlot::Vacant) => Vec::new(),
+			})
+			.collect();
+		PreparedHead { items }
 	}
 }
 

@@ -13,7 +13,7 @@ use crate::records::postgres::reservation_cleanup::{
 	append_native_reservation_cleanup, write_selected_slot_record,
 };
 
-const CLEANUP_LABEL: &str = "db.state_storage.record_slot.cleanup";
+use crate::contract::constants::DB_STATE_STORAGE_RECORD_SLOT_CLEANUP_LABEL as CLEANUP_LABEL;
 type CleanupRow = (i64, Bytea, Bytea);
 
 struct PreparedCleanup {

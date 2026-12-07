@@ -57,7 +57,7 @@ impl PgNativeUpgradeRequests {
 		let registration = request.enrollment.prepare_transaction()?;
 		let work = run_registered_transaction_write(
 			&self.config.control_pool,
-			"db.native_upgrade_requests.cancel_pending_work",
+			crate::contract::constants::DB_NATIVE_UPGRADE_REQUESTS_CANCEL_PENDING_WORK_LABEL,
 			registration,
 			async |tx| {
 				request.enrollment.require_transaction(tx)?;

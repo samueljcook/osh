@@ -1,8 +1,8 @@
 //! One same-registry task owns delivery, exact outcome accounting and physical reconciliation.
 
 use super::delivery::{
-	CallerDelivery, DeliveryAcknowledgement, InitialDelivery, InitialDeliveryState,
-	NativeThrottlerClient, NativeThrottlerPendingDelivery, NativeThrottlerStartResult,
+	CallerDelivery, InitialDelivery, NativeThrottlerClient, NativeThrottlerPendingDelivery,
+	NativeThrottlerStartResult,
 };
 use super::options::NativeThrottlerProbeHeartbeatPolicy;
 use super::{
@@ -350,11 +350,7 @@ impl PgNativeThrottler {
 			work: owner.id(),
 		});
 		let (sender, receiver) = oneshot::channel();
-		let pending = NativeThrottlerPendingDelivery {
-			receiver,
-			shared: Arc::clone(&shared),
-			acknowledgement: DeliveryAcknowledgement::Awaiting,
-		};
+		let pending = NativeThrottlerPendingDelivery::new(receiver, Arc::clone(&shared));
 		let handle = self.clone();
 		owner.spawn_owned_task(
 			&self.bindings.originating_runtime,
@@ -430,10 +426,7 @@ impl Driver {
 			Err(error) => Err(error),
 		};
 		let acquired = matches!(&value, Ok(NativeThrottlerStartResult::Acquired(_)));
-		let _ = response.send(InitialDelivery {
-			state: InitialDeliveryState::Queued(value),
-			shared: Arc::clone(&self.shared),
-		});
+		let _ = response.send(InitialDelivery::new(value, Arc::clone(&self.shared)));
 		if acquired {
 			let bounds = *self
 				.shared
@@ -567,10 +560,7 @@ impl Driver {
 					let result = match result {
 						Ok(permit) => {
 							state.phase = DriverPhase::CallerQueued { bounds, permit };
-							Ok(CallerDelivery {
-								shared: Arc::clone(&self.shared),
-								acknowledgement: DeliveryAcknowledgement::Awaiting,
-							})
+							Ok(CallerDelivery::new(Arc::clone(&self.shared)))
 						}
 						Err(error) => {
 							state.phase = DriverPhase::Closing {
@@ -733,13 +723,13 @@ impl Driver {
 	}
 	async fn finish_accounting(&mut self) {
 		let timing = &self.operation.bindings().driver_timing;
-		let outcome_retry = timing.outcome_retry_interval;
-		let cleanup_retry = timing.cleanup_retry_interval;
-		let proof_retry = timing.physical_proof_retry_interval;
+		let outcome_retry = timing.outcome_retry_interval();
+		let cleanup_retry = timing.cleanup_retry_interval();
+		let proof_retry = timing.physical_proof_retry_interval();
 		let budget = if self.operation.has_pending_outcome() {
-			timing.max_consecutive_outcome_failures.get()
+			timing.max_consecutive_outcome_failures().get()
 		} else {
-			timing.max_consecutive_cleanup_failures.get()
+			timing.max_consecutive_cleanup_failures().get()
 		};
 		let mut failed = 0usize;
 		loop {

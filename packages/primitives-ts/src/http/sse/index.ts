@@ -1,16 +1,23 @@
-/** Bounded SSE parsing and a pull-driven Fetch client. */
-export type { SseEvent } from "./event.ts";
+/** Bounded SSE parsing and a pull-driven Effect Fetch stream. */
 export {
 	createSseParser,
+	type SseEvent,
 	type SseParser,
 	type SseFrame,
 	type SseParseError,
 } from "./parser.ts";
 export {
-	createSseConnection,
-	type SseConnection,
-	type SseClientOptions,
+	createSseStream,
+	SseContentTypeError,
+	SseFrameTooLargeError,
+	SseHttpStatusError,
+	SseMissingBodyError,
+	SseOptionsError,
+	SseReconnectExhaustedError,
+	SseTimeoutError,
+	SseTransportError,
 	type SseClientError,
-	type SseOptionsError,
+	type SseClientOptions,
 	type SseConnectionState,
+	type SseReconnectPolicy,
 } from "./client.ts";

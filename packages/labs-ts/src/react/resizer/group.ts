@@ -1,15 +1,13 @@
-import {
-	createObservableValue,
-	type ObservableValue,
-} from "primitives-ts/observable-values";
-import {
-	createErrorResult,
-	createSuccessResult,
-	type Result,
-} from "primitives-ts/results";
+import * as Result from "effect/Result";
+import { createObservableValue } from "primitives-ts/observable-values";
+import type { ObservableValue } from "primitives-ts/observable-values";
 import type { CSSProperties } from "react";
+import { KEYBOARD_STEPS, MAX_TIMER_MILLIS } from "./contract.ts";
 
+/** Edge of a resizable region that carries the resize handle. */
 export type ResizeEdge = "left" | "right" | "top" | "bottom";
+
+/** Corner where two perpendicular resizable regions meet. */
 export type ResizeCorner =
 	| "top-left"
 	| "top-right"
@@ -19,6 +17,7 @@ export type ResizeCorner =
 /** Reports an invalid numeric option; creation creates no group or region when it fails. */
 export type ResizeConfigError = {
 	readonly kind: "invalid-option";
+	/** Name of the option that failed numeric validation. */
 	readonly option:
 		| "handleSize"
 		| "grabAreaExtension"
@@ -27,19 +26,16 @@ export type ResizeConfigError = {
 		| "maximumSize"
 		| "initialSize"
 		| "collapsedSize";
+	/** Invalid numeric value that the caller supplied. */
 	readonly value: number;
 };
 
 /** Reports a non-finite size update; the region retains its previous size. */
 export type ResizeSizeError = {
 	readonly kind: "invalid-size";
+	/** Non-finite size value that the caller passed to the setter. */
 	readonly size: number;
 };
-
-const FINE_KEYBOARD_STEP_FRACTION = 0.02;
-const COARSE_KEYBOARD_STEP_FRACTION = 0.1;
-const UNBOUNDED_FINE_KEYBOARD_STEP_PIXELS = 10;
-const UNBOUNDED_COARSE_KEYBOARD_STEP_PIXELS = 50;
 
 function createResizeValue<Value>(initialValue: Value): ObservableValue<Value> {
 	return createObservableValue({
@@ -61,27 +57,36 @@ type ResizeAppearance = {
 	dragStyle: CSSProperties;
 };
 
+/** Options for creating a coordinated resize group. */
 export type ResizeGroupOptions = {
 	/** Specifies the handle thickness in CSS pixels as a positive, finite number. */
 	handleSize: number;
 	/** Specifies the grab-area extension in CSS pixels on each side of the handle as a nonnegative, finite number. */
 	grabAreaExtension: number;
+	/** Controls whether the group applies a resize cursor style during hover and drag interactions. */
 	shouldSetCursorStyle: boolean;
 	/** Specifies the hover delay as a finite duration from zero through 2,147,483,647 milliseconds. */
 	hoverDelayMillis: number;
+	/** Optional inline CSS properties applied to visible handles while hovered. */
 	hoverStyle?: CSSProperties;
+	/** Optional inline CSS properties applied to visible handles during an active drag. */
 	dragStyle?: CSSProperties;
 };
 
+/** Collapse behavior configuration for a resizable region. */
 export type ResizableRegionCollapseOption =
+	/** Region stays within its expanded minimum and maximum bounds and cannot collapse. */
 	| { readonly kind: "fixed" }
+	/** Region can collapse to `collapsedSize` and restore to its prior expanded size. */
 	| {
 			readonly kind: "collapsible";
-			/** Specifies the collapsed size in CSS pixels as a finite, nonnegative number at most `minimumSize`. */
+			/** Specifies the collapsed size in CSS pixels as a finite, nonnegative number less than `minimumSize`. */
 			readonly collapsedSize: number;
 	  };
 
+/** Options for creating a resizable region within a resize group. */
 export type ResizableRegionOptions = {
+	/** Edge of the region that owns the resize handle. */
 	edge: ResizeEdge;
 	/** Specifies the initial size in CSS pixels as a finite number, which creation clamps to the region's bounds. */
 	initialSize: number;
@@ -91,25 +96,33 @@ export type ResizableRegionOptions = {
 	maximumSize: number;
 	/** Controls whether the region is fixed or can collapse to `collapsedSize` via `Enter`, `Home`, or double-click. Omitting this option creates a fixed region. */
 	collapse?: ResizableRegionCollapseOption;
+	/** Optional per-region override for handle thickness in CSS pixels. */
 	handleSize?: number;
+	/** Optional per-region override for grab-area extension in CSS pixels on each side of the handle. */
 	grabAreaExtension?: number;
+	/** Optional per-region override controlling whether hover and drag set the resize cursor style. */
 	shouldSetCursorStyle?: boolean;
+	/** Optional per-region override for inline CSS properties applied while hovered. */
 	hoverStyle?: CSSProperties;
+	/** Optional per-region override for inline CSS properties applied during an active drag. */
 	dragStyle?: CSSProperties;
 };
 
 declare const resizableRegionDefTypeId: unique symbol;
 
+/** Opaque handle identifying a resizable region registered in a resize group. */
 export type ResizableRegionDef = {
 	readonly [resizableRegionDefTypeId]: true;
+	/** Edge of the region that owns the resize handle. */
 	readonly edge: ResizeEdge;
 };
 
+/** Coordinated group that creates resizable regions and shares hover and drag interaction state. */
 export type ResizeGroup = {
 	/** Creates an independent region with copied group appearance and explicit size bounds. */
 	createResizableRegion(
 		options: ResizableRegionOptions,
-	): Result<ResizableRegionDef, ResizeConfigError>;
+	): Result.Result<ResizableRegionDef, ResizeConfigError>;
 };
 
 export type InteractionTarget = {
@@ -184,6 +197,7 @@ type DragState = {
 		state: ResizableRegionState;
 		startCoordinate: number;
 		startSize: number;
+		restoreSizeOnCollapse: number;
 	}>;
 };
 
@@ -250,11 +264,12 @@ function expandRegion(state: ResizableRegionState, size: number): void {
 function collapseRegion(
 	state: ResizableRegionState,
 	policy: Extract<RegionCollapsePolicy, { kind: "collapsible" }>,
+	restoreSizeOverride?: number,
 ): void {
 	if (policy.expansion.kind === "expanded") {
 		policy.expansion = {
 			kind: "collapsed",
-			restoreSize: state.sizeValue.getValue(),
+			restoreSize: restoreSizeOverride ?? state.sizeValue.getValue(),
 		};
 	}
 	state.sizeValue.setValue(policy.collapsedSize);
@@ -264,10 +279,12 @@ export function applyRegionSizeUpdate({
 	state,
 	nextSize,
 	allowSnapCollapse,
+	restoreSizeOnCollapse,
 }: {
 	state: ResizableRegionState;
 	nextSize: number;
 	allowSnapCollapse: boolean;
+	restoreSizeOnCollapse?: number;
 }): void {
 	const policy = state.collapse;
 	if (policy.kind === "collapsible") {
@@ -276,7 +293,7 @@ export function applyRegionSizeUpdate({
 				(state.minimumSize - policy.collapsedSize) / 2
 			: policy.collapsedSize;
 		if (nextSize <= threshold) {
-			collapseRegion(state, policy);
+			collapseRegion(state, policy, restoreSizeOnCollapse);
 			return;
 		}
 	}
@@ -296,13 +313,13 @@ export function deriveKeyboardStep({
 	) {
 		const span = state.maximumSize - state.minimumSize;
 		const fraction = isCoarse
-			? COARSE_KEYBOARD_STEP_FRACTION
-			: FINE_KEYBOARD_STEP_FRACTION;
+			? KEYBOARD_STEPS.coarseFraction
+			: KEYBOARD_STEPS.fineFraction;
 		return Math.max(1, span * fraction);
 	}
 	return isCoarse
-		? UNBOUNDED_COARSE_KEYBOARD_STEP_PIXELS
-		: UNBOUNDED_FINE_KEYBOARD_STEP_PIXELS;
+		? KEYBOARD_STEPS.unboundedCoarsePixels
+		: KEYBOARD_STEPS.unboundedFinePixels;
 }
 
 export function stepRegionByKeyboard({
@@ -421,9 +438,9 @@ export function deriveAriaValueNow({
 function parseAppearance(appearance: {
 	handleSize: number;
 	grabAreaExtension: number;
-}): Result<void, ResizeConfigError> {
+}): Result.Result<void, ResizeConfigError> {
 	if (!Number.isFinite(appearance.handleSize) || appearance.handleSize <= 0) {
-		return createErrorResult({
+		return Result.fail({
 			kind: "invalid-option",
 			option: "handleSize",
 			value: appearance.handleSize,
@@ -434,13 +451,13 @@ function parseAppearance(appearance: {
 		!Number.isFinite(appearance.grabAreaExtension) ||
 		appearance.grabAreaExtension < 0
 	) {
-		return createErrorResult({
+		return Result.fail({
 			kind: "invalid-option",
 			option: "grabAreaExtension",
 			value: appearance.grabAreaExtension,
 		});
 	}
-	return createSuccessResult(undefined);
+	return Result.succeed(undefined);
 }
 
 /**
@@ -453,18 +470,18 @@ function parseAppearance(appearance: {
  */
 export function createResizeGroup(
 	options: ResizeGroupOptions,
-): Result<ResizeGroup, ResizeConfigError> {
+): Result.Result<ResizeGroup, ResizeConfigError> {
 	const appearanceResult = parseAppearance(options);
-	if (appearanceResult.kind === "error") {
-		return appearanceResult;
+	if (Result.isFailure(appearanceResult)) {
+		return Result.fail(appearanceResult.failure);
 	}
 
 	if (
 		!Number.isFinite(options.hoverDelayMillis) ||
 		options.hoverDelayMillis < 0 ||
-		options.hoverDelayMillis > 2_147_483_647
+		options.hoverDelayMillis > MAX_TIMER_MILLIS
 	) {
-		return createErrorResult({
+		return Result.fail({
 			kind: "invalid-option",
 			option: "hoverDelayMillis",
 			value: options.hoverDelayMillis,
@@ -489,7 +506,7 @@ export function createResizeGroup(
 	const group: ResizeGroup = {
 		createResizableRegion(regionOptions) {
 			if (!Number.isFinite(regionOptions.initialSize)) {
-				return createErrorResult({
+				return Result.fail({
 					kind: "invalid-option",
 					option: "initialSize",
 					value: regionOptions.initialSize,
@@ -499,7 +516,7 @@ export function createResizeGroup(
 				!Number.isFinite(regionOptions.minimumSize) ||
 				regionOptions.minimumSize < 0
 			) {
-				return createErrorResult({
+				return Result.fail({
 					kind: "invalid-option",
 					option: "minimumSize",
 					value: regionOptions.minimumSize,
@@ -509,7 +526,7 @@ export function createResizeGroup(
 				Number.isNaN(regionOptions.maximumSize) ||
 				regionOptions.maximumSize < regionOptions.minimumSize
 			) {
-				return createErrorResult({
+				return Result.fail({
 					kind: "invalid-option",
 					option: "maximumSize",
 					value: regionOptions.maximumSize,
@@ -523,7 +540,7 @@ export function createResizeGroup(
 					collapseOption.collapsedSize < 0 ||
 					collapseOption.collapsedSize >= regionOptions.minimumSize)
 			) {
-				return createErrorResult({
+				return Result.fail({
 					kind: "invalid-option",
 					option: "collapsedSize",
 					value: collapseOption.collapsedSize,
@@ -550,8 +567,8 @@ export function createResizeGroup(
 			};
 
 			const parsed = parseAppearance(appearance);
-			if (parsed.kind === "error") {
-				return parsed;
+			if (Result.isFailure(parsed)) {
+				return Result.fail(parsed.failure);
 			}
 
 			const expandedInitialSize = clamp({
@@ -597,11 +614,11 @@ export function createResizeGroup(
 				...appearance,
 			});
 
-			return createSuccessResult(region);
+			return Result.succeed(region);
 		},
 	};
 
 	resizeGroupStates.set(group, groupState);
 
-	return createSuccessResult(group);
+	return Result.succeed(group);
 }

@@ -5,8 +5,7 @@
 
 use super::payload::scope::cache::CacheEntryScopeDeclaration;
 use super::payload::scope::retained::{
-	RetainedCacheEntryScopeCode, RetainedPayloadCode, RetainedPayloadError,
-	RetainedTopicEventScopeCode,
+	RetainedCacheEntryScopeCode, RetainedPayloadError, RetainedTopicEventScopeCode,
 };
 use super::payload::scope::topic::TopicEventScopeDeclaration;
 use super::resource::NativeFleetResource;
@@ -595,7 +594,9 @@ impl ManagedPrimitiveRegistration {
 			Self::TopicEvent(code) => PrimitiveScopeDeclaration::TopicEvent(code.declaration()),
 		}
 	}
-	pub(crate) fn payload_code(&self) -> Option<&RetainedPayloadCode> {
+	pub(crate) fn payload_code(
+		&self,
+	) -> Option<&crate::scope::payload::managed::ManagedPayloadRegistration> {
 		match self {
 			Self::Semaphore(_) | Self::Throttler(_) => None,
 			Self::CacheEntry(code) => Some(code.payload_code()),

@@ -5,10 +5,10 @@ use super::super::record_many::write::apply::{self as shared, RecordWriteCoverag
 use super::super::v10::source_point::SourceWriteTimestamps;
 use super::super::{DatabaseOperationKind, encode_index_fields, owned_portable_query_as};
 use super::{RawDeleteLayout, RawSlotStorageError, SlotOwner};
+use crate::contract::constants::DB_STATE_STORAGE_RAW_SLOT_APPLY_LABEL as APPLY_LABEL;
 use crate::db::{AuditedSql, AuditedSqlBuilder};
 use crate::records::{EncodedRecord, RecordMetadata};
 use std::collections::BTreeSet;
-const APPLY_LABEL: &str = "db.state_storage.raw_slot.apply";
 pub(super) struct Prepared {
 	sql: AuditedSql,
 	keys: Vec<Vec<u8>>,

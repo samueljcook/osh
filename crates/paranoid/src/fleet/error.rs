@@ -1,13 +1,7 @@
-//! The error types of Fleet.
+//! Shared input, randomness, key, and configuration error types for Fleet primitives.
 //!
-//! Each operation returns an error type that lists exactly the failures that it can produce,
-//! and operations with the same failures share one type. A database failure is the `Database`
-//! variant. A protocol state that this release cannot run under is the `Protocol` variant, so a
-//! caller can tell it apart from a database failure without inspecting one. An operation that
-//! owns its transaction keeps both an operation failure and a rollback failure in its
-//! `RollbackFailed` variant.
-//!
-//! A guarded task's result types keep the task's own error separate from Paranoid's failures.
+//! Public Fleet handles report runtime failures through opaque handle error types with `.kind()`,
+//! keeping task errors separate from Paranoid failures.
 
 use super::lease::CoordinationKeyError;
 use crate::db::database_work_error;

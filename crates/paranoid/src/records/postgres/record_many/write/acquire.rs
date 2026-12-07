@@ -13,8 +13,10 @@ use crate::db::{AuditedSql, AuditedSqlBuilder, PgQualifiedTableName};
 use crate::records::{RecordIdentity, RecordKey, StateTimestampMicros};
 use std::collections::BTreeSet;
 
-const ACQUIRE_NATIVE_LABEL: &str = "db.state_storage.record_many.acquire_native";
-const ACQUIRE_SOURCE_LABEL: &str = "db.state_storage.record_many.acquire_source";
+use crate::contract::constants::{
+	DB_STATE_STORAGE_RECORD_MANY_ACQUIRE_NATIVE_LABEL as ACQUIRE_NATIVE_LABEL,
+	DB_STATE_STORAGE_RECORD_MANY_ACQUIRE_SOURCE_LABEL as ACQUIRE_SOURCE_LABEL,
+};
 // tag, key, namespace, body length, expiry, update, indexes, expiry-valid, update-valid, clock
 // Every SQL command in one request emits this same typed shape.
 type Row = (
@@ -137,7 +139,8 @@ async fn fetch(
 	Ok(rows)
 }
 fn append_clock(sql: &mut AuditedSqlBuilder) {
-	sql.push_text("; SELECT 3::pg_catalog.int8, NULL::pg_catalog.bytea, NULL::pg_catalog.bytea, NULL::pg_catalog.int8, NULL::pg_catalog.int8, NULL::pg_catalog.int8, NULL::pg_catalog.text, NULL::pg_catalog.bool, NULL::pg_catalog.bool, pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp()) OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8");
+	sql.push_text("; SELECT 3::pg_catalog.int8, NULL::pg_catalog.bytea, NULL::pg_catalog.bytea, NULL::pg_catalog.int8, NULL::pg_catalog.int8, NULL::pg_catalog.int8, NULL::pg_catalog.text, NULL::pg_catalog.bool, NULL::pg_catalog.bool, ");
+	sql.push_text(crate::contract::constants::PG_CLOCK_TIMESTAMP_UNIX_MICROS_SQL);
 }
 fn native_query(table: &PgQualifiedTableName, final_clock: bool) -> AuditedSql {
 	let mut sql = AuditedSqlBuilder::new();

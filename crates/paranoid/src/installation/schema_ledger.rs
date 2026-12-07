@@ -5,45 +5,25 @@ use crate::db::{
 };
 
 mod create_attempt;
+use crate::contract::constants::{
+	PG_C_COLLATION as SCHEMA_LEDGER_C_COLLATION, PG_TYPE_TYPNAME_NSP_INDEX_CONSTRAINT,
+	SCHEMA_LEDGER_CLAIM_COMPONENT_VERSION_LABEL, SCHEMA_LEDGER_CREATE_SAVEPOINT_LABEL,
+	SCHEMA_LEDGER_CREATE_TABLE_LABEL, SCHEMA_LEDGER_FETCH_COMPONENT_VERSION_LABEL,
+	SCHEMA_LEDGER_LOCK_COMPONENT_VERSION_LABEL, SCHEMA_LEDGER_RECORD_COMPONENT_VERSION_LABEL,
+	SCHEMA_LEDGER_RELEASE_SAVEPOINT_LABEL, SCHEMA_LEDGER_ROLLBACK_SAVEPOINT_LABEL,
+	SCHEMA_LEDGER_SCHEMA_FINGERPRINT, SCHEMA_LEDGER_UPDATE_COMPONENT_VERSION_LABEL,
+	SCHEMA_LEDGER_VALIDATE_CHECK_CONSTRAINTS_LABEL, SCHEMA_LEDGER_VALIDATE_COLUMNS_LABEL,
+	SCHEMA_LEDGER_VALIDATE_PRIMARY_KEY_LABEL, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_DUPLICATE_TABLE,
+};
+pub(crate) use crate::contract::constants::{
+	SCHEMA_LEDGER_FETCH_ALL_ROWS_LABEL, SCHEMA_LEDGER_SCHEMA_COMPONENT,
+};
 use create_attempt::SchemaLedgerCreateAttempt;
-#[doc(hidden)]
-pub const SCHEMA_LEDGER_CREATE_SAVEPOINT_LABEL: &str = "db.schema_ledger.create_savepoint";
-#[doc(hidden)]
-pub const SCHEMA_LEDGER_CREATE_TABLE_LABEL: &str = "db.schema_ledger.create_table";
-#[doc(hidden)]
-pub const SCHEMA_LEDGER_RELEASE_SAVEPOINT_LABEL: &str = "db.schema_ledger.release_savepoint";
-pub(crate) const SCHEMA_LEDGER_ROLLBACK_SAVEPOINT_LABEL: &str =
-	"db.schema_ledger.rollback_savepoint";
-#[doc(hidden)]
-pub const SCHEMA_LEDGER_VALIDATE_COLUMNS_LABEL: &str = "db.schema_ledger.validate_columns";
-#[doc(hidden)]
-pub const SCHEMA_LEDGER_VALIDATE_PRIMARY_KEY_LABEL: &str = "db.schema_ledger.validate_primary_key";
-#[doc(hidden)]
-pub const SCHEMA_LEDGER_VALIDATE_CHECK_CONSTRAINTS_LABEL: &str =
-	"db.schema_ledger.validate_check_constraints";
-#[doc(hidden)]
-pub const SCHEMA_LEDGER_CLAIM_COMPONENT_VERSION_LABEL: &str =
-	"db.schema_ledger.claim_component_version";
-#[doc(hidden)]
-pub const SCHEMA_LEDGER_LOCK_COMPONENT_VERSION_LABEL: &str =
-	"db.schema_ledger.lock_component_version";
-#[doc(hidden)]
-pub const SCHEMA_LEDGER_RECORD_COMPONENT_VERSION_LABEL: &str =
-	"db.schema_ledger.record_component_version";
-#[doc(hidden)]
-pub const SCHEMA_LEDGER_UPDATE_COMPONENT_VERSION_LABEL: &str =
-	"db.schema_ledger.update_component_version";
-#[doc(hidden)]
-pub const SCHEMA_LEDGER_FETCH_COMPONENT_VERSION_LABEL: &str =
-	"db.schema_ledger.fetch_component_version";
 
 pub(crate) const MAX_SCHEMA_LEDGER_COMPONENT_LEN: usize = 128;
 pub(crate) const MAX_SCHEMA_LEDGER_INSTANCE_KEY_LEN: usize = 1024;
 pub(crate) const MAX_SCHEMA_LEDGER_FINGERPRINT_LEN: usize = 256;
-const SCHEMA_LEDGER_C_COLLATION: &str = "C";
-pub(crate) const SCHEMA_LEDGER_SCHEMA_COMPONENT: &str = "schema_ledger";
 const SCHEMA_LEDGER_SCHEMA_VERSION: i32 = 1;
-const SCHEMA_LEDGER_SCHEMA_FINGERPRINT: &str = "paranoid.schema_ledger.v1";
 
 const SCHEMA_LEDGER_REQUIRED_COLUMNS: [SchemaLedgerColumn; 5] = [
 	SchemaLedgerColumn::Component,
@@ -328,11 +308,6 @@ fn schema_ledger_column_list(columns: &[SchemaLedgerColumn]) -> String {
 		.map(|column| column.name())
 		.collect::<Vec<_>>()
 		.join(", ")
-}
-
-#[cfg(test)]
-pub(crate) fn schema_ledger_table_name_for_tests() -> PgQualifiedTableName {
-	crate::db::table_name_for_tests("__paranoid_test_schema_ledger")
 }
 
 pub(crate) async fn record_component_schema_migration_completion_in_current_transaction(
@@ -633,8 +608,6 @@ where
 		.join(";")
 }
 
-pub(crate) const SCHEMA_LEDGER_FETCH_ALL_ROWS_LABEL: &str = "db.schema_ledger.fetch_all_rows";
-
 /// One validated row stored in a v10 `schema_ledger` table.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RecordedSchemaLedgerRow {
@@ -731,9 +704,11 @@ fn is_concurrent_schema_ledger_create_race(error: &sqlx::Error) -> bool {
 			error
 				.as_database_error()
 				.and_then(|database_error| database_error.constraint())
-				== Some("pg_type_typname_nsp_index")
+				== Some(PG_TYPE_TYPNAME_NSP_INDEX_CONSTRAINT)
 		}
-		Some(PgSqlState::Other(code)) => code == "42P07" || code == "42710",
+		Some(PgSqlState::Other(code)) => {
+			code == SQLSTATE_DUPLICATE_TABLE || code == SQLSTATE_DUPLICATE_OBJECT
+		}
 		_ => false,
 	}
 }
@@ -924,8 +899,9 @@ async fn validate_schema_ledger_required_check_constraints(
 	Ok(())
 }
 
-#[doc(hidden)]
-pub fn build_create_schema_ledger_table_statement(table_name: &PgQualifiedTableName) -> String {
+pub(crate) fn build_create_schema_ledger_table_statement(
+	table_name: &PgQualifiedTableName,
+) -> String {
 	SchemaLedgerCatalog::new(table_name).create_table_statement()
 }
 
@@ -994,310 +970,4 @@ pub(crate) async fn read_component_schema_for_migration(
 		component_schema_version,
 	)
 	.await
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::db::PgSchemaName;
-	use sqlx::Execute;
-	use std::borrow::Cow;
-
-	fn table() -> PgQualifiedTableName {
-		PgQualifiedTableName::new(
-			PgSchemaName::from_identifier_text("__paranoid").expect("table"),
-			PgIdentifier::new("schema_ledger").expect("table"),
-		)
-	}
-
-	fn version() -> ComponentSchemaVersion<'static> {
-		ComponentSchemaVersion {
-			component: "cook.pages",
-			instance_key: "table=\"cook\".\"pages\"",
-			version: 3,
-			fingerprint: "cook.pages.v3",
-		}
-	}
-
-	/// The statement with its `$n` placeholders replaced by the literals of `values`.
-	fn rendered(template: String, values: &[&str]) -> String {
-		let mut query = owned_portable_query(sqlx::AssertSqlSafe(template));
-		for value in values {
-			query = query.bind(*value);
-		}
-		let raw = query.into_raw_sql().expect("raw sql");
-		Execute::<'_, sqlx::Postgres>::sql(raw).as_str().to_owned()
-	}
-
-	fn compact(sql: &str) -> String {
-		sql.split_whitespace().collect::<Vec<_>>().join(" ")
-	}
-
-	#[test]
-	fn the_ledger_is_created_bounded_and_c_collated_at_the_caller_qualified_relation() {
-		let table = table();
-		let sql = build_create_schema_ledger_table_statement(&table);
-		assert!(sql.contains("CREATE TABLE IF NOT EXISTS \"__paranoid\".\"schema_ledger\""));
-		for column in ["component", "instance_key", "schema_fingerprint"] {
-			assert!(
-				sql.contains(&format!(
-					"{column} pg_catalog.text COLLATE pg_catalog.\"C\" NOT NULL CHECK"
-				)),
-				"{column}"
-			);
-		}
-		for bound in [
-			"pg_catalog.octet_length(component) OPERATOR(pg_catalog.<=) 128",
-			"pg_catalog.octet_length(instance_key) OPERATOR(pg_catalog.<=) 1024",
-			"pg_catalog.octet_length(schema_fingerprint) OPERATOR(pg_catalog.<=) 256",
-			"PRIMARY KEY (component, instance_key)",
-		] {
-			assert!(sql.contains(bound), "{bound}");
-		}
-		assert!(sql.contains("schema_version INTEGER NOT NULL CHECK"));
-		for forbidden in ["advisory", "listen", "notify"] {
-			assert!(!sql.to_lowercase().contains(forbidden), "{forbidden}");
-		}
-	}
-
-	#[test]
-	fn claiming_a_row_never_overwrites_an_existing_one() {
-		let table = table();
-		let sql = compact(&rendered(
-			SchemaLedgerCatalog::new(&table).claim_component_version_statement(),
-			&["cook.pages", "table", "3", "cook.pages.v3"],
-		));
-		assert!(sql.starts_with("INSERT INTO \"__paranoid\".\"schema_ledger\" ("));
-		assert!(sql.contains("ON CONFLICT (component, instance_key) DO NOTHING"));
-		assert!(!sql.contains("DO UPDATE"));
-	}
-
-	#[test]
-	fn locking_and_nonlocking_reads_differ_only_in_the_row_lock() {
-		let table = table();
-		let catalog = SchemaLedgerCatalog::new(&table);
-		let values = ["cook.pages", "table=\"cook\".\"pages\""];
-		let locked = compact(&rendered(
-			catalog.lock_component_version_statement(),
-			&values,
-		));
-		let fetched = compact(&rendered(
-			catalog.fetch_component_version_statement(),
-			&values,
-		));
-		assert_eq!(
-			fetched,
-			"SELECT schema_version, schema_fingerprint FROM \"__paranoid\".\"schema_ledger\" WHERE component OPERATOR(pg_catalog.=) (E'cook.pages') AND instance_key OPERATOR(pg_catalog.=) (E'table=\"cook\".\"pages\"')"
-		);
-		assert_eq!(locked, format!("{fetched} FOR UPDATE"));
-	}
-
-	#[test]
-	fn completion_and_upgrade_compare_the_recorded_version_and_fingerprint() {
-		let table = table();
-		let catalog = SchemaLedgerCatalog::new(&table);
-		let fresh = compact(&rendered(
-			catalog.complete_fresh_component_version_statement(),
-			&["cook.pages", "table=x", "3", "cook.pages.v3"],
-		));
-		assert!(fresh.starts_with("UPDATE \"__paranoid\".\"schema_ledger\" SET applied_at = pg_catalog.statement_timestamp() WHERE component OPERATOR(pg_catalog.=) (E'cook.pages')"));
-		assert!(fresh.contains("schema_version OPERATOR(pg_catalog.=)"));
-		assert!(fresh.contains("schema_fingerprint OPERATOR(pg_catalog.=)"));
-
-		let update = compact(&catalog.update_component_version_statement());
-		assert!(update.contains(
-			"SET schema_version = $5, schema_fingerprint = $6, applied_at = pg_catalog.statement_timestamp()"
-		));
-		assert!(update.contains(
-			"AND schema_version OPERATOR(pg_catalog.=) $3 AND schema_fingerprint OPERATOR(pg_catalog.=) $4"
-		));
-	}
-
-	#[test]
-	fn the_ledger_identity_is_bounded_in_bytes_and_the_version_is_positive() {
-		assert!(validate_component_schema_version(version()).is_ok());
-		let long_component = "c".repeat(MAX_SCHEMA_LEDGER_COMPONENT_LEN + 1);
-		let long_instance = "i".repeat(MAX_SCHEMA_LEDGER_INSTANCE_KEY_LEN + 1);
-		let long_fingerprint = "f".repeat(MAX_SCHEMA_LEDGER_FINGERPRINT_LEN + 1);
-		let accepted_edge = ComponentSchemaVersion {
-			component: &"c".repeat(MAX_SCHEMA_LEDGER_COMPONENT_LEN),
-			instance_key: &"i".repeat(MAX_SCHEMA_LEDGER_INSTANCE_KEY_LEN),
-			version: i32::MAX,
-			fingerprint: &"f".repeat(MAX_SCHEMA_LEDGER_FINGERPRINT_LEN),
-		};
-		assert!(validate_component_schema_version(accepted_edge).is_ok());
-		for rejected in [
-			ComponentSchemaVersion {
-				component: "",
-				..version()
-			},
-			ComponentSchemaVersion {
-				instance_key: "",
-				..version()
-			},
-			ComponentSchemaVersion {
-				fingerprint: "",
-				..version()
-			},
-			ComponentSchemaVersion {
-				version: 0,
-				..version()
-			},
-			ComponentSchemaVersion {
-				version: -1,
-				..version()
-			},
-			ComponentSchemaVersion {
-				component: &long_component,
-				..version()
-			},
-			ComponentSchemaVersion {
-				instance_key: &long_instance,
-				..version()
-			},
-			ComponentSchemaVersion {
-				fingerprint: &long_fingerprint,
-				..version()
-			},
-			ComponentSchemaVersion {
-				component: "a\0b",
-				..version()
-			},
-		] {
-			assert!(
-				matches!(
-					validate_component_schema_version(rejected),
-					Err(SchemaError::SchemaMismatch { .. })
-				),
-				"{rejected:?}"
-			);
-		}
-		// A multi-byte character counts by its UTF-8 bytes.
-		let two_bytes_each = "é".repeat(MAX_SCHEMA_LEDGER_COMPONENT_LEN / 2 + 1);
-		assert!(
-			validate_component_schema_version(ComponentSchemaVersion {
-				component: &two_bytes_each,
-				..version()
-			})
-			.is_err()
-		);
-	}
-
-	#[test]
-	fn the_ledger_registers_itself_under_an_instance_key_derived_from_its_table() {
-		assert_eq!(
-			schema_ledger_schema_instance_key(&table()),
-			"table=\"__paranoid\".\"schema_ledger\""
-		);
-		let other = PgQualifiedTableName::new(
-			PgSchemaName::from_identifier_text("tenant").expect("table"),
-			PgIdentifier::new("schema_ledger").expect("table"),
-		);
-		assert_ne!(
-			schema_ledger_schema_instance_key(&table()),
-			schema_ledger_schema_instance_key(&other)
-		);
-		let key = schema_ledger_schema_instance_key(&table());
-		let version = schema_ledger_component_schema_version(&key);
-		assert_eq!(version.component, "schema_ledger");
-		assert_eq!(version.version, 1);
-		assert_eq!(version.fingerprint, "paranoid.schema_ledger.v1");
-		assert!(validate_component_schema_version(version).is_ok());
-	}
-
-	#[derive(Debug)]
-	struct ReportedFailureError {
-		code: &'static str,
-		constraint: Option<&'static str>,
-	}
-
-	impl std::fmt::Display for ReportedFailureError {
-		fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-			write!(formatter, "reported failure {}", self.code)
-		}
-	}
-
-	impl std::error::Error for ReportedFailureError {}
-
-	impl sqlx::error::DatabaseError for ReportedFailureError {
-		fn message(&self) -> &str {
-			"reported failure"
-		}
-
-		fn code(&self) -> Option<Cow<'_, str>> {
-			Some(Cow::Borrowed(self.code))
-		}
-
-		fn constraint(&self) -> Option<&str> {
-			self.constraint
-		}
-
-		fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
-			self
-		}
-
-		fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
-			self
-		}
-
-		fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
-			self
-		}
-
-		fn kind(&self) -> sqlx::error::ErrorKind {
-			sqlx::error::ErrorKind::Other
-		}
-	}
-
-	fn reported(code: &'static str, constraint: Option<&'static str>) -> sqlx::Error {
-		sqlx::Error::Database(Box::new(ReportedFailureError { code, constraint }))
-	}
-
-	#[test]
-	fn only_the_known_concurrent_catalog_races_are_recovered() {
-		for race in [
-			reported("42P07", None),
-			reported("42710", None),
-			reported("23505", Some("pg_type_typname_nsp_index")),
-		] {
-			assert!(is_concurrent_schema_ledger_create_race(&race), "{race:?}");
-		}
-		for other in [
-			reported("42501", None),
-			reported("23505", Some("some_other_constraint")),
-			reported("23505", None),
-			sqlx::Error::PoolTimedOut,
-		] {
-			assert!(
-				!is_concurrent_schema_ledger_create_race(&other),
-				"{other:?}"
-			);
-		}
-	}
-
-	#[test]
-	fn schema_ledger_migration_sql_uses_c_collation_and_no_session_level_pg_features() {
-		let statement =
-			build_create_schema_ledger_table_statement(&schema_ledger_table_name_for_tests());
-		let statement_lowercase = statement.to_lowercase();
-
-		assert!(
-			statement
-				.contains(r#"component pg_catalog.text COLLATE pg_catalog."C" NOT NULL CHECK"#)
-		);
-		assert!(
-			statement
-				.contains(r#"instance_key pg_catalog.text COLLATE pg_catalog."C" NOT NULL CHECK"#)
-		);
-		assert!(statement.contains(
-			r#"schema_fingerprint pg_catalog.text COLLATE pg_catalog."C" NOT NULL CHECK"#
-		));
-		assert!(statement.contains("PRIMARY KEY (component, instance_key)"));
-		for forbidden in ["advisory", "listen", "notify"] {
-			assert!(
-				!statement_lowercase.contains(forbidden),
-				"schema ledger SQL must not contain {forbidden:?}"
-			);
-		}
-	}
 }

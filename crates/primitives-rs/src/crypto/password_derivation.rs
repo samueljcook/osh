@@ -40,7 +40,7 @@ use crate::crypto::{Key32, RandomError, algorithms::argon2id, key_derivation};
 
 /// The encoded size of version 1 password-derivation parameters.
 pub const PARAMETERS_LEN: usize = 49;
-const PREFIX: &[u8; 5] = b"PWDK\x01";
+const PREFIX: &[u8; 5] = crate::contract::CRYPTO_PASSWORD_DERIVATION_V1_PREFIX;
 
 /// A 32-byte public salt. Generate a fresh salt for each new password record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -173,7 +173,7 @@ impl Parameters {
 			&root,
 			key_derivation::Context {
 				salt: b"",
-				purpose: b"primitives-rs/password-derivation/v1",
+				purpose: crate::contract::CRYPTO_PASSWORD_DERIVATION_V1_PURPOSE,
 				fields: &[&self.to_bytes()],
 			},
 		))

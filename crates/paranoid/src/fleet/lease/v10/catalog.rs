@@ -1,7 +1,7 @@
 use crate::db::{MigrationObjectIdentifierInput, PgIdentifier, migration_object_identifier};
 use crate::fleet::lease::{LEASE_TOKEN_LEN, MAX_HOLDER_ID_LEN, MAX_LEASE_KEY_LEN, StoreConfig};
 
-const INDEX_KIND: &str = "idx";
+use crate::contract::constants::MIGRATION_INDEX_KIND as INDEX_KIND;
 const BYTEWISE_TEXT_COLLATIONS: [&str; 2] = ["C", "POSIX"];
 const NO_COLLATIONS: [&str; 0] = [];
 

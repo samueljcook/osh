@@ -75,7 +75,6 @@ pub(crate) fn bind_producer<'a, T, E>(
 ) -> Result<BoundStateSchema<'a, T, E>, StateContractError> {
 	check_declaration(declared, schema, policy)?;
 	check_representation(&declared, policy.writer(), 0, true)?;
-	check_representation(&declared, policy.writer(), 0, false)?;
 	Ok(BoundStateSchema {
 		schema,
 		policy,

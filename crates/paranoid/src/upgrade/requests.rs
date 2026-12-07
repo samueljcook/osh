@@ -105,41 +105,28 @@ impl PgNativeUpgradeRequests {
 		snapshot: &PointRecordRead,
 		phase: Option<NativeSourceGatePhase>,
 	) -> Result<NativeUpgradeControlObservation, NativeUpgradeRequestError> {
-		let decoded = self
-			.config
-			.administration
-			.control_component()
-			.decode_record(self.config.control_storage.identity(), snapshot)?
-			.ok_or(NativeUpgradeRequestError::ControlAbsent)?;
-		let declaration = self.config.administration.declaration();
-		let policy = decoded
-			.state()
-			.component(declaration.identifier())
-			.ok_or(NativeUpgradeRequestError::AdministrativePolicyAbsent)?;
-		let administration = declaration.bind(policy)?;
-		self.config
-			.administration
-			.require_bound_policy(&administration)?;
-		let schema =
-			administration.bind_schema(self.config.administration.control_component().schema())?;
-		self.config
-			.administration
-			.control_component()
-			.require_bound_reader(&decoded, &schema)?;
-		let (route, backend) = self
-			.config
-			.installation_binding
-			.verify_control_with_registration(
-				decoded.state(),
-				phase,
-				&administration
-					.bind_schema(self.config.administration.backend_schema().schema())?,
-			)?
-			.into_parts();
+		use super::observation::{ControlDecodeError, decode_control_observation};
+		let observed = decode_control_observation(
+			&self.config.administration,
+			&self.config.control_storage,
+			&self.config.installation_binding,
+			snapshot,
+			phase,
+		)
+		.map_err(|error| match error {
+			ControlDecodeError::ControlAbsent => NativeUpgradeRequestError::ControlAbsent,
+			ControlDecodeError::AdministrativePolicyAbsent => {
+				NativeUpgradeRequestError::AdministrativePolicyAbsent
+			}
+			ControlDecodeError::Control(error) => error.into(),
+			ControlDecodeError::Contract(error) => error.into(),
+			ControlDecodeError::Administration(error) => error.into(),
+			ControlDecodeError::InstallationBinding(error) => error.into(),
+		})?;
 		Ok(NativeUpgradeControlObservation {
-			decoded,
-			route,
-			backend,
+			decoded: observed.decoded,
+			route: observed.route,
+			backend: observed.backend,
 		})
 	}
 }

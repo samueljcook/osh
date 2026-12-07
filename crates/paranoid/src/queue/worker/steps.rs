@@ -16,12 +16,21 @@ use crate::queue::engine::{
 use crate::queue::{
 	ClaimedJob, DeadLetterReason, DeleteFinishedJobsError, FromNativeQueueError, JobId, JobStatus,
 	OwnedJobUpdate, RecoverStaleClaimsError, WorkerClaimError, WorkerClaimToken, WorkerName,
-	WorkerPersistenceError, WorkerRunError, WorkerStepError, run_worker_step,
+	WorkerPersistenceError, WorkerRunError, WorkerStepError, WorkerStepFailure, run_worker_step,
 };
 use std::time::Duration;
 
-/// The wait for the statement that selects stale-claim candidates.
-const CANDIDATE_SELECTION_TIMEOUT: Duration = Duration::from_secs(30);
+async fn run_candidate_selection<T, Failure: WorkerStepFailure>(
+	pool: &WritePool,
+	operation: &'static str,
+	timeout: Option<Duration>,
+	work: impl AsyncFnOnce(&mut WriteTx<'_>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+	match timeout {
+		Some(timeout) => run_worker_step(pool, operation, timeout, work).await,
+		None => crate::db::run_transaction_write(pool, operation, work).await,
+	}
+}
 
 impl PgNativeQueueGroup {
 	/// Claims pre-selected candidate jobs under one claim token inside the caller's transaction.
@@ -194,11 +203,12 @@ impl PgNativeQueueGroup {
 		&self,
 		pool: &WritePool,
 		limit: u32,
+		candidate_selection_timeout: Option<Duration>,
 	) -> Result<u32, RecoverStaleClaimsError> {
-		let candidates = run_worker_step::<_, RecoverStaleClaimsError>(
+		let candidates = run_candidate_selection::<_, RecoverStaleClaimsError>(
 			pool,
-			"select running jobs by oldest heartbeat",
-			CANDIDATE_SELECTION_TIMEOUT,
+			crate::contract::constants::QUEUE_WORKER_SELECT_RUNNING_JOBS_BY_OLDEST_HEARTBEAT_LABEL,
+			candidate_selection_timeout,
 			async |tx| {
 				self.select_stale_running(tx, limit)
 					.await
@@ -249,6 +259,7 @@ impl PgNativeQueueGroup {
 		&self,
 		pool: &WritePool,
 		request: NativeFinishedDeletion,
+		candidate_selection_timeout: Option<Duration>,
 	) -> Result<NativeFinishedDeletionCounts, DeleteFinishedJobsError> {
 		let mut counts = NativeFinishedDeletionCounts {
 			completed: 0,
@@ -259,10 +270,10 @@ impl PgNativeQueueGroup {
 			(JobStatus::Completed, request.completed_retention_micros),
 			(JobStatus::Failed, request.failed_retention_micros),
 		] {
-			let candidates = run_worker_step::<_, DeleteFinishedJobsError>(
+			let candidates = run_candidate_selection::<_, DeleteFinishedJobsError>(
 				pool,
-				"select finished jobs",
-				CANDIDATE_SELECTION_TIMEOUT,
+				crate::contract::constants::QUEUE_WORKER_SELECT_FINISHED_JOBS_LABEL,
+				candidate_selection_timeout,
 				async |tx| {
 					self.select_finished(tx, status, retention_micros, request.limit)
 						.await
@@ -279,10 +290,10 @@ impl PgNativeQueueGroup {
 				_ => counts.failed += deleted,
 			}
 		}
-		let dead_letters = run_worker_step::<_, DeleteFinishedJobsError>(
+		let dead_letters = run_candidate_selection::<_, DeleteFinishedJobsError>(
 			pool,
-			"select expired dead letters",
-			CANDIDATE_SELECTION_TIMEOUT,
+			crate::contract::constants::QUEUE_WORKER_SELECT_EXPIRED_DEAD_LETTERS_LABEL,
+			candidate_selection_timeout,
 			async |tx| {
 				self.select_expired_dead_letters(
 					tx,
@@ -390,6 +401,7 @@ struct NativeWorkerRun {
 
 async fn run_native_worker(run: NativeWorkerRun) -> Result<WorkerRunLoopSummary, WorkerRunError> {
 	let shutdown = run.runtime.worker_shutdown_signal.clone();
+	let database_operation_timeout = run.runtime.config.database_operation_timeout;
 	let mut worker = tokio::spawn(super::run_loop::run_queue_worker_loop(run.runtime));
 	let recovery = async {
 		loop {
@@ -404,6 +416,7 @@ async fn run_native_worker(run: NativeWorkerRun) -> Result<WorkerRunLoopSummary,
 					&run.pool,
 					run.recovery.interval,
 					run.recovery.batch_size,
+					database_operation_timeout,
 				) => result,
 				() = shutdown.wait_until_cancellation_requested() => return Ok(()),
 			};
@@ -429,6 +442,7 @@ async fn run_native_worker(run: NativeWorkerRun) -> Result<WorkerRunLoopSummary,
 			pool: run.pool.clone(),
 			deletion: cleanup.deletion,
 			delay_between_passes: cleanup.delay_between_passes,
+			database_operation_timeout,
 			shutdown: shutdown.clone(),
 		};
 		cleanup
@@ -482,13 +496,14 @@ struct CleanupPass {
 	pool: WritePool,
 	deletion: NativeFinishedDeletion,
 	delay_between_passes: Duration,
+	database_operation_timeout: Duration,
 	shutdown: RuntimeCancellationSignal,
 }
 
 impl CleanupPass {
 	/// Runs cleanup passes until a pass deletes fewer records of every kind than its limit, the
-	/// cron's leadership is lost, or the worker's shutdown is requested. Each deletion is its
-	/// own transaction, so a pass that a shutdown abandons keeps every deletion that it made.
+	/// cron's leadership is lost, or the worker's shutdown is requested. Earlier committed
+	/// batches remain committed if shutdown interrupts a pass.
 	async fn run(&self, ctx: &crate::fleet::PgLeaseTaskCtx) -> Result<(), DeleteFinishedJobsError> {
 		let limit = self.deletion.limit;
 		loop {
@@ -497,7 +512,11 @@ impl CleanupPass {
 			}
 			let counts = tokio::select! {
 				() = self.shutdown.wait_until_cancellation_requested() => return Ok(()),
-				counts = self.queue.delete_finished(&self.pool, self.deletion) => counts?,
+				counts = self.queue.delete_finished(
+					&self.pool,
+					self.deletion,
+					Some(self.database_operation_timeout),
+				) => counts?,
 			};
 			if counts.completed < limit && counts.failed < limit && counts.dead_letters < limit {
 				return Ok(());

@@ -1,17 +1,20 @@
-import type { PrefetchResult } from "../protocol/results.js";
-import type { Preparation } from "./prepare.js";
-import type { ClientScope } from "./runtime.js";
+import * as Exit from "effect/Exit";
+import type * as Scope from "effect/Scope";
+import type { PrefetchError } from "./errors.ts";
+import type { Preparation } from "./prepare.ts";
+import type { PrefetchResult } from "./types.ts";
 
-export type Observer = { readonly resolve: (result: PrefetchResult) => void };
-export type PrefetchEnd = Extract<
-	PrefetchResult,
-	{ readonly kind: "failed" | "superseded" | "taken-by-nav" }
->;
+export type PrefetchExit = Exit.Exit<PrefetchResult, PrefetchError>;
+
+export type Observer = { readonly resolve: (exit: PrefetchExit) => void };
+export type PrefetchEnd = PrefetchExit;
+
 type EntryOwners = {
-	readonly scope: ClientScope;
+	readonly scope: Scope.Closeable;
 	readonly handles: Set<object>;
 	readonly observers: Set<Observer>;
 };
+
 export type PrefetchState =
 	| (EntryOwners & { readonly kind: "starting" })
 	| (EntryOwners & {
@@ -23,7 +26,7 @@ export type PrefetchState =
 			readonly preparation: Preparation;
 			readonly keepers: Set<object>;
 	  })
-	| { readonly kind: "ended"; readonly result: PrefetchEnd };
+	| { readonly kind: "ended"; readonly exit: PrefetchEnd };
 
 type PrefetchEvent =
 	| { readonly kind: "start"; readonly preparation: Preparation }
@@ -51,17 +54,20 @@ export function transitionPrefetch(
 
 export function endPrefetch(
 	state: PrefetchState,
-	result: PrefetchEnd,
+	exit: PrefetchEnd,
 ): Extract<PrefetchState, { kind: "ended" }> {
 	if (state.kind === "ended") {
 		return state;
 	}
+	const normalized =
+		state.kind === "starting" &&
+		Exit.isSuccess(exit) &&
+		exit.value.kind === "taken-by-nav"
+			? Exit.succeed<PrefetchResult>({ kind: "superseded" })
+			: exit;
 	return {
 		kind: "ended",
-		result:
-			state.kind === "starting" && result.kind === "taken-by-nav"
-				? { kind: "superseded" }
-				: result,
+		exit: normalized,
 	};
 }
 

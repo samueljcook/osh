@@ -24,7 +24,6 @@ use crate::kv::document::postgres::index::managed::{
 };
 use crate::kv::document::postgres::index::physical::PgDocumentIndexCatalogObservation;
 use crate::kv::document::schema::IndexContractIdentity;
-use crate::runtime::admission::bindings::InstallationStorageRoute;
 use crate::runtime::admission::upgrade::NativeUpgradeInvocation;
 use crate::scope::{ScopeIdentity, ScopeOwner};
 use crate::upgrade::participants::PgDocumentIndexInspectionError;
@@ -39,9 +38,10 @@ use crate::upgrade::policy::document_readiness::{
 use crate::upgrade::policy::document_stage::{
 	BoxedDocumentStageError, DocumentWriterStage, ResolvedDocumentTargets,
 };
-use crate::upgrade::work::document_checkpoint::{DocumentCheckpointContext, DocumentScanProgress};
+use crate::upgrade::work::ScanProgress;
+use crate::upgrade::work::document_checkpoint::DocumentCheckpointContext;
 use crate::upgrade::work::document_verification::DocumentVerificationProgress;
-use crate::upgrade::work::{PgUpgradeStatus, UpgradeSourceOrigin, UpgradeWork, UpgradeWorkError};
+use crate::upgrade::work::{PgUpgradeStatus, UpgradeWork, UpgradeWorkError};
 
 use super::{
 	NativeUpgradeParticipantsError, ParticipantInspectionBudget, ParticipantInspectionCoverage,
@@ -185,16 +185,17 @@ impl PgNativeUpgradeParticipants {
 		let registration = request.fields.invocation.prepare_transaction()?;
 		run_registered_transaction_write(
 			&self.config.control_pool,
-			"db.native_upgrade_participants.publish_document_ready",
+			crate::contract::constants::DB_NATIVE_UPGRADE_PARTICIPANTS_PUBLISH_DOCUMENT_READY_LABEL,
 			registration,
 			async |tx| {
 				request.fields.invocation.require_transaction(tx)?;
+				let mut completion = tx.track_state_mutation();
 				let deadline = deadline_after_positive_wait(
 					request.fields.publication_wait_timeout,
 					DocumentReadyError::InvalidWaitTimeout,
 				)?;
 				let interruption = tx.statement_interruption_marker();
-				tokio::time::timeout_at(
+				let outcome = tokio::time::timeout_at(
 					tokio_instant(deadline),
 					self.publish_document_ready_in_transaction(tx, &request.fields, deadline),
 				)
@@ -202,7 +203,9 @@ impl PgNativeUpgradeParticipants {
 				.map_err(|_| {
 					interruption.mark_interrupted();
 					DocumentReadyError::WaitElapsed
-				})?
+				})??;
+				completion.complete();
+				Ok(outcome)
 			},
 		)
 		.await
@@ -217,39 +220,13 @@ impl PgNativeUpgradeParticipants {
 		let final_candidate = request.resolved.candidate();
 		let registry = request.resolved.code().document_registry();
 		require_before_deadline(deadline, DocumentReadyError::DeadlineElapsed)?;
-		let pin_deadline = deadline_after_positive_wait(
-			self.config.control_pin_wait_timeout,
-			NativeUpgradeParticipantsError::InvalidControlPinWaitTimeout,
-		)?;
-		let interruption = tx.statement_interruption_marker();
-		let (source_phase, mut physical) =
-			tokio::time::timeout_at(tokio_instant(pin_deadline), async {
-				let phase = self
-					.config
-					.installation_binding
-					.pin_source_if_present(tx)
-					.await?;
-				let physical = self
-					.config
-					.control_storage
-					.lock_exclusive_for_participant_work(tx, self.config.conflict_attempts)
-					.await?;
-				Ok::<_, NativeUpgradeParticipantsError>((phase, physical))
-			})
-			.await
-			.map_err(|_| {
-				interruption.mark_interrupted();
-				NativeUpgradeParticipantsError::ControlPinWaitElapsed
-			})??;
-		let (decoded, route, parsed_backend) =
-			self.decode_control_with_registration(physical.snapshot(), source_phase)?;
-		let current = decoded.into_state();
-		let origin = match route {
-			InstallationStorageRoute::NativeFresh => UpgradeSourceOrigin::Fresh,
-			InstallationStorageRoute::SourceCoexistence
-			| InstallationStorageRoute::SourceRelocation
-			| InstallationStorageRoute::NativeImported => UpgradeSourceOrigin::Imported,
-		};
+		let super::LockedExclusiveControl {
+			mut physical,
+			current,
+			route,
+			parsed_backend,
+			origin,
+		} = self.lock_exclusive_control(tx).await?;
 		let mut work = UpgradeWork::decode_json(
 			current
 				.pending_upgrade()
@@ -322,7 +299,7 @@ impl PgNativeUpgradeParticipants {
 			.document_verification(request.scope)
 			.ok_or(DocumentReadyError::VerificationNotCurrent)?;
 		if !stage.matches_policy(conversion.invariant())
-			|| !matches!(conversion.progress(), DocumentScanProgress::Scanned { .. })
+			|| !matches!(conversion.progress(), ScanProgress::Scanned { .. })
 			|| !stage.matches_policy(verification.invariant())
 			|| !matches!(
 				verification.progress(),

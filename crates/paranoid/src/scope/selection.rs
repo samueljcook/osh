@@ -177,9 +177,8 @@ impl ScopeSelection {
 	/// representation that the code writes as native JSON and the only readable version.
 	pub(crate) fn initial_primitive_policy(
 		declaration: &PrimitiveScopeDeclaration<'_, '_>,
-		payload: Option<&crate::fleet::payload::scope::retained::RetainedPayloadCode>,
+		payload: Option<&crate::scope::payload::managed::ManagedPayloadRegistration>,
 	) -> Result<ScopePolicy, ScopeSelectionError> {
-		use crate::fleet::payload::scope::retained::RetainedPayloadCode;
 		let scope = declaration.identity();
 		let fail = |source, schema| {
 			ScopeSelectionError::new(SelectionFailureFields {
@@ -196,7 +195,7 @@ impl ScopeSelection {
 		let payload = match payload {
 			None => PrimitivePayloadPolicy::None,
 
-			Some(RetainedPayloadCode::Schema(schema)) => {
+			Some(schema) => {
 				let capabilities = schema.capabilities();
 				let writer = newest_json_writer_version(capabilities).ok_or_else(|| {
 					fail(
@@ -280,10 +279,9 @@ impl ScopeSelection {
 	/// its writer and readable versions.
 	pub(crate) fn target_primitive_policy(
 		declaration: &PrimitiveScopeDeclaration<'_, '_>,
-		payload: Option<&crate::fleet::payload::scope::retained::RetainedPayloadCode>,
+		payload: Option<&crate::scope::payload::managed::ManagedPayloadRegistration>,
 		installed: Option<&ScopePolicy>,
 	) -> Result<ScopePolicy, ScopeSelectionError> {
-		use crate::fleet::payload::scope::retained::RetainedPayloadCode;
 		let scope = declaration.identity();
 		let fail = |source, schema| {
 			ScopeSelectionError::new(SelectionFailureFields {
@@ -300,7 +298,7 @@ impl ScopeSelection {
 		let payload = match payload {
 			None => PrimitivePayloadPolicy::None,
 
-			Some(RetainedPayloadCode::Schema(schema)) => {
+			Some(schema) => {
 				let capabilities = schema.capabilities();
 				let writer = newest_json_writer_version(capabilities).ok_or_else(|| {
 					fail(

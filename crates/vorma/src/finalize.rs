@@ -9,7 +9,7 @@
 //! finalization error. Vorma sets the `content-type` of an HTML document and
 //! of a navigation payload, whatever an application set, because the browser
 //! client reads both as Vorma's own formats. A navigation redirect has two
-//! forms, chosen by the request's `x-accepts-client-redirect` header, so Vorma
+//! forms, chosen by the request's `x-vorma-accepts-client-redirect` header, so Vorma
 //! adds that header to the redirect's `Vary` header after the application's
 //! values. HTTP forbids a body with status 204, 205, or 304, so a
 //! response that Vorma would send with a body and one of those statuses is a
@@ -19,12 +19,15 @@
 //! an undeclared failure; any other finalization error is answered with a
 //! plain-text 500.
 
+use std::convert::Infallible;
 use std::fmt;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, CONTENT_TYPE, LOCATION, SET_COOKIE, VARY};
 use http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
-use http_body_util::Full;
+use http_body::{Body, Frame, SizeHint};
 use primitives_rs::http::media_types::MediaTypeEssence;
 use serde_json::value::RawValue;
 
@@ -34,27 +37,99 @@ use crate::{
 	outcome::{Contribution, PublicError},
 	payload::{EndpointErrorEnvelope, FailureWire},
 };
+use vorma_path_wire::contract::{
+	ACCEPTS_CLIENT_REDIRECT_HEADER_NAME, BUILD_SKEW_BODY, BUILD_SKEW_HEADER_NAME,
+	CLIENT_BUILD_ID_HEADER_NAME, CLIENT_REDIRECT_HEADER_NAME, CLIENT_REDIRECT_STATUS_HEADER_NAME,
+	CONTRACT_VERSION_HEADER_NAME, CSS_CONTENT_TYPE, DEV_READINESS_BODY, HEADER_FLAG_VALUE,
+	HTML_CONTENT_TYPE, JSON_CONTENT_TYPE, NO_OUTPUT_HEADER_NAME, NO_STORE_CACHE_CONTROL,
+	TEXT_CONTENT_TYPE, VIEW_CACHE_CONTROL,
+};
 
 /// The body of every response that Vorma makes itself.
-pub(crate) type VormaBody = Full<Bytes>;
+///
+/// For `GET` and other responses with a body, this yields the buffered bytes in
+/// one frame with an exact size hint. For `HEAD` responses, this yields zero
+/// frames while preserving the exact size hint that the corresponding `GET`
+/// response would have, so the host server can write `Content-Length`.
+#[derive(Debug)]
+pub struct VormaBody {
+	state: VormaBodyState,
+}
+
+#[derive(Debug)]
+enum VormaBodyState {
+	Buffered(Bytes),
+	LengthOnly(u64),
+	Ended,
+}
+
+impl VormaBody {
+	pub(crate) fn from_bytes(bytes: Bytes) -> Self {
+		Self {
+			state: VormaBodyState::Buffered(bytes),
+		}
+	}
+
+	pub(crate) fn from_length_only(length: u64) -> Self {
+		Self {
+			state: VormaBodyState::LengthOnly(length),
+		}
+	}
+}
+
+impl Default for VormaBody {
+	fn default() -> Self {
+		Self::from_bytes(Bytes::new())
+	}
+}
+
+impl Body for VormaBody {
+	type Data = Bytes;
+	type Error = Infallible;
+
+	fn poll_frame(
+		self: Pin<&mut Self>,
+		_ctx: &mut Context<'_>,
+	) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+		let body = self.get_mut();
+		match &mut body.state {
+			VormaBodyState::Buffered(bytes) if bytes.is_empty() => {
+				body.state = VormaBodyState::Ended;
+				Poll::Ready(None)
+			}
+			VormaBodyState::Buffered(_) => {
+				let VormaBodyState::Buffered(bytes) =
+					std::mem::replace(&mut body.state, VormaBodyState::Ended)
+				else {
+					unreachable!("the body owns buffered bytes");
+				};
+				Poll::Ready(Some(Ok(Frame::data(bytes))))
+			}
+			VormaBodyState::LengthOnly(_) | VormaBodyState::Ended => Poll::Ready(None),
+		}
+	}
+
+	fn size_hint(&self) -> SizeHint {
+		match &self.state {
+			VormaBodyState::Buffered(bytes) => SizeHint::with_exact(bytes.len() as u64),
+			VormaBodyState::LengthOnly(length) => SizeHint::with_exact(*length),
+			VormaBodyState::Ended => SizeHint::with_exact(0),
+		}
+	}
+}
 
 pub(crate) const CLIENT_BUILD_ID_HEADER: HeaderName =
-	HeaderName::from_static("x-vorma-client-build-id");
+	HeaderName::from_static(CLIENT_BUILD_ID_HEADER_NAME);
 pub(crate) const CONTRACT_VERSION_HEADER: HeaderName =
-	HeaderName::from_static("x-vorma-contract-version");
-pub(crate) const BUILD_SKEW_HEADER: HeaderName = HeaderName::from_static("x-vorma-build-skew");
-pub(crate) const CLIENT_REDIRECT_HEADER: HeaderName = HeaderName::from_static("x-vorma-redirect");
+	HeaderName::from_static(CONTRACT_VERSION_HEADER_NAME);
+pub(crate) const BUILD_SKEW_HEADER: HeaderName = HeaderName::from_static(BUILD_SKEW_HEADER_NAME);
+pub(crate) const CLIENT_REDIRECT_HEADER: HeaderName =
+	HeaderName::from_static(CLIENT_REDIRECT_HEADER_NAME);
 pub(crate) const CLIENT_REDIRECT_STATUS_HEADER: HeaderName =
-	HeaderName::from_static("x-vorma-redirect-status");
-pub(crate) const NO_OUTPUT_HEADER: HeaderName = HeaderName::from_static("x-vorma-no-output");
+	HeaderName::from_static(CLIENT_REDIRECT_STATUS_HEADER_NAME);
+pub(crate) const NO_OUTPUT_HEADER: HeaderName = HeaderName::from_static(NO_OUTPUT_HEADER_NAME);
 pub(crate) const ACCEPTS_CLIENT_REDIRECT_HEADER: HeaderName =
-	HeaderName::from_static("x-vorma-accepts-client-redirect");
-
-const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
-const HTML_CONTENT_TYPE: &str = "text/html; charset=utf-8";
-const TEXT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
-const VIEW_CACHE_CONTROL: &str = "private, max-age=0, must-revalidate, no-cache";
-const BUILD_SKEW_BODY: &str = r#"{"ok":true}"#;
+	HeaderName::from_static(ACCEPTS_CLIENT_REDIRECT_HEADER_NAME);
 
 /// Whether a `Content-Type` value is `application/json` or a media type with
 /// a `+json` suffix, such as `application/merge-patch+json`. Parameters such as
@@ -128,9 +203,9 @@ pub(crate) enum RedirectForm {
 	/// follows.
 	ApiEndpoint,
 	/// A navigation redirect for a request without
-	/// `x-accepts-client-redirect`: a 3xx response.
+	/// `x-vorma-accepts-client-redirect`: a 3xx response.
 	NavResponse,
-	/// A navigation redirect for a request with `x-accepts-client-redirect`:
+	/// A navigation redirect for a request with `x-vorma-accepts-client-redirect`:
 	/// 200 with the redirect in headers, which the browser runtime follows
 	/// itself.
 	NavFollowedByClient,
@@ -248,21 +323,28 @@ fn finalize_with(input: Finalization<'_>) -> Result<Response<VormaBody>, Finaliz
 			bytes
 		}
 	};
-	let mut response = Response::new(Full::new(bytes));
+	let mut response = Response::new(VormaBody::from_bytes(bytes));
 	*response.headers_mut() = headers;
 	*response.status_mut() = status;
 	Ok(response)
 }
 
-/// Prevents implicit reuse of request-dependent view data without replacing an
-/// authored policy.
-fn with_view_cache_control(mut response: Response<VormaBody>) -> Response<VormaBody> {
+/// Prevents implicit shared or stale reuse of dynamic Vorma responses without
+/// replacing an authored `Cache-Control` policy.
+fn with_default_cache_control(mut response: Response<VormaBody>) -> Response<VormaBody> {
 	if !response.headers().contains_key(CACHE_CONTROL) {
 		response
 			.headers_mut()
 			.insert(CACHE_CONTROL, HeaderValue::from_static(VIEW_CACHE_CONTROL));
 	}
 	response
+}
+
+/// Strips the body frames of a `HEAD` response while preserving the exact
+/// `size_hint` length of the corresponding `GET` response.
+pub(crate) fn strip_head_body(response: Response<VormaBody>) -> Response<VormaBody> {
+	let length = response.body().size_hint().exact().unwrap_or(0);
+	response.map(|_| VormaBody::from_length_only(length))
 }
 
 /// A navigation's JSON payload.
@@ -278,7 +360,7 @@ pub(crate) fn finalize_json(
 		contract_version,
 		content: RequestedContent::Body(ResponseBody::NavPayloadJson(Bytes::from(json))),
 	})
-	.map(with_view_cache_control)
+	.map(with_default_cache_control)
 }
 
 /// A first load's HTML.
@@ -294,7 +376,7 @@ pub(crate) fn finalize_html(
 		contract_version,
 		content: RequestedContent::Body(ResponseBody::Html(Bytes::from(html))),
 	})
-	.map(with_view_cache_control)
+	.map(with_default_cache_control)
 }
 
 /// An endpoint's success: its output as JSON, or, when it
@@ -314,11 +396,13 @@ pub(crate) fn finalize_api_endpoint_success(
 		content: RequestedContent::Body(
 			body.map_or(ResponseBody::Empty, ResponseBody::ApiEndpointJson),
 		),
-	})?;
+	})
+	.map(with_default_cache_control)?;
 	if !has_body {
-		response
-			.headers_mut()
-			.insert(NO_OUTPUT_HEADER, HeaderValue::from_static("1"));
+		response.headers_mut().insert(
+			NO_OUTPUT_HEADER,
+			HeaderValue::from_static(HEADER_FLAG_VALUE),
+		);
 	}
 	Ok(response)
 }
@@ -359,11 +443,12 @@ pub(crate) fn finalize_api_endpoint_failure(
 		contract_version,
 		content: RequestedContent::Body(ResponseBody::ApiEndpointJson(Bytes::from(body))),
 	})
+	.map(with_default_cache_control)
 }
 
-/// A redirect of a page request, which carries no body and has the view
-/// cache policy unless an application set one, because a handler's decision
-/// to redirect is request-dependent view data.
+/// A redirect of a page request, which carries no body and has the default
+/// dynamic cache policy unless an application set one, because a handler's
+/// decision to redirect is request-dependent data.
 pub(crate) fn finalize_page_redirect(
 	redirect: ResolvedRedirect,
 	contribution: &Contribution,
@@ -376,10 +461,11 @@ pub(crate) fn finalize_page_redirect(
 		contract_version,
 		content: RequestedContent::Redirect(redirect),
 	})
-	.map(with_view_cache_control)
+	.map(with_default_cache_control)
 }
 
-/// A redirect of an endpoint request, which carries no body.
+/// A redirect of an endpoint request, which carries no body and has the default
+/// dynamic cache policy unless an application set one.
 pub(crate) fn finalize_api_endpoint_redirect(
 	redirect: ResolvedRedirect,
 	contribution: &Contribution,
@@ -392,19 +478,28 @@ pub(crate) fn finalize_api_endpoint_redirect(
 		contract_version,
 		content: RequestedContent::Redirect(redirect),
 	})
+	.map(with_default_cache_control)
 }
 
 /// The answer to a navigation from a build that is not the server's.
 pub(crate) fn finalize_build_skew(client_build_id: &ClientBuildId) -> Response<VormaBody> {
-	let mut response = Response::new(Full::new(Bytes::from_static(BUILD_SKEW_BODY.as_bytes())));
+	let mut response = Response::new(VormaBody::from_bytes(Bytes::from_static(
+		BUILD_SKEW_BODY.as_bytes(),
+	)));
 	let headers = response.headers_mut();
 	headers.insert(CONTENT_TYPE, HeaderValue::from_static(JSON_CONTENT_TYPE));
 	headers.insert(
 		CLIENT_BUILD_ID_HEADER,
 		client_build_id.header_value().clone(),
 	);
-	headers.insert(BUILD_SKEW_HEADER, HeaderValue::from_static("1"));
-	headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+	headers.insert(
+		BUILD_SKEW_HEADER,
+		HeaderValue::from_static(HEADER_FLAG_VALUE),
+	);
+	headers.insert(
+		CACHE_CONTROL,
+		HeaderValue::from_static(NO_STORE_CACHE_CONTROL),
+	);
 	response
 }
 
@@ -414,7 +509,7 @@ pub(crate) fn finalize_status(
 	client_build_id: Option<&ClientBuildId>,
 ) -> Response<VormaBody> {
 	let text = status.canonical_reason().unwrap_or_default();
-	let mut response = Response::new(Full::new(Bytes::from(text)));
+	let mut response = Response::new(VormaBody::from_bytes(Bytes::from(text)));
 	*response.status_mut() = status;
 	let headers = response.headers_mut();
 	headers.insert(CONTENT_TYPE, HeaderValue::from_static(TEXT_CONTENT_TYPE));
@@ -466,7 +561,9 @@ pub(crate) fn finalize_api_endpoint_or_report(
 
 /// The readiness answer in development.
 pub(crate) fn finalize_readiness(client_build_id: &ClientBuildId) -> Response<VormaBody> {
-	let mut response = Response::new(Full::new(Bytes::from_static(b"ok")));
+	let mut response = Response::new(VormaBody::from_bytes(Bytes::from_static(
+		DEV_READINESS_BODY.as_bytes(),
+	)));
 	let headers = response.headers_mut();
 	headers.insert(CONTENT_TYPE, HeaderValue::from_static(TEXT_CONTENT_TYPE));
 	headers.insert(
@@ -477,12 +574,14 @@ pub(crate) fn finalize_readiness(client_build_id: &ClientBuildId) -> Response<Vo
 }
 
 pub(crate) fn finalize_dev_critical_css(css: &str) -> Response<VormaBody> {
-	let mut response = Response::new(Full::new(Bytes::copy_from_slice(css.as_bytes())));
+	let mut response = Response::new(VormaBody::from_bytes(Bytes::copy_from_slice(
+		css.as_bytes(),
+	)));
 	let headers = response.headers_mut();
+	headers.insert(CONTENT_TYPE, HeaderValue::from_static(CSS_CONTENT_TYPE));
 	headers.insert(
-		CONTENT_TYPE,
-		HeaderValue::from_static("text/css; charset=utf-8"),
+		CACHE_CONTROL,
+		HeaderValue::from_static(NO_STORE_CACHE_CONTROL),
 	);
-	headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
 	response
 }

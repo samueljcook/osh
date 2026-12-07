@@ -19,7 +19,7 @@ use crate::records::postgres::{
 };
 use crate::records::{RecordIdentity, RecordKey, RecordNamespace, StateTimestampMicros};
 
-const READ_RAW_KEY_PAGE_LABEL: &str = "db.state_storage.raw_page.read_raw_key_page";
+use crate::contract::constants::DB_STATE_STORAGE_RAW_PAGE_READ_RAW_KEY_PAGE_LABEL as READ_RAW_KEY_PAGE_LABEL;
 type HeaderRow = (
 	Option<Bytea>,
 	Option<Bytea>,

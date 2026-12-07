@@ -1,8 +1,34 @@
 use super::authorization::TableAccessGuard;
 use super::{RecordAccessLimits, RecordError, RecordField, RecordStore};
+use crate::contract::SQLITE_RECORDS_TABLE;
 use crate::db::records::RecordIdentity;
 use crate::db::sqlite::QueryOptions;
 use rusqlite::params;
+use std::sync::LazyLock;
+
+static SELECT_VALUE_SQL: LazyLock<String> = LazyLock::new(|| {
+	format!(
+		"SELECT typeof(value) = 'blob', length(value), CASE WHEN typeof(value) = 'blob' AND length(value) <= ?3 THEN value ELSE NULL END
+		 FROM main.{SQLITE_RECORDS_TABLE} WHERE namespace = ?1 AND key = ?2"
+	)
+});
+static INSPECT_MUTATION_SQL: LazyLock<String> = LazyLock::new(|| {
+	format!(
+		"SELECT typeof(value) = 'blob',
+		 CASE WHEN ?3 IS NOT NULL AND length(value) = length(?3) THEN value = ?3 ELSE 0 END,
+		 CASE WHEN ?4 IS NOT NULL AND length(value) = length(?4) THEN value = ?4 ELSE 0 END
+		 FROM main.{SQLITE_RECORDS_TABLE} WHERE namespace = ?1 AND key = ?2"
+	)
+});
+static DELETE_RECORD_SQL: LazyLock<String> = LazyLock::new(|| {
+	format!("DELETE FROM main.{SQLITE_RECORDS_TABLE} WHERE namespace = ?1 AND key = ?2")
+});
+static UPDATE_RECORD_SQL: LazyLock<String> = LazyLock::new(|| {
+	format!("UPDATE main.{SQLITE_RECORDS_TABLE} SET value = ?3 WHERE namespace = ?1 AND key = ?2")
+});
+static INSERT_RECORD_SQL: LazyLock<String> = LazyLock::new(|| {
+	format!("INSERT INTO main.{SQLITE_RECORDS_TABLE} (namespace, key, value) VALUES (?1, ?2, ?3)")
+});
 
 /// A condition evaluated before applying a mutation or identifying a no-op.
 #[derive(Clone, Copy)]
@@ -86,14 +112,27 @@ impl RecordStore<'_, '_> {
 		self.transaction.run_operation(|tx| {
 			check_identity(identity, limits)?;
 			let rows = tx.query(
-				"SELECT typeof(value) = 'blob', length(value), CASE WHEN typeof(value) = 'blob' AND length(value) <= ?3 THEN value ELSE NULL END
-				 FROM main.primitives_records WHERE namespace = ?1 AND key = ?2",
-				params![identity.namespace().as_bytes(), identity.key().as_bytes(), sql_size_limit(limits.max_value_size)],
+				&SELECT_VALUE_SQL,
+				params![
+					identity.namespace().as_bytes(),
+					identity.key().as_bytes(),
+					sql_size_limit(limits.max_value_size)
+				],
 				QueryOptions { max_rows: 1 },
-				|row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<Vec<u8>>>(2)?)),
+				|row| {
+					Ok((
+						row.get::<_, bool>(0)?,
+						row.get::<_, i64>(1)?,
+						row.get::<_, Option<Vec<u8>>>(2)?,
+					))
+				},
 			)?;
-			let Some((is_blob, size, value)) = rows.into_iter().next() else { return Ok(None); };
-			if !is_blob { return Err(RecordError::InvalidRecord); }
+			let Some((is_blob, size, value)) = rows.into_iter().next() else {
+				return Ok(None);
+			};
+			if !is_blob {
+				return Err(RecordError::InvalidRecord);
+			}
 			let size = usize::try_from(size).map_err(|_| RecordError::InvalidRecord)?;
 			check_size(RecordField::Value, size, limits.max_value_size)?;
 			Ok(Some(value.ok_or(RecordError::InvalidRecord)?))
@@ -131,10 +170,7 @@ impl RecordStore<'_, '_> {
 			let namespace = request.identity.namespace().as_bytes();
 			let key = request.identity.key().as_bytes();
 			let rows = tx.query(
-				"SELECT typeof(value) = 'blob',
-				 CASE WHEN ?3 IS NOT NULL AND length(value) = length(?3) THEN value = ?3 ELSE 0 END,
-				 CASE WHEN ?4 IS NOT NULL AND length(value) = length(?4) THEN value = ?4 ELSE 0 END
-				 FROM main.primitives_records WHERE namespace = ?1 AND key = ?2",
+				&INSPECT_MUTATION_SQL,
 				params![namespace, key, expected, replacement],
 				QueryOptions { max_rows: 1 },
 				|row| {
@@ -167,22 +203,13 @@ impl RecordStore<'_, '_> {
 			let _permission = TableAccessGuard::new(tx.owner.record_authorization());
 			match request.mutation {
 				RecordMutation::Delete => {
-					tx.execute(
-						"DELETE FROM main.primitives_records WHERE namespace = ?1 AND key = ?2",
-						params![namespace, key],
-					)?;
+					tx.execute(&DELETE_RECORD_SQL, params![namespace, key])?;
 				}
 				RecordMutation::Set(value) => {
 					if existing.is_some() {
-						tx.execute(
-							"UPDATE main.primitives_records SET value = ?3 WHERE namespace = ?1 AND key = ?2",
-							params![namespace, key, value],
-						)?;
+						tx.execute(&UPDATE_RECORD_SQL, params![namespace, key, value])?;
 					} else {
-						tx.execute(
-							"INSERT INTO main.primitives_records (namespace, key, value) VALUES (?1, ?2, ?3)",
-							params![namespace, key, value],
-						)?;
+						tx.execute(&INSERT_RECORD_SQL, params![namespace, key, value])?;
 					}
 				}
 			}

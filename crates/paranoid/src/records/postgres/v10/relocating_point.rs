@@ -19,10 +19,13 @@ use crate::records::{
 	StateTimestampMicros, StoredRecord,
 };
 
-const VALIDATE_LABEL: &str = "db.state_storage.relocating_point.validate";
-const READ_LABEL: &str = "db.state_storage.relocating_point.read";
-const LOCK_SOURCE_LABEL: &str = "db.state_storage.relocating_point.lock_source";
-const DELETE_SOURCE_LABEL: &str = "db.state_storage.relocating_point.delete_source";
+use crate::contract::constants::{
+	DB_STATE_STORAGE_RELOCATING_POINT_DELETE_SOURCE_LABEL as DELETE_SOURCE_LABEL,
+	DB_STATE_STORAGE_RELOCATING_POINT_LOCK_SOURCE_LABEL as LOCK_SOURCE_LABEL,
+	DB_STATE_STORAGE_RELOCATING_POINT_READ_LABEL as READ_LABEL,
+	DB_STATE_STORAGE_RELOCATING_POINT_RELOCATE_METADATA_LABEL,
+	DB_STATE_STORAGE_RELOCATING_POINT_VALIDATE_LABEL as VALIDATE_LABEL,
+};
 
 /// Explicit library-owned mapping from one parsed source key to one canonical identity.
 /// Construction selects no namespace, key convention, primitive, or source decoder.
@@ -538,7 +541,7 @@ impl PgRelocatingPointRecordHeaderLock<'_, '_> {
 			.into());
 		}
 		if let Some(binding) = self.authority.source_binding() {
-			const LABEL: &str = "db.state_storage.relocating_point.relocate_metadata";
+			const LABEL: &str = DB_STATE_STORAGE_RELOCATING_POINT_RELOCATE_METADATA_LABEL;
 			let query = self.storage.queries.relocate_metadata.clone();
 			self.tx.record_database_operation(
 				DatabaseOperationKind::Execute,

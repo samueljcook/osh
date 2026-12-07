@@ -26,6 +26,20 @@ use data_encoding::{DecodeKind, Encoding, Specification};
 use std::{fmt, sync::LazyLock};
 use zeroize::{Zeroize, Zeroizing};
 
+/// Returns the unpadded Base64 or Base64url character count for `byte_len` raw
+/// bytes, or `None` if the result overflows `usize`.
+#[cfg(any(feature = "credential-store", feature = "csrf"))]
+pub(crate) fn base64_unpadded_encoded_len(byte_len: usize) -> Option<usize> {
+	let remainder_chars = match byte_len % 3 {
+		0 => 0,
+		1 => 2,
+		_ => 3,
+	};
+	(byte_len / 3)
+		.checked_mul(4)
+		.and_then(|full| full.checked_add(remainder_chars))
+}
+
 /// A canonical byte representation. Each variant defines one accepted spelling.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ByteEncoding {
@@ -110,7 +124,7 @@ static BASE64URL_NOPAD: Encoding = data_encoding::BASE64URL_NOPAD;
 static BASE32_NOPAD: Encoding = data_encoding::BASE32_NOPAD;
 
 static BASE32_LOWER: LazyLock<Encoding> =
-	LazyLock::new(|| make_encoding("abcdefghijklmnopqrstuvwxyz234567"));
+	LazyLock::new(|| make_encoding(crate::contract::BASE32_LOWER_ALPHABET));
 static CROCKFORD_BASE32: LazyLock<Encoding> =
 	LazyLock::new(|| make_encoding("0123456789ABCDEFGHJKMNPQRSTVWXYZ"));
 

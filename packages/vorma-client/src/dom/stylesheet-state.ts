@@ -1,20 +1,25 @@
-import type { ClientScope, SharedResourceHandle } from "../engine/runtime.js";
+import type * as Deferred from "effect/Deferred";
+
+export type StylesheetHold = {
+	count: number;
+};
 
 export type PreparationState =
 	| {
 			readonly kind: "loading";
-			/** The stylesheet that the preparations hold. */
-			readonly sharedStylesheet: SharedResourceHandle;
+			/** Active scope holds keeping this prepared stylesheet in the document. */
+			readonly hold: StylesheetHold;
 			/** The style preload that gives the stylesheet's request its priority. */
 			readonly priorityPreload: HTMLLinkElement;
-			/** Holds the stylesheet link's `load` and `error` listeners. */
-			readonly listeners: ClientScope;
-			readonly resolve: () => void;
+			/** Removes the stylesheet link's `load` and `error` listeners. */
+			readonly removeListenersFn: () => void;
+			/** Completes when the stylesheet loads, fails, or loses its last hold. */
+			readonly settled: Deferred.Deferred<void>;
 	  }
 	/** The stylesheet loaded, and it does not apply. */
 	| {
 			readonly kind: "loaded";
-			readonly sharedStylesheet: SharedResourceHandle;
+			readonly hold: StylesheetHold;
 	  }
 	/** The stylesheet failed to load, and its link left the document. */
 	| { readonly kind: "failed" }
@@ -31,7 +36,7 @@ export function transitionStylesheet(
 	switch (event) {
 		case "load":
 			return state.kind === "loading"
-				? { kind: "loaded", sharedStylesheet: state.sharedStylesheet }
+				? { kind: "loaded", hold: state.hold }
 				: state;
 		case "error":
 			return state.kind === "loading" ? { kind: "failed" } : state;

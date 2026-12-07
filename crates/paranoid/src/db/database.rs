@@ -1,7 +1,7 @@
 //! The handles that an operation runs against.
 
 use super::{
-	DatabaseError, Pool, TransactionFailure, Tx, WritePool, WriteTx,
+	Pool, TransactionFailure, Tx, WritePool, WriteTx,
 	finish_pool_owned_rollback_only_transaction_and_preserve_rollback_error,
 	finish_pool_owned_write_transaction_and_preserve_rollback_error,
 };
@@ -34,19 +34,15 @@ impl WriteDatabase for &WritePool {}
 impl WriteDatabase for &mut WriteTx<'_> {}
 
 pub mod sealed {
-	use super::{DatabaseError, TransactionFailure, Tx, WriteTx};
+	use super::{TransactionFailure, Tx, WriteTx};
 
 	/// Runs `work_fn` against a handle. When the handle is a pool, `work_fn` runs in a transaction
-	/// that this method begins and ends: `build_database_error` converts a failure to begin,
-	/// commit, or roll back, and `build_rollback_error` describes a failure of `work_fn` followed
-	/// by a failure to roll back. When the handle is a transaction, `work_fn` joins it, and both
-	/// builders go unused.
+	/// that this method begins and ends, converting transaction control errors through
+	/// [`TransactionFailure`]. When the handle is a transaction, `work_fn` joins it.
 	pub trait Database: Sized + Send {
 		fn run_read<R, E, W>(
 			self,
 			operation_label: &'static str,
-			build_database_error: fn(DatabaseError) -> E,
-			build_rollback_error: fn(&'static str, E, DatabaseError) -> E,
 			work_fn: W,
 		) -> impl Future<Output = Result<R, E>>
 		where
@@ -59,8 +55,6 @@ pub mod sealed {
 		fn run_write<R, E, W>(
 			self,
 			operation_label: &'static str,
-			build_database_error: fn(DatabaseError) -> E,
-			build_rollback_error: fn(&'static str, E, DatabaseError) -> E,
 			work_fn: W,
 		) -> impl Future<Output = Result<R, E>>
 		where
@@ -69,14 +63,41 @@ pub mod sealed {
 	}
 }
 
+trait BorrowedTx<'tx> {
+	fn as_tx_mut(&mut self) -> &mut Tx<'tx>;
+}
+
+impl<'tx> BorrowedTx<'tx> for Tx<'tx> {
+	fn as_tx_mut(&mut self) -> &mut Tx<'tx> {
+		self
+	}
+}
+
+impl<'tx> BorrowedTx<'tx> for WriteTx<'tx> {
+	fn as_tx_mut(&mut self) -> &mut Tx<'tx> {
+		&mut self.tx
+	}
+}
+
+async fn run_in_borrowed_tx<'tx, T, R, E, W>(tx: &mut T, work_fn: W) -> Result<R, E>
+where
+	T: BorrowedTx<'tx>,
+	E: TransactionFailure,
+	W: AsyncFnOnce(&mut T) -> Result<R, E>,
+{
+	let mut interruption = tx.as_tx_mut().track_statement_interruption();
+	let result = work_fn(tx).await;
+	interruption.complete();
+	if let Err(error) = &result
+		&& error.involves_database_failure()
+	{
+		tx.as_tx_mut().note_statement_failure();
+	}
+	result
+}
+
 impl sealed::Database for &Pool {
-	async fn run_read<R, E, W>(
-		self,
-		operation_label: &'static str,
-		build_database_error: fn(DatabaseError) -> E,
-		build_rollback_error: fn(&'static str, E, DatabaseError) -> E,
-		work_fn: W,
-	) -> Result<R, E>
+	async fn run_read<R, E, W>(self, operation_label: &'static str, work_fn: W) -> Result<R, E>
 	where
 		E: TransactionFailure,
 		W: AsyncFnOnce(&mut Tx<'_>) -> Result<R, E>,
@@ -84,98 +105,51 @@ impl sealed::Database for &Pool {
 		let mut tx = self
 			.begin_labeled_transaction(operation_label)
 			.await
-			.map_err(|error| build_database_error(error.with_operation_label(operation_label)))?;
+			.map_err(|error| E::from_database_error(error.with_operation_label(operation_label)))?;
 		let result = work_fn(&mut tx).await;
 		finish_pool_owned_rollback_only_transaction_and_preserve_rollback_error(
 			operation_label,
 			tx,
 			result,
-			build_database_error,
-			build_rollback_error,
+			E::from_database_error,
+			E::from_rollback_failure,
 		)
 		.await
 	}
 }
 
 impl sealed::Database for &WritePool {
-	async fn run_read<R, E, W>(
-		self,
-		operation_label: &'static str,
-		build_database_error: fn(DatabaseError) -> E,
-		build_rollback_error: fn(&'static str, E, DatabaseError) -> E,
-		work_fn: W,
-	) -> Result<R, E>
+	async fn run_read<R, E, W>(self, operation_label: &'static str, work_fn: W) -> Result<R, E>
 	where
 		E: TransactionFailure,
 		W: AsyncFnOnce(&mut Tx<'_>) -> Result<R, E>,
 	{
-		sealed::Database::run_read(
-			&self.pool,
-			operation_label,
-			build_database_error,
-			build_rollback_error,
-			work_fn,
-		)
-		.await
+		sealed::Database::run_read(&self.pool, operation_label, work_fn).await
 	}
 }
 
 impl sealed::Database for &mut Tx<'_> {
-	async fn run_read<R, E, W>(
-		self,
-		_operation: &'static str,
-		_build_database_error: fn(DatabaseError) -> E,
-		_build_rollback_error: fn(&'static str, E, DatabaseError) -> E,
-		work_fn: W,
-	) -> Result<R, E>
+	async fn run_read<R, E, W>(self, _operation: &'static str, work_fn: W) -> Result<R, E>
 	where
 		E: TransactionFailure,
 		W: AsyncFnOnce(&mut Tx<'_>) -> Result<R, E>,
 	{
-		let mut interruption = self.track_statement_interruption();
-		let result = work_fn(&mut *self).await;
-		interruption.complete();
-		if let Err(error) = &result
-			&& error.involves_database_failure()
-		{
-			self.note_statement_failure();
-		}
-		result
+		run_in_borrowed_tx(self, work_fn).await
 	}
 }
 
 impl sealed::Database for &mut WriteTx<'_> {
-	async fn run_read<R, E, W>(
-		self,
-		_operation: &'static str,
-		_build_database_error: fn(DatabaseError) -> E,
-		_build_rollback_error: fn(&'static str, E, DatabaseError) -> E,
-		work_fn: W,
-	) -> Result<R, E>
+	async fn run_read<R, E, W>(self, operation_label: &'static str, work_fn: W) -> Result<R, E>
 	where
 		E: TransactionFailure,
 		W: AsyncFnOnce(&mut Tx<'_>) -> Result<R, E>,
 	{
-		let mut interruption = self.tx.track_statement_interruption();
-		let result = work_fn(&mut self.tx).await;
-		interruption.complete();
-		if let Err(error) = &result
-			&& error.involves_database_failure()
-		{
-			self.tx.note_statement_failure();
-		}
-		result
+		sealed::Database::run_read(&mut self.tx, operation_label, work_fn).await
 	}
 }
 
 impl sealed::WriteDatabase for &WritePool {
-	async fn run_write<R, E, W>(
-		self,
-		operation_label: &'static str,
-		build_database_error: fn(DatabaseError) -> E,
-		build_rollback_error: fn(&'static str, E, DatabaseError) -> E,
-		work_fn: W,
-	) -> Result<R, E>
+	async fn run_write<R, E, W>(self, operation_label: &'static str, work_fn: W) -> Result<R, E>
 	where
 		E: TransactionFailure,
 		W: AsyncFnOnce(&mut WriteTx<'_>) -> Result<R, E>,
@@ -183,39 +157,25 @@ impl sealed::WriteDatabase for &WritePool {
 		let mut tx = self
 			.begin_labeled_transaction(operation_label)
 			.await
-			.map_err(|error| build_database_error(error.with_operation_label(operation_label)))?;
+			.map_err(|error| E::from_database_error(error.with_operation_label(operation_label)))?;
 		let result = work_fn(&mut tx).await;
 		finish_pool_owned_write_transaction_and_preserve_rollback_error(
 			operation_label,
 			tx,
 			result,
-			build_database_error,
-			build_rollback_error,
+			E::from_database_error,
+			E::from_rollback_failure,
 		)
 		.await
 	}
 }
 
 impl sealed::WriteDatabase for &mut WriteTx<'_> {
-	async fn run_write<R, E, W>(
-		self,
-		_operation: &'static str,
-		_build_database_error: fn(DatabaseError) -> E,
-		_build_rollback_error: fn(&'static str, E, DatabaseError) -> E,
-		work_fn: W,
-	) -> Result<R, E>
+	async fn run_write<R, E, W>(self, _operation: &'static str, work_fn: W) -> Result<R, E>
 	where
 		E: TransactionFailure,
 		W: AsyncFnOnce(&mut WriteTx<'_>) -> Result<R, E>,
 	{
-		let mut interruption = self.track_statement_interruption();
-		let result = work_fn(&mut *self).await;
-		interruption.complete();
-		if let Err(error) = &result
-			&& error.involves_database_failure()
-		{
-			self.note_statement_failure();
-		}
-		result
+		run_in_borrowed_tx(self, work_fn).await
 	}
 }

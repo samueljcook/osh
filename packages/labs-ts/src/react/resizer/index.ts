@@ -1,13 +1,10 @@
+import * as Result from "effect/Result";
 import type { ObservableValue } from "primitives-ts/observable-values";
-import {
-	createErrorResult,
-	createSuccessResult,
-	type Result,
-} from "primitives-ts/results";
 import {
 	createElement,
 	useCallback,
-	useMemo,
+	useEffect,
+	useLayoutEffect,
 	useRef,
 	useSyncExternalStore,
 	type CSSProperties,
@@ -15,6 +12,7 @@ import {
 	type KeyboardEvent as ReactKeyboardEvent,
 	type ReactElement,
 } from "react";
+import { RESIZER_DOM } from "./contract.ts";
 import {
 	type ResizeEdge,
 	type ResizeCorner,
@@ -53,6 +51,34 @@ export {
 	createResizeGroup,
 } from "./group.ts";
 
+function useStableTarget({
+	identity,
+	regions,
+	cursor,
+	shouldSetCursorStyle,
+}: InteractionTarget): InteractionTarget {
+	const cache = useRef<InteractionTarget | null>(null);
+	const cached = cache.current;
+	if (
+		cached !== null &&
+		cached.identity === identity &&
+		cached.cursor === cursor &&
+		cached.shouldSetCursorStyle === shouldSetCursorStyle &&
+		cached.regions.length === regions.length &&
+		cached.regions.every((region, index) => region === regions[index])
+	) {
+		return cached;
+	}
+	const next: InteractionTarget = {
+		identity,
+		regions,
+		cursor,
+		shouldSetCursorStyle,
+	};
+	cache.current = next;
+	return next;
+}
+
 function useResizeValue<Value>(value: ObservableValue<Value>): Value {
 	const subscribe = useCallback(
 		(onStoreChange: () => void) => value.subscribe(onStoreChange),
@@ -86,12 +112,14 @@ function stepRegionForArrow(
 	return true;
 }
 
-function deriveRegionStyle(edge: ResizeEdge, size: number): CSSProperties {
-	if (testEdgeIsHorizontal(edge)) {
-		return { position: "relative", width: size };
-	}
+const useIsomorphicLayoutEffect =
+	typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
-	return { position: "relative", height: size };
+function deriveRegionDimensionStyle(
+	edge: ResizeEdge,
+	size: number,
+): CSSProperties {
+	return testEdgeIsHorizontal(edge) ? { width: size } : { height: size };
 }
 
 function deriveGrabAreaStyle({
@@ -280,9 +308,9 @@ export function useResizableRegionSize(region: ResizableRegionDef) {
 	const state = getResizableRegionState(region);
 	const size = useResizeValue(state.sizeValue);
 	const setSize = useCallback(
-		(nextSize: number): Result<void, ResizeSizeError> => {
+		(nextSize: number): Result.Result<void, ResizeSizeError> => {
 			if (!Number.isFinite(nextSize)) {
-				return createErrorResult({
+				return Result.fail({
 					kind: "invalid-size",
 					size: nextSize,
 				});
@@ -292,7 +320,7 @@ export function useResizableRegionSize(region: ResizableRegionDef) {
 				nextSize,
 				allowSnapCollapse: false,
 			});
-			return createSuccessResult(undefined);
+			return Result.succeed(undefined);
 		},
 		[state],
 	);
@@ -300,7 +328,9 @@ export function useResizableRegionSize(region: ResizableRegionDef) {
 	return [size, setSize] as const;
 }
 
+/** Props accepted by `ResizeGroupRoot`. */
 export type ResizeGroupRootProps = HTMLAttributes<HTMLDivElement> & {
+	/** Resize group managed by this root container. */
 	group: ResizeGroup;
 };
 
@@ -336,14 +366,20 @@ export function ResizeGroupRoot({
 	return createElement("div", { ...props, style: rootStyle }, children);
 }
 
+/** Props accepted by `ResizableRegion`. */
 export type ResizableRegionProps = HTMLAttributes<HTMLDivElement> & {
+	/** Resizable region bound to this container element. */
 	region: ResizableRegionDef;
 };
 
 /**
  * Renders a positioned region with its current width or height. The region's
- * managed dimension and relative positioning take precedence over supplied
- * styles. Mount ResizeHandle inside the region to resize its configured edge.
+ * managed dimension takes precedence over supplied styles. After mount and
+ * whenever `className`, `id`, or `style.position` changes, `ResizableRegion`
+ * checks the element's computed CSS `position` and applies `position:
+ * "relative"` only when the computed position is `"static"`, preserving
+ * non-static positioning from either CSS stylesheets or inline `style`.
+ * Mount ResizeHandle inside the region to resize its configured edge.
  */
 export function ResizableRegion({
 	region,
@@ -353,24 +389,56 @@ export function ResizableRegion({
 }: ResizableRegionProps): ReactElement {
 	const state = getResizableRegionState(region);
 	const size = useResizeValue(state.sizeValue);
+	const elementRef = useRef<HTMLDivElement | null>(null);
+	const latestStylePositionRef = useRef<CSSProperties["position"]>(
+		style?.position,
+	);
+	latestStylePositionRef.current = style?.position;
+
+	useIsomorphicLayoutEffect(() => {
+		const element = elementRef.current;
+		if (element === null) {
+			return;
+		}
+		const computedPosition = window.getComputedStyle(element).position;
+		if (computedPosition !== "" && computedPosition !== "static") {
+			return;
+		}
+		element.style.position = "relative";
+		return () => {
+			element.style.position = latestStylePositionRef.current ?? "";
+		};
+	}, [props.className, props.id, style?.position]);
 
 	return createElement(
 		"div",
 		{
 			...props,
-			style: { ...style, ...deriveRegionStyle(state.edge, size) },
+			ref: elementRef,
+			style: {
+				...style,
+				...deriveRegionDimensionStyle(state.edge, size),
+			},
 		},
 		children,
 	);
 }
 
+/** Props accepted by `ResizeHandle`. */
 export type ResizeHandleProps = {
+	/** Resizable region controlled by this handle. */
 	region: ResizableRegionDef;
+	/** Optional CSS class name applied to the inner visible handle element. */
 	className?: string;
+	/** Optional inline CSS properties applied to the inner visible handle element. */
 	style?: CSSProperties;
+	/** When true, disables pointer and keyboard resizing and removes the handle from tab order. */
 	disabled?: boolean;
+	/** Optional `aria-controls` attribute referencing the controlled region element ID. */
 	"aria-controls"?: string;
+	/** Optional accessible label applied to the separator grab area. */
 	"aria-label"?: string;
+	/** Optional element ID reference supplying the accessible label for the separator grab area. */
 	"aria-labelledby"?: string;
 };
 
@@ -392,9 +460,10 @@ export type ResizeHandleProps = {
  * when `collapse` is `{ kind: "collapsible", collapsedSize }`), `End` jumps to `maximumSize` when `maximumSize`
  * is finite (or restores a collapsed unbounded region to its pre-collapse size),
  * and `Enter` or double-click toggles collapse and restoration when the region
- * is collapsible. Horizontal arrow keys reverse direction when the computed
- * CSS `direction` of the handle is `"rtl"`. Unmounting releases pointer capture
- * and removes this handle's active, hover, and pending-hover state.
+ * is collapsible. Horizontal arrow keys move the physical `"left"` or `"right"`
+ * handle left and right consistently in both LTR and RTL, matching pointer drag.
+ * Unmounting releases pointer capture and removes this handle's active, hover,
+ * and pending-hover state.
  */
 export function ResizeHandle({
 	region,
@@ -412,20 +481,12 @@ export function ResizeHandle({
 	const activeTarget = useResizeValue(groupState.activeTargetValue);
 	const hoveredTarget = useResizeValue(groupState.hoveredTargetValue);
 	const identity = useRef<object>({}).current;
-	const target = useMemo<InteractionTarget>(() => {
-		return {
-			identity,
-			regions: [region],
-			cursor: state.cursor,
-			shouldSetCursorStyle: !isDisabled && state.shouldSetCursorStyle,
-		};
-	}, [
+	const target = useStableTarget({
 		identity,
-		isDisabled,
-		region,
-		state.cursor,
-		state.shouldSetCursorStyle,
-	]);
+		regions: [region],
+		cursor: state.cursor,
+		shouldSetCursorStyle: !isDisabled && state.shouldSetCursorStyle,
+	});
 	const interaction = useGrabAreaInteraction({
 		groupState,
 		target,
@@ -484,7 +545,7 @@ export function ResizeHandle({
 		"div",
 		{
 			...interaction,
-			role: "separator",
+			role: RESIZER_DOM.separatorRole,
 			tabIndex: isDisabled ? undefined : 0,
 			"aria-disabled": isDisabled ? true : undefined,
 			"aria-orientation": isHorizontalEdge ? "vertical" : "horizontal",
@@ -502,11 +563,17 @@ export function ResizeHandle({
 	);
 }
 
+/** Props accepted by `ResizeIntersectionHandle`. */
 export type ResizeIntersectionHandleProps = {
+	/** Two perpendicular resizable regions from the same group controlled together by this corner handle. */
 	regions: readonly [ResizableRegionDef, ResizableRegionDef];
+	/** Corner at which the grab area is positioned relative to its containing element. */
 	corner: ResizeCorner;
+	/** When true, disables pointer and keyboard resizing and removes the handle from tab order. */
 	disabled?: boolean;
+	/** Optional accessible label applied to the 2D resize handle. */
 	"aria-label"?: string;
+	/** Optional element ID reference supplying the accessible label for the 2D resize handle. */
 	"aria-labelledby"?: string;
 };
 
@@ -518,10 +585,10 @@ export type ResizeIntersectionHandleProps = {
  * same group and use different axes; violating either requirement throws. The
  * corner positions the grab area relative to its containing element. When
  * `disabled` is not true, `ArrowLeft` and `ArrowRight` resize the horizontal
- * region (accounting for RTL), `ArrowUp` and `ArrowDown` resize the vertical
- * region, `Shift+Arrow` uses a coarse step, and `Enter` or double-click toggles
- * collapse on collapsible intersecting regions. Unmounting removes its
- * interaction state.
+ * region physically (matching pointer drag in both LTR and RTL), `ArrowUp` and
+ * `ArrowDown` resize the vertical region, `Shift+Arrow` uses a coarse step, and
+ * `Enter` or double-click toggles collapse on collapsible intersecting regions.
+ * Unmounting removes its interaction state.
  */
 export function ResizeIntersectionHandle({
 	regions,
@@ -554,14 +621,12 @@ export function ResizeIntersectionHandle({
 		!isDisabled &&
 		first.shouldSetCursorStyle &&
 		second.shouldSetCursorStyle;
-	const target = useMemo<InteractionTarget>(() => {
-		return {
-			identity,
-			regions: [firstRegion, secondRegion],
-			cursor,
-			shouldSetCursorStyle,
-		};
-	}, [cursor, firstRegion, secondRegion, shouldSetCursorStyle, identity]);
+	const target = useStableTarget({
+		identity,
+		regions: [firstRegion, secondRegion],
+		cursor,
+		shouldSetCursorStyle,
+	});
 	const interaction = useGrabAreaInteraction({
 		groupState,
 		target,
@@ -597,8 +662,8 @@ export function ResizeIntersectionHandle({
 
 	return createElement("div", {
 		...interaction,
-		role: "application",
-		"aria-roledescription": "2D resize handle",
+		role: RESIZER_DOM.intersectionRole,
+		"aria-roledescription": RESIZER_DOM.intersectionRoleDescription,
 		tabIndex: isDisabled ? undefined : 0,
 		"aria-disabled": isDisabled ? true : undefined,
 		"aria-label": ariaLabel,

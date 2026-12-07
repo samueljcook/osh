@@ -157,7 +157,7 @@ impl El {
 	/// Creates `<script type="application/ld+json">` with JSON-escaped content.
 	pub fn json_ld(value: serde_json::Value) -> Self {
 		Self::new("script")
-			.set_attr("type", "application/ld+json")
+			.set_attr("type", crate::contract::HTML_JSON_LD_MEDIA_TYPE)
 			.add_child(Child::Json(value))
 	}
 }
@@ -705,18 +705,22 @@ fn prepare_el(el: El, path: &str, context: ElementContext) -> Result<PreparedEl,
 		el.children,
 		&mut inner_html,
 	)?;
-	// The HTML parser normalizes leading CR/CRLF to LF and removes one initial LF in these elements.
-	if context.namespace == ElementNamespace::Html
-		&& matches!(tag.as_str(), "textarea" | "pre" | "listing")
-		&& inner_html.starts_with(['\n', '\r'])
-	{
-		inner_html.insert(0, '\n');
-	}
+	preserve_leading_newline(context, &tag, &mut inner_html, 0);
 	Ok(PreparedEl {
 		tag,
 		attrs,
 		inner_html,
 	})
+}
+
+fn preserve_leading_newline(context: ElementContext, tag: &str, out: &mut String, start: usize) {
+	// The HTML parser normalizes leading CR/CRLF to LF and removes one initial LF in these elements.
+	if context.namespace == ElementNamespace::Html
+		&& matches!(tag, "textarea" | "pre" | "listing")
+		&& out[start..].starts_with(['\n', '\r'])
+	{
+		out.insert(start, '\n');
+	}
 }
 
 fn render_el_into(
@@ -747,13 +751,7 @@ fn render_el_into(
 	}
 	let inner_start = out.len();
 	render_children_into(&tag, path, context, child_context, el.children, out)?;
-	// The HTML parser normalizes leading CR/CRLF to LF and removes one initial LF in these elements.
-	if context.namespace == ElementNamespace::Html
-		&& matches!(tag.as_str(), "textarea" | "pre" | "listing")
-		&& out[inner_start..].starts_with(['\n', '\r'])
-	{
-		out.insert(inner_start, '\n');
-	}
+	preserve_leading_newline(context, &tag, out, inner_start);
 	out.push_str("</");
 	out.push_str(&tag);
 	out.push('>');

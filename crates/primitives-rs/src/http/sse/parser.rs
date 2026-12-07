@@ -1,4 +1,7 @@
 use super::Event;
+use crate::contract::{
+	SSE_DEFAULT_EVENT_TYPE, SSE_FIELD_DATA, SSE_FIELD_EVENT, SSE_FIELD_ID, SSE_FIELD_RETRY,
+};
 use std::{fmt, num::NonZeroUsize};
 
 /// A complete SSE frame, including comments and cursor-only frames.
@@ -197,7 +200,7 @@ impl FrameBuffer {
 				self.data.pop();
 				Some(Event {
 					event_type: if self.event_type.is_empty() {
-						"message".into()
+						SSE_DEFAULT_EVENT_TYPE.into()
 					} else {
 						std::mem::take(&mut self.event_type)
 					},
@@ -215,22 +218,24 @@ impl FrameBuffer {
 					(field, value.strip_prefix(' ').unwrap_or(value))
 				});
 			match field {
-				"data" => {
+				SSE_FIELD_DATA => {
 					self.data.push_str(value);
 					self.data.push('\n');
 					self.data_size += line_size;
 				}
-				"event" => {
+				SSE_FIELD_EVENT => {
 					self.event_type.clear();
 					self.event_type.push_str(value);
 					self.event_type_size = line_size;
 				}
-				"id" if !value.contains('\0') => {
+				SSE_FIELD_ID if !value.contains('\0') => {
 					self.id_buffer.clear();
 					self.id_buffer.push_str(value);
 					self.id_size = line_size;
 				}
-				"retry" if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) => {
+				SSE_FIELD_RETRY
+					if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) =>
+				{
 					if let Ok(delay) = value.parse() {
 						*retry_millis = Some(delay);
 					}

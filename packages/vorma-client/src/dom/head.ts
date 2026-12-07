@@ -1,23 +1,15 @@
+import * as Result from "effect/Result";
 import { getErrorMsg } from "primitives-ts/error-msgs";
-import {
-	createErrorResult,
-	createSuccessResult,
-	callWithResult,
-	type Result,
-} from "primitives-ts/results";
-import { DOCUMENT_PROTOCOL } from "../protocol/constants.js";
-import {
-	checkRawHtmlKey,
-	type HeadEl,
-	type HeadRawHtml,
-	type HeadSections,
-} from "../protocol/wire.js";
+import { DOCUMENT_PROTOCOL } from "../protocol/contract.ts";
+import type { HeadEl, HeadItem, HeadRawHtml } from "../protocol/wire.ts";
+import { checkHexKey32 } from "../protocol/wire.ts";
 
 /*
-Reconciles the three managed head regions. The server bounds each region with a
-`<meta name="vorma-head" content="...">` element: a region is the nodes between
-its marker and the next marker. The regions belong to Vorma: reconciliation
-removes every node of a region that the destination's head does not contain,
+Reconciles the managed head items region. The server bounds the managed head
+items with `<meta name="vorma-head" content="items">` and the framework assets
+with `<meta name="vorma-head" content="assets">`: the managed region is the
+nodes between those two markers. The region belongs to Vorma: reconciliation
+removes every node in the region that the destination's head does not contain,
 including a node that other code inserted there. The client never removes a
 marker and never writes the `assets` region.
 
@@ -39,8 +31,8 @@ its nodes, so its scripts do not run again; a raw HTML item that the
 destination adds is parsed as a fragment and inserted, and its scripts run; a
 unit that the destination does not have is removed with its comments.
 
-Each region ends in server order. Reconciliation creates the nodes of every
-region before it changes any region, so an item that cannot be created changes
+The managed region ends in server order. Reconciliation creates every new node
+before it changes the document, so an item that cannot be created changes
 nothing.
 */
 
@@ -53,40 +45,17 @@ const MARKER_NAME = DOCUMENT_PROTOCOL.headMarkers.name;
 const REGIONS = DOCUMENT_PROTOCOL.headMarkers.regions;
 
 type Region = {
-	readonly selectFn: (
-		sections: HeadSections,
-	) => ReadonlyArray<HeadEl | HeadRawHtml>;
 	readonly start: string;
 	readonly end: string;
 };
 
-const TITLE_REGION: Region = {
-	selectFn: (sections) =>
-		sections.title === undefined ? [] : [sections.title],
-	start: REGIONS.title,
-	end: REGIONS.meta,
-};
-
-const META_REGION: Region = {
-	selectFn: (sections) => sections.meta,
-	start: REGIONS.meta,
-	end: REGIONS.rest,
-};
-
-const REST_REGION: Region = {
-	selectFn: (sections) => sections.rest,
-	start: REGIONS.rest,
+const ITEMS_REGION: Region = {
+	start: REGIONS.items,
 	end: REGIONS.assets,
 };
 
-const MANAGED_REGIONS: ReadonlyArray<Region> = [
-	TITLE_REGION,
-	META_REGION,
-	REST_REGION,
-];
-
-function failHead(msg: string): Result<never, HeadReconciliationError> {
-	return createErrorResult({ kind: "head-reconciliation-error", msg });
+function failHead(msg: string): Result.Result<never, HeadReconciliationError> {
+	return Result.fail({ kind: "head-reconciliation-error", msg });
 }
 
 type Boundary = { readonly start: Element; readonly end: Element };
@@ -122,98 +91,88 @@ function readRegionNodes(boundary: Boundary): Array<Node> {
 	return nodes;
 }
 
+/** Pre-validated head reconciliation plan that has not yet mutated the DOM. */
+export type HeadPlan = {
+	readonly plan: RegionPlan | undefined;
+};
+
 /**
- * Applies the sections to the document's regions. A missing marker, or an
- * element item that cannot be created, fails before any region changes.
+ * Validates managed head markers and creates all new head nodes in memory
+ * without mutating the document.
+ */
+export function planHead(
+	items: ReadonlyArray<HeadItem>,
+): Result.Result<HeadPlan, HeadReconciliationError> {
+	const boundary = findBoundary(ITEMS_REGION);
+	if (boundary === null) {
+		if (items.length === 0) {
+			return Result.succeed({ plan: undefined });
+		}
+		return failHead(`Missing head marker ${ITEMS_REGION.start}`);
+	}
+	const planned = Result.try(() => planRegion({ items, boundary }));
+	if (Result.isFailure(planned)) {
+		return failHead(
+			getErrorMsg(planned.failure) ??
+				"The document head could not be updated.",
+		);
+	}
+	return Result.succeed({ plan: planned.success });
+}
+
+/** Applies a previously planned head update to the document. */
+export function applyHeadPlan(
+	headPlan: HeadPlan,
+): Result.Result<void, HeadReconciliationError> {
+	const regionPlan = headPlan.plan;
+	if (regionPlan === undefined) {
+		return Result.succeed(undefined);
+	}
+	// A raw HTML script runs as it is inserted and can change the head.
+	const applied = Result.try(() => applyRegionPlan(regionPlan));
+	if (Result.isFailure(applied)) {
+		return failHead(
+			getErrorMsg(applied.failure) ??
+				"The document head could not be updated.",
+		);
+	}
+	return Result.succeed(undefined);
+}
+
+/**
+ * Applies the head items to the managed head region. A missing marker, or an
+ * element item that cannot be created, fails before the document changes.
  */
 export function applyHead(
-	sections: HeadSections,
-): Result<void, HeadReconciliationError> {
-	const boundaries: Array<{ region: Region; boundary: Boundary }> = [];
-	for (const region of MANAGED_REGIONS) {
-		const boundary = findBoundary(region);
-		if (boundary === null) {
-			if (region.selectFn(sections).length === 0) {
-				continue;
-			}
-			return failHead(`Missing head marker ${region.start}`);
-		}
-		boundaries.push({ region, boundary });
+	items: ReadonlyArray<HeadItem>,
+): Result.Result<void, HeadReconciliationError> {
+	const planned = planHead(items);
+	if (Result.isFailure(planned)) {
+		return Result.fail(planned.failure);
 	}
-	const plans: Array<RegionPlan> = [];
-	for (const { region, boundary } of boundaries) {
-		const plan = callWithResult(() =>
-			planRegion({ items: region.selectFn(sections), boundary }),
-		);
-		if (plan.kind === "error") {
-			return failHead(
-				getErrorMsg(plan.error) ??
-					"The document head could not be updated.",
-			);
-		}
-		plans.push(plan.value);
-	}
-	for (const plan of plans) {
-		// A raw HTML script runs as it is inserted and can change the head.
-		const applied = callWithResult(() => applyRegionPlan(plan));
-		if (applied.kind === "error") {
-			return failHead(
-				getErrorMsg(applied.error) ??
-					"The document head could not be updated.",
-			);
-		}
-	}
-	return createSuccessResult(undefined);
+	return applyHeadPlan(planned.success);
 }
 
 /**
- * Reads the server-rendered head state from the three managed regions. The
- * title and meta regions hold elements; the rest region also holds raw HTML
- * units.
+ * Reads the server-rendered head items in order from the managed head region.
  */
-export function readDocumentHead(): Result<
-	HeadSections,
+export function readDocumentHead(): Result.Result<
+	ReadonlyArray<HeadItem>,
 	HeadReconciliationError
 > {
-	const title = findBoundary(TITLE_REGION);
-	const meta = findBoundary(META_REGION);
-	const rest = findBoundary(REST_REGION);
-	if (title === null || meta === null || rest === null) {
-		const missing =
-			title === null
-				? TITLE_REGION
-				: meta === null
-					? META_REGION
-					: REST_REGION;
-		return failHead(`Missing head marker ${missing.start}`);
+	const boundary = findBoundary(ITEMS_REGION);
+	if (boundary === null) {
+		return failHead(`Missing head marker ${ITEMS_REGION.start}`);
 	}
-	const titleEls = readRegionEls(title);
-	if (titleEls.length > 1) {
-		return failHead(
-			"The managed title region contains more than one element",
-		);
-	}
-	return createSuccessResult({
-		title: titleEls[0],
-		meta: readRegionEls(meta),
-		rest: readRegionParts(rest).flatMap(
-			(part): Array<HeadEl | HeadRawHtml> => {
-				return part.kind === "raw-html"
-					? [readRawHtmlItem(part.unit)]
-					: part.node.nodeType === Node.ELEMENT_NODE
-						? [readHeadEl(part.node as Element)]
-						: [];
-			},
-		),
-	});
-}
-
-function readRegionEls(boundary: Boundary): Array<HeadEl> {
-	return readRegionNodes(boundary).flatMap((node) => {
-		return node.nodeType === Node.ELEMENT_NODE
-			? [readHeadEl(node as Element)]
-			: [];
-	});
+	return Result.succeed(
+		readRegionParts(boundary).flatMap((part): Array<HeadItem> => {
+			return part.kind === "raw-html"
+				? [readRawHtmlItem(part.unit)]
+				: part.node.nodeType === Node.ELEMENT_NODE
+					? [readHeadEl(part.node as Element)]
+					: [];
+		}),
+	);
 }
 
 /** The element of one element item. */
@@ -283,7 +242,7 @@ function readMarkerKey(input: {
 		return undefined;
 	}
 	const key = data.slice(prefix.length);
-	return checkRawHtmlKey(key) ? key : undefined;
+	return checkHexKey32(key) ? key : undefined;
 }
 
 /**

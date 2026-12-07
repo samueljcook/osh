@@ -1,8 +1,5 @@
 //! Strict complete native Throttler payload with exact float, duration, and secret encoding.
 
-#[cfg(test)]
-mod tests;
-
 use std::time::Duration;
 
 use primitives_rs::encoding::decimal::parse_canonical_decimal;

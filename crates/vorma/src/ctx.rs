@@ -13,10 +13,11 @@ use primitives_rs::async_work::memoized_tasks::TaskCtx;
 use crate::build_output::{CspSources, StaticPublicAssets};
 use crate::document::HeadRules;
 use crate::outcome::{ResolveTarget, ResponseTarget};
-use crate::pattern::{ApiPatternParams, DecodedMatch, MissingParamError, ViewPatternParams};
+use crate::pattern::{ApiPatternParams, DecodedMatch, ParamDecodeError, ViewPatternParams};
 use crate::{declarations::ApiEndpointKind, href::PageHrefs};
 
 /// The request facts that every handler of one request shares.
+#[derive(Clone)]
 pub(crate) struct RequestFacts {
 	pub(crate) target_resolver: Arc<dyn ResolveTarget>,
 	pub(crate) request_parts: Arc<Parts>,
@@ -27,6 +28,7 @@ pub(crate) struct RequestFacts {
 }
 
 /// What a request asks Vorma for.
+#[derive(Clone)]
 pub(crate) enum RequestKind {
 	/// A page: its document or its navigation payload.
 	Page {
@@ -46,6 +48,7 @@ pub(crate) enum RequestKind {
 }
 
 /// What a page request asks for.
+#[derive(Clone)]
 pub(crate) enum PageRequestMode {
 	/// The page's HTML document, for a request without `vorma-json`.
 	Document,
@@ -54,6 +57,7 @@ pub(crate) enum PageRequestMode {
 }
 
 /// The build that a navigation payload request names in `vorma-json`.
+#[derive(Clone)]
 pub(crate) enum RequestedBuild {
 	/// The browser client's build ID. A request from another build than the
 	/// server's gets the build-skew answer.
@@ -152,13 +156,11 @@ impl MatchedPage {
 		}
 	}
 
-	/// The params of the pattern match that has `Params`' pattern, or
-	/// `Ok(None)` when no pattern match has that pattern. A pattern match that
-	/// lacks a param that `Params` names, which only a pattern match that a
-	/// test creates can lack, returns the [`MissingParamError`].
+	/// Returns the typed params of the matching view, or `Ok(None)` when the
+	/// page has no such view. A missing or invalid param returns [`ParamDecodeError`].
 	pub fn find_params<Params: ViewPatternParams>(
 		&self,
-	) -> Result<Option<Params>, MissingParamError> {
+	) -> Result<Option<Params>, ParamDecodeError> {
 		let pattern = Params::PATTERN;
 		self.pattern_matches
 			.iter()
@@ -205,13 +207,11 @@ impl MatchedApiEndpoint {
 		}
 	}
 
-	/// The endpoint's params when its pattern is `Params`' pattern, and
-	/// `Ok(None)` otherwise. A matched endpoint that lacks a param that
-	/// `Params` names, which only a matched endpoint that a test creates can
-	/// lack, returns the [`MissingParamError`].
+	/// Returns this endpoint’s typed params, or `Ok(None)` for a different
+	/// pattern. A missing or invalid param returns [`ParamDecodeError`].
 	pub fn find_params<Params: ApiPatternParams>(
 		&self,
-	) -> Result<Option<Params>, MissingParamError> {
+	) -> Result<Option<Params>, ParamDecodeError> {
 		(Params::PATTERN == self.pattern)
 			.then(|| Params::from_decoded_match(self.decoded_match.clone()))
 			.transpose()
@@ -226,10 +226,9 @@ pub struct TaskMiddlewareCtx<State> {
 	/// The request's method, URI, headers, and extensions. Vorma reads the
 	/// body itself.
 	///
-	/// For a page request, the URI omits Vorma's transport parameters,
-	/// `vorma-json` and, while Vercel skew protection is on, `dpl`, so a link
-	/// built from it opens the page as a document even when the request is a
-	/// client navigation's data request.
+	/// For a page request, the URI omits Vorma's transport parameter,
+	/// `vorma-json`, so that a link built from it opens the page as a document
+	/// even when the request is a client navigation's data request.
 	/// The method, the path, the headers, and the extensions are as they
 	/// arrived, and the host server still sees the raw request. For an
 	/// endpoint call, the URI is as it arrived.
@@ -281,10 +280,9 @@ pub struct ViewLoaderCtx<State, Params, Input> {
 	pub matched_page: MatchedPage,
 	/// The request's method, URI, headers, and extensions.
 	///
-	/// The URI omits Vorma's transport parameters, `vorma-json` and, while
-	/// Vercel skew protection is on, `dpl`, so a link built from it opens the
-	/// page as a document even when the request is a client navigation's data
-	/// request. The method, the path, the
+	/// The URI omits Vorma's transport parameter, `vorma-json`, so that a link
+	/// built from it opens the page as a document even when the request is a
+	/// client navigation's data request. The method, the path, the
 	/// headers, and the extensions are as they arrived, and the host server
 	/// still sees the raw request.
 	pub request_parts: Arc<Parts>,

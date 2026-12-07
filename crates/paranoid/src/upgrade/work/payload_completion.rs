@@ -2,10 +2,8 @@
 
 use crate::upgrade::policy::payload_reader::PrimitivePayloadReaderCompletion;
 
-use super::payload_checkpoint::{
-	PayloadCheckpointContext, PayloadCheckpointError, PayloadScanProgress,
-};
-use super::{UpgradeWork, UpgradeWorkError, UpgradeWorkGenerationChange};
+use super::payload_checkpoint::{PayloadCheckpointContext, PayloadCheckpointError};
+use super::{ScanProgress, UpgradeWork, UpgradeWorkError, UpgradeWorkGenerationChange};
 
 pub(in crate::upgrade) struct PayloadReaderRetirementWorkFields<'a, 'prepared, 'code> {
 	pub(crate) context: PayloadCheckpointContext<'a>,
@@ -58,7 +56,7 @@ impl UpgradeWork {
 			}
 			.into());
 		}
-		if !matches!(checkpoint.progress, PayloadScanProgress::Scanned { .. }) {
+		if !matches!(checkpoint.progress, ScanProgress::Scanned { .. }) {
 			return Err(PayloadCheckpointError::CompletionScanIncomplete {
 				scope: scope.clone(),
 			}

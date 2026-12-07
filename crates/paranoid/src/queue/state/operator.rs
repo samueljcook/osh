@@ -22,9 +22,13 @@ impl QueueJobOperatorAction {
 
 	pub(in crate::queue) fn operation_name(self) -> &'static str {
 		match self {
-			Self::CancelPending => "queue.native_group.cancel_pending",
+			Self::CancelPending => {
+				crate::contract::constants::QUEUE_NATIVE_GROUP_CANCEL_PENDING_LABEL
+			}
 
-			Self::RetryFailed { .. } => "queue.native_group.retry_failed",
+			Self::RetryFailed { .. } => {
+				crate::contract::constants::QUEUE_NATIVE_GROUP_RETRY_FAILED_LABEL
+			}
 		}
 	}
 }

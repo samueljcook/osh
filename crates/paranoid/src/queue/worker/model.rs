@@ -375,9 +375,8 @@ pub(in crate::queue) struct WorkerRuntime {
 	pub(in crate::queue) worker_shutdown_signal: RuntimeCancellationSignal,
 }
 
-#[doc(hidden)]
 #[derive(Clone)]
-pub struct RuntimeCancellationSignal {
+pub(in crate::queue) struct RuntimeCancellationSignal {
 	pub(in crate::queue) state: tokio::sync::watch::Sender<CancellationState>,
 }
 

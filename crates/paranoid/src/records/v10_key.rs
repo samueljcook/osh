@@ -3,7 +3,7 @@
 use crate::records::RecordKey;
 
 /// Separator used when composing persisted KV keys from key parts.
-pub const KEY_SEPARATOR: &str = "::";
+pub const KEY_SEPARATOR: &str = crate::contract::constants::KEY_SEPARATOR;
 
 /// Maximum accepted persisted KV key length, in bytes.
 pub const MAX_KEY_LEN: usize = 2048;
@@ -134,7 +134,7 @@ where
 	append_key_parts(prefix.as_str().to_owned(), suffix_parts)
 }
 
-fn build_key_from_parts<S, I>(parts: I) -> Result<String, KeyError>
+pub(crate) fn build_key_from_parts<S, I>(parts: I) -> Result<String, KeyError>
 where
 	S: AsRef<str>,
 	I: IntoIterator<Item = S>,

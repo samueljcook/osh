@@ -34,7 +34,7 @@ impl PgNativeThrottler {
 	) -> Result<ThrottlerStatus, NativeThrottlerPointError> {
 		run_transaction_read(
 			database,
-			"fleet.native_throttler.fetch_status",
+			crate::contract::constants::FLEET_NATIVE_THROTTLER_FETCH_STATUS_LABEL,
 			async |tx| {
 				self.bindings
 					.admission
@@ -124,15 +124,17 @@ impl PgNativeThrottler {
 		action: ControlAction,
 	) -> Result<(), NativeThrottlerPointError> {
 		let label = match action {
-			ControlAction::ResetActivity => "fleet.native_throttler.reset",
+			ControlAction::ResetActivity => {
+				crate::contract::constants::FLEET_NATIVE_THROTTLER_RESET_LABEL
+			}
 			ControlAction::Circuit {
 				action: ThrottlerCircuitAction::Open,
 				..
-			} => "fleet.native_throttler.open_circuit",
+			} => crate::contract::constants::FLEET_NATIVE_THROTTLER_OPEN_CIRCUIT_LABEL,
 			ControlAction::Circuit {
 				action: ThrottlerCircuitAction::Close,
 				..
-			} => "fleet.native_throttler.close_circuit",
+			} => crate::contract::constants::FLEET_NATIVE_THROTTLER_CLOSE_CIRCUIT_LABEL,
 		};
 		run_transaction_write(database, label, async |tx| {
 			self.bindings

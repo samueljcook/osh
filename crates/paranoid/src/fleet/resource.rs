@@ -8,10 +8,10 @@ use crate::records::RecordKey;
 
 use super::{SemaphoreKey, ThrottlerKey};
 
-const RESOURCE_DOMAIN: &[u8] = b"paranoid.fleet.resource.v1";
-const OUTCOME_DOMAIN: &[u8] = b"paranoid.fleet.throttler.outcome.v1";
-const SEMAPHORE_FAMILY: &[u8] = b"semaphore";
-const THROTTLER_FAMILY: &[u8] = b"throttler";
+use crate::contract::constants::{
+	FLEET_RESOURCE_DOMAIN as RESOURCE_DOMAIN, FLEET_SEMAPHORE_FAMILY as SEMAPHORE_FAMILY,
+	FLEET_THROTTLER_FAMILY as THROTTLER_FAMILY, FLEET_THROTTLER_OUTCOME_DOMAIN as OUTCOME_DOMAIN,
+};
 
 /// Parsed names retain their actual primitive family and complete byte identity.
 #[derive(Clone, Copy)]

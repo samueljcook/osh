@@ -420,25 +420,26 @@ impl NativeUpgradeBatchError {
 
 impl NativeUpgradeBatchOperation<'_> {
 	fn label(self) -> &'static str {
+		use crate::contract::constants::*;
 		match self {
-			Self::ConvertQueueJobs => "db.native_upgrade_requests.convert_queue_job_batch",
-			Self::ConvertDocument { .. } => "db.native_upgrade_requests.convert_document_batch",
-			Self::VerifyDocument { .. } => "db.native_upgrade_requests.verify_document_batch",
-			Self::ConvertPayload { .. } => "db.native_upgrade_requests.convert_payload_batch",
+			Self::ConvertQueueJobs => DB_NATIVE_UPGRADE_REQUESTS_CONVERT_QUEUE_JOB_BATCH_LABEL,
+			Self::ConvertDocument { .. } => DB_NATIVE_UPGRADE_REQUESTS_CONVERT_DOCUMENT_BATCH_LABEL,
+			Self::VerifyDocument { .. } => DB_NATIVE_UPGRADE_REQUESTS_VERIFY_DOCUMENT_BATCH_LABEL,
+			Self::ConvertPayload { .. } => DB_NATIVE_UPGRADE_REQUESTS_CONVERT_PAYLOAD_BATCH_LABEL,
 			Self::Source(procedure) => match procedure {
 				PgV10ConversionProcedure::RawBytesRelocationV1 => {
-					"db.native_upgrade_requests.convert_source_raw_batch"
+					DB_NATIVE_UPGRADE_REQUESTS_CONVERT_SOURCE_RAW_BATCH_LABEL
 				}
 				PgV10ConversionProcedure::FleetStateRelocationV1 => {
-					"db.native_upgrade_requests.convert_source_fleet_batch"
+					DB_NATIVE_UPGRADE_REQUESTS_CONVERT_SOURCE_FLEET_BATCH_LABEL
 				}
 				PgV10ConversionProcedure::LeaseAggregateRelocationV1 => {
-					"db.native_upgrade_requests.convert_source_lease_batch"
+					DB_NATIVE_UPGRADE_REQUESTS_CONVERT_SOURCE_LEASE_BATCH_LABEL
 				}
 				PgV10ConversionProcedure::QueueJobRelocationV1
 				| PgV10ConversionProcedure::QueueDeadLetterRelocationV1
 				| PgV10ConversionProcedure::QueuePauseRelocationV1 => {
-					"db.native_upgrade_requests.convert_source_queue_batch"
+					DB_NATIVE_UPGRADE_REQUESTS_CONVERT_SOURCE_QUEUE_BATCH_LABEL
 				}
 			},
 		}

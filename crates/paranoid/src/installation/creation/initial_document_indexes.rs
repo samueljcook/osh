@@ -27,7 +27,7 @@ use crate::scope::{ScopeOwner, ScopePolicySet};
 
 use super::{NativeInstallationError, PgBackendRegistration, PgNativeStorageBindings};
 
-const CREATE_DOCUMENT_INDEX_LABEL: &str = "db.native_installation.create_document_index";
+use crate::contract::constants::DB_NATIVE_INSTALLATION_CREATE_DOCUMENT_INDEX_LABEL as CREATE_DOCUMENT_INDEX_LABEL;
 
 /// The physical index of every query-ready index of a new installation's scope policies.
 pub(crate) struct InitialDocumentIndexes<'a> {

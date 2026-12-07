@@ -39,47 +39,51 @@ impl<T, C, P> PgDocument<'_, T, C, P> {
 		if request.is_empty() {
 			return Ok(DocumentManyReadResult::Empty);
 		}
-		let result = run_transaction_read(database, "db.native_document.get_many", async |tx| {
-			self.admission
-				.execute_read_with_contracts(tx, async |contracts, tx| {
-					let reader = contracts
-						.bind_document_reader(&self.declaration)
-						.map_err(NativeOperationError::Admission)?;
-					let observation = self
-						.storage
-						.read_many(
-							tx,
-							RecordManyReadFields {
-								namespace: self.declaration.identity().namespace(),
-								keys: request.keys(),
-							},
+		let result = run_transaction_read(
+			database,
+			crate::contract::constants::DB_NATIVE_DOCUMENT_GET_MANY_LABEL,
+			async |tx| {
+				self.admission
+					.execute_read_with_contracts(tx, async |contracts, tx| {
+						let reader = contracts
+							.bind_document_reader(&self.declaration)
+							.map_err(NativeOperationError::Admission)?;
+						let observation = self
+							.storage
+							.read_many(
+								tx,
+								RecordManyReadFields {
+									namespace: self.declaration.identity().namespace(),
+									keys: request.keys(),
+								},
+							)
+							.await
+							.map_err(|error| {
+								NativeOperationError::Operation(Cause::ReadStorage(Box::new(error)))
+							})?;
+						read_scoped_documents(
+							&reader,
+							request.keys(),
+							observation.records,
+							observation.observed_at,
 						)
-						.await
-						.map_err(|error| {
-							NativeOperationError::Operation(Cause::ReadStorage(Box::new(error)))
-						})?;
-					read_scoped_documents(
-						&reader,
-						request.keys(),
-						observation.records,
-						observation.observed_at,
-					)
-					.map_err(|failure| {
-						let identity = self.identity(&request.keys()[failure.input_index]);
-						NativeOperationError::Operation(Cause::Member {
-							input_index: failure.input_index,
-							source: Box::new(PgDocumentError::new(PgDocumentErrorFields {
-								scope: self.declaration.identity(),
-								schema: self.declaration.document().schema().identifier(),
-								record: &identity,
-								source: NativeDocumentError::Read(failure.source),
-							})),
+						.map_err(|failure| {
+							let identity = self.identity(&request.keys()[failure.input_index]);
+							NativeOperationError::Operation(Cause::Member {
+								input_index: failure.input_index,
+								source: Box::new(PgDocumentError::new(PgDocumentErrorFields {
+									scope: self.declaration.identity(),
+									schema: self.declaration.document().schema().identifier(),
+									record: &identity,
+									source: NativeDocumentError::Read(failure.source),
+								})),
+							})
 						})
 					})
-				})
-				.await
-				.map_err(Cause::from_operation)
-		})
+					.await
+					.map_err(Cause::from_operation)
+			},
+		)
 		.await;
 		result.map_err(|source| {
 			PgDocumentManyError::new(PgDocumentManyErrorFields {
@@ -107,33 +111,37 @@ impl<T, C, P> PgDocument<'_, T, C, P> {
 			return Ok(DocumentManyWriteResult::Empty);
 		}
 		let keys = request.keys().to_vec();
-		let result = run_transaction_write(database, "db.native_document.set_many", async |tx| {
-			self.admission
-				.execute_write_with_contracts(tx, async |contracts, tx| {
-					let producer = contracts
-						.bind_document_producer(&self.declaration)
-						.map_err(NativeOperationError::Admission)?;
-					let result = async {
-						let group = PgRecordManyWriteLock::acquire(RecordManyWriteAcquisition {
-							tx,
-							layout: RecordManyWriteLayout::Native(&self.storage),
-							namespace: self.declaration.identity().namespace(),
-							keys: keys.clone(),
-							source_texts: None,
-						})
-						.await
-						.map_err(|error| Cause::WriteStorage(Box::new(error)))?;
-						let prepared = prepare_scoped_document_set(DocumentSetPreparationFields {
-							request,
-							producer: &producer,
-							namespace: self.declaration.identity().namespace(),
-							observed_at: group.observed_at(),
-						});
-						let prepared = match prepared {
-							Ok(prepared) => prepared,
-							Err(source) => {
-								let operation =
-									match source {
+		let result = run_transaction_write(
+			database,
+			crate::contract::constants::DB_NATIVE_DOCUMENT_SET_MANY_LABEL,
+			async |tx| {
+				self.admission
+					.execute_write_with_contracts(tx, async |contracts, tx| {
+						let producer = contracts
+							.bind_document_producer(&self.declaration)
+							.map_err(NativeOperationError::Admission)?;
+						let result = async {
+							let group =
+								PgRecordManyWriteLock::acquire(RecordManyWriteAcquisition {
+									tx,
+									layout: RecordManyWriteLayout::Native(&self.storage),
+									namespace: self.declaration.identity().namespace(),
+									keys: keys.clone(),
+									source_texts: None,
+								})
+								.await
+								.map_err(|error| Cause::WriteStorage(Box::new(error)))?;
+							let prepared =
+								prepare_scoped_document_set(DocumentSetPreparationFields {
+									request,
+									producer: &producer,
+									namespace: self.declaration.identity().namespace(),
+									observed_at: group.observed_at(),
+								});
+							let prepared = match prepared {
+								Ok(prepared) => prepared,
+								Err(source) => {
+									let operation = match source {
 										DocumentBatchPreparationError::ExpirationOverflow => {
 											Cause::ExpirationOverflow
 										}
@@ -167,28 +175,29 @@ impl<T, C, P> PgDocument<'_, T, C, P> {
 											)),
 										},
 									};
-								return Err(match group.keep().await {
-									Ok(()) => operation,
-									Err(cleanup) => Cause::Cleanup {
-										operation_error: Box::new(operation),
-										cleanup_error: Box::new(cleanup),
-									},
-								});
-							}
-						};
-						group
-							.replace(prepared.records)
-							.await
-							.map_err(|error| Cause::WriteStorage(Box::new(error)))?;
-						Ok(prepared.outcome)
-					}
-					.await;
-					// Completed pure rejection retains the same resolved reservation/admission boundary.
-					Ok(result)
-				})
-				.await
-				.map_err(Cause::from_operation)?
-		})
+									return Err(match group.keep().await {
+										Ok(()) => operation,
+										Err(cleanup) => Cause::Cleanup {
+											operation_error: Box::new(operation),
+											cleanup_error: Box::new(cleanup),
+										},
+									});
+								}
+							};
+							group
+								.replace(prepared.records)
+								.await
+								.map_err(|error| Cause::WriteStorage(Box::new(error)))?;
+							Ok(prepared.outcome)
+						}
+						.await;
+						// Completed pure rejection retains the same resolved reservation/admission boundary.
+						Ok(result)
+					})
+					.await
+					.map_err(Cause::from_operation)?
+			},
+		)
 		.await;
 		result.map_err(|source| {
 			PgDocumentManyError::new(PgDocumentManyErrorFields {

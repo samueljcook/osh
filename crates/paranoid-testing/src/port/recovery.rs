@@ -42,12 +42,7 @@ impl UnheldReservation {
 			ReservationRecord::Empty | ReservationRecord::Harness(_) => return Ok(true),
 			ReservationRecord::Associated(record) => record,
 		};
-		let port = associated
-			.identifier
-			.split('-')
-			.nth(1)
-			.and_then(|value| value.parse().ok())
-			.expect("the association has a parsed PostgreSQL port");
+		let port = associated.pg_port();
 		let path = self.held.path.with_file_name(reservation_file_name(port));
 		let read = || -> std::io::Result<bool> {
 			let owner = self.held.file.metadata()?;
@@ -277,10 +272,12 @@ fn take_unheld_reservation(
 		.read_to_string(&mut text)
 		.map_err(|error| file_error("read leftover reservation", path, error))?;
 	let harness = HarnessRecord::from_text(&text, port);
-	let associated = text.strip_prefix("reserved-with:").and_then(|record| {
-		let pg_port = record.split('-').nth(1)?.parse().ok()?;
-		HarnessRecord::from_text(record, pg_port)
-	});
+	let associated = text
+		.strip_prefix(crate::contract::ASSOCIATED_RESERVATION_PREFIX)
+		.and_then(|record| {
+			let pg_port = HarnessRecord::parse_pg_port(record)?;
+			HarnessRecord::from_text(record, pg_port)
+		});
 	let record = match (harness, associated) {
 		(Some(record), _) => ReservationRecord::Harness(record),
 		(None, Some(record)) => ReservationRecord::Associated(record),
@@ -291,6 +288,7 @@ fn take_unheld_reservation(
 		held: HeldReservationFile {
 			path: path.to_owned(),
 			file,
+			_host_claim: None,
 		},
 		record,
 	}))
