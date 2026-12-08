@@ -143,12 +143,15 @@ pub async fn generate(config: &VormaBuildConfig) -> Result<GenSummary, BuildErro
 	run_pre_build_hooks(&config.pre_build_hooks, &layout.root_dir).await?;
 	let contract = load_contract(&config.contract, &layout.root_dir, &BTreeMap::new()).await?;
 	let view_files = resolve_client_view_files(config, &layout, &contract)?;
-	let public_assets = scan_static_public_assets_for_gen(&layout.static_public_assets_src_dir)?;
+	let not_found_view_file = resolve_not_found_view_file(&layout, &contract)?;
+	let public_assets =
+		scan_static_public_assets_for_gen(&layout.static_public_assets_src_dir, &layout.root_dir)?;
 
 	let generated_types = render_generated_types(
 		&contract,
 		Some(&layout.entry_file),
 		&view_files,
+		not_found_view_file.as_deref(),
 		&public_assets,
 		&layout.ts_gen_out_file,
 	)?;
@@ -250,11 +253,14 @@ pub(crate) async fn run_build_into_dir(
 		started,
 	} = input;
 	let target_public_dir = target_build_dir.join(BUILD_PUBLIC_DIR_NAME);
+	let target_sourcemaps_dir = target_build_dir.join(crate::contract::BUILD_SOURCEMAPS_DIR_NAME);
 	let target_metadata_path = target_build_dir.join(BUILD_METADATA_FILE_NAME);
 	let view_files = resolve_client_view_files(config, layout, contract)?;
+	let not_found_view_file = resolve_not_found_view_file(layout, contract)?;
 
 	let public_assets = Arc::new(collect_and_publish_static_public_assets(
 		&layout.static_public_assets_src_dir,
+		&layout.root_dir,
 		&target_public_dir,
 		&layout.serve_url_path_prefix,
 	)?);
@@ -263,6 +269,7 @@ pub(crate) async fn run_build_into_dir(
 		contract,
 		Some(&layout.entry_file),
 		&view_files,
+		not_found_view_file.as_deref(),
 		&public_assets,
 		&layout.ts_gen_out_file,
 	)?;
@@ -281,19 +288,28 @@ pub(crate) async fn run_build_into_dir(
 	let ClientBundleOutput {
 		client_entry,
 		client_views,
+		not_found_view,
 		emitted_files,
 		watched_files,
 	} = bundle_client(BundleClientInput {
 		root_dir: &layout.root_dir,
 		out_public_dir: &target_public_dir,
+		out_sourcemaps_dir: &target_sourcemaps_dir,
 		serve_url_path_prefix: &layout.serve_url_path_prefix,
 		entry_file: &layout.entry_file,
 		view_files_by_pattern: &view_files,
+		not_found_view_file: not_found_view_file.as_deref(),
 		client: &config.client,
 		public_assets: &public_assets,
 		mode,
 	})
 	.await?;
+	if config.client.sourcemap != crate::config::SourcemapMode::Hidden
+		&& target_sourcemaps_dir.exists()
+	{
+		fs::remove_dir_all(&target_sourcemaps_dir)
+			.map_err(|err| BuildError::io(&target_sourcemaps_dir, err))?;
+	}
 
 	let mut metadata = assemble_metadata(AssembleMetadataInput {
 		mode,
@@ -304,6 +320,7 @@ pub(crate) async fn run_build_into_dir(
 		critical_css,
 		client_entry,
 		client_views,
+		not_found_view,
 		dev_extras,
 	})?;
 	let css_link_replacements = match metadata_reuse {
@@ -391,4 +408,26 @@ pub(crate) fn resolve_client_view_files(
 		}
 	}
 	Ok(merged)
+}
+
+fn resolve_not_found_view_file(
+	layout: &ResolvedLayout,
+	contract: &DeclarationContractFile,
+) -> Result<Option<PathBuf>, BuildError> {
+	let Some(file) = contract
+		.contract
+		.not_found_view
+		.as_ref()
+		.and_then(|view| view.client_view_file.as_deref())
+	else {
+		return Ok(None);
+	};
+	let resolved = resolve_path(&layout.root_dir, Path::new(file));
+	if !resolved.is_file() {
+		return Err(BuildError::InvalidConfig(format!(
+			"not-found client view file does not exist: {}",
+			resolved.display()
+		)));
+	}
+	Ok(Some(resolved))
 }

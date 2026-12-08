@@ -15,6 +15,7 @@ use crate::fleet::once::state::NativeOnceCompletion;
 pub(crate) enum NativeOnceManagedResult<T, E> {
 	AlreadyDone { completion: NativeOnceCompletion },
 	AlreadyRunning,
+	Stopped,
 	Ran(NativeOnceManagedRan<T, E>),
 }
 pub(crate) struct NativeOnceManagedRan<T, E> {
@@ -50,6 +51,7 @@ impl<T, E> fmt::Debug for NativeOnceManagedResult<T, E> {
 		let name = match self {
 			Self::AlreadyDone { .. } => "AlreadyDone",
 			Self::AlreadyRunning { .. } => "AlreadyRunning",
+			Self::Stopped => "Stopped",
 			Self::Ran(_) => "Ran",
 		};
 		f.debug_struct("NativeOnceManagedResult")

@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::db::{Database, DatabaseError, TransactionFailure, WriteDatabase, WritePool};
 use crate::fleet::cron::{PgCron, PgCronFields};
 use crate::fleet::lease::PgNativeLease;
-use crate::fleet::lease::handle::PgLeaseRunOptions;
+use crate::fleet::lease::handle::{PgLeaseAcquireWaitOptions, PgLeaseRunOptions};
 use crate::fleet::{CronKey, HolderPrefix};
 use crate::queue::engine::{
 	NativeClaimRequest, NativeEnqueueRejection, NativeJobListRequest,
@@ -653,6 +653,8 @@ pub struct PgWorkerCleanupFields {
 	pub delay_between_passes: Duration,
 	/// The lease options of the cleanup leadership.
 	pub lease_options: PgLeaseRunOptions,
+	/// The acquire retry delays while the cleanup cron waits for leadership.
+	pub acquire_wait_options: PgLeaseAcquireWaitOptions,
 }
 
 impl PgQueue {
@@ -679,6 +681,7 @@ impl PgQueue {
 							.expect("the Queue cleanup cron key is a valid cron key"),
 						interval: cleanup.interval,
 						lease_options: cleanup.lease_options,
+						acquire_wait_options: cleanup.acquire_wait_options,
 					},
 					self.cleanup_lease.clone(),
 					self.holder_prefix.clone(),

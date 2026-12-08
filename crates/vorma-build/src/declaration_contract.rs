@@ -17,6 +17,10 @@ use crate::process::{run_supervised_command, substitute_or_append_arg};
 pub(crate) type ViewLoaderContract =
 	vorma_path_wire::contract::ViewLoaderContract<IgnoredSearchShape>;
 
+/// One client-only view declared by the Rust server, without runtime search shapes.
+pub(crate) type ClientViewContract =
+	vorma_path_wire::contract::ClientViewContract<IgnoredSearchShape>;
+
 /// Loads the declaration contract from an in-process struct or a server command.
 pub(crate) async fn load_contract(
 	source: &ContractSource,

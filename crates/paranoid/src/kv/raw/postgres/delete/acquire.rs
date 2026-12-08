@@ -282,7 +282,7 @@ pub(in crate::kv) fn native_query(fields: QueryFields<'_>) -> AuditedSql {
 		") SELECT 2::pg_catalog.int8,r.key,r.rank,p.key IS NOT NULL,h.key IS NOT NULL,h.namespace,",
 	);
 	sql.push_text(NATIVE_HEADER_BODY_SQL);
-	sql.push_text(",h.expires_at,h.updated_at,h.index_fields::pg_catalog.text,NULL::pg_catalog.bool,NULL::pg_catalog.bool,NULL::pg_catalog.int8 FROM requested r LEFT JOIN present_native p ON p.key OPERATOR(pg_catalog.=) r.key LEFT JOIN locked_native h ON h.key OPERATOR(pg_catalog.=) r.key ORDER BY r.rank");
+	sql.push_text(",h.expires_at,h.updated_at,h.index_fields::pg_catalog.text,NULL::pg_catalog.bool,NULL::pg_catalog.bool,NULL::pg_catalog.int8 FROM requested r LEFT JOIN present_native p ON p.key OPERATOR(pg_catalog.=) r.key LEFT JOIN locked_native h ON h.key OPERATOR(pg_catalog.=) r.key ORDER BY r.rank USING OPERATOR(pg_catalog.<)");
 	sql.finish()
 }
 pub(in crate::kv) fn source_query_builder(fields: QueryFields<'_>) -> AuditedSqlBuilder {
@@ -298,6 +298,6 @@ pub(in crate::kv) fn source_query_builder(fields: QueryFields<'_>) -> AuditedSql
 	append_source_snapshot_projection(&mut sql);
 	sql.push_text(" SELECT 3::pg_catalog.int8,r.key_bytes,r.rank,p.key IS NOT NULL,h.key IS NOT NULL,NULL::pg_catalog.bytea,");
 	sql.push_text(SOURCE_HEADER_BODY_SQL);
-	sql.push_text(",h.expiry_micros,h.update_micros,NULL::pg_catalog.text,h.expiry_valid,h.update_valid,NULL::pg_catalog.int8 FROM (SELECT key,rank,pg_catalog.convert_to(key,'UTF8') AS key_bytes FROM requested) r LEFT JOIN present_source p ON p.key OPERATOR(pg_catalog.=) r.key LEFT JOIN source_snapshot h ON h.key OPERATOR(pg_catalog.=) r.key ORDER BY r.rank");
+	sql.push_text(",h.expiry_micros,h.update_micros,NULL::pg_catalog.text,h.expiry_valid,h.update_valid,NULL::pg_catalog.int8 FROM (SELECT key,rank,pg_catalog.convert_to(key,'UTF8') AS key_bytes FROM requested) r LEFT JOIN present_source p ON p.key OPERATOR(pg_catalog.=) r.key LEFT JOIN source_snapshot h ON h.key OPERATOR(pg_catalog.=) r.key ORDER BY r.rank USING OPERATOR(pg_catalog.<)");
 	sql
 }

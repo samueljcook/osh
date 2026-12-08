@@ -13,15 +13,15 @@
 //! rotation.
 //!
 //! [`password_derivation`], [`password_encryption`], and
-//! [`password_encrypted_key`] provide an algorithm-specific Argon2id API,
-//! password-derived roots with explicit resource limits, and password-sealed
-//! payloads and keys through the shared envelope. Argon2id supplies the
-//! password-stretching cost; the subsequent hedged KDF does not preserve that
-//! cost if Argon2id fails.
+//! [`password_encrypted_key`] hedge Argon2id (BLAKE2b) and Balloon(SHA3-512)
+//! (Keccak sponge) in parallel with explicit resource limits, combining both
+//! outputs through the shared hedged KDF, and seal payloads and keys through
+//! the shared envelope. Password-stretching cost holds while either memory-hard
+//! family remains hard.
 //!
 //! [`signature`] provides the owned, versioned composite signature protocol,
 //! which requires both SLH-DSA-SHA2-256f and ML-DSA-87, and [`algorithms`]
-//! exposes named algorithm modules with FIPS and RFC 8032 encodings.
+//! exposes named algorithm modules with FIPS encodings.
 //!
 //! Encryption is a byte protocol: [`encrypt`](crate::crypto::encryption::encrypt) turns plaintext bytes and
 //! associated data into the bytes of an ENVL envelope, and [`decrypt`](crate::crypto::encryption::decrypt) reverses
@@ -234,9 +234,8 @@
 //! it does not implement Keccak's permutation. For a 32-byte key, KMAC's initial
 //! `bytepad(encode_string(K), 136)` is the five bytes `01 88 02 01 00`, followed
 //! by the key and 99 zero bytes. KMAC appends `right_encode(8*L)` before squeezing.
-//! The BLAKE3 dependency implements BLAKE3's algorithms.
 //!
-//! Key storage, secret byte buffers, Primitives-owned derivation buffers, keyed BLAKE3 states,
+//! Key storage, secret byte buffers, Primitives-owned derivation buffers,
 //! and enabled RustCrypto keyed states clear their owned storage on drop. This
 //! does not erase every compiler-generated copy or dependency temporary. For
 //! example, RustCrypto HMAC does not explicitly clear every temporary key-pad
@@ -259,7 +258,7 @@
 //!   security properties and output-length requirements.
 //! - [Robust-combiner analysis](https://eprint.iacr.org/2002/135) distinguishes
 //!   cascade confidentiality from chosen-ciphertext security.
-//! # Encrypted envelope version 2
+//! # Encrypted envelope version 3
 //!
 //! An envelope encrypts at most 1,048,576 plaintext bytes and authenticates at most
 //! 1,048,576 caller-associated-data bytes. It does not store associated data or the
@@ -269,33 +268,33 @@
 //!
 //! ## Header and working keys
 //!
-//! The first 138 bytes form the public header:
+//! The first 202 bytes form the public header:
 //!
 //! | Offset | Size | Field |
 //! | --- | ---: | --- |
 //! | 0 | 4 | The magic bytes `ENVL`. |
-//! | 4 | 1 | The version byte `2`. |
-//! | 5 | 1 | The suite byte `2`. |
+//! | 4 | 1 | The version byte `3`. |
+//! | 5 | 1 | The suite byte `3`. |
 //! | 6 | 32 | A fresh random derivation salt. |
 //! | 38 | 24 | A fresh XChaCha20-Poly1305 nonce. |
 //! | 62 | 12 | A fresh AES-256-GCM-SIV nonce. |
-//! | 74 | 32 | The HMAC component of the key commitment. |
-//! | 106 | 32 | The KMAC component of the key commitment. |
+//! | 74 | 64 | The complete HMAC-SHA512 component of the outer MAC. |
+//! | 138 | 64 | The complete KMAC256 component of the outer MAC. |
 //!
 //! The first 74 bytes are the base header. The shared hedged KDF derives separate
 //! 32-byte working keys from the purpose key, using the header salt, no context
 //! fields, and these labels:
 //!
-//! - `primitives-rs/envelope/v2/xchacha20-poly1305`
-//! - `primitives-rs/envelope/v2/aes256-gcm-siv`
-//! - `primitives-rs/envelope/v2/key-commitment`
+//! - `primitives-rs/envelope/v3/xchacha20-poly1305`
+//! - `primitives-rs/envelope/v3/aes256-gcm-siv`
+//! - `primitives-rs/envelope/v3/outer-mac`
 //!
-//! The commitment key is the input key of the shared structured MAC over the single
-//! field `[base_header]`. That MAC derives its own separate component keys. The
-//! commitment contains bytes `0..32` and `64..96` of its 128-byte result, in that
-//! order. Both components must match. KMAC computes its standard 64-byte output
-//! before this truncation; requesting 32 output bytes would produce a different
-//! value. The fresh salt prevents a stable public commitment across envelopes.
+//! The outer MAC key is the input key of the shared structured MAC over the three
+//! length-framed fields `[base_header, associated_data, outer_ciphertext]`. That MAC
+//! derives its own separate component keys and writes its complete, untruncated
+//! 128-byte tag (`64B HMAC-SHA512 || 64B KMAC256`) into bytes `74..202`. Both
+//! components must match. The fresh salt prevents a stable public tag across
+//! envelopes.
 //!
 //! ## Encryption and size rounding
 //!
@@ -305,17 +304,20 @@
 //! little_endian_u64(plaintext_length) || plaintext || random_padding
 //! ```
 //!
-//! Both AEADs authenticate `complete_header || caller_associated_data`.
+//! Both AEADs authenticate `base_header || caller_associated_data`.
 //! XChaCha20-Poly1305 encrypts the padded payload. AES-256-GCM-SIV encrypts the
 //! complete inner ciphertext, including its tag. Each AEAD adds its complete
-//! 16-byte tag. The encoded envelope is `complete_header || outer_ciphertext`.
+//! 16-byte tag. The outer MAC authenticates `[base_header, caller_associated_data,
+//! outer_ciphertext]`, and the encoded envelope is `base_header || outer_mac ||
+//! outer_ciphertext`.
 //!
-//! The fixed overhead relative to plaintext is 178 bytes: 138 header bytes,
-//! 32 AEAD tag bytes, and eight encrypted length bytes. Padmé rounds the complete
-//! unpadded envelope to a size-dependent multiple:
+//! The fixed overhead relative to plaintext is 242 bytes: 202 header bytes (74 base
+//! header bytes plus 128 outer MAC bytes), 32 AEAD tag bytes, and eight encrypted
+//! length bytes. Padmé rounds the complete unpadded envelope to a size-dependent
+//! multiple:
 //!
 //! ```text
-//! L = plaintext_length + 178
+//! L = plaintext_length + 242
 //! E = floor(log2(L))
 //! S = floor(log2(E)) + 1
 //! multiple = 2^(E - S)
@@ -323,7 +325,7 @@
 //! padding_length = envelope_length - L
 //! ```
 //!
-//! The minimum envelope is 192 bytes, a 32-byte plaintext produces 224 bytes, and
+//! The minimum envelope is 256 bytes, a 32-byte plaintext produces 288 bytes, and
 //! the maximum envelope is 1,081,344 bytes. Encryption writes the length and plaintext,
 //! fills any trailing padding with random bytes, and then draws the salt,
 //! XChaCha nonce, and AES nonce in that order.
@@ -339,21 +341,18 @@
 //! ## Decryption
 //!
 //! Decryption checks input bounds, magic, version, suite, and allowed rounded size
-//! before deriving keys. For each retained rotation key, it checks both commitment
-//! components before deriving the AEAD keys. It then verifies and decrypts the AES
-//! layer and the XChaCha layer. The decrypted true length must imply exactly the
-//! observed envelope size. No plaintext is returned before all checks succeed.
+//! before deriving keys. For each retained rotation key, it verifies both components
+//! of the outer 128-byte MAC over `[base_header, caller_associated_data,
+//! outer_ciphertext]` in constant time before deriving the AEAD keys or running
+//! either AEAD. It then verifies and decrypts the AES layer and the XChaCha layer.
+//! The decrypted true length must imply exactly the observed envelope size. No
+//! plaintext is returned before all checks succeed.
 //!
-//! A wrong key, purpose, associated data, commitment, AEAD tag, or authenticated
+//! A wrong key, purpose, associated data, outer MAC, AEAD tag, or authenticated
 //! true length produces the same decryption failure. Public structural errors and
 //! allocation failures remain distinct. Every retained rotation key is tried;
 //! the first successfully decrypted plaintext is retained. Intermediate plaintext
 //! buffers clear their contents on drop.
-//!
-//! The commitment authenticates neither ciphertext bytes nor caller-associated
-//! data. A valid copied header with altered ciphertext still requires an AEAD
-//! attempt. AES-GCM-SIV decrypts internally before verifying its tag; no caller
-//! receives that unauthenticated intermediate value.
 //!
 //! ## Security assumptions
 //!
@@ -362,25 +361,21 @@
 //! correct fixed implementations. AES-GCM-SIV's decryption must accept only the
 //! ciphertext that its encryption operation would produce under the same key,
 //! nonce, associated data, and recovered inner ciphertext. Its complete tag check
-//! establishes that unique encoding. Both layers bind the complete header,
+//! establishes that unique encoding. Both AEAD layers bind the base header,
 //! including both nonces, so changing the outer nonce also changes the inner
 //! associated data. These conditions prevent re-encoding an accepted inner
 //! ciphertext to bypass its authentication. Section 3 of
 //! [Combiners for AEAD](https://d-nb.info/1220864994/34) explains this condition;
 //! substituting an algorithm or implementation requires reassessing it.
 //!
-//! The two AEAD tags do not establish 256-bit authentication security after one
-//! scheme fails. The surviving scheme's bounds apply. Authentic replays remain
-//! authentic; consuming protocols assign replay semantics.
-//!
-//! Key commitment is a separate property: an attacker must not construct one
-//! envelope that accepts different purpose keys. Its target is 128-bit classical
-//! collision resistance from either surviving 256-bit commitment component. The
-//! complete map from a purpose key through derivation and that component must
-//! remain collision resistant. MAC unforgeability and KDF pseudorandomness alone
-//! do not establish this additional assumption. Matching both components requires
-//! a collision in the surviving complete map. The shared 32-byte key hierarchy
-//! also limits the binding claim; longer encoded tags do not remove that limit.
+//! The outer 128-byte Encrypt-then-MAC (`HMAC-SHA512 || KMAC256`) provides both
+//! non-polynomial ciphertext integrity (independent of Poly1305 and POLYVAL) and
+//! full CMT-4 key commitment binding the purpose key, both nonces, caller-associated
+//! data, and outer ciphertext. Each untruncated 512-bit component targets 256-bit
+//! classical collision resistance (and Category-5 quantum collision resistance).
+//! The complete map from a purpose key through derivation and that component must
+//! remain collision resistant. Authentic replays remain authentic; consuming
+//! protocols assign replay semantics.
 //! [Key-commitment constructions](https://www.usenix.org/system/files/sec22-albertini.pdf)
 //! explain why ordinary AEAD authenticity alone does not establish key binding.
 //!
@@ -412,16 +407,14 @@ pub mod password_encryption;
 pub(crate) mod password_record;
 pub mod proof_of_work;
 pub mod secret_verifier;
-#[cfg(any(feature = "signatures", feature = "ed25519"))]
+#[cfg(feature = "signatures")]
 pub(crate) mod signature_support;
 #[cfg(feature = "totp")]
 pub mod totp;
-#[cfg(any(feature = "signatures", feature = "ed25519"))]
+#[cfg(feature = "signatures")]
 pub use signature_support::{SignatureError, SignatureMsg};
 pub mod encryption;
 pub mod keysets;
-#[cfg(feature = "signatures")]
-pub(crate) mod ml_dsa_impl;
 #[cfg(feature = "signatures")]
 pub mod signature;
 
@@ -509,12 +502,17 @@ impl FromStr for Key32 {
 			return Err(Key32Error::InvalidLength { actual: text.len() });
 		}
 		let mut key = Self::zeroed();
-		match ByteEncoding::Base64UrlUnpadded.decode_into(text, key.as_mut_bytes()) {
+		match crate::encoding::binary_to_text::decode_base64url_unpadded_constant_time(
+			text,
+			key.as_mut_bytes(),
+		) {
 			Ok(KEY32_LEN) => Ok(key),
-			Ok(_) | Err(_) => Err(Key32Error::InvalidEncoding),
+			Ok(_) | Err(()) => Err(Key32Error::InvalidEncoding),
 		}
 	}
 }
+
+impl zeroize::ZeroizeOnDrop for Key32 {}
 
 impl PartialEq for Key32 {
 	fn eq(&self, other: &Self) -> bool {

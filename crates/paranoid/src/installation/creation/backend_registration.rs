@@ -3,7 +3,6 @@
 //! Parsing and encoding establish a format, not installed policy, catalog correctness,
 //! projection coverage, or query readiness. Installed updates require the owning controller.
 
-use primitives_rs::crypto::algorithms::blake3;
 use std::{borrow::Cow, fmt, num::NonZeroU32};
 
 use primitives_rs::serialization::json::{

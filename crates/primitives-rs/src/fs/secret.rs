@@ -90,6 +90,36 @@ impl Dir {
 		}
 	}
 
+	/// Verifies effective-user ownership, no additional hard links, and that this
+	/// regular file has no group, other, or special permission bits
+	/// (`mode & 0o7077 == 0`), without modifying permissions or reading contents.
+	///
+	/// Symbolic links and special files are rejected. Other platforms return
+	/// `Unsupported`.
+	pub fn verify_file_owner_only_permissions(&self, path: &RelativePath) -> io::Result<()> {
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::MetadataExt;
+			let file = self.open_file(path)?;
+			let metadata = file.metadata()?;
+			if metadata.uid() != rustix::process::geteuid().as_raw()
+				|| metadata.mode() & 0o7077 != 0
+				|| metadata.nlink() > 1
+			{
+				return Err(io::Error::new(
+					io::ErrorKind::PermissionDenied,
+					"secret file must belong to the effective user, have no additional hard links, and have only owner permissions",
+				));
+			}
+			Ok(())
+		}
+		#[cfg(not(unix))]
+		{
+			let _ = path;
+			Err(unsupported_private_permissions())
+		}
+	}
+
 	/// Reads a regular secret file into a zeroizing allocation.
 	///
 	/// Unix files must belong to the effective user, have no additional hard links,

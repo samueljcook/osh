@@ -23,7 +23,7 @@ use result::{
 	NativeOnceCompletionNotRequested, NativeOnceManagedCompletion, NativeOnceManagedRan,
 	NativeOnceManagedResult, NativeOnceReleaseAccounting,
 };
-use start::{NativeOnceStartFields, NativeOnceStarted, start};
+use start::{NativeOnceStartFields, NativeOnceStarted, start, start_until_stopped};
 
 pub(crate) struct NativeOnceManagedFields<'a, TaskFn> {
 	pub(crate) pool: &'a WritePool,
@@ -40,13 +40,50 @@ impl PgNativeOnce {
 	where
 		TaskFn: AsyncFnOnce(NativeLeaseCallerCtx) -> Result<T, E>,
 	{
-		let (client, caller, ctx) = match start(NativeOnceStartFields {
+		let started = start(NativeOnceStartFields {
 			once: self,
 			pool: fields.pool,
 			options: fields.options,
 		})
-		.await?
-		{
+		.await?;
+		self.finish_started(started, fields.options, fields.task_fn)
+			.await
+	}
+
+	/// Runs `task_fn` after acquisition, or stops cleanly if `stop_signal` resolves before the
+	/// lease is acquired.
+	pub(crate) async fn run_task_until_stopped<T, E, StopSignal, TaskFn>(
+		self: &Arc<Self>,
+		fields: NativeOnceManagedFields<'_, TaskFn>,
+		stop_signal: StopSignal,
+	) -> Result<NativeOnceManagedResult<T, E>, NativeOnceManagedError>
+	where
+		StopSignal: Future<Output = ()>,
+		TaskFn: AsyncFnOnce(NativeLeaseCallerCtx) -> Result<T, E>,
+	{
+		let started = start_until_stopped(
+			NativeOnceStartFields {
+				once: self,
+				pool: fields.pool,
+				options: fields.options,
+			},
+			stop_signal,
+		)
+		.await?;
+		self.finish_started(started, fields.options, fields.task_fn)
+			.await
+	}
+
+	async fn finish_started<T, E, TaskFn>(
+		self: &Arc<Self>,
+		started: NativeOnceStarted,
+		options: &NativeOnceManagedOptions,
+		task_fn: TaskFn,
+	) -> Result<NativeOnceManagedResult<T, E>, NativeOnceManagedError>
+	where
+		TaskFn: AsyncFnOnce(NativeLeaseCallerCtx) -> Result<T, E>,
+	{
+		let (client, caller, ctx) = match started {
 			NativeOnceStarted::Ready {
 				client,
 				caller,
@@ -58,10 +95,13 @@ impl PgNativeOnce {
 			NativeOnceStarted::AlreadyRunning => {
 				return Ok(NativeOnceManagedResult::AlreadyRunning);
 			}
+			NativeOnceStarted::Stopped => {
+				return Ok(NativeOnceManagedResult::Stopped);
+			}
 		};
 		let loss = ctx.loss.clone();
 		let task = {
-			let future = (fields.task_fn)(ctx);
+			let future = task_fn(ctx);
 			future.await
 		};
 		let authority_at_completion = loss.observe();
@@ -106,8 +146,7 @@ impl PgNativeOnce {
 				),
 			}
 		};
-		let release =
-			NativeOnceReleaseAccounting::observe(observer, &fields.options.close_wait).await;
+		let release = NativeOnceReleaseAccounting::observe(observer, &options.close_wait).await;
 		Ok(NativeOnceManagedResult::Ran(NativeOnceManagedRan {
 			task,
 			completion,

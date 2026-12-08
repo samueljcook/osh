@@ -26,7 +26,7 @@ pub enum PgSemaphoreErrorKind {
 	Scope,
 	/// The stored Semaphore has other settings than the handle's.
 	SettingsMismatch,
-	/// The acquire retry interval is zero or exceeds the local monotonic clock domain.
+	/// A duration is zero or exceeds the local monotonic clock domain.
 	InvalidTiming,
 	/// A database statement or the transaction's own control failed. The error's source chain
 	/// holds the database error.

@@ -4,7 +4,6 @@
 //! Source catalogs, recorded component versions, native preparation, and durable source phase
 //! must be verified by the imported installer before these mappings can admit operations.
 
-use primitives_rs::crypto::algorithms::blake3;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};

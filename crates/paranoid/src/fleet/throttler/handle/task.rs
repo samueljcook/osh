@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use super::PgThrottler;
 use super::error::PgThrottlerError;
+use crate::fleet::PgAcquireRetryInterval;
 use crate::fleet::throttler::engine::{
 	NativeThrottlerAccountingObservation, NativeThrottlerClient, NativeThrottlerDenial,
 	NativeThrottlerLocalObservation, NativeThrottlerObserver, NativeThrottlerStartOptionsFields,
@@ -67,7 +68,16 @@ pub struct PgThrottlerTaskResult<T, E> {
 	pub release: PgThrottlerRelease,
 }
 
-/// The result of a Throttler run.
+/// The result of a Throttler run that waits until stopped.
+#[derive(Debug)]
+pub enum PgThrottlerRunUntilStoppedResult<T, E> {
+	/// This run held a permit and ran the task.
+	Ran(PgThrottlerTaskResult<T, E>),
+	/// The stop signal resolved before this run acquired a permit, so the task did not run.
+	Stopped,
+}
+
+/// The result of a Throttler run that does not wait.
 #[derive(Debug)]
 pub enum PgThrottlerTryRunTaskResult<T, E> {
 	/// This run held a permit and ran the task.
@@ -130,23 +140,28 @@ impl PgThrottler {
 	/// Waits until the Throttler permits a run, then runs `task_fn`, records the task's outcome,
 	/// and releases the permit. After a denial by the rate limit, the run tries again when the
 	/// denial reports that the next token is available; after a denial by the concurrency
-	/// limit or an open circuit, it tries again after the handle's acquire retry interval.
+	/// limit or an open circuit, it tries again after `retry_interval`.
 	///
 	/// The wait has no limit of its own; dropping the returned future while it waits ends the
 	/// wait without running the task. An error means that the task did not run.
+	///
+	/// To stop waiting cleanly on shutdown or timeout without interrupting an acquired task, use
+	/// [`run_task_until_stopped`](Self::run_task_until_stopped).
 	pub fn run_task<T, E, TaskFn>(
 		&self,
+		retry_interval: PgAcquireRetryInterval,
 		task_fn: TaskFn,
 	) -> impl Future<Output = Result<PgThrottlerTaskResult<T, E>, PgThrottlerError>>
 	where
 		TaskFn: AsyncFnOnce(PgThrottlerTaskCtx) -> Result<T, E>,
 	{
 		// The boxed task keeps its captured state out of the futures that run it.
-		self.run_task_boxed(Box::new(task_fn))
+		self.run_task_boxed(retry_interval, Box::new(task_fn))
 	}
 
 	async fn run_task_boxed<T, E, TaskFn>(
 		&self,
+		retry_interval: PgAcquireRetryInterval,
 		task_fn: Box<TaskFn>,
 	) -> Result<PgThrottlerTaskResult<T, E>, PgThrottlerError>
 	where
@@ -156,12 +171,75 @@ impl PgThrottler {
 			let wait = match self.attempt().await? {
 				Attempt::Acquired(client) => return self.run_acquired(client, task_fn).await,
 				Attempt::Throttled { retry_after } => {
-					retry_after.unwrap_or(self.acquire_retry_interval)
+					retry_after.unwrap_or_else(|| retry_interval.as_duration())
 				}
-				Attempt::CircuitOpen => self.acquire_retry_interval,
+				Attempt::CircuitOpen => retry_interval.as_duration(),
 			};
 			tokio::time::sleep(wait).await;
 		}
+	}
+
+	/// Waits until the Throttler permits a run or `stop_signal` resolves, then runs `task_fn`,
+	/// records the task's outcome, and releases the permit.
+	///
+	/// After a denial by the rate limit, the run tries again when the denial reports that the
+	/// next token is available; after a denial by the concurrency limit or an open circuit, it
+	/// tries again after `retry_interval`.
+	///
+	/// `stop_signal` applies only while waiting to acquire a permit. If `stop_signal` resolves
+	/// before acquisition succeeds, this method returns
+	/// `Ok(PgThrottlerRunUntilStoppedResult::Stopped)` without running `task_fn`. Once this run
+	/// acquires a permit, `stop_signal` is no longer polled and `task_fn` runs to completion
+	/// before its outcome is recorded and the permit is released.
+	///
+	/// An error means that the task did not run.
+	pub fn run_task_until_stopped<T, E, StopSignal, TaskFn>(
+		&self,
+		retry_interval: PgAcquireRetryInterval,
+		stop_signal: StopSignal,
+		task_fn: TaskFn,
+	) -> impl Future<Output = Result<PgThrottlerRunUntilStoppedResult<T, E>, PgThrottlerError>>
+	where
+		StopSignal: Future<Output = ()>,
+		TaskFn: AsyncFnOnce(PgThrottlerTaskCtx) -> Result<T, E>,
+	{
+		// The boxed task keeps its captured state out of the futures that run it.
+		self.run_task_until_stopped_boxed(retry_interval, stop_signal, Box::new(task_fn))
+	}
+
+	async fn run_task_until_stopped_boxed<T, E, StopSignal, TaskFn>(
+		&self,
+		retry_interval: PgAcquireRetryInterval,
+		stop_signal: StopSignal,
+		task_fn: Box<TaskFn>,
+	) -> Result<PgThrottlerRunUntilStoppedResult<T, E>, PgThrottlerError>
+	where
+		StopSignal: Future<Output = ()>,
+		TaskFn: AsyncFnOnce(PgThrottlerTaskCtx) -> Result<T, E>,
+	{
+		tokio::pin!(stop_signal);
+		let client = loop {
+			let attempt = tokio::select! {
+				biased;
+				() = &mut stop_signal => return Ok(PgThrottlerRunUntilStoppedResult::Stopped),
+				attempt = self.attempt() => attempt,
+			}?;
+			let wait = match attempt {
+				Attempt::Acquired(client) => break client,
+				Attempt::Throttled { retry_after } => {
+					retry_after.unwrap_or_else(|| retry_interval.as_duration())
+				}
+				Attempt::CircuitOpen => retry_interval.as_duration(),
+			};
+			tokio::select! {
+				biased;
+				() = &mut stop_signal => return Ok(PgThrottlerRunUntilStoppedResult::Stopped),
+				() = tokio::time::sleep(wait) => {}
+			}
+		};
+		self.run_acquired(client, task_fn)
+			.await
+			.map(PgThrottlerRunUntilStoppedResult::Ran)
 	}
 
 	async fn attempt(&self) -> Result<Attempt, PgThrottlerError> {

@@ -195,9 +195,17 @@ impl CookieManager {
 							.strip_prefix('.')
 							.unwrap_or(&domain)
 							.to_ascii_lowercase();
+						let last_label_numeric = domain.rsplit('.').next().is_some_and(|label| {
+							!label.is_empty()
+								&& (label.bytes().all(|b| b.is_ascii_digit())
+									|| label.strip_prefix("0x").is_some_and(|hex| {
+										hex.bytes().all(|b| b.is_ascii_hexdigit())
+									}))
+						});
 						if domain.is_empty()
 							|| domain.len() > 253
 							|| domain.parse::<std::net::Ipv4Addr>().is_ok()
+							|| last_label_numeric
 							|| domain.split('.').any(|label| {
 								label.is_empty()
 									|| label.len() > 63

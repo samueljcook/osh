@@ -6,6 +6,10 @@ import type {
 	BeforePageCommitFn,
 	ChildErrorProps,
 	ClientLoaderFn,
+	NotFoundClientLoaderFn,
+	NotFoundViewDef as GenericNotFoundViewDef,
+	NotFoundViewOptions as GenericNotFoundViewOptions,
+	NotFoundViewProps as GenericNotFoundViewProps,
 	PageError,
 	ViewDef as GenericViewDef,
 	ViewProps as GenericViewProps,
@@ -38,6 +42,12 @@ export type ViewProps<
 	Pattern extends ViewPattern = ViewPattern,
 	ClientOutput = undefined,
 > = Omit<GenericViewProps<Pattern, ClientOutput, never>, "Outlet">;
+
+/** Props received by an Effect UI dedicated not-found view component. */
+export type NotFoundViewProps<ClientOutput = undefined> = Omit<
+	GenericNotFoundViewProps<ClientOutput, never>,
+	"Outlet"
+>;
 
 /** Props received by the root `defaultErrorComponent`. */
 export type DefaultErrorProps = {
@@ -98,6 +108,22 @@ export function viewPropsSchema<
 ): Schema.Codec<ViewProps<Pattern, ClientOutput>, unknown> {
 	return opaqueSchema<ViewProps<Pattern, ClientOutput>>();
 }
+
+/** Typed `props` schema helper for an Effect UI dedicated not-found view component. */
+export function notFoundViewPropsSchema<ClientOutput = undefined>(
+	_clientLoaderFn?: NotFoundClientLoaderFn<ClientOutput>,
+): Schema.Codec<NotFoundViewProps<ClientOutput>, unknown> {
+	return opaqueSchema<NotFoundViewProps<ClientOutput>>();
+}
+
+/** Options accepted by `@vorma/client/effect-ui`'s `createNotFoundView`. */
+export type NotFoundViewOptions = GenericNotFoundViewOptions;
+
+/** An Effect UI dedicated not-found view definition read by `vorma-build` and `@vorma/client`. */
+export type NotFoundViewDef<ClientOutput = undefined> = GenericNotFoundViewDef<
+	ClientOutput,
+	EffectUiRuntimeComponent
+>;
 
 /** Typed `props` schema helper for a view's `childErrorComponent`. */
 export function childErrorPropsSchema<const Pattern extends ViewPattern>(

@@ -33,6 +33,8 @@ pub struct PgUpgradeStartError {
 pub enum PgUpgradeStartErrorKind {
 	/// Installing or validating the Queue task-selection index failed.
 	QueueTaskIndex,
+	/// Installing, replacing, or validating a Queue selection index failed.
+	QueueSelectionIndex,
 	/// Installing or validating the Queue job-listing index failed.
 	QueueListIndex,
 	/// Installing or validating a Raw record expiry index failed.
@@ -91,6 +93,9 @@ impl PgUpgradeStartError {
 			}
 			NativeRuntimeUpgradeStartError::QueueTaskIndex(_) => {
 				PgUpgradeStartErrorKind::QueueTaskIndex
+			}
+			NativeRuntimeUpgradeStartError::QueueSelectionIndex(_) => {
+				PgUpgradeStartErrorKind::QueueSelectionIndex
 			}
 			NativeRuntimeUpgradeStartError::QueueListIndex(_) => {
 				PgUpgradeStartErrorKind::QueueListIndex
@@ -182,6 +187,7 @@ impl PgUpgradeStartError {
 			NativeRuntimeUpgradeStartError::Read(source) => request_database_error(source),
 			NativeRuntimeUpgradeStartError::QueueRecovery(source) => source.database_error(),
 			NativeRuntimeUpgradeStartError::QueueTaskIndex(source)
+			| NativeRuntimeUpgradeStartError::QueueSelectionIndex(source)
 			| NativeRuntimeUpgradeStartError::QueueListIndex(source)
 			| NativeRuntimeUpgradeStartError::RecordExpiryIndex(source) => source.database_error(),
 			NativeRuntimeUpgradeStartError::Code(_)
@@ -211,6 +217,7 @@ impl PgUpgradeStartError {
 			}
 			NativeRuntimeUpgradeStartError::Read(source) => source.commit_outcome_is_unknown(),
 			NativeRuntimeUpgradeStartError::QueueTaskIndex(source)
+			| NativeRuntimeUpgradeStartError::QueueSelectionIndex(source)
 			| NativeRuntimeUpgradeStartError::QueueListIndex(source)
 			| NativeRuntimeUpgradeStartError::RecordExpiryIndex(source) => {
 				source.commit_outcome_is_unknown()

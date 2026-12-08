@@ -155,7 +155,8 @@ impl From<crypto::password_encrypted_key::Error> for VaultError {
 				password_derivation::Error::ResourceLimitExceeded => Self::PasswordPolicy,
 				password_derivation::Error::PasswordTooLong => Self::PasswordTooLong,
 				password_derivation::Error::InvalidParameters => Self::InvalidRecord,
-				password_derivation::Error::Argon2id(_) => Self::Crypto,
+				password_derivation::Error::Argon2id(_)
+				| password_derivation::Error::Balloon(_) => Self::Crypto,
 			},
 			_ => Self::Crypto,
 		}

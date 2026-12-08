@@ -171,6 +171,13 @@ impl AuditedSqlBuilder {
 		argument.render_into(&mut self.sql);
 	}
 
+	/// Appends a 1-based positional bind parameter placeholder (`$1`, `$2`, ...).
+	pub(crate) fn push_parameter(&mut self, index: usize) {
+		assert!(index >= 1, "PostgreSQL bind parameters are 1-based");
+		use std::fmt::Write as _;
+		let _ = write!(self.sql, "${index}");
+	}
+
 	/// Finishes the statement.
 	pub fn finish(self) -> AuditedSql {
 		AuditedSql(Cow::Owned(self.sql))

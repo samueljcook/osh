@@ -1,6 +1,6 @@
 [package]
 name = "paranoid"
-version = "0.0.1-pre.13"
+version = "0.0.1-pre.14"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
@@ -15,15 +15,16 @@ default = []
 uuid = ["dep:uuid", "sqlx/uuid"]
 
 [dependencies]
+blake3 = "1.8.5"
 futures-core = "0.3.34"
 futures-util = { version = "0.3.34", default-features = false, features = [
 	"std",
 ] }
-paranoid-macros = { path = "../paranoid-macros", version = "0.0.1-pre.13" }
-paranoid-sql-lexer = { path = "../paranoid-sql-lexer", version = "0.0.1-pre.13" }
+paranoid-macros = { path = "../paranoid-macros", version = "0.0.1-pre.14" }
+paranoid-sql-lexer = { path = "../paranoid-sql-lexer", version = "0.0.1-pre.14" }
 percent-encoding = "2.3.2"
 postcard = { version = "1.1.3", default-features = false, features = ["alloc"] }
-primitives-rs = { path = "../primitives-rs", version = "0.0.1-pre.13", default-features = false, features = [
+primitives-rs = { path = "../primitives-rs", version = "0.0.1-pre.14", default-features = false, features = [
 	"byte-encoding",
 	"byte-prefix-range",
 	"crypto",

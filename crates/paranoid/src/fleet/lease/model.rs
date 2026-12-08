@@ -2,7 +2,6 @@ use super::{
 	ClaimDurationError, CoordinationKeyError, HolderIdError, HolderPrefixError, LEASE_TOKEN_LEN,
 	MAX_HOLDER_ID_LEN, MIN_CLAIM_DURATION, PersistedLeaseError, RandomnessError, StdDuration,
 };
-use primitives_rs::crypto::algorithms::blake3;
 use primitives_rs::encoding::binary_to_text::ByteEncoding;
 use primitives_rs::id::time_sortable as id;
 use primitives_rs::secret_bytes::SecretToken32;

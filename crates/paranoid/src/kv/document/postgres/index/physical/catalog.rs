@@ -77,7 +77,7 @@ SELECT pg_catalog.current_setting('max_index_keys')::pg_catalog.int4,
              'attr_is_plain', COALESCE(NOT a.attisdropped AND a.attoptions IS NULL
                AND a.attidentity OPERATOR(pg_catalog.=) '' AND a.attgenerated OPERATOR(pg_catalog.=) ''
                AND a.atttypmod OPERATOR(pg_catalog.=) -1, false)
-           ) ORDER BY n.ordinal)
+           ) ORDER BY n.ordinal USING OPERATOR(pg_catalog.<))
            FROM pg_catalog.generate_series(1, idx.indnatts::pg_catalog.int4) n(ordinal)
            LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) idx.indexrelid
              AND a.attnum OPERATOR(pg_catalog.=) n.ordinal

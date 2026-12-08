@@ -1,6 +1,6 @@
 [package]
 name = "primitives-rs"
-version = "0.0.1-pre.13"
+version = "0.0.1-pre.14"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
@@ -62,11 +62,9 @@ credential-store-macos-keychain = [
 ]
 credential-store-secret-service = ["credential-store", "dep:secret-service"]
 crypto = [
-	"blake3/zeroize",
 	"byte-encoding",
 	"dep:aes",
 	"dep:aes-gcm-siv",
-	"dep:blake3",
 	"dep:chacha20poly1305",
 	"dep:cipher",
 	"dep:cshake",
@@ -93,8 +91,7 @@ csrf = [
 	"dep:zeroize",
 	"serde/derive",
 ]
-ed25519 = ["crypto", "dep:ed25519-dalek"]
-email = ["dep:blake3", "dep:idna", "dep:lettre"]
+email = ["crypto", "dep:idna", "dep:lettre"]
 fastcdc = ["dep:fastcdc", "dep:zeroize"]
 file-bodies = [
 	"dep:bytes",
@@ -152,6 +149,7 @@ process-lock = [
 	"dep:rustix",
 	"fs",
 	"rustix/fs",
+	"rustix/process",
 ]
 random = ["dep:getrandom", "dep:zeroize"]
 range-requests = ["dep:http"]
@@ -207,13 +205,7 @@ tasks = [
 	"tokio/sync",
 	"tokio/time",
 ]
-totp = [
-	"crypto",
-	"dep:percent-encoding",
-	"dep:sha1",
-	"dep:totp-rs",
-	"serde/derive",
-]
+totp = ["crypto", "dep:percent-encoding", "serde/derive"]
 tsgen = [
 	"dep:primitives-rs-macros",
 	"dep:serde",
@@ -243,7 +235,7 @@ versioned-state = [
 ]
 
 [dependencies]
-# Direct zeroize-unification dependencies: `aes`, `cipher`, `poly1305`, `polyval`, and `sha1`
+# Direct zeroize-unification dependencies: `aes`, `cipher`, `poly1305`, and `polyval`
 # are listed here solely to enable their `zeroize` features for transitive cryptographic crates.
 aes = { version = "0.9.3", optional = true, default-features = false, features = [
 	"zeroize",
@@ -270,10 +262,6 @@ cookie = { version = "0.18.3", optional = true }
 cshake = { version = "0.2.1", optional = true, features = ["zeroize"] }
 data-encoding = { version = "2.11.0", optional = true }
 dirs = { version = "7.0.0", optional = true }
-ed25519-dalek = { version = "3.0.0", optional = true, default-features = false, features = [
-	"fast",
-	"zeroize",
-] }
 encoding_rs = { version = "0.8", optional = true }
 fastcdc = { version = "=5.0.0", optional = true, default-features = false }
 form_urlencoded = { version = "1", optional = true }
@@ -316,7 +304,7 @@ poly1305 = { version = "0.9.1", optional = true, default-features = false, featu
 polyval = { version = "0.7.3", optional = true, default-features = false, features = [
 	"zeroize",
 ] }
-primitives-rs-macros = { path = "../primitives-rs-macros", version = "0.0.1-pre.13", optional = true }
+primitives-rs-macros = { path = "../primitives-rs-macros", version = "0.0.1-pre.14", optional = true }
 rand_core = { version = "0.10.1", optional = true }
 rusqlite = { version = "0.43.0", optional = true, features = [
 	"bundled",
@@ -327,9 +315,6 @@ rustc-hash = { version = "2", optional = true }
 secrecy = { version = "0.10.3", optional = true }
 serde = { version = "1.0.228", optional = true }
 serde_json = { version = "1.0.145", optional = true }
-sha1 = { version = "0.11.0", optional = true, default-features = false, features = [
-	"zeroize",
-] }
 sha2 = { version = "0.11.1", optional = true, features = ["zeroize"] }
 sha3 = { version = "0.12.0", optional = true, features = ["zeroize"] }
 slh-dsa = { version = "0.2.0", optional = true, features = ["zeroize"] }
@@ -339,10 +324,6 @@ tempfile = { version = "3", optional = true }
 thiserror = { version = "2.0.18", optional = true }
 tokio = { version = "1", optional = true, default-features = false }
 tokio-util = { version = "0.7", optional = true }
-totp-rs = { version = "6.0.0", optional = true, default-features = false, features = [
-	"alloc",
-	"zeroize",
-] }
 tower-layer = { version = "0.3", optional = true }
 tower-service = { version = "0.3", optional = true }
 tracing = { version = "0.1", optional = true }
@@ -399,7 +380,6 @@ features = [
 	"crypto-json",
 	"csp",
 	"csrf",
-	"ed25519",
 	"email",
 	"fastcdc",
 	"file-bodies",

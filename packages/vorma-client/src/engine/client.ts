@@ -174,6 +174,7 @@ function advanceGeneration(ctx: ClientCtx): void {
 	ctx.generation += 1;
 	ctx.queryCache.clear();
 	ctx.sharedQueryFetches.clear();
+	ctx.loaders.clearConfirmedPaths();
 	retirePreparationsAndOutputs(ctx);
 	for (const run of Array.from(ctx.endpointRuns)) {
 		if (run.endsWithGeneration) {

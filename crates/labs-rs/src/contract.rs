@@ -10,17 +10,17 @@ pub const IGNORE_FILE: &str = ".gitignore";
 pub const IGNORE_CONTENT: &[u8] = b"*\n";
 
 /// Stored vault record format version.
-pub const RECORD_FORMAT_VERSION: u32 = 1;
+pub const RECORD_FORMAT_VERSION: u32 = 2;
 /// Root purpose string for deriving the vault keyset hierarchy.
-pub const KEYSET_PURPOSE: &str = "labs-rs.local-env-vault.v1";
+pub const KEYSET_PURPOSE: &str = "labs-rs.local-env-vault.v2";
 /// Child keyset purpose string for encrypting individual environment values.
 pub const ENCRYPTION_CHILD_PURPOSE: &str = "environment-values";
 /// Child keyset purpose string for authenticating the complete vault record.
 pub const AUTHENTICATION_CHILD_PURPOSE: &str = "record-authentication";
 /// Hash domain purpose for binding the password-encrypted master key.
-pub const MASTER_KEY_CONTEXT_PURPOSE: &[u8] = b"labs-rs/local-env-vault/master-key/v1";
+pub const MASTER_KEY_CONTEXT_PURPOSE: &[u8] = b"labs-rs/local-env-vault/master-key/v2";
 /// Hash domain purpose for binding individual encrypted environment values.
-pub const VALUE_CONTEXT_PURPOSE: &[u8] = b"labs-rs/local-env-vault/value/v1";
+pub const VALUE_CONTEXT_PURPOSE: &[u8] = b"labs-rs/local-env-vault/value/v2";
 
 /// Subcommand name for interactive vault configuration.
 pub const CMD_CONFIGURE: &str = "configure";

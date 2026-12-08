@@ -4,7 +4,6 @@ pub(crate) use crate::contract::constants::{
 	PG_SINGLE_COLUMN_INDEX_EXISTS_SQL, PG_TIMESTAMPTZ_OPERATOR_CLASS as TIMESTAMPTZ_OPERATOR_CLASS,
 	PG_USABLE_SINGLE_COLUMN_UNIQUE_INDEX_EXISTS_SQL, builtin_btree_index_conditions,
 };
-use primitives_rs::crypto::algorithms::blake3;
 use primitives_rs::encoding::binary_to_text::ByteEncoding;
 
 /// How a selection index `CREATE INDEX` statement runs.

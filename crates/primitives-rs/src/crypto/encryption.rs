@@ -1,9 +1,10 @@
 //! Hedged encryption with authenticated, padded envelopes.
 //!
 //! Encryption derives independent working keys from one purpose-bound keyset.
-//! Decryption checks a key commitment, then verifies both AEAD layers before
-//! returning plaintext. Both layers authenticate the complete header and caller data.
-//! The exact format and security assumptions are specified in [`super`].
+//! Decryption verifies an outer 128-byte hedged MAC over the base header,
+//! caller-associated data, and outer ciphertext, then verifies both AEAD layers
+//! before returning plaintext. Both AEAD layers authenticate the base header and
+//! caller data. The exact format and security assumptions are specified in [`super`].
 //!
 //! # Size planning
 //!
@@ -29,7 +30,7 @@
 //! let inner_envelope_len = envelope_len_for_plaintext_len(inner_plaintext_limit).unwrap();
 //! let outer_plaintext_len = outer_framing_len + inner_envelope_len;
 //! let outer_envelope_len = envelope_len_for_plaintext_len(outer_plaintext_len).unwrap();
-//! assert_eq!(inner_plaintext_limit, 1_032_014);
+//! assert_eq!(inner_plaintext_limit, 1_031_950);
 //! assert_eq!(inner_envelope_len, 1_032_192);
 //! assert_eq!(outer_envelope_len, 1_048_576);
 //! ```

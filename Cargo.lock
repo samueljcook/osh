@@ -243,12 +243,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a17bd29f7c70f32e9387f4d4acfa5ea7b7749ef784fb78cf382df97069337b8c"
 
 [[package]]
-name = "base32"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "022dfe9eb35f19ebbcb51e0b40a5ab759f46ad60cadf7297e0bd085afb50e076"
-
-[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -324,7 +318,7 @@ dependencies = [
  "arrayvec",
  "cc",
  "cfg-if",
- "constant_time_eq 0.6.2",
+ "constant_time_eq",
  "cpufeatures",
  "zeroize",
 ]
@@ -618,12 +612,6 @@ checksum = "18f12cc9948ed9604230cdddc7c86e270f9401ccbe3c2e98a4378c5e7632212f"
 
 [[package]]
 name = "constant_time_eq"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
-
-[[package]]
-name = "constant_time_eq"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
@@ -850,33 +838,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "curve25519-dalek"
-version = "5.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
-dependencies = [
- "cfg-if",
- "cpufeatures",
- "curve25519-dalek-derive",
- "digest",
- "fiat-crypto",
- "rustc_version",
- "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "curve25519-dalek-derive"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f46882e17999c6cc590af592290432be3bce0428cb0d5f8b6715e4dc7b383eb3"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "dashmap"
 version = "5.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1039,28 +1000,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
-name = "ed25519"
-version = "3.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
-dependencies = [
- "signature",
-]
-
-[[package]]
-name = "ed25519-dalek"
-version = "3.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
-dependencies = [
- "curve25519-dalek",
- "ed25519",
- "sha2",
- "subtle",
- "zeroize",
-]
-
-[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1197,12 +1136,6 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
-
-[[package]]
-name = "fiat-crypto"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "filetime"
@@ -2049,7 +1982,7 @@ dependencies = [
 
 [[package]]
 name = "labs-rs"
-version = "0.0.1-pre.4"
+version = "0.0.1-pre.5"
 dependencies = [
  "inquire",
  "primitives-rs",
@@ -3055,8 +2988,9 @@ dependencies = [
 
 [[package]]
 name = "paranoid"
-version = "0.0.1-pre.13"
+version = "0.0.1-pre.14"
 dependencies = [
+ "blake3",
  "futures-core",
  "futures-util",
  "paranoid-macros",
@@ -3081,7 +3015,7 @@ dependencies = [
 
 [[package]]
 name = "paranoid-macros"
-version = "0.0.1-pre.13"
+version = "0.0.1-pre.14"
 dependencies = [
  "paranoid-sql-lexer",
  "proc-macro2",
@@ -3091,11 +3025,11 @@ dependencies = [
 
 [[package]]
 name = "paranoid-sql-lexer"
-version = "0.0.1-pre.13"
+version = "0.0.1-pre.14"
 
 [[package]]
 name = "paranoid-testing"
-version = "0.0.1-pre.13"
+version = "0.0.1-pre.14"
 dependencies = [
  "bollard",
  "futures-util",
@@ -3454,7 +3388,7 @@ checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 
 [[package]]
 name = "primitives-rs"
-version = "0.0.1-pre.13"
+version = "0.0.1-pre.14"
 dependencies = [
  "aes",
  "aes-gcm-siv",
@@ -3471,7 +3405,6 @@ dependencies = [
  "cshake",
  "data-encoding",
  "dirs",
- "ed25519-dalek",
  "encoding_rs",
  "fastcdc",
  "form_urlencoded",
@@ -3512,7 +3445,6 @@ dependencies = [
  "security-framework",
  "serde",
  "serde_json",
- "sha1",
  "sha2",
  "sha3",
  "slh-dsa",
@@ -3522,7 +3454,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
- "totp-rs",
  "tower-layer",
  "tower-service",
  "tracing",
@@ -3533,7 +3464,7 @@ dependencies = [
 
 [[package]]
 name = "primitives-rs-macros"
-version = "0.0.1-pre.13"
+version = "0.0.1-pre.14"
 dependencies = [
  "primitives-rs-macros-core",
  "quote",
@@ -3541,7 +3472,7 @@ dependencies = [
 
 [[package]]
 name = "primitives-rs-macros-core"
-version = "0.0.1-pre.13"
+version = "0.0.1-pre.14"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5335,21 +5266,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
-name = "totp-rs"
-version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49d0f9b7aa5def86d3a8d8ba926fe8c1990924dd715d2b5fc54a4aa3788c11c1"
-dependencies = [
- "base32",
- "constant_time_eq 0.4.2",
- "hmac",
- "serde",
- "sha1",
- "sha2",
- "zeroize",
-]
-
-[[package]]
 name = "tower"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5654,7 +5570,7 @@ checksum = "65dd7eed29412da847b0f78bcec0ac98588165988a8cfe41d4ea1d429f8ccfff"
 
 [[package]]
 name = "vorma"
-version = "0.86.0-pre.11"
+version = "0.86.0-pre.12"
 dependencies = [
  "blake3",
  "bytes",
@@ -5678,7 +5594,7 @@ dependencies = [
 
 [[package]]
 name = "vorma-build"
-version = "0.86.0-pre.11"
+version = "0.86.0-pre.12"
 dependencies = [
  "anyhow",
  "blake3",
@@ -5708,7 +5624,7 @@ dependencies = [
 
 [[package]]
 name = "vorma-macros"
-version = "0.86.0-pre.11"
+version = "0.86.0-pre.12"
 dependencies = [
  "primitives-rs",
  "primitives-rs-macros-core",
@@ -5720,7 +5636,7 @@ dependencies = [
 
 [[package]]
 name = "vorma-path-wire"
-version = "0.86.0-pre.11"
+version = "0.86.0-pre.12"
 dependencies = [
  "primitives-rs",
  "serde",
@@ -6299,20 +6215,6 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
-dependencies = [
- "zeroize_derive",
-]
-
-[[package]]
-name = "zeroize_derive"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
 
 [[package]]
 name = "zerotrie"

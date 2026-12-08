@@ -229,8 +229,8 @@ importers:
         specifier: ^19.3.3
         version: 19.3.3
       effect:
-        specifier: ^4.2.0
-        version: 4.2.0
+        specifier: ^4.2.1
+        version: 4.2.1
       react:
         specifier: 19.3.1
         version: 19.3.1
@@ -247,8 +247,8 @@ importers:
         specifier: workspace:*
         version: link:../repo-tooling
       effect:
-        specifier: ^4.2.0
-        version: 4.2.0
+        specifier: ^4.2.1
+        version: 4.2.1
       typescript:
         specifier: ^7.0.2
         version: 7.0.2
@@ -282,8 +282,8 @@ importers:
         version: link:../primitives-ts
     devDependencies:
       '@effect/atom-react':
-        specifier: ^4.2.0
-        version: 4.2.0(effect@4.2.0)(react@19.3.1)(scheduler@0.28.0)
+        specifier: ^4.2.1
+        version: 4.2.1(effect@4.2.1)(react@19.3.1)(scheduler@0.28.0)
       '@sjcx/repo-tooling':
         specifier: workspace:*
         version: link:../repo-tooling
@@ -294,8 +294,8 @@ importers:
         specifier: ^19.3.0
         version: 19.3.0(@types/react@19.3.3)
       effect:
-        specifier: ^4.2.0
-        version: 4.2.0
+        specifier: ^4.2.1
+        version: 4.2.1
       react:
         specifier: 19.3.1
         version: 19.3.1
@@ -308,10 +308,10 @@ importers:
 
 packages:
 
-  '@effect/atom-react@4.2.0':
-    resolution: {integrity: sha512-nOax5yBTt7wPDx5D5+IfmIphpLJE6zchpBZy2EMgKG46M9b8o3apcbegSOfL5SNb8xrzHA+fzIfSNiuQTi5nsA==}
+  '@effect/atom-react@4.2.1':
+    resolution: {integrity: sha512-xM80ymZEG6ZfH3xyGnYZS+haJ2gL6ywkcF7o2bUhXb8/Buh5mGthNM8UDsH07R7L2RFixJu+rWDQtCt1QKGZjQ==}
     peerDependencies:
-      effect: ^4.2.0
+      effect: ^4.2.1
       react: '>=19.0.0 <20.0.0'
       scheduler: '>=0.25.0 <0.29.0'
 
@@ -731,8 +731,8 @@ packages:
   csstype@3.2.4:
     resolution: {integrity: sha512-PoKaoPzQapnEoqUSnHx1u6W6ku8CVEgKsnpmmzU3m1nwkidpPBQ8V/Zq2+bWNrsOKoKLwTGdbx6xF7BXP1zLVQ==}
 
-  effect@4.2.0:
-    resolution: {integrity: sha512-F5lnrhVrAME4UWzeguo4Wi7PEKzWB9hLWa23FU1ZN5j3mY0EgJkLw0Oi+7Xu06IS+ek6Lyhop1lT3mN0+f6yvQ==}
+  effect@4.2.1:
+    resolution: {integrity: sha512-8iAVVp7ERkoZ/UnvdLryTMv84qJZTdcBHDJgKuPWsfZNrIvcE+otuWtFeEXvobvCmJqoJ++V18Va7ZjNbF2+xw==}
 
   oxfmt@0.81.0:
     resolution: {integrity: sha512-EIuSGUDB9hoHgppuQzTKI3DI1UJzPFTUrf3GGPqSef1tbdY1UNHsy240cOsPDxHFdvW6PJLr3WHS2RG1qvnd8Q==}
@@ -793,9 +793,9 @@ packages:
 
 snapshots:
 
-  '@effect/atom-react@4.2.0(effect@4.2.0)(react@19.3.1)(scheduler@0.28.0)':
+  '@effect/atom-react@4.2.1(effect@4.2.1)(react@19.3.1)(scheduler@0.28.0)':
     dependencies:
-      effect: 4.2.0
+      effect: 4.2.1
       react: 19.3.1
       scheduler: 0.28.0
 
@@ -1009,7 +1009,7 @@ snapshots:
 
   csstype@3.2.4: {}
 
-  effect@4.2.0: {}
+  effect@4.2.1: {}
 
   oxfmt@0.81.0:
     dependencies:

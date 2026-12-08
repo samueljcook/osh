@@ -3,6 +3,8 @@ import type * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
 import type {
 	ClientServices,
+	NotFoundViewPattern,
+	NotFoundViewServerOutput,
 	OrUndefined,
 	PatternMatch,
 	ViewChildDeclaredErrorOf,
@@ -240,6 +242,92 @@ export function checkRendererNeutralView(
 		Object.hasOwn(value, VIEW_MARKER)
 	);
 }
+
+/** Context passed to a dedicated not-found view's `clientLoader`. */
+export type NotFoundClientLoaderCtx = {
+	/** Destination URL being prepared. */
+	readonly href: string;
+	/** History state associated with the target entry, or `undefined` when absent. */
+	readonly historyState: unknown;
+	/** Reserved wire identity of the not-found view. */
+	readonly pattern: NotFoundViewPattern;
+	/** Empty dynamic params record. */
+	readonly params: Readonly<Record<never, string>>;
+	/** Empty splat segments array. */
+	readonly splatValues: ReadonlyArray<string>;
+	/** Always `undefined` because the not-found view takes no declared search input. */
+	readonly input: undefined;
+	/** Pattern matches already known on the client before the server response arrives. */
+	readonly knownPatternMatches: ReadonlyArray<PatternMatchSummary>;
+	/** Effect that resolves with the full list of server-confirmed pattern matches. */
+	readonly serverConfirmedPatternMatches: Effect.Effect<
+		ReadonlyArray<PatternMatchSummary>
+	>;
+	/** Succeeds with the server not-found loader output, or `undefined` when client-only. */
+	readonly serverOutput: Effect.Effect<NotFoundViewServerOutput>;
+	/** Succeeds with `Option.some(output)` for another confirmed position, or `Option.none()` when absent. */
+	readonly getServerOutput: <Target extends ViewServerLoaderPattern>(
+		pattern: Target,
+	) => Effect.Effect<Option.Option<ViewServerOutputOf<Target>>>;
+	/** Acquires or reuses a keyed long-lived resource. */
+	readonly retainResource: <Value, E = never, R = never>(input: {
+		readonly key: string;
+		readonly acquire: Effect.Effect<Value, E, Scope.Scope | R>;
+	}) => Effect.Effect<Value, E, R>;
+};
+
+/** Effect-returning client loader function for the dedicated not-found view. */
+export type NotFoundClientLoaderFn<
+	ClientOutput = unknown,
+	// oxlint-disable-next-line typescript/no-redundant-type-constituents -- ClientServices is augmented in generated app types.
+	R = Scope.Scope | VormaClient | ClientServices,
+> = (ctx: NotFoundClientLoaderCtx) => Effect.Effect<ClientOutput, unknown, R>;
+
+/** Generic definition of the dedicated not-found view. */
+export type NotFoundViewDef<ClientOutput = unknown, Component = unknown> = {
+	/** Reserved wire identity of the dedicated not-found view. */
+	readonly pattern: NotFoundViewPattern;
+	/** Component rendered for the dedicated not-found view. */
+	readonly component?: Component;
+	/** Optional client loader executed during page preparation for the not-found view. */
+	readonly clientLoader?: (
+		ctx: never,
+	) => Effect.Effect<ClientOutput, unknown, any>;
+	/** Optional pre-flight guard run before leaving a committed not-found page. */
+	readonly beforeLeave?: BeforeLeaveFn<any>;
+	/** Optional hook run before committing a page transition involving the not-found view. */
+	readonly beforePageCommit?: BeforePageCommitFn<any>;
+	/** Optional duration in milliseconds to retain a not-found page result for reuse. */
+	readonly staleTimeMillis?: number;
+};
+
+/** Options accepted by a renderer adapter's `createNotFoundView`. */
+export type NotFoundViewOptions = {
+	/** Optional pre-flight guard run before leaving a committed not-found page. */
+	readonly beforeLeave?: BeforeLeaveFn;
+	/** Optional hook run before committing a page transition involving the not-found view. */
+	readonly beforePageCommit?: BeforePageCommitFn;
+	/** Optional duration in milliseconds to retain a not-found page result for reuse. */
+	readonly staleTimeMillis?: number;
+};
+
+/** Props passed to a dedicated not-found view component. */
+export type NotFoundViewProps<ClientOutput, Outlet> = {
+	/** Reserved wire identity of the dedicated not-found view. */
+	readonly pattern: NotFoundViewPattern;
+	/** Empty dynamic params record. */
+	readonly params: Readonly<Record<never, string>>;
+	/** Empty splat segments array. */
+	readonly splatValues: ReadonlyArray<string>;
+	/** Always `undefined` because the not-found view takes no declared search input. */
+	readonly input: undefined;
+	/** Output returned by the server not-found loader, or `undefined` when client-only. */
+	readonly serverOutput: NotFoundViewServerOutput;
+	/** Value returned by the not-found view's `clientLoader`, or `undefined` when absent. */
+	readonly clientOutput: ClientOutput;
+	/** Renderer-specific outlet element or component. */
+	readonly Outlet: Outlet;
+};
 
 /** The data that a view's component reads. */
 export type RendererNeutralViewProps<Pattern extends ViewPattern, Outlet> = {

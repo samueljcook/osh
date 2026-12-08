@@ -11,8 +11,10 @@ import {
 	brandRendererNeutralView,
 	type ChildErrorProps,
 	type ClientLoaderFn,
+	type NotFoundClientLoaderFn,
 } from "../adapter/index.ts";
 import type { ViewPattern } from "../engine/public-client.ts";
+import { PATTERN_PROTOCOL } from "../protocol/contract.ts";
 import {
 	VormaCallApiEndpoint,
 	VormaCommandsLayer,
@@ -40,6 +42,7 @@ import {
 import {
 	childErrorPropsSchema,
 	defaultErrorPropsSchema,
+	notFoundViewPropsSchema,
 	viewPropsSchema,
 	type DefaultErrorProps,
 	type DefaultLinkProps,
@@ -47,6 +50,9 @@ import {
 	type EffectUiViewComponent,
 	type LinkDefaultHtmlProps,
 	type LinkProps,
+	type NotFoundViewDef,
+	type NotFoundViewOptions,
+	type NotFoundViewProps,
 	type OutletSlotName,
 	type ViewDef,
 	type ViewOptions,
@@ -100,6 +106,7 @@ export {
 	goCommand,
 	invalidateClientDataCommand,
 	navigateCommand,
+	notFoundViewPropsSchema,
 	prefetchCommand,
 	revalidateCommand,
 	urlSyncSubscription,
@@ -115,6 +122,9 @@ export type {
 	LinkDefaultHtmlProps,
 	LinkProps,
 	LinkStateSelection,
+	NotFoundViewDef,
+	NotFoundViewOptions,
+	NotFoundViewProps,
 	OutletSlotName,
 	UrlSyncSubscriptionOptions,
 	ViewDef,
@@ -144,6 +154,30 @@ export function createView<const Pattern extends ViewPattern>(
 ): ViewDef<Pattern, undefined>;
 export function createView(def: object): object {
 	return brandRendererNeutralView(def);
+}
+
+/** Defines the dedicated in-layout Effect UI not-found view. */
+export function createNotFoundView<ClientOutput>(
+	def: NotFoundViewOptions & {
+		readonly clientLoader: NotFoundClientLoaderFn<ClientOutput>;
+		readonly component?: EffectUiViewComponent<
+			NotFoundViewProps<ClientOutput>
+		>;
+	},
+): NotFoundViewDef<ClientOutput>;
+export function createNotFoundView(
+	def: NotFoundViewOptions & {
+		readonly clientLoader?: never;
+		readonly component?: EffectUiViewComponent<
+			NotFoundViewProps<undefined>
+		>;
+	},
+): NotFoundViewDef<undefined>;
+export function createNotFoundView(def: object): object {
+	return brandRendererNeutralView({
+		...def,
+		pattern: PATTERN_PROTOCOL.notFoundPattern,
+	});
 }
 
 export type {} from "../index.ts";

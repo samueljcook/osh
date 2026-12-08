@@ -7,7 +7,7 @@ use crate::kv::document::schema::{IndexContract, IndexFieldDef, IndexScalarType}
 use crate::records::{IndexFields, IndexScalar};
 use crate::scope::ScopeIdentity;
 
-use super::super::projection_sql::{self as projection, ProjectionFieldKey};
+use super::super::projection_sql::{self as projection, ProjectionFieldKey, SelectionBind};
 use super::{AuditedSqlBuilder, PgDocumentIndexError, PgDocumentIndexProjectionError};
 
 pub(crate) struct PgDocumentIndexExpressions<'a> {
@@ -110,14 +110,15 @@ impl<'a> PgDocumentIndexExpressions<'a> {
 		}
 		Ok(())
 	}
-	pub(crate) fn append_field_literal(
+	pub(crate) fn append_field_parameter<'v>(
 		&self,
 		field_index: usize,
-		value: &IndexScalar,
+		value: &'v IndexScalar,
 		sql: &mut AuditedSqlBuilder,
+		binds: &mut Vec<SelectionBind<'v>>,
 	) -> Result<(), PgDocumentIndexError> {
 		let field = self.field(field_index)?;
-		projection::append_scalar_literal(field.def.scalar_type(), value, sql)
+		projection::append_scalar_parameter(field.def.scalar_type(), value, sql, binds)
 			.map_err(|error| PgDocumentIndexError::FieldScalarType { field_index, error })
 	}
 	pub(crate) fn append_key_expression(&self, sql: &mut AuditedSqlBuilder) {

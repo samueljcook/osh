@@ -2,11 +2,10 @@ import * as Effect from "effect/Effect";
 import { encodeBytes } from "primitives-ts/encoding/binary-to-text";
 
 const UTF8_ENCODER = new TextEncoder();
-const DESTINATION_KEY_BYTE_LEN = 16;
 
 /**
- * Computes the 32-character lowercase hexadecimal SHA-256 prefix (first 16
- * bytes) of `destination` using Web Crypto (`crypto.subtle`), matching Rust's
+ * Computes the 128-character lowercase hexadecimal SHA-512 digest of
+ * `destination` using Web Crypto (`crypto.subtle`), matching Rust's
  * `create_destination_key`. Returns `undefined` when `crypto.subtle` is
  * unavailable (for example, on non-localhost plain-HTTP origins) or rejects.
  */
@@ -22,13 +21,12 @@ export function computeDestinationKey(
 	return Effect.tryPromise({
 		try: async () => {
 			const digest = await subtle.digest(
-				"SHA-256",
+				"SHA-512",
 				UTF8_ENCODER.encode(destination),
 			);
-			return encodeBytes(
-				new Uint8Array(digest, 0, DESTINATION_KEY_BYTE_LEN),
-				{ encoding: "hex-lower" },
-			);
+			return encodeBytes(new Uint8Array(digest), {
+				encoding: "hex-lower",
+			});
 		},
 		catch: () => undefined,
 	}).pipe(Effect.orElseSucceed(() => undefined));

@@ -54,12 +54,12 @@ pub use app::{App, AppBuilder, LoadedApp, StartupError, StartupErrorKind, is_dev
 pub use build_output::{CspSources, StaticPublicAssets, TestBuild};
 pub use csp::{CspPolicy, CspPolicyError};
 pub use ctx::{
-	ApiEndpointCtx, MatchedApiEndpoint, MatchedPage, PatternMatch, RequestMatch, TaskMiddlewareCtx,
-	ViewLoaderCtx,
+	ApiEndpointCtx, MatchedApiEndpoint, MatchedPage, NotFoundLoaderCtx, PageRequestMode,
+	PatternMatch, RequestMatch, RequestedBuild, TaskMiddlewareCtx, ViewLoaderCtx,
 };
 pub use declarations::{
-	ApiEndpoint, ApiEndpointInput, ApiEndpointKind, FormInputLimits, TaskMiddleware, UploadDir,
-	ViewLoader,
+	ApiEndpoint, ApiEndpointInput, ApiEndpointKind, FormInputLimits, NotFoundView, TaskMiddleware,
+	UploadDir, ViewLoader,
 };
 pub use document::{
 	AttrMatch, AttrValue, HeadChild, HeadDedupeRule, HeadEl, HeadItem, HeadReplacement,
@@ -70,13 +70,17 @@ pub use href::{HrefError, PageHrefs};
 pub use pattern::{ApiPatternParams, ParamDecodeError, ViewPatternParams, ViewPatternSearch};
 pub use plan::UnavailableBuildError;
 pub use primitives_rs::async_work::memoized_tasks;
-pub use primitives_rs::http::cross_origin_protection::{TrustedOrigin, TrustedOriginError};
+pub use primitives_rs::http::cross_origin_protection::{
+	OriginSchemePolicy, TrustedOrigin, TrustedOriginError,
+};
 pub use result::{
 	ApiEndpointRedirect, ApiEndpointResult, ApiEndpointTarget, Continue, Failure,
 	InvalidResultError, NoDeclaredError, NotModified, PageTarget, Redirect, RedirectStatus,
 	RedirectTarget, Render, RequestRejected, Respond, TerminalOutcome,
 };
-pub use service::{AppService, NotFound, StaticPublicAssetsLayer, StaticPublicAssetsService};
+pub use service::{
+	AppService, NotFound, NotFoundPageService, StaticPublicAssetsLayer, StaticPublicAssetsService,
+};
 pub use static_public_asset::StaticPublicAssetBody;
 pub use tsgen::TsGen;
 pub use vorma_macros::{api_pattern, view_pattern};

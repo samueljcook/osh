@@ -53,7 +53,7 @@ FROM ONLY {table} AS job
 WHERE namespace OPERATOR(pg_catalog.=) $1::pg_catalog.bytea
   AND (index_fields OPERATOR(pg_catalog.->) '737461747573'::pg_catalog.text
       OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)
-      OPERATOR(pg_catalog.=) $2::pg_catalog.text
+      COLLATE pg_catalog."C" OPERATOR(pg_catalog.=) $2::pg_catalog.text
   AND ((index_fields OPERATOR(pg_catalog.->) '72756e5f61745f6f725f6166746572'::pg_catalog.text
       OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text))::pg_catalog.int8
       OPERATOR(pg_catalog.<=) pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.statement_timestamp())
@@ -61,7 +61,7 @@ WHERE namespace OPERATOR(pg_catalog.=) $1::pg_catalog.bytea
   AND body IS NOT NULL
   AND (index_fields OPERATOR(pg_catalog.->) '7461736b5f6e616d65'::pg_catalog.text
       OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)
-      OPERATOR(pg_catalog.=) ANY ($3::pg_catalog.text[])
+      COLLATE pg_catalog."C" OPERATOR(pg_catalog.=) ANY ($3::pg_catalog.text[])
   AND NOT EXISTS (
       SELECT 1 FROM ONLY {table} AS pause
       WHERE pause.namespace OPERATOR(pg_catalog.=) $5::pg_catalog.bytea
@@ -73,7 +73,7 @@ WHERE namespace OPERATOR(pg_catalog.=) $1::pg_catalog.bytea
                         OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text,
                     'hex'))))
 ORDER BY ((index_fields OPERATOR(pg_catalog.->) '72756e5f61745f6f725f6166746572'::pg_catalog.text
-      OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text))::pg_catalog.int8,
+      OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text))::pg_catalog.int8 USING OPERATOR(pg_catalog.<),
   key USING OPERATOR(pg_catalog.<)
 LIMIT $4::pg_catalog.int8
 FOR UPDATE OF job SKIP LOCKED
@@ -90,14 +90,14 @@ FROM ONLY {table}
 WHERE namespace OPERATOR(pg_catalog.=) $1::pg_catalog.bytea
   AND (index_fields OPERATOR(pg_catalog.->) '737461747573'::pg_catalog.text
       OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)
-      OPERATOR(pg_catalog.=) $2::pg_catalog.text
+      COLLATE pg_catalog."C" OPERATOR(pg_catalog.=) $2::pg_catalog.text
   AND ((index_fields OPERATOR(pg_catalog.->) '657865637574696f6e5f6865617274626561745f6174'::pg_catalog.text
       OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text))::pg_catalog.int8
       OPERATOR(pg_catalog.<) GREATEST(-9223372036854775808::pg_catalog.numeric, (pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.statement_timestamp())
           OPERATOR(pg_catalog.*) 1000000) OPERATOR(pg_catalog.-) $4::pg_catalog.numeric))::pg_catalog.int8
   AND body IS NOT NULL
 ORDER BY ((index_fields OPERATOR(pg_catalog.->) '657865637574696f6e5f6865617274626561745f6174'::pg_catalog.text
-      OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text))::pg_catalog.int8,
+      OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text))::pg_catalog.int8 USING OPERATOR(pg_catalog.<),
   key USING OPERATOR(pg_catalog.<)
 LIMIT $3::pg_catalog.int8
 "#,
@@ -113,11 +113,11 @@ FROM ONLY {table}
 WHERE namespace OPERATOR(pg_catalog.=) $1::pg_catalog.bytea
   AND (index_fields OPERATOR(pg_catalog.->) '737461747573'::pg_catalog.text
       OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)
-      OPERATOR(pg_catalog.=) $2::pg_catalog.text
+      COLLATE pg_catalog."C" OPERATOR(pg_catalog.=) $2::pg_catalog.text
   AND body IS NOT NULL
   AND (index_fields OPERATOR(pg_catalog.->) '776f726b65725f6f776e65725f6964'::pg_catalog.text
       OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)
-      OPERATOR(pg_catalog.=) $3::pg_catalog.text
+      COLLATE pg_catalog."C" OPERATOR(pg_catalog.=) $3::pg_catalog.text
 ORDER BY key USING OPERATOR(pg_catalog.<)
 "#,
 		table = table
@@ -132,14 +132,14 @@ FROM ONLY {table}
 WHERE namespace OPERATOR(pg_catalog.=) $1::pg_catalog.bytea
   AND (index_fields OPERATOR(pg_catalog.->) '737461747573'::pg_catalog.text
       OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)
-      OPERATOR(pg_catalog.=) $2::pg_catalog.text
+      COLLATE pg_catalog."C" OPERATOR(pg_catalog.=) $2::pg_catalog.text
   AND ((index_fields OPERATOR(pg_catalog.->) '66696e69736865645f6174'::pg_catalog.text
       OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text))::pg_catalog.int8
-      OPERATOR(pg_catalog.<) (pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.statement_timestamp())
-          OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8 OPERATOR(pg_catalog.-) $3::pg_catalog.int8)
+      OPERATOR(pg_catalog.<) GREATEST(-9223372036854775808::pg_catalog.numeric, (pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.statement_timestamp())
+          OPERATOR(pg_catalog.*) 1000000) OPERATOR(pg_catalog.-) $3::pg_catalog.numeric))::pg_catalog.int8
   AND body IS NOT NULL
 ORDER BY ((index_fields OPERATOR(pg_catalog.->) '66696e69736865645f6174'::pg_catalog.text
-      OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text))::pg_catalog.int8,
+      OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text))::pg_catalog.int8 USING OPERATOR(pg_catalog.<),
   key USING OPERATOR(pg_catalog.<)
 LIMIT $4::pg_catalog.int8
 "#,
@@ -155,11 +155,11 @@ FROM ONLY {table}
 WHERE namespace OPERATOR(pg_catalog.=) $1::pg_catalog.bytea
   AND ((index_fields OPERATOR(pg_catalog.->) '646561645f6c657474657265645f6174'::pg_catalog.text
       OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text))::pg_catalog.int8
-      OPERATOR(pg_catalog.<) (pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.statement_timestamp())
-          OPERATOR(pg_catalog.*) 1000000)::pg_catalog.int8 OPERATOR(pg_catalog.-) $2::pg_catalog.int8)
+      OPERATOR(pg_catalog.<) GREATEST(-9223372036854775808::pg_catalog.numeric, (pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.statement_timestamp())
+          OPERATOR(pg_catalog.*) 1000000) OPERATOR(pg_catalog.-) $2::pg_catalog.numeric))::pg_catalog.int8
   AND body IS NOT NULL
 ORDER BY ((index_fields OPERATOR(pg_catalog.->) '646561645f6c657474657265645f6174'::pg_catalog.text
-      OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text))::pg_catalog.int8,
+      OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text))::pg_catalog.int8 USING OPERATOR(pg_catalog.<),
   key USING OPERATOR(pg_catalog.<)
 LIMIT $3::pg_catalog.int8
 "#,
@@ -179,7 +179,7 @@ WHERE namespace OPERATOR(pg_catalog.=) $1::pg_catalog.bytea
   AND ($2::pg_catalog.bytea IS NULL OR key OPERATOR(pg_catalog.>) $2::pg_catalog.bytea)
   AND (index_fields OPERATOR(pg_catalog.->) '737461747573'::pg_catalog.text
       OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)
-      OPERATOR(pg_catalog.=) ANY ($3::pg_catalog.text[])
+      COLLATE pg_catalog."C" OPERATOR(pg_catalog.=) ANY ($3::pg_catalog.text[])
   AND ($4::pg_catalog.text IS NULL
       OR (index_fields OPERATOR(pg_catalog.->) '7461736b5f6e616d65'::pg_catalog.text
           OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)
@@ -201,20 +201,82 @@ ORDER BY selected.key USING OPERATOR(pg_catalog.<)
 	)
 }
 
-fn due_index_statement(table: &PgQualifiedTableName, index: &PgIdentifier) -> AuditedSql {
-	crate::audited_sql!(
-		r#"
-CREATE INDEX {index} ON ONLY {table} USING btree (
-    namespace,
-    (index_fields OPERATOR(pg_catalog.->) '737461747573'::pg_catalog.text
-        OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text),
+fn btree_index_check(
+	table: &PgQualifiedTableName,
+	index: &PgIdentifier,
+	suffix_sql: &'static str,
+) -> AuditedSql {
+	let qualified_index = PgQualifiedTableName::new(table.schema().clone(), index.clone());
+	let index_name = qualified_index.quoted().to_string();
+	let table_name = table.quoted().to_string();
+	let mut sql = AuditedSqlBuilder::new();
+	sql.push_text(crate::contract::constants::PG_BTREE_INDEX_CHECK_PREFIX_SQL);
+	sql.push_argument(index_name.as_bytes());
+	sql.push_text(crate::contract::constants::PG_BTREE_INDEX_CHECK_MID_SQL);
+	sql.push_argument(table_name.as_bytes());
+	sql.push_text(suffix_sql);
+	sql.finish()
+}
+
+fn create_queue_index_statement(
+	table: &PgQualifiedTableName,
+	index: &PgIdentifier,
+	mode: IndexCreationMode,
+	body_sql: &'static str,
+) -> AuditedSql {
+	let mut sql = AuditedSqlBuilder::new();
+	match mode {
+		IndexCreationMode::TransactionalNew => sql.push_text("CREATE INDEX "),
+		IndexCreationMode::OnlineConcurrently => {
+			sql.push_text("CREATE INDEX CONCURRENTLY IF NOT EXISTS ");
+		}
+	}
+	sql.push_argument(index);
+	sql.push_text(" ON ONLY ");
+	sql.push_argument(table);
+	sql.push_text(body_sql);
+	sql.finish()
+}
+
+pub(crate) fn due_index_statement(
+	table: &PgQualifiedTableName,
+	index: &PgIdentifier,
+	mode: IndexCreationMode,
+) -> AuditedSql {
+	create_queue_index_statement(
+		table,
+		index,
+		mode,
+		r#" USING btree (
+    namespace pg_catalog.bytea_ops,
+    ((index_fields OPERATOR(pg_catalog.->) '737461747573'::pg_catalog.text
+        OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text) COLLATE pg_catalog."C") pg_catalog.text_ops,
     ((index_fields OPERATOR(pg_catalog.->) '72756e5f61745f6f725f6166746572'::pg_catalog.text
-        OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)::pg_catalog.int8),
-    key
-)
-"#,
-		index = index,
-		table = table
+        OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)::pg_catalog.int8) pg_catalog.int8_ops,
+    key pg_catalog.bytea_ops
+)"#,
+	)
+}
+
+pub(crate) fn due_index_validation_check(
+	table: &PgQualifiedTableName,
+	index: &PgIdentifier,
+) -> AuditedSql {
+	btree_index_check(
+		table,
+		index,
+		crate::contract::constants::PG_QUEUE_DUE_INDEX_CHECK_SUFFIX_SQL,
+	)
+}
+
+pub(crate) fn due_index_legacy_validation_check(
+	table: &PgQualifiedTableName,
+	index: &PgIdentifier,
+) -> AuditedSql {
+	btree_index_check(
+		table,
+		index,
+		crate::contract::constants::PG_QUEUE_DUE_INDEX_LEGACY_CHECK_SUFFIX_SQL,
 	)
 }
 
@@ -229,94 +291,156 @@ pub(crate) fn task_due_index_statement(
 	index: &PgIdentifier,
 	mode: IndexCreationMode,
 ) -> AuditedSql {
-	let mut sql = AuditedSqlBuilder::new();
-	match mode {
-		IndexCreationMode::TransactionalNew => sql.push_text("CREATE INDEX "),
-		IndexCreationMode::OnlineConcurrently => {
-			sql.push_text("CREATE INDEX CONCURRENTLY IF NOT EXISTS ");
-		}
-	}
-	sql.push_argument(index);
-	sql.push_text(" ON ONLY ");
-	sql.push_argument(table);
-	sql.push_text(
+	create_queue_index_statement(
+		table,
+		index,
+		mode,
 		r#"
  USING btree (
     namespace pg_catalog.bytea_ops,
-    (index_fields OPERATOR(pg_catalog.->) '7461736b5f6e616d65'::pg_catalog.text OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text) pg_catalog.text_ops,
+    ((index_fields OPERATOR(pg_catalog.->) '7461736b5f6e616d65'::pg_catalog.text OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text) COLLATE pg_catalog."C") pg_catalog.text_ops,
     ((index_fields OPERATOR(pg_catalog.->) '72756e5f61745f6f725f6166746572'::pg_catalog.text OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)::pg_catalog.int8) pg_catalog.int8_ops,
     key pg_catalog.bytea_ops
 ) WHERE body IS NOT NULL
     AND (index_fields OPERATOR(pg_catalog.->) '737461747573'::pg_catalog.text
         OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)
-        OPERATOR(pg_catalog.=) '70656e64696e67'::pg_catalog.text
+        COLLATE pg_catalog."C" OPERATOR(pg_catalog.=) '70656e64696e67'::pg_catalog.text
 "#,
-	);
-	sql.finish()
+	)
 }
 
 pub(crate) fn task_due_index_validation_check(
 	table: &PgQualifiedTableName,
 	index: &PgIdentifier,
 ) -> AuditedSql {
-	let qualified_index = PgQualifiedTableName::new(table.schema().clone(), index.clone());
-	let index_name = qualified_index.quoted().to_string();
-	let table_name = table.quoted().to_string();
-	let mut sql = AuditedSqlBuilder::new();
-	sql.push_text(crate::contract::constants::PG_BTREE_INDEX_CHECK_PREFIX_SQL);
-	sql.push_argument(index_name.as_bytes());
-	sql.push_text(crate::contract::constants::PG_BTREE_INDEX_CHECK_MID_SQL);
-	sql.push_argument(table_name.as_bytes());
-	sql.push_text(crate::contract::constants::PG_QUEUE_TASK_DUE_INDEX_CHECK_SUFFIX_SQL);
-	sql.finish()
+	btree_index_check(
+		table,
+		index,
+		crate::contract::constants::PG_QUEUE_TASK_DUE_INDEX_V2_CHECK_SUFFIX_SQL,
+	)
 }
 
-fn finished_index_statement(table: &PgQualifiedTableName, index: &PgIdentifier) -> AuditedSql {
-	crate::audited_sql!(
-		r#"
-CREATE INDEX {index} ON ONLY {table} USING btree (
-    namespace,
-    (index_fields OPERATOR(pg_catalog.->) '737461747573'::pg_catalog.text
-        OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text),
+pub(crate) fn task_due_index_legacy_validation_check(
+	table: &PgQualifiedTableName,
+	index: &PgIdentifier,
+) -> AuditedSql {
+	btree_index_check(
+		table,
+		index,
+		crate::contract::constants::PG_QUEUE_TASK_DUE_INDEX_CHECK_SUFFIX_SQL,
+	)
+}
+
+pub(crate) fn finished_index_statement(
+	table: &PgQualifiedTableName,
+	index: &PgIdentifier,
+	mode: IndexCreationMode,
+) -> AuditedSql {
+	create_queue_index_statement(
+		table,
+		index,
+		mode,
+		r#" USING btree (
+    namespace pg_catalog.bytea_ops,
+    ((index_fields OPERATOR(pg_catalog.->) '737461747573'::pg_catalog.text
+        OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text) COLLATE pg_catalog."C") pg_catalog.text_ops,
     ((index_fields OPERATOR(pg_catalog.->) '66696e69736865645f6174'::pg_catalog.text
-        OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)::pg_catalog.int8),
-    key
-)
-"#,
-		index = index,
-		table = table
+        OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)::pg_catalog.int8) pg_catalog.int8_ops,
+    key pg_catalog.bytea_ops
+)"#,
 	)
 }
 
-fn dead_letters_index_statement(table: &PgQualifiedTableName, index: &PgIdentifier) -> AuditedSql {
-	crate::audited_sql!(
-		r#"
-CREATE INDEX {index} ON ONLY {table} USING btree (
-    namespace,
+pub(crate) fn finished_index_validation_check(
+	table: &PgQualifiedTableName,
+	index: &PgIdentifier,
+) -> AuditedSql {
+	btree_index_check(
+		table,
+		index,
+		crate::contract::constants::PG_QUEUE_FINISHED_INDEX_CHECK_SUFFIX_SQL,
+	)
+}
+
+pub(crate) fn finished_index_legacy_validation_check(
+	table: &PgQualifiedTableName,
+	index: &PgIdentifier,
+) -> AuditedSql {
+	btree_index_check(
+		table,
+		index,
+		crate::contract::constants::PG_QUEUE_FINISHED_INDEX_LEGACY_CHECK_SUFFIX_SQL,
+	)
+}
+
+pub(crate) fn dead_letters_index_statement(
+	table: &PgQualifiedTableName,
+	index: &PgIdentifier,
+	mode: IndexCreationMode,
+) -> AuditedSql {
+	create_queue_index_statement(
+		table,
+		index,
+		mode,
+		r#" USING btree (
+    namespace pg_catalog.bytea_ops,
     ((index_fields OPERATOR(pg_catalog.->) '646561645f6c657474657265645f6174'::pg_catalog.text
-        OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)::pg_catalog.int8),
-    key
-)
-"#,
-		index = index,
-		table = table
+        OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)::pg_catalog.int8) pg_catalog.int8_ops,
+    key pg_catalog.bytea_ops
+)"#,
 	)
 }
 
-fn running_index_statement(table: &PgQualifiedTableName, index: &PgIdentifier) -> AuditedSql {
-	crate::audited_sql!(
-		r#"
-CREATE INDEX {index} ON ONLY {table} USING btree (
-    namespace,
-    (index_fields OPERATOR(pg_catalog.->) '737461747573'::pg_catalog.text
-        OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text),
+pub(crate) fn dead_letters_index_validation_check(
+	table: &PgQualifiedTableName,
+	index: &PgIdentifier,
+) -> AuditedSql {
+	btree_index_check(
+		table,
+		index,
+		crate::contract::constants::PG_QUEUE_DEAD_LETTERS_INDEX_CHECK_SUFFIX_SQL,
+	)
+}
+
+pub(crate) fn running_index_statement(
+	table: &PgQualifiedTableName,
+	index: &PgIdentifier,
+	mode: IndexCreationMode,
+) -> AuditedSql {
+	create_queue_index_statement(
+		table,
+		index,
+		mode,
+		r#" USING btree (
+    namespace pg_catalog.bytea_ops,
+    ((index_fields OPERATOR(pg_catalog.->) '737461747573'::pg_catalog.text
+        OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text) COLLATE pg_catalog."C") pg_catalog.text_ops,
     ((index_fields OPERATOR(pg_catalog.->) '657865637574696f6e5f6865617274626561745f6174'::pg_catalog.text
-        OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)::pg_catalog.int8),
-    key
-)
-"#,
-		index = index,
-		table = table
+        OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text)::pg_catalog.int8) pg_catalog.int8_ops,
+    key pg_catalog.bytea_ops
+)"#,
+	)
+}
+
+pub(crate) fn running_index_validation_check(
+	table: &PgQualifiedTableName,
+	index: &PgIdentifier,
+) -> AuditedSql {
+	btree_index_check(
+		table,
+		index,
+		crate::contract::constants::PG_QUEUE_RUNNING_INDEX_CHECK_SUFFIX_SQL,
+	)
+}
+
+pub(crate) fn running_index_legacy_validation_check(
+	table: &PgQualifiedTableName,
+	index: &PgIdentifier,
+) -> AuditedSql {
+	btree_index_check(
+		table,
+		index,
+		crate::contract::constants::PG_QUEUE_RUNNING_INDEX_LEGACY_CHECK_SUFFIX_SQL,
 	)
 }
 
@@ -345,16 +469,20 @@ impl<'a> QueueSelectionIndexes<'a> {
 		table: &PgQualifiedTableName,
 	) -> Result<(), SchemaError> {
 		let statements = [
-			due_index_statement(table, self.due),
+			due_index_statement(table, self.due, IndexCreationMode::TransactionalNew),
 			task_due_index_statement(
 				table,
 				&task_due_index_name(),
 				IndexCreationMode::TransactionalNew,
 			),
 			super::list_index::create_index_statement(table, IndexCreationMode::TransactionalNew),
-			running_index_statement(table, self.running),
-			finished_index_statement(table, self.finished),
-			dead_letters_index_statement(table, self.dead_letters),
+			running_index_statement(table, self.running, IndexCreationMode::TransactionalNew),
+			finished_index_statement(table, self.finished, IndexCreationMode::TransactionalNew),
+			dead_letters_index_statement(
+				table,
+				self.dead_letters,
+				IndexCreationMode::TransactionalNew,
+			),
 		];
 		let mut batch = SimpleQuery::new();
 		for statement in statements {

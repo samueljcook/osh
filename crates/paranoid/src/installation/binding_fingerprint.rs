@@ -2,7 +2,6 @@
 //! keys.
 
 use primitives_rs::bytes::{append_length_prefixed, write_length_prefixed};
-use primitives_rs::crypto::algorithms::blake3;
 
 /// Frames one complete byte value so adjoining values cannot produce an ambiguous encoding.
 pub(super) fn frame_fingerprint_input(hasher: &mut blake3::Hasher, bytes: &[u8]) {

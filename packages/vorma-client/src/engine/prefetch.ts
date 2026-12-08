@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Scope from "effect/Scope";
+import { checkOnlyClientOnlySearchChanged } from "../protocol/search.ts";
 import type { RouteRecord } from "../protocol/wire.ts";
 import { getActiveCandidate } from "./candidate-slot.ts";
 import type { ClientCtx } from "./ctx.ts";
@@ -280,12 +281,18 @@ function acquireEntry(ctx: ClientCtx, url: URL, handle: object): PrefetchEntry {
 	return entry;
 }
 
-function checkDestinationActiveOrCommitted(
-	ctx: ClientCtx,
-	destination: string,
-): boolean {
+function checkDestinationActiveOrCommitted(ctx: ClientCtx, url: URL): boolean {
+	const destination = readDestination(url);
 	const frame = getCoreState(ctx).frame;
-	if (frame !== undefined && destination === frame.destination) {
+	if (
+		frame !== undefined &&
+		(destination === frame.destination ||
+			checkOnlyClientOnlySearchChanged({
+				currentUrl: new URL(frame.href),
+				nextUrl: url,
+				clientOnlySearchShapes: frame.clientOnlySearchShapes,
+			}))
+	) {
 		return true;
 	}
 	const candidate = getActiveCandidate(ctx);
@@ -306,8 +313,7 @@ export function prefetchDestinationEffect(
 			resume(Effect.interrupt);
 			return;
 		}
-		const destination = readDestination(input.url);
-		if (checkDestinationActiveOrCommitted(ctx, destination)) {
+		if (checkDestinationActiveOrCommitted(ctx, input.url)) {
 			resume(Effect.succeed({ kind: "not-needed" }));
 			return;
 		}
@@ -413,7 +419,7 @@ export function holdPrefetch(ctx: ClientCtx, url: URL): () => void {
 	if (
 		coreState.lifecycle !== "ready" ||
 		coreState.frame === undefined ||
-		checkDestinationActiveOrCommitted(ctx, readDestination(url))
+		checkDestinationActiveOrCommitted(ctx, url)
 	) {
 		return () => undefined;
 	}

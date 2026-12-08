@@ -1,8 +1,8 @@
 //! Versioned, purpose-bound verification of secret bytes.
 //!
-//! A verifier is `0x01 || body`, where `body` is the 32-byte result of the shared
+//! A verifier is `0x02 || body`, where `body` is the 64-byte result of the shared
 //! hedged KDF under the newest keyset key, with an empty salt, purpose
-//! `primitives-rs/secret-verifier/v1`, and fields `[context, secret]`. Both fields
+//! `primitives-rs/secret-verifier/v2`, and fields `[context, secret]`. Both fields
 //! are length-framed by the KDF. Verification checks every rotation key.
 //!
 //! The single combined result preserves the KDF's stated hedging properties;
@@ -33,9 +33,9 @@ use std::fmt;
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq, CtOption};
 use zeroize::Zeroizing;
 
-/// Size of a version byte followed by a 32-byte combined verifier.
-pub const ENCODED_LEN: usize = 33;
-const VERSION: u8 = 1;
+/// Size of a version byte followed by a 64-byte combined verifier.
+pub const ENCODED_LEN: usize = 65;
+const VERSION: u8 = 2;
 const _: () = assert!(crate::crypto::keysets::MAX_KEYSET_KEYS <= u8::MAX as usize);
 
 /// Secret bytes and the application context that their verifier binds.
@@ -141,12 +141,12 @@ impl SecretVerifier {
 			key,
 			key_derivation::Context {
 				salt: b"",
-				purpose: crate::contract::CRYPTO_SECRET_VERIFIER_V1_PURPOSE,
+				purpose: crate::contract::CRYPTO_SECRET_VERIFIER_V2_PURPOSE,
 				fields: &[input.context, input.secret],
 			},
 			&mut out[1..],
 		)
-		.expect("32 bytes fit the derivation limit");
+		.expect("64 bytes fit the derivation limit");
 	}
 }
 impl AsRef<[u8]> for SecretVerifier {
@@ -217,7 +217,7 @@ mod serde_impl {
 			impl<'de> Visitor<'de> for VerifierVisitor {
 				type Value = SecretVerifier;
 				fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-					f.write_str("a 33-byte versioned secret verifier")
+					f.write_str("a 65-byte versioned secret verifier")
 				}
 				fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
 					SecretVerifier::parse(bytes).map_err(E::custom)

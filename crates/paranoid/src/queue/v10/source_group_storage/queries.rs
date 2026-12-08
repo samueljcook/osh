@@ -35,7 +35,7 @@ fn push_timestamp_projection(
 fn push_locked_rows_by_id(sql: &mut AuditedSqlBuilder, table: &PgQualifiedTableName) {
 	sql.push_text(" FROM ONLY ");
 	sql.push_argument(table);
-	sql.push_text(" AS physical WHERE physical.id OPERATOR(pg_catalog.=) ANY ($1::pg_catalog.bytea[]) ORDER BY physical.id FOR UPDATE OF physical) SELECT requested.marker, requested.key AS request_key, locked.* FROM requested LEFT JOIN locked ON locked.id OPERATOR(pg_catalog.=) requested.key ORDER BY requested.marker");
+	sql.push_text(" AS physical WHERE physical.id OPERATOR(pg_catalog.=) ANY ($1::pg_catalog.bytea[]) ORDER BY physical.id USING OPERATOR(pg_catalog.<) FOR UPDATE OF physical) SELECT requested.marker, requested.key AS request_key, locked.* FROM requested LEFT JOIN locked ON locked.id OPERATOR(pg_catalog.=) requested.key ORDER BY requested.marker USING OPERATOR(pg_catalog.<)");
 }
 
 impl SourceQueries {
@@ -181,14 +181,14 @@ impl SourceQueries {
 		);
 		pauses.push_text(" FROM ONLY ");
 		pauses.push_argument(descriptor.table(PgV10SourceRole::QueuePauses));
-		pauses.push_text(" AS physical WHERE physical.key COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) ANY (ARRAY(SELECT pg_catalog.convert_from(key, 'UTF8') COLLATE pg_catalog.\"C\" FROM requested)) ORDER BY physical.key COLLATE pg_catalog.\"C\" FOR UPDATE OF physical) SELECT requested.marker, requested.key AS request_key, locked.* FROM requested LEFT JOIN locked ON locked.key OPERATOR(pg_catalog.=) requested.key ORDER BY requested.marker");
+		pauses.push_text(" AS physical WHERE physical.key COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) ANY (ARRAY(SELECT pg_catalog.convert_from(key, 'UTF8') COLLATE pg_catalog.\"C\" FROM requested)) ORDER BY physical.key COLLATE pg_catalog.\"C\" USING OPERATOR(pg_catalog.<) FOR UPDATE OF physical) SELECT requested.marker, requested.key AS request_key, locked.* FROM requested LEFT JOIN locked ON locked.key OPERATOR(pg_catalog.=) requested.key ORDER BY requested.marker USING OPERATOR(pg_catalog.<)");
 
 		let active_dedupe = crate::audited_sql!(
-			"WITH requested AS MATERIALIZED (SELECT task, dedupe, marker FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.bytea[]), pg_catalog.unnest($2::pg_catalog.bytea[])) WITH ORDINALITY AS r(task, dedupe, marker)) SELECT requested.marker, requested.task AS request_key, requested.dedupe AS request_dedupe, owner.id FROM requested LEFT JOIN LATERAL (SELECT id FROM ONLY {table} WHERE task_name COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) pg_catalog.convert_from(requested.task, 'UTF8') COLLATE pg_catalog.\"C\" AND dedupe_key COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) pg_catalog.convert_from(requested.dedupe, 'UTF8') COLLATE pg_catalog.\"C\" AND status OPERATOR(pg_catalog.=) ANY (ARRAY['pending','running']::pg_catalog.text[]) LIMIT 2) AS owner ON TRUE ORDER BY requested.marker",
+			"WITH requested AS MATERIALIZED (SELECT task, dedupe, marker FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.bytea[]), pg_catalog.unnest($2::pg_catalog.bytea[])) WITH ORDINALITY AS r(task, dedupe, marker)) SELECT requested.marker, requested.task AS request_key, requested.dedupe AS request_dedupe, owner.id FROM requested LEFT JOIN LATERAL (SELECT id FROM ONLY {table} WHERE task_name COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) pg_catalog.convert_from(requested.task, 'UTF8') COLLATE pg_catalog.\"C\" AND dedupe_key COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) pg_catalog.convert_from(requested.dedupe, 'UTF8') COLLATE pg_catalog.\"C\" AND status OPERATOR(pg_catalog.=) ANY (ARRAY['pending','running']::pg_catalog.text[]) LIMIT 2) AS owner ON TRUE ORDER BY requested.marker USING OPERATOR(pg_catalog.<)",
 			table = descriptor.table(PgV10SourceRole::QueueJobs)
 		);
 		let original = crate::audited_sql!(
-			"WITH requested AS MATERIALIZED (SELECT key, marker FROM pg_catalog.unnest($1::pg_catalog.bytea[]) WITH ORDINALITY AS r(key, marker)) SELECT requested.marker, requested.key AS request_key, owner.id FROM requested LEFT JOIN LATERAL (SELECT id FROM ONLY {table} WHERE original_job_id OPERATOR(pg_catalog.=) requested.key LIMIT 2) AS owner ON TRUE ORDER BY requested.marker",
+			"WITH requested AS MATERIALIZED (SELECT key, marker FROM pg_catalog.unnest($1::pg_catalog.bytea[]) WITH ORDINALITY AS r(key, marker)) SELECT requested.marker, requested.key AS request_key, owner.id FROM requested LEFT JOIN LATERAL (SELECT id FROM ONLY {table} WHERE original_job_id OPERATOR(pg_catalog.=) requested.key LIMIT 2) AS owner ON TRUE ORDER BY requested.marker USING OPERATOR(pg_catalog.<)",
 			table = descriptor.table(PgV10SourceRole::QueueDeadLetters)
 		);
 		Self {

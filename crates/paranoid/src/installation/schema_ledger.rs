@@ -630,7 +630,8 @@ pub(crate) async fn fetch_all_component_schema_rows_in_current_transaction(
 	let statement = format!(
 		"SELECT {component}, {instance_key}, {schema_version}, {schema_fingerprint} \
 		 FROM ONLY {} \
-		 ORDER BY {component} ASC, {instance_key} ASC",
+		 ORDER BY {component} COLLATE pg_catalog.\"C\" USING OPERATOR(pg_catalog.<), \
+		 {instance_key} COLLATE pg_catalog.\"C\" USING OPERATOR(pg_catalog.<)",
 		table_name.quoted()
 	);
 	tx.record_database_operation(

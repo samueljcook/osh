@@ -100,11 +100,17 @@ export function bootClient(
 			document.getElementById(ELEMENT_IDS.root);
 		const dataElement = document.getElementById(ELEMENT_IDS.data);
 		const url = new URL(window.location.href);
-		const position = readBrowserHistoryEntry();
-		if (Result.isFailure(position)) {
-			reportFailure(ctx, "boot", position.failure);
+
+		function readCurrentEntry(): BrowserHistoryEntry | undefined {
+			const current = readBrowserHistoryEntry();
+			if (Result.isFailure(current)) {
+				reportFailure(ctx, "boot", current.failure);
+				return undefined;
+			}
+			return current.success;
 		}
-		const entry = Result.isSuccess(position) ? position.success : undefined;
+
+		const entry = readCurrentEntry();
 
 		function failBoot(
 			cause: unknown,
@@ -120,9 +126,11 @@ export function bootClient(
 				);
 			}
 			reportFailure(ctx, "boot", cause);
+			const failedUrl = new URL(window.location.href);
+			const failedEntry = readCurrentEntry() ?? entry;
 			const prepared: PreparedPage = {
 				kind: "prepared",
-				destination: readDestination(url),
+				destination: readDestination(failedUrl),
 				entries: [],
 				error: {
 					positionIndex: 0,
@@ -135,26 +143,26 @@ export function bootClient(
 				readSequence: ++ctx.lastSequence,
 				generation: ctx.generation,
 				preparedAt: ctx.runtime.currentTimeMillis(),
-				historyState: undefined,
+				historyState: failedEntry?.userState,
 				records: [],
 				serverFailure: undefined,
 			};
-			// The failed boot's page state is the document's URL, no matches, and the
-			// failure as the page error.
+			// The failed boot's page state is the document's URL, any existing
+			// history entry metadata, no matches, and the failure as the page error.
 			commitFrame(ctx, {
 				prepared,
-				href: url.href,
-				historyState: undefined,
+				href: failedUrl.href,
+				historyState: failedEntry?.userState,
 				reason: "boot",
 				documentUpdate: "skip",
 				historyEntry: {
 					kind: "keep",
 					entry: {
-						href: url.href,
-						userState: undefined,
-						entryKey: undefined,
-						position: undefined,
-						navigationIndex: undefined,
+						href: failedUrl.href,
+						userState: failedEntry?.userState,
+						entryKey: failedEntry?.entryKey,
+						position: failedEntry?.position,
+						navigationIndex: failedEntry?.navigationIndex,
 					},
 				},
 				scrollIntent: undefined,
@@ -218,15 +226,6 @@ export function bootClient(
 		}
 		const initialStylesheets = readDocumentStylesheets();
 		const bootstrapDestinationKey = payload.success.destinationKey;
-
-		function readCurrentEntry(): BrowserHistoryEntry | undefined {
-			const current = readBrowserHistoryEntry();
-			if (Result.isFailure(current)) {
-				reportFailure(ctx, "boot", current.failure);
-				return undefined;
-			}
-			return current.success;
-		}
 
 		let prepared: PreparedPage | undefined;
 		let preparedScope: Scope.Closeable | undefined;

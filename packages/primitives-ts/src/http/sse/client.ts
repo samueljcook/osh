@@ -443,7 +443,19 @@ export function createSseStream(
 						);
 					}
 
-					const reader = body.success.getReader();
+					const readerResult = Result.try(() =>
+						body.success.getReader(),
+					);
+					if (Result.isFailure(readerResult)) {
+						void response.body?.cancel().catch(() => undefined);
+						yield* Scope.close(attemptScope, Exit.void);
+						return yield* Effect.fail(
+							new SseTransportError({
+								cause: readerResult.failure,
+							}),
+						);
+					}
+					const reader = readerResult.success;
 					yield* Scope.addFinalizer(
 						attemptScope,
 						Effect.sync(() => {

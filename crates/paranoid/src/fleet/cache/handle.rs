@@ -19,7 +19,9 @@ use crate::fleet::cache::engine::{
 };
 use crate::fleet::cache::entry_state::{CacheEntryIdentity, CacheEntryIdentityFields};
 use crate::fleet::cache::epoch::NativeCacheEpochError;
-use crate::fleet::lease::handle::{PgLeaseRelease, PgLeaseRunOptions, PgLeaseTaskCtx};
+use crate::fleet::lease::handle::{
+	PgLeaseAcquireWaitOptions, PgLeaseRelease, PgLeaseRunOptions, PgLeaseTaskCtx,
+};
 use crate::fleet::lease::owned_driver::NativeLeaseDriverError;
 use crate::fleet::lease::owned_driver::cache_publication::NativeCachePreparedPublication;
 use crate::fleet::lease::owned_driver::cache_publication::error::NativeCachePublicationError;
@@ -60,9 +62,10 @@ pub struct PgCoalescingCacheOptionsFields {
 	pub lease_wait_timeout: Duration,
 	/// The longest time that one computation can run.
 	pub compute_timeout: PgCoalescingCacheComputeTimeout,
-	/// The lease options of a computation. A fetch that waits for another holder's computation
-	/// retries with the acquire retry delays of these options.
+	/// The lease options of a computation.
 	pub compute_lease_options: PgLeaseRunOptions,
+	/// The acquire retry delays while a fetch waits for another holder's computation.
+	pub acquire_wait_options: PgLeaseAcquireWaitOptions,
 }
 
 /// Validated options of a cache.
@@ -70,6 +73,7 @@ pub struct PgCoalescingCacheOptionsFields {
 pub struct PgCoalescingCacheOptions {
 	timing: NativeCacheTiming,
 	compute_lease_options: PgLeaseRunOptions,
+	acquire_wait_options: PgLeaseAcquireWaitOptions,
 }
 
 impl PgCoalescingCacheOptions {
@@ -89,13 +93,14 @@ impl PgCoalescingCacheOptions {
 		Ok(Self {
 			timing,
 			compute_lease_options: fields.compute_lease_options,
+			acquire_wait_options: fields.acquire_wait_options,
 		})
 	}
 
 	pub(crate) fn native(&self, holder_prefix: &HolderPrefix) -> NativeCacheOptions {
 		NativeCacheOptions::new(
 			self.timing,
-			self.compute_lease_options.waiting,
+			self.acquire_wait_options.waiting,
 			self.compute_lease_options.owner_options(holder_prefix),
 		)
 	}

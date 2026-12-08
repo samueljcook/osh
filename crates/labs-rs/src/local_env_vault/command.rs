@@ -281,6 +281,9 @@ impl<'a> VaultCmdRunner<'a> {
 	) -> Result<VaultCmdOutcome, VaultError> {
 		let (profile, record) = self.vault.read_profile_record(profile_name)?;
 		let password = prompt_secret("Vault password:", self.options.prompt_style)?;
+		if cancellation.is_cancelled() {
+			return Err(VaultError::Cancelled);
+		}
 		let environment =
 			self.vault
 				.decrypt_profile_record(profile, record, password.expose_secret())?;
@@ -372,9 +375,10 @@ async fn run_child(
 	cancellation: &CancellationToken,
 ) -> Result<VaultCmdOutcome, VaultError> {
 	if cancellation.is_cancelled() {
+		zeroize_process_cmd(command);
 		return Err(VaultError::Cancelled);
 	}
-	let child = ChildProcess::spawn(
+	let spawn_result = ChildProcess::spawn(
 		&command,
 		ChildProcessStdio {
 			stdin: Stdio::inherit(),
@@ -382,9 +386,9 @@ async fn run_child(
 			stderr: Stdio::inherit(),
 		},
 		options,
-	)
-	.map_err(VaultError::Process)?;
-	drop(command);
+	);
+	zeroize_process_cmd(command);
+	let child = spawn_result.map_err(VaultError::Process)?;
 	tokio::select! {
 		biased;
 		status = child.wait_for_completion() => {
@@ -393,6 +397,16 @@ async fn run_child(
 		() = cancellation.cancelled() => {
 			let status = child.terminate().await.map_err(VaultError::Process)?;
 			Ok(VaultCmdOutcome::ChildCancelled(status))
+		}
+	}
+}
+
+fn zeroize_process_cmd(command: ProcessCmd) {
+	use zeroize::Zeroize as _;
+	if let ProcessEnvironment::Replace(environment) = command.environment {
+		for (_, value) in environment {
+			let mut bytes = value.into_encoded_bytes();
+			bytes.zeroize();
 		}
 	}
 }

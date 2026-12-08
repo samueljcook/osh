@@ -1,7 +1,6 @@
 //! Exact native Queue placement. Parsing grants no schema, route, or mutation authority.
 
 use crate::records::RecordNamespace;
-use primitives_rs::crypto::algorithms::blake3;
 
 use super::{BindingRole, NativeInstallationError};
 use crate::db::PgIdentifier;

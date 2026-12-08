@@ -48,6 +48,8 @@ struct BuildIdInput<'a> {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	dev: Option<&'a DevMetadataExtras>,
 	files: &'a [(&'a str, &'a str)],
+	#[serde(skip_serializing_if = "Option::is_none")]
+	not_found_view: Option<&'a ClientModuleMetadata>,
 	runtime_mode: RuntimeMode,
 	serve_prefix: &'a str,
 	version: u32,
@@ -63,6 +65,7 @@ pub(crate) struct AssembleMetadataInput<'a> {
 	pub(crate) critical_css: String,
 	pub(crate) client_entry: ClientModuleMetadata,
 	pub(crate) client_views: BTreeMap<String, ClientModuleMetadata>,
+	pub(crate) not_found_view: Option<ClientModuleMetadata>,
 	pub(crate) dev_extras: DevMetadataExtras,
 }
 
@@ -80,6 +83,7 @@ pub(crate) fn assemble_metadata(
 		critical_css,
 		client_entry,
 		client_views,
+		not_found_view,
 		dev_extras,
 	} = input;
 	let mut files_by_name: BTreeMap<String, PublishedOutputFile> = BTreeMap::new();
@@ -133,6 +137,7 @@ pub(crate) fn assemble_metadata(
 		// Each live dev runner has its own event listener and injects that origin into its document.
 		dev: (mode == BuildMode::Dev).then_some(&dev_extras),
 		files: &file_fingerprints,
+		not_found_view: not_found_view.as_ref(),
 		runtime_mode,
 		serve_prefix: serve_url_path_prefix,
 		version: BUILD_METADATA_FORMAT_VERSION,
@@ -156,6 +161,7 @@ pub(crate) fn assemble_metadata(
 		dev_csp: dev_extras.dev_csp,
 		client_entry,
 		client_views,
+		not_found_view,
 	})
 }
 
@@ -203,6 +209,22 @@ pub(crate) fn compute_css_link_replacements(
 		) {
 			return None;
 		}
+	}
+	match (&before.not_found_view, &after.not_found_view) {
+		(None, None) => {}
+		(Some(old_mod), Some(new_mod)) => {
+			if old_mod.import_url != new_mod.import_url || old_mod.dep_urls != new_mod.dep_urls {
+				return None;
+			}
+			if !collect_css_url_diff(
+				&old_mod.css_bundle_urls,
+				&new_mod.css_bundle_urls,
+				&mut pairs,
+			) {
+				return None;
+			}
+		}
+		(Some(_), None) | (None, Some(_)) => return None,
 	}
 	Some(pairs.into_iter().collect())
 }

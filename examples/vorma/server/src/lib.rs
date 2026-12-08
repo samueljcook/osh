@@ -4,9 +4,9 @@
 use http::header;
 use serde::{Deserialize, Serialize};
 use vorma::{
-	ApiEndpoint, ApiEndpointCtx, ApiEndpointResult, App, Continue, HeadEl, NoDeclaredError, Render,
-	RequestMatch, RequestRejected, Respond, TaskMiddleware, TaskMiddlewareCtx, TerminalOutcome,
-	TsGen, ViewLoader, ViewLoaderCtx,
+	ApiEndpoint, ApiEndpointCtx, ApiEndpointResult, App, Continue, HeadEl, NoDeclaredError,
+	PageRequestMode, Render, RequestMatch, RequestRejected, Respond, TaskMiddleware,
+	TaskMiddlewareCtx, TerminalOutcome, TsGen, ViewLoader, ViewLoaderCtx,
 };
 
 vorma::view_pattern!(pub struct RootParams = "/");
@@ -42,7 +42,13 @@ pub struct NoteOutput {
 async fn apply_page_csp(
 	ctx: TaskMiddlewareCtx<()>,
 ) -> Result<Continue, TerminalOutcome<RequestRejected>> {
-	if matches!(ctx.request_match, RequestMatch::Page(_)) {
+	if matches!(
+		ctx.request_match,
+		RequestMatch::Page {
+			mode: PageRequestMode::Document,
+			..
+		}
+	) {
 		return Ok(Continue::new().set_header(
 			header::CONTENT_SECURITY_POLICY,
 			ctx.csp_sources.strict_policy(),

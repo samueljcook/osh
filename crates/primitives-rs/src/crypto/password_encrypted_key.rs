@@ -1,40 +1,52 @@
 //! Password-protected 32-byte keys through the shared ENVL encryption protocol.
 //!
-//! Encryption generates a fresh public salt, stretches the password once, and
-//! encrypts an existing key. Decryption checks the record's structure and caller's
-//! resource limits before stretching the password. A wrong password, wrong
-//! additional secret, wrong application context, or altered authenticatable
-//! content produces an authentication failure. Parsing alone does not
-//! authenticate a record.
+//! Encryption generates a fresh public salt, stretches the password through the
+//! parallel hedged password derivation, and encrypts an existing key. Decryption
+//! checks the record's structure and caller's resource limits before stretching
+//! the password. A wrong password, wrong additional secret, wrong application
+//! context, or altered authenticatable content produces an authentication failure.
+//! Parsing alone does not authenticate a record.
 //!
 //! Applications own persistent replacement: decrypt a record, then encrypt the same key
 //! with a new password or profile and save the replacement atomically. This keeps
 //! the protected key stable without re-encrypting application data. An optional
 //! additional secret is never stored here; losing that secret prevents decryption.
 //!
-//! # Version 2 protocol
+//! # Version 3 protocol
 //!
-//! The record contains `PSKY || 0x02 || additional_secret_present:u8 ||
-//! password_parameters:49 || envelope`. The flag is exactly zero or one. The
-//! envelope contains exactly 32 plaintext bytes. All lengths and versions are checked before derivation.
+//! The record contains `PSKY || 0x03 || additional_secret_present:u8 ||
+//! password_parameters:57 || envelope`. The flag is exactly zero or one. The
+//! envelope contains exactly 32 plaintext bytes. All lengths and versions are checked
+//! before derivation.
 //!
 //! The root comes from [`super::password_derivation::Parameters::derive_key`]. Build a
-//! one-key keyset with purpose `primitives-rs.password-sealed-key.v2`. The
+//! one-key keyset with purpose `primitives-rs.password-sealed-key.v3`. The
 //! envelope's associated data is `hash::hash_fields(Fields { purpose:
-//! "primitives-rs/password-sealed-key/v2", fields: [complete_header, context] })`.
+//! "primitives-rs/password-sealed-key/v3", fields: [complete_header, context] })`.
 //! This binds every header byte and the external application context. The
-//! envelope supplies both AEAD layers, a hedged key commitment, random padding,
-//! and nonce generation; this module adds no encryption algorithm.
+//! envelope supplies both AEAD layers, the outer 128-byte hedged MAC, random
+//! padding, and nonce generation; this module adds no encryption algorithm.
 //!
-//! ```
-//! use primitives_rs::crypto::{Key32, algorithms::argon2id, password_derivation};
-//! use primitives_rs::crypto::password_encrypted_key::{PasswordEncryptedKey, PasswordEncryptInput, PasswordDecryptInput};
+//! ```no_run
+//! use primitives_rs::crypto::Key32;
+//! use primitives_rs::crypto::password_derivation::{
+//!     self, Argon2idCosts, BalloonCosts, Costs, Profile, ResourceLimits,
+//! };
+//! use primitives_rs::crypto::password_encrypted_key::{
+//!     PasswordEncryptedKey, PasswordEncryptInput, PasswordDecryptInput,
+//! };
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let profile = argon2id::Profile::new(argon2id::Costs {
-//!     memory_kib: 65536, iterations: 3, lanes: 4,
+//! let profile = Profile::new(Costs {
+//!     argon2id: Argon2idCosts { memory_kib: 65_536, iterations: 3, lanes: 4 },
+//!     balloon: BalloonCosts { space_blocks: 16_384, time_rounds: 3 },
 //! })?;
-//! let limits = password_derivation::ResourceLimits {
-//!     max_memory_kib: 65536, max_iterations: 3, max_lanes: 4, max_password_len: 1024,
+//! let limits = ResourceLimits {
+//!     max_argon2id_memory_kib: 65_536,
+//!     max_argon2id_iterations: 3,
+//!     max_argon2id_lanes: 4,
+//!     max_balloon_space_blocks: 16_384,
+//!     max_balloon_time_rounds: 3,
+//!     max_password_len: 1024,
 //! };
 //! let password = password_derivation::Input {
 //!     password: b"example password", additional_secret: None,
@@ -60,11 +72,11 @@ use crate::crypto::{
 pub use super::password_encryption::{Error, PasswordDecryptInput, PasswordEncryptInput};
 
 const FORMAT: RecordFormat = RecordFormat {
-	prefix: crate::contract::CRYPTO_PASSWORD_SEALED_KEY_V2_PREFIX,
-	key_purpose: crate::contract::CRYPTO_PASSWORD_SEALED_KEY_V2_KEY_PURPOSE,
-	context_purpose: crate::contract::CRYPTO_PASSWORD_SEALED_KEY_V2_CONTEXT_PURPOSE,
+	prefix: crate::contract::CRYPTO_PASSWORD_SEALED_KEY_V3_PREFIX,
+	key_purpose: crate::contract::CRYPTO_PASSWORD_SEALED_KEY_V3_KEY_PURPOSE,
+	context_purpose: crate::contract::CRYPTO_PASSWORD_SEALED_KEY_V3_CONTEXT_PURPOSE,
 };
-/// The exact byte length of a version 2 record.
+/// The exact byte length of a version 3 record.
 pub const RECORD_LEN: usize = password_record::HEADER_LEN
 	+ match super::encryption::envelope_len_for_plaintext_len(32) {
 		Some(len) => len,
@@ -86,7 +98,7 @@ impl PasswordEncryptedKey {
 		))
 	}
 
-	/// Checks an exact record encoding without allocating or running Argon2id.
+	/// Checks an exact record encoding without allocating or running password derivation.
 	pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
 		if bytes.len() != RECORD_LEN {
 			return Err(Error::InvalidRecord);

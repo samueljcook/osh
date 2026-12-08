@@ -12,11 +12,16 @@ import {
 	brandRendererNeutralView,
 	type ChildErrorProps,
 	type ClientLoaderFn,
+	type NotFoundClientLoaderFn,
+	type NotFoundViewDef as GenericNotFoundViewDef,
+	type NotFoundViewOptions as GenericNotFoundViewOptions,
+	type NotFoundViewProps as GenericNotFoundViewProps,
 	type ViewDef as GenericViewDef,
 	type ViewOptions as GenericViewOptions,
 	type ViewProps as GenericViewProps,
 } from "../adapter/index.ts";
 import type { ViewPattern } from "../engine/public-client.ts";
+import { PATTERN_PROTOCOL } from "../protocol/contract.ts";
 import {
 	useLinkState,
 	useUrlSync,
@@ -79,6 +84,41 @@ export function createView<const Pattern extends ViewPattern>(
 ): ViewDef<Pattern, undefined>;
 export function createView(def: object): object {
 	return brandRendererNeutralView(def);
+}
+
+/** Props passed to a React dedicated not-found view component. */
+export type NotFoundViewProps<ClientOutput = undefined> =
+	GenericNotFoundViewProps<ClientOutput, ComponentType>;
+
+/** Options accepted by `@vorma/client/react`'s `createNotFoundView`. */
+export type NotFoundViewOptions = GenericNotFoundViewOptions;
+
+/** A React dedicated not-found view definition read by `vorma-build` and `@vorma/client`. */
+export type NotFoundViewDef<ClientOutput = undefined> = GenericNotFoundViewDef<
+	ClientOutput,
+	ComponentType<never>
+>;
+
+/** Defines the dedicated in-layout React not-found view. */
+export function createNotFoundView<ClientOutput>(
+	def: NotFoundViewOptions & {
+		readonly clientLoader: NotFoundClientLoaderFn<ClientOutput>;
+		readonly component?: ComponentType<
+			NotFoundViewProps<NoInfer<ClientOutput>>
+		>;
+	},
+): NotFoundViewDef<ClientOutput>;
+export function createNotFoundView(
+	def: NotFoundViewOptions & {
+		readonly clientLoader?: never;
+		readonly component?: ComponentType<NotFoundViewProps<undefined>>;
+	},
+): NotFoundViewDef<undefined>;
+export function createNotFoundView(def: object): object {
+	return brandRendererNeutralView({
+		...def,
+		pattern: PATTERN_PROTOCOL.notFoundPattern,
+	});
 }
 
 export type {} from "../index.ts";

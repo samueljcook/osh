@@ -3,8 +3,8 @@
 use crate::db::Database;
 use crate::fleet::lease::PgNativeLease;
 use crate::fleet::lease::handle::{
-	PgLeaseHolder, PgLeaseRelease, PgLeaseRunCause, PgLeaseRunError, PgLeaseRunOptions,
-	PgLeaseTaskCtx,
+	PgLeaseAcquireWaitOptions, PgLeaseHolder, PgLeaseRelease, PgLeaseRunCause, PgLeaseRunError,
+	PgLeaseRunOptions, PgLeaseTaskCtx,
 };
 use crate::fleet::lease::owned_driver::NativeOwnedLeaseClient;
 use crate::fleet::lease::owned_driver::acquire::{
@@ -76,24 +76,30 @@ impl PgMutex {
 			.await
 	}
 
-	/// Waits until this run holds the mutex, runs `task_fn`, and releases the mutex.
+	/// Waits until this run holds the mutex using `wait_options`, runs `task_fn`, and releases
+	/// the mutex.
 	///
 	/// An error means that the task did not run. When the task ran, the result holds the task's
 	/// own output, whether the run held the mutex until the task returned, and whether the
 	/// release was confirmed.
+	///
+	/// To stop waiting cleanly on shutdown or timeout without interrupting an acquired task, use
+	/// [`run_task_until_stopped`](Self::run_task_until_stopped).
 	pub fn run_task<T, E, TaskFn>(
 		&self,
+		wait_options: PgLeaseAcquireWaitOptions,
 		task_fn: TaskFn,
 	) -> impl Future<Output = Result<PgMutexTaskResult<T, E>, PgLeaseRunError>>
 	where
 		TaskFn: AsyncFnOnce(PgLeaseTaskCtx) -> Result<T, E>,
 	{
 		// The boxed task keeps its captured state out of the futures that run it.
-		self.run_task_boxed(Box::new(task_fn))
+		self.run_task_boxed(wait_options, Box::new(task_fn))
 	}
 
 	async fn run_task_boxed<T, E, TaskFn>(
 		&self,
+		wait_options: PgLeaseAcquireWaitOptions,
 		task_fn: Box<TaskFn>,
 	) -> Result<PgMutexTaskResult<T, E>, PgLeaseRunError>
 	where
@@ -104,7 +110,7 @@ impl PgMutex {
 			.native
 			.acquire_owned(NativeLeaseAcquireFields {
 				options: &owner,
-				acquisition: NativeLeaseAcquisitionChoice::Waiting(self.lease_options.waiting),
+				acquisition: NativeLeaseAcquisitionChoice::Waiting(wait_options.waiting),
 			})
 			.await
 			.map_err(PgLeaseRunError::from_acquire)?;
@@ -112,6 +118,58 @@ impl PgMutex {
 			unreachable!("a waiting acquisition returns only when it acquires the lease")
 		};
 		self.run_acquired(client, task_fn).await
+	}
+
+	/// Waits until this run holds the mutex using `wait_options` or until `stop_signal`
+	/// resolves, then runs `task_fn` and releases the mutex.
+	///
+	/// `stop_signal` applies only while waiting to acquire the mutex. If `stop_signal` resolves
+	/// before acquisition succeeds, this method returns `Ok(PgMutexRunUntilStoppedResult::Stopped)`
+	/// without running `task_fn`. Once this run acquires the mutex, `stop_signal` is no longer
+	/// polled and `task_fn` runs to completion before the mutex is released.
+	///
+	/// An error means that the task did not run.
+	pub fn run_task_until_stopped<T, E, StopSignal, TaskFn>(
+		&self,
+		wait_options: PgLeaseAcquireWaitOptions,
+		stop_signal: StopSignal,
+		task_fn: TaskFn,
+	) -> impl Future<Output = Result<PgMutexRunUntilStoppedResult<T, E>, PgLeaseRunError>>
+	where
+		StopSignal: Future<Output = ()>,
+		TaskFn: AsyncFnOnce(PgLeaseTaskCtx) -> Result<T, E>,
+	{
+		// The boxed task keeps its captured state out of the futures that run it.
+		self.run_task_until_stopped_boxed(wait_options, stop_signal, Box::new(task_fn))
+	}
+
+	async fn run_task_until_stopped_boxed<T, E, StopSignal, TaskFn>(
+		&self,
+		wait_options: PgLeaseAcquireWaitOptions,
+		stop_signal: StopSignal,
+		task_fn: Box<TaskFn>,
+	) -> Result<PgMutexRunUntilStoppedResult<T, E>, PgLeaseRunError>
+	where
+		StopSignal: Future<Output = ()>,
+		TaskFn: AsyncFnOnce(PgLeaseTaskCtx) -> Result<T, E>,
+	{
+		tokio::pin!(stop_signal);
+		let owner = self.owner_options();
+		let acquisition = tokio::select! {
+			biased;
+			() = &mut stop_signal => return Ok(PgMutexRunUntilStoppedResult::Stopped),
+			acquisition = self.native.acquire_owned(NativeLeaseAcquireFields {
+				options: &owner,
+				acquisition: NativeLeaseAcquisitionChoice::Waiting(wait_options.waiting),
+			}) => acquisition,
+		}
+		.map_err(PgLeaseRunError::from_acquire)?;
+		let NativeLeaseAcquisition::Acquired(client) = acquisition else {
+			unreachable!("a waiting acquisition returns only when it acquires the lease")
+		};
+		self.run_acquired(client, task_fn)
+			.await
+			.map(PgMutexRunUntilStoppedResult::Ran)
 	}
 
 	/// Runs `task_fn` when no other run holds the mutex, and releases the mutex.
@@ -196,6 +254,15 @@ fn leadership_at_completion(observation: &NativeLeaseAuthorityObservation) -> Mu
 		NativeLeaseAuthorityObservation::ConfirmedLocally { .. } => MutexLeadership::HeldThroughout,
 		NativeLeaseAuthorityObservation::Lost { .. } => MutexLeadership::Lost,
 	}
+}
+
+/// The result of a mutex run that waits until stopped.
+#[derive(Debug)]
+pub enum PgMutexRunUntilStoppedResult<T, E> {
+	/// This run held the mutex and ran the task.
+	Ran(PgMutexTaskResult<T, E>),
+	/// The stop signal resolved before this run acquired the mutex, so the task did not run.
+	Stopped,
 }
 
 /// The result of a mutex run that does not wait.

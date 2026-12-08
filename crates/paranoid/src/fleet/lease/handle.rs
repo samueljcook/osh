@@ -204,12 +204,6 @@ pub struct PgLeaseRunOptionsFields {
 	/// exceeds Paranoid's time limit, returns no claim, or fails while committing, ends the run's
 	/// hold on the lease at once.
 	pub max_consecutive_renewal_failures: NonZeroU32,
-	/// The positive delay before a waiting run's second acquisition attempt.
-	pub acquire_retry_interval: Duration,
-	/// The largest delay between a waiting run's acquisition attempts, which must be at least
-	/// `acquire_retry_interval`. Each delay doubles until it reaches this one, and each delay
-	/// is jittered.
-	pub max_acquire_retry_interval: Duration,
 }
 
 /// Validated options of a run that holds a lease while its task runs. Two options are equal
@@ -219,7 +213,6 @@ pub struct PgLeaseRunOptions {
 	// Boxed so that a worker's cleanup choice, which holds these options, stays small.
 	fields: Box<PgLeaseRunOptionsFields>,
 	pub(super) timing: NativeLeaseOwnerTiming,
-	pub(in crate::fleet) waiting: NativeLeaseWaitingPolicy,
 }
 
 impl fmt::Debug for PgLeaseRunOptions {
@@ -249,16 +242,10 @@ impl PgLeaseRunOptions {
 				max_consecutive_renewal_failures: fields.max_consecutive_renewal_failures.get(),
 			},
 		)
-		.map_err(|error| PgLeaseRunOptionsError::new(PgLeaseRunOptionsCause::Lease(error)))?;
-		let waiting = NativeLeaseWaitingPolicy::new(NativeLeaseWaitingPolicyFields {
-			acquire_retry_interval: fields.acquire_retry_interval,
-			max_acquire_retry_interval: fields.max_acquire_retry_interval,
-		})
-		.map_err(|error| PgLeaseRunOptionsError::new(PgLeaseRunOptionsCause::Waiting(error)))?;
+		.map_err(PgLeaseRunOptionsError::new)?;
 		Ok(Self {
 			fields: Box::new(fields),
 			timing,
-			waiting,
 		})
 	}
 
@@ -275,27 +262,15 @@ impl PgLeaseRunOptions {
 	}
 }
 
-enum PgLeaseRunOptionsCause {
-	Lease(NativeLeaseOwnerOptionsError),
-	Waiting(NativeLeaseWaitingPolicyError),
-}
-
 /// Invalid lease run options.
 pub struct PgLeaseRunOptionsError {
-	source: Box<PgLeaseRunOptionsCause>,
+	source: Box<NativeLeaseOwnerOptionsError>,
 }
 
 impl PgLeaseRunOptionsError {
-	fn new(source: PgLeaseRunOptionsCause) -> Self {
+	fn new(source: NativeLeaseOwnerOptionsError) -> Self {
 		Self {
 			source: Box::new(source),
-		}
-	}
-
-	fn source_error(&self) -> &(dyn Error + 'static) {
-		match self.source.as_ref() {
-			PgLeaseRunOptionsCause::Lease(source) => source,
-			PgLeaseRunOptionsCause::Waiting(source) => source,
 		}
 	}
 }
@@ -308,17 +283,105 @@ impl fmt::Display for PgLeaseRunOptionsError {
 
 impl fmt::Debug for PgLeaseRunOptionsError {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		write!(
-			formatter,
-			"PgLeaseRunOptionsError: {self}: {}",
-			self.source_error()
-		)
+		write!(formatter, "PgLeaseRunOptionsError: {self}: {}", self.source)
 	}
 }
 
 impl Error for PgLeaseRunOptionsError {
 	fn source(&self) -> Option<&(dyn Error + 'static)> {
-		Some(self.source_error())
+		Some(self.source.as_ref())
+	}
+}
+
+/// The retry-delay inputs of a waiting lease acquisition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PgLeaseAcquireWaitOptionsFields {
+	/// The positive delay before a waiting run's second acquisition attempt.
+	pub acquire_retry_interval: Duration,
+	/// The largest delay between a waiting run's acquisition attempts, which must be at least
+	/// `acquire_retry_interval`. Each delay doubles until it reaches this one, and each delay
+	/// is jittered.
+	pub max_acquire_retry_interval: Duration,
+}
+
+/// Validated retry-delay options for a waiting lease acquisition. Two options are equal when
+/// their fields are equal.
+#[derive(Clone, Copy)]
+pub struct PgLeaseAcquireWaitOptions {
+	pub(in crate::fleet) waiting: NativeLeaseWaitingPolicy,
+}
+
+impl fmt::Debug for PgLeaseAcquireWaitOptions {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter
+			.debug_struct("PgLeaseAcquireWaitOptions")
+			.field("fields", &self.fields())
+			.finish()
+	}
+}
+
+impl PartialEq for PgLeaseAcquireWaitOptions {
+	fn eq(&self, other: &Self) -> bool {
+		self.fields() == other.fields()
+	}
+}
+
+impl Eq for PgLeaseAcquireWaitOptions {}
+
+impl PgLeaseAcquireWaitOptions {
+	/// Validates the waiting options without database work.
+	pub fn new(
+		fields: PgLeaseAcquireWaitOptionsFields,
+	) -> Result<Self, PgLeaseAcquireWaitOptionsError> {
+		let waiting = NativeLeaseWaitingPolicy::new(NativeLeaseWaitingPolicyFields {
+			acquire_retry_interval: fields.acquire_retry_interval,
+			max_acquire_retry_interval: fields.max_acquire_retry_interval,
+		})
+		.map_err(PgLeaseAcquireWaitOptionsError::new)?;
+		Ok(Self { waiting })
+	}
+
+	/// The fields that the options were validated from.
+	pub fn fields(self) -> PgLeaseAcquireWaitOptionsFields {
+		PgLeaseAcquireWaitOptionsFields {
+			acquire_retry_interval: self.waiting.acquire_retry_interval,
+			max_acquire_retry_interval: self.waiting.max_acquire_retry_interval,
+		}
+	}
+}
+
+/// Invalid waiting lease acquisition options.
+pub struct PgLeaseAcquireWaitOptionsError {
+	source: Box<NativeLeaseWaitingPolicyError>,
+}
+
+impl PgLeaseAcquireWaitOptionsError {
+	fn new(source: NativeLeaseWaitingPolicyError) -> Self {
+		Self {
+			source: Box::new(source),
+		}
+	}
+}
+
+impl fmt::Display for PgLeaseAcquireWaitOptionsError {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter.write_str("invalid lease acquire wait options")
+	}
+}
+
+impl fmt::Debug for PgLeaseAcquireWaitOptionsError {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(
+			formatter,
+			"PgLeaseAcquireWaitOptionsError: {self}: {}",
+			self.source
+		)
+	}
+}
+
+impl Error for PgLeaseAcquireWaitOptionsError {
+	fn source(&self) -> Option<&(dyn Error + 'static)> {
+		Some(self.source.as_ref())
 	}
 }
 

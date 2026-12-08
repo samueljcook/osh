@@ -131,19 +131,6 @@ pub struct SearchField {
 }
 
 impl SearchShape {
-	/// Whether the URL query key names a declared field or one of its child
-	/// keys. Children affect presence and empty markers for composite fields.
-	pub(crate) fn declares_query_key(&self, key: &str) -> bool {
-		let Self::Object { fields, .. } = self else {
-			return false;
-		};
-		let first = key.split(KEY_SEPARATOR).next().unwrap_or(key);
-		fields.iter().any(|field| {
-			encode_key_segment(&field.name) == first
-				&& (first == key || !matches!(field.shape, Self::Scalar(_)))
-		})
-	}
-
 	fn is_nullable(&self) -> bool {
 		match self {
 			Self::Scalar(scalar) => scalar.nullable,
@@ -368,6 +355,48 @@ pub fn derive_search_shape<T: TsGen>() -> Result<SearchShape, SearchShapeError> 
 			"the search input must deserialize from a structural object",
 		)),
 	}
+}
+
+/// Derives the search shape of a client-only search struct from its `TsGen`
+/// description of the deserialized form.
+///
+/// The root must be a non-empty struct with all top-level fields optional
+/// (`#[serde(default)]`) and non-empty field names. Wildcard maps, unit types,
+/// required top-level fields, and Vorma's reserved `vorma-json` key are
+/// rejected.
+pub(crate) fn derive_client_only_search_shape<T: TsGen>() -> Result<SearchShape, SearchShapeError> {
+	let shape = derive_search_shape::<T>()?;
+	let SearchShape::Object {
+		ref fields,
+		nullable: false,
+	} = shape
+	else {
+		return Err(unsupported_error(
+			"",
+			"a client-only search input must be a struct with named fields",
+		));
+	};
+	if fields.is_empty() {
+		return Err(unsupported_error(
+			"",
+			"a client-only search input must declare at least one field",
+		));
+	}
+	for field in fields {
+		if field.name.is_empty() {
+			return Err(unsupported_error(
+				"",
+				"a client-only search input cannot declare an empty parameter name",
+			));
+		}
+		if !field.optional {
+			return Err(unsupported_error(
+				&field.name,
+				"every top-level field of a client-only search input must be optional (add #[serde(default)])",
+			));
+		}
+	}
+	Ok(shape)
 }
 
 /// A reference to a named type: its definition key and its name.

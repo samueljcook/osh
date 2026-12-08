@@ -14,7 +14,7 @@ use primitives_rs::path_matcher::{
 	FlatMatcher, FlatPattern, NestedMatcher, NestedPattern, Pattern, PatternComparison, Segment,
 	compare_matching_patterns, patterns_can_match_one_path,
 };
-use vorma_path_wire::contract::{INDEX_SEGMENT, SPLAT_SEGMENT, VIEW_PAYLOAD_QUERY_KEY};
+use vorma_path_wire::contract::{INDEX_SEGMENT, SPLAT_SEGMENT};
 use vorma_path_wire::{
 	PathWireError, compile_api_pattern, compile_view_pattern, decode_path_segment,
 	view_ancestor_chains,
@@ -23,7 +23,8 @@ use vorma_path_wire::{
 use crate::build_output::{BuildOutputError, BuildSnapshot, ClientModule, RuntimeMode};
 use crate::declarations::{
 	ApiEndpoint, ApiEndpointInputKind, ApiEndpointKind, FormInputLimits, MiddlewarePatternFilter,
-	ServerViewLoader, TaskMiddleware, ViewLoader, ViewLoaderKind,
+	NotFoundView, NotFoundViewKind, ServerNotFoundLoader, ServerViewLoader, TaskMiddleware,
+	ViewLoader, ViewLoaderKind,
 };
 use crate::pattern::DecodedMatch;
 use crate::search::SearchShape;
@@ -32,7 +33,44 @@ use crate::search::SearchShape;
 pub(crate) struct Declarations<State> {
 	pub(crate) task_middlewares: Vec<TaskMiddleware<State>>,
 	pub(crate) view_loaders: Vec<ViewLoader<State>>,
+	pub(crate) not_found_view: Option<NotFoundView<State>>,
 	pub(crate) api_endpoints: Vec<ApiEndpoint<State>>,
+}
+
+/// Compiled dedicated in-layout not-found view node.
+pub(crate) struct NotFoundViewNode<State> {
+	pub(crate) kind: NotFoundViewNodeKind<State>,
+}
+
+/// What defines a compiled not-found view position.
+pub(crate) enum NotFoundViewNodeKind<State> {
+	Loader(Arc<ServerNotFoundLoader<State>>),
+	ClientView(ClientModule),
+	LoaderAndClientView {
+		loader: Arc<ServerNotFoundLoader<State>>,
+		client_view_module: ClientModule,
+	},
+}
+
+impl<State> NotFoundViewNode<State> {
+	pub(crate) fn loader(&self) -> Option<&Arc<ServerNotFoundLoader<State>>> {
+		match &self.kind {
+			NotFoundViewNodeKind::Loader(loader)
+			| NotFoundViewNodeKind::LoaderAndClientView { loader, .. } => Some(loader),
+			NotFoundViewNodeKind::ClientView(_) => None,
+		}
+	}
+
+	pub(crate) fn client_view_module(&self) -> Option<&ClientModule> {
+		match &self.kind {
+			NotFoundViewNodeKind::ClientView(module)
+			| NotFoundViewNodeKind::LoaderAndClientView {
+				client_view_module: module,
+				..
+			} => Some(module),
+			NotFoundViewNodeKind::Loader(_) => None,
+		}
+	}
 }
 
 /// A view loader with its server handler metadata and search shape.
@@ -41,6 +79,13 @@ pub(crate) struct ViewLoaderNode<State> {
 	location: &'static std::panic::Location<'static>,
 	pub(crate) server: ServerViewLoader<State>,
 	pub(crate) search: Option<SearchShape>,
+}
+
+/// A view's validated client-only search contract.
+pub(crate) struct ClientOnlySearchNode {
+	pub(crate) pattern: &'static str,
+	pub(crate) shape: SearchShape,
+	pub(crate) is_search_input_valid_fn: fn(serde_json::Value) -> bool,
 }
 
 /// One view: a loader, a client definition, or both. A view that defines no
@@ -55,8 +100,10 @@ pub(crate) struct ViewNode<State> {
 	/// The loaders at and above this position with search fields that compose
 	/// into its input, outermost first.
 	pub(crate) search_owners: Vec<Arc<ViewLoaderNode<State>>>,
-	/// Explicit client-only query parameter keys declared on this view position.
-	pub(crate) client_only_search_params: Vec<String>,
+	/// Validated client-only search contract declared on this view position.
+	pub(crate) client_only_search: Option<Arc<ClientOnlySearchNode>>,
+	/// The client-only search contracts at and above this position, outermost first.
+	pub(crate) client_only_search_owners: Vec<Arc<ClientOnlySearchNode>>,
 }
 
 /// What defines a view position.
@@ -159,6 +206,7 @@ pub(crate) struct Plan<State> {
 	view_nodes: Vec<ViewNode<State>>,
 	view_matcher: NestedMatcher<usize>,
 	view_by_authored_pattern: HashMap<&'static str, usize>,
+	pub(crate) not_found_view: Option<NotFoundViewNode<State>>,
 	api_endpoint_nodes: Vec<ApiEndpointNode<State>>,
 	api_endpoint_matchers: HashMap<Method, FlatMatcher<usize>>,
 	api_endpoint_by_method_and_pattern: HashMap<(Method, &'static str), usize>,
@@ -407,9 +455,13 @@ fn compile_endpoints<State>(
 			));
 			continue;
 		}
-		if declaration.kind == ApiEndpointKind::Query && declaration.allow_cross_origin {
+		if !crate::declarations::endpoint_requires_cross_origin_protection(
+			declaration.kind,
+			&declaration.method,
+		) && declaration.allow_cross_origin
+		{
 			problems.push(format!(
-				"{}: allow_cross_origin applies only to a mutation endpoint",
+				"{}: allow_cross_origin applies only to a mutation or non-safe-method endpoint",
 				describe_declaration()
 			));
 		}
@@ -699,6 +751,7 @@ struct CompiledPlanParts<State> {
 	view_nodes: Vec<ViewNode<State>>,
 	view_matcher: NestedMatcher<usize>,
 	view_by_authored_pattern: HashMap<&'static str, usize>,
+	not_found_view: Option<NotFoundViewNode<State>>,
 	api_endpoint_nodes: Vec<ApiEndpointNode<State>>,
 	api_endpoint_matchers: HashMap<Method, FlatMatcher<usize>>,
 	api_endpoint_by_method_and_pattern: HashMap<(Method, &'static str), usize>,
@@ -710,12 +763,17 @@ impl<State> Plan<State> {
 		declarations: &Declarations<State>,
 		snapshot: Arc<BuildSnapshot>,
 	) -> Result<Self, PlanError> {
-		let parts = Self::compile_parts(declarations, &snapshot.metadata.client_views)?;
+		let parts = Self::compile_parts(
+			declarations,
+			&snapshot.metadata.client_views,
+			snapshot.metadata.not_found_view.as_ref(),
+		)?;
 		Ok(Self {
 			snapshot,
 			view_nodes: parts.view_nodes,
 			view_matcher: parts.view_matcher,
 			view_by_authored_pattern: parts.view_by_authored_pattern,
+			not_found_view: parts.not_found_view,
 			api_endpoint_nodes: parts.api_endpoint_nodes,
 			api_endpoint_matchers: parts.api_endpoint_matchers,
 			api_endpoint_by_method_and_pattern: parts.api_endpoint_by_method_and_pattern,
@@ -728,17 +786,24 @@ impl<State> Plan<State> {
 	pub(crate) fn check_declarations(
 		declarations: &Declarations<State>,
 		client_views: &std::collections::BTreeMap<String, ClientModule>,
+		not_found_view_module: Option<&ClientModule>,
 	) -> Result<(), PlanError> {
-		Self::compile_parts(declarations, client_views).map(|_| ())
+		Self::compile_parts(declarations, client_views, not_found_view_module).map(|_| ())
 	}
 
 	fn compile_parts(
 		declarations: &Declarations<State>,
 		client_views: &std::collections::BTreeMap<String, ClientModule>,
+		not_found_view_module: Option<&ClientModule>,
 	) -> Result<CompiledPlanParts<State>, PlanError> {
 		let mut problems = Vec::new();
 		let mut view_nodes =
 			build_view_nodes(&declarations.view_loaders, client_views, &mut problems);
+		let not_found_view = build_not_found_view_node(
+			declarations.not_found_view.as_ref(),
+			not_found_view_module,
+			&mut problems,
+		);
 		let endpoints = compile_endpoints(&declarations.api_endpoints, &mut problems);
 		let (middleware, middleware_patterns) =
 			compile_middlewares(&declarations.task_middlewares, &mut problems);
@@ -746,7 +811,7 @@ impl<State> Plan<State> {
 		let chains = view_ancestor_chains(view_nodes.iter().map(|node| &node.compiled_pattern));
 		link_search_owners(&mut view_nodes, &chains);
 		check_map_search_owners(&view_nodes, &mut problems);
-		check_client_only_search_params(&view_nodes, &chains, &mut problems);
+		check_client_only_search(&view_nodes, &mut problems);
 		let view_registrations: Vec<_> = view_nodes
 			.iter()
 			.map(|node| (node.pattern, node.compiled_pattern.as_pattern()))
@@ -833,6 +898,7 @@ impl<State> Plan<State> {
 				.collect(),
 			view_nodes,
 			view_matcher,
+			not_found_view,
 			api_endpoint_by_method_and_pattern: api_endpoint_nodes
 				.iter()
 				.enumerate()
@@ -1071,12 +1137,30 @@ fn build_view_nodes<State>(
 				None => continue,
 			},
 		};
+		let client_only_search = match declaration.client_only_search {
+			Some(spec) => match (spec.derive_search_shape_fn)() {
+				Ok(shape) => Some(Arc::new(ClientOnlySearchNode {
+					pattern: declaration.pattern,
+					shape,
+					is_search_input_valid_fn: spec.is_search_input_valid_fn,
+				})),
+				Err(error) => {
+					problems.push(format!(
+						"{}: its client-only search input {error}",
+						declaration.describe()
+					));
+					None
+				}
+			},
+			None => None,
+		};
 		nodes.push(ViewNode {
 			pattern: declaration.pattern,
 			compiled_pattern,
 			kind,
 			search_owners: Vec::new(),
-			client_only_search_params: declaration.client_only_search_params.clone(),
+			client_only_search,
+			client_only_search_owners: Vec::new(),
 		});
 	}
 	for pattern in modules.keys() {
@@ -1087,60 +1171,95 @@ fn build_view_nodes<State>(
 	nodes
 }
 
-/// Validates explicitly declared `client_only_search_params` across every route
-/// chain. Declared keys must be non-empty, must not name Vorma's reserved
-/// transport key (`vorma-json`), and must not collide with any server loader
-/// search parameter (or wildcard map search owner) on any page containing that
-/// view.
-fn check_client_only_search_params<State>(
-	nodes: &[ViewNode<State>],
-	chains: &[Vec<usize>],
+fn build_not_found_view_node<State>(
+	declaration: Option<&NotFoundView<State>>,
+	module: Option<&ClientModule>,
 	problems: &mut Vec<String>,
-) {
-	for node in nodes {
-		for key in &node.client_only_search_params {
-			if key.is_empty() {
-				problems.push(format!(
-					"view {:?}: client_only_search_params cannot contain an empty parameter name",
-					node.pattern
-				));
-			} else if key == VIEW_PAYLOAD_QUERY_KEY {
-				problems.push(format!(
-					"view {:?}: client_only_search_params cannot declare {VIEW_PAYLOAD_QUERY_KEY:?}, which Vorma reserves",
-					node.pattern
-				));
+) -> Option<NotFoundViewNode<State>> {
+	let Some(declaration) = declaration else {
+		if module.is_some() {
+			problems.push(
+				"the build's not-found client view has no matching Rust not_found_view declaration"
+					.to_owned(),
+			);
+		}
+		return None;
+	};
+	if declaration.client_view_file().is_some() && module.is_none() {
+		problems.push(format!(
+			"{}: the build has no module for its declared client view",
+			declaration.describe()
+		));
+	}
+	let kind = match &declaration.kind {
+		NotFoundViewKind::ServerLoader { server, .. } => {
+			let loader = Arc::new(server.clone());
+			match module {
+				Some(module) => NotFoundViewNodeKind::LoaderAndClientView {
+					loader,
+					client_view_module: module.clone(),
+				},
+				None => NotFoundViewNodeKind::Loader(loader),
 			}
 		}
-	}
-	let mut reported = HashSet::new();
-	for (node, chain) in nodes.iter().zip(chains) {
-		let effective = chain.iter().flat_map(|&index| {
-			let owner = &nodes[index];
-			owner
-				.client_only_search_params
-				.iter()
-				.map(|key| (owner.pattern, key.as_str()))
-		});
-		for (owner_pattern, key) in effective {
-			if key.is_empty() || key == VIEW_PAYLOAD_QUERY_KEY {
+		NotFoundViewKind::ClientOnly(_) => NotFoundViewNodeKind::ClientView(module?.clone()),
+	};
+	Some(NotFoundViewNode { kind })
+}
+
+/// Validates declared client-only search contracts across every route chain.
+/// Client-only search fields must not collide with any server loader search
+/// field (or wildcard map search owner) or with another client-only search
+/// field on the same route chain.
+fn check_client_only_search<State>(nodes: &[ViewNode<State>], problems: &mut Vec<String>) {
+	let mut reported_server = HashSet::new();
+	let mut reported_client = HashSet::new();
+	for node in nodes {
+		for (owner_index, client_owner) in node.client_only_search_owners.iter().enumerate() {
+			let SearchShape::Object { fields, .. } = &client_owner.shape else {
 				continue;
-			}
-			for search_owner in &node.search_owners {
-				let collides = match &search_owner.search {
-					Some(SearchShape::Record { .. }) => true,
-					Some(search) => search.declares_query_key(key),
-					None => false,
-				};
-				if collides
-					&& reported.insert((
-						owner_pattern.to_owned(),
-						key.to_owned(),
-						search_owner.pattern.to_owned(),
-					)) {
-					problems.push(format!(
-						"view {owner_pattern:?}: client_only_search_params declares {key:?}, which collides with the server search input of view loader {:?} on page {:?}",
-						search_owner.pattern, node.pattern
-					));
+			};
+			for field in fields {
+				for search_owner in &node.search_owners {
+					let collides = match &search_owner.search {
+						Some(SearchShape::Record { .. }) => true,
+						Some(SearchShape::Object {
+							fields: server_fields,
+							..
+						}) => server_fields.iter().any(|sf| sf.name == field.name),
+						Some(SearchShape::Scalar(_) | SearchShape::Array { .. }) | None => false,
+					};
+					if collides
+						&& reported_server.insert((
+							client_owner.pattern.to_owned(),
+							field.name.clone(),
+							search_owner.pattern.to_owned(),
+						)) {
+						problems.push(format!(
+							"view {:?}: client-only search field {:?} collides with the server search input of view loader {:?} on page {:?}",
+							client_owner.pattern, field.name, search_owner.pattern, node.pattern
+						));
+					}
+				}
+				for other_owner in &node.client_only_search_owners[owner_index + 1..] {
+					let SearchShape::Object {
+						fields: other_fields,
+						..
+					} = &other_owner.shape
+					else {
+						continue;
+					};
+					if other_fields.iter().any(|of| of.name == field.name)
+						&& reported_client.insert((
+							client_owner.pattern.to_owned(),
+							field.name.clone(),
+							other_owner.pattern.to_owned(),
+						)) {
+						problems.push(format!(
+							"view {:?}: client-only search field {:?} collides with the client-only search input of view {:?} on page {:?}",
+							other_owner.pattern, field.name, client_owner.pattern, node.pattern
+						));
+					}
 				}
 			}
 		}
@@ -1195,10 +1314,18 @@ fn link_search_owners<State>(nodes: &mut [ViewNode<State>], chains: &[Vec<usize>
 				.cloned()
 		})
 		.collect();
+	let client_only_owners: Vec<_> = nodes
+		.iter()
+		.map(|node| node.client_only_search.clone())
+		.collect();
 	for (node, chain) in nodes.iter_mut().zip(chains) {
 		node.search_owners = chain
 			.iter()
 			.filter_map(|&index| owners[index].clone())
+			.collect();
+		node.client_only_search_owners = chain
+			.iter()
+			.filter_map(|&index| client_only_owners[index].clone())
 			.collect();
 	}
 }

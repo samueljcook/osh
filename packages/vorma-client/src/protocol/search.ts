@@ -45,12 +45,14 @@ export type SearchScalarShape = Presence & {
 	readonly values?: ReadonlyArray<string>;
 };
 
+export type SearchObjectShape = Presence & {
+	readonly kind: "object";
+	readonly fields: Readonly<Record<string, SearchShape>>;
+};
+
 export type SearchShape =
 	| SearchScalarShape
-	| (Presence & {
-			readonly kind: "object";
-			readonly fields: Readonly<Record<string, SearchShape>>;
-	  })
+	| SearchObjectShape
 	| (Presence & {
 			readonly kind: "array";
 			readonly item: SearchScalarShape;
@@ -176,6 +178,174 @@ export function readSearchShape(
 		default:
 			return Result.fail(`${path}.kind must be a search shape kind`);
 	}
+}
+
+/** Checks the structure of a `clientOnlySearchShape` that the server sent. */
+export function readClientOnlySearchShape(
+	value: unknown,
+	path = "$",
+): Result.Result<SearchObjectShape, string> {
+	const shape = readSearchShape(value, path);
+	if (Result.isFailure(shape)) {
+		return Result.fail(shape.failure);
+	}
+	if (shape.success.kind !== "object" || shape.success.nullable === true) {
+		return Result.fail(
+			`${path} must be a non-nullable object search shape`,
+		);
+	}
+	const entries = Object.entries(shape.success.fields);
+	if (entries.length === 0) {
+		return Result.fail(`${path}.fields must declare at least one field`);
+	}
+	for (const [name, fieldShape] of entries) {
+		if (name === "") {
+			return Result.fail(
+				`${path}.fields cannot declare an empty field name`,
+			);
+		}
+		if (fieldShape.optional !== true) {
+			return Result.fail(
+				`${path}.fields.${name} must be optional for client-only search`,
+			);
+		}
+	}
+	return Result.succeed(shape.success);
+}
+
+/**
+ * Whether `queryKey` belongs to at least one declared client-only search shape.
+ * Scalar and array fields own only their exact encoded segment; object and
+ * record fields own their exact encoded segment and every nested key below it.
+ */
+export function checkClientOnlySearchOwnsQueryKey(
+	shapes: ReadonlyArray<SearchObjectShape>,
+	queryKey: string,
+): boolean {
+	const separatorIndex = queryKey.indexOf(KEY_SEPARATOR);
+	const firstSegment =
+		separatorIndex === -1 ? queryKey : queryKey.slice(0, separatorIndex);
+	const isExact = separatorIndex === -1;
+	for (const shape of shapes) {
+		for (const [name, fieldShape] of Object.entries(shape.fields)) {
+			if (encodeSearchKeySegment(name) !== firstSegment) {
+				continue;
+			}
+			if (
+				isExact ||
+				fieldShape.kind === "object" ||
+				fieldShape.kind === "record"
+			) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+/**
+ * Checks whether two same-pathname URLs differ exclusively in query parameters
+ * owned by the declared client-only search shapes.
+ */
+export function checkOnlyClientOnlySearchChanged(input: {
+	readonly currentUrl: URL;
+	readonly nextUrl: URL;
+	readonly clientOnlySearchShapes: ReadonlyArray<SearchObjectShape>;
+}): boolean {
+	if (
+		input.clientOnlySearchShapes.length === 0 ||
+		input.currentUrl.pathname !== input.nextUrl.pathname
+	) {
+		return false;
+	}
+	const allKeys = new Set<string>([
+		...input.currentUrl.searchParams.keys(),
+		...input.nextUrl.searchParams.keys(),
+	]);
+	for (const key of allKeys) {
+		const leftValues = input.currentUrl.searchParams.getAll(key);
+		const rightValues = input.nextUrl.searchParams.getAll(key);
+		const sameValues =
+			leftValues.length === rightValues.length &&
+			leftValues.every((value, index) => value === rightValues[index]);
+		if (
+			!sameValues &&
+			!checkClientOnlySearchOwnsQueryKey(
+				input.clientOnlySearchShapes,
+				key,
+			)
+		) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/**
+ * Parses each optional top-level field of a client-only search shape from a
+ * URL's query parameters. Fields that fail validation are omitted while valid
+ * sibling fields are preserved.
+ */
+export function parseClientOnlySearch(input: {
+	readonly shape: SearchObjectShape;
+	readonly params: URLSearchParams;
+}): Record<string, unknown> {
+	const index = createQueryIndex([...input.params]);
+	const parsed: Record<string, unknown> = {};
+	for (const [name, fieldShape] of Object.entries(input.shape.fields)) {
+		const fields: Record<string, SearchShape> = Object.create(null);
+		fields[name] = fieldShape;
+		const single = index.parse({
+			shape: { kind: "object", fields },
+			path: "",
+			node: ROOT_NODE,
+		});
+		if (
+			Result.isSuccess(single) &&
+			checkPlainObject(single.success) &&
+			Object.hasOwn(single.success, name)
+		) {
+			setOwn(parsed, name, single.success[name]);
+		}
+	}
+	return parsed;
+}
+
+/**
+ * Merges a route position's server-parsed search input with any client-only
+ * search fields parsed from the active URL.
+ */
+export function mergeSearchInput(input: {
+	readonly serverInput:
+		| { readonly kind: "absent" }
+		| { readonly kind: "present"; readonly value: unknown };
+	readonly clientOnlySearchShape: SearchObjectShape | undefined;
+	readonly params: URLSearchParams;
+}): unknown {
+	const serverValue =
+		input.serverInput.kind === "present"
+			? input.serverInput.value
+			: undefined;
+	if (input.clientOnlySearchShape === undefined) {
+		return serverValue;
+	}
+	const clientValues = parseClientOnlySearch({
+		shape: input.clientOnlySearchShape,
+		params: input.params,
+	});
+	if (input.serverInput.kind === "absent") {
+		return clientValues;
+	}
+	const merged: Record<string, unknown> = {};
+	if (checkPlainObject(serverValue)) {
+		for (const [name, value] of Object.entries(serverValue)) {
+			setOwn(merged, name, value);
+		}
+	}
+	for (const [name, value] of Object.entries(clientValues)) {
+		setOwn(merged, name, value);
+	}
+	return merged;
 }
 
 function readScalarShape(

@@ -4,7 +4,6 @@
 //! authenticates a participant, query role, coverage, or readiness.
 
 use primitives_rs::bytes::write_length_prefixed;
-use primitives_rs::crypto::algorithms::blake3;
 use std::fmt;
 
 use crate::kv::document::query::ScopedDocumentIndexQuery;
@@ -256,14 +255,15 @@ impl<'a, 's, 'd, T, C, P> PgDocumentQueryBinding<'a, 's, 'd, T, C, P> {
 	) -> Result<(), PgDocumentIndexError> {
 		self.expressions.append_field_expression(field_index, sql)
 	}
-	pub(crate) fn append_field_literal(
+	pub(crate) fn append_field_parameter<'v>(
 		&self,
 		field_index: usize,
-		value: &IndexScalar,
+		value: &'v IndexScalar,
 		sql: &mut AuditedSqlBuilder,
+		binds: &mut Vec<super::projection_sql::SelectionBind<'v>>,
 	) -> Result<(), PgDocumentIndexError> {
 		self.expressions
-			.append_field_literal(field_index, value, sql)
+			.append_field_parameter(field_index, value, sql, binds)
 	}
 	pub(crate) fn append_key_expression(&self, sql: &mut AuditedSqlBuilder) {
 		self.expressions.append_key_expression(sql);

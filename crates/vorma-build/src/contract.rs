@@ -22,6 +22,12 @@ pub const VERIFY_BUILD_DIR_ARG_PLACEHOLDER: &str = "{vorma_build_dir}";
 /// Default build output directory when `dist_dir` is omitted from `vorma.toml`.
 pub const DEFAULT_DIST_DIR: &str = "dist";
 
+/// Sibling non-public output directory storing hidden client sourcemaps (`SourcemapMode::Hidden`).
+pub const BUILD_SOURCEMAPS_DIR_NAME: &str = "sourcemaps";
+
+/// Maximum number of concurrent loopback dev SSE client connections.
+pub const MAX_DEV_SSE_CONNECTIONS: usize = 64;
+
 /// Default preferred local TCP port for the development server.
 pub const DEFAULT_DEV_PORT: u16 = 8080;
 
@@ -81,6 +87,9 @@ pub const VIEW_LOADERS_PLUGIN_NAME: &str = "vorma-view-loaders";
 
 /// Rolldown entry chunk name for the browser entry module.
 pub const CLIENT_ENTRY_CHUNK_NAME: &str = "entry";
+
+/// Rolldown entry chunk name for the dedicated not-found client view module.
+pub const NOT_FOUND_VIEW_CHUNK_NAME: &str = "not-found";
 
 /// Package export and import condition enabled during production browser builds.
 pub const RESOLVE_CONDITION_PRODUCTION: &str = "production";

@@ -11,6 +11,7 @@ import {
 	COOKIE_SAME_SITE_LAX,
 	COOKIE_SAME_SITE_NONE,
 	COOKIE_SAME_SITE_STRICT,
+	MAX_COOKIE_ATTRIBUTE_VALUE_SIZE,
 	MAX_COOKIE_SIZE,
 } from "../../../contract.ts";
 import { encodeUtf8 } from "../../../encoding/utf8/index.ts";
@@ -123,16 +124,25 @@ export function defineBrowserCookie(
 		name = `${secure ? COOKIE_PREFIX_HOST : COOKIE_PREFIX_DEV}${name}`;
 	} else {
 		path = options.scope.path;
-		if (!path.startsWith("/") || !COOKIE_ATTRIBUTE_PATTERN.test(path)) {
+		if (
+			!path.startsWith("/") ||
+			path.length > MAX_COOKIE_ATTRIBUTE_VALUE_SIZE ||
+			!COOKIE_ATTRIBUTE_PATTERN.test(path)
+		) {
 			return Result.fail({ kind: "invalid-path" });
 		}
 		domain = options.scope.domain?.replace(/^\./, "").toLowerCase();
+		const domainLabels = domain?.split(".");
+		const lastLabel = domainLabels?.at(-1);
 		if (
 			domain !== undefined &&
 			(domain.length === 0 ||
 				domain.length > 253 ||
 				checkIpv4Address(domain) ||
-				domain.split(".").some((label) => {
+				(lastLabel !== undefined &&
+					(/^[0-9]+$/.test(lastLabel) ||
+						/^0x[0-9a-f]*$/.test(lastLabel))) ||
+				(domainLabels ?? []).some((label) => {
 					return (
 						label.length === 0 ||
 						label.length > 63 ||

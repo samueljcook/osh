@@ -2,7 +2,10 @@ use super::{
 	ComponentSchemaMigrationPlan, ComponentSchemaMigrationStep, ComponentSchemaVersion,
 	validate_component_schema_version,
 };
-use crate::db::pg_lexer::{PgLexError, PgLexeme, PgLexer, PgLexerOptions, PgLiteralMode};
+use crate::db::pg_lexer::{
+	PgLexError, PgLexeme, PgLexer, PgLexerOptions, PgLiteralMode, is_identifier_byte,
+	is_pg_ascii_whitespace,
+};
 use crate::db::{AuditedSql, DatabaseError, SchemaError, Tx, unparameterized_simple_query};
 use std::borrow::Cow;
 
@@ -22,7 +25,7 @@ pub use crate::contract::constants::{
 /// dollar-quoted bodies, and comments are permitted. It also rejects a statement
 /// that begins, ends, or splits the transaction because the migration and its
 /// ledger entry must commit together. It rejects a statement when the first word
-/// of its SQL is `ABORT`, `BEGIN`, `COMMIT`, `END`, `PREPARE`, `RELEASE`,
+/// of its SQL is `ABORT`, `BEGIN`, `COMMIT`, `END`, `EXECUTE`, `PREPARE`, `RELEASE`,
 /// `ROLLBACK`, `SAVEPOINT`, or `START`, in any letter case. It deliberately does not
 /// parse or prove PostgreSQL grammar: the database remains authoritative for
 /// whether the unit is one valid statement. Ordinary string literals containing
@@ -518,7 +521,7 @@ async fn execute_component_schema_validation_checks(
 ) -> Result<(), SchemaError> {
 	for validation_check in validation_checks {
 		let statement = format!(
-			"SELECT ({}) AS component_schema_validation_check",
+			"SELECT (\n{}\n) AS component_schema_validation_check",
 			validation_check.boolean_expression()
 		);
 		let rows = unparameterized_simple_query(sqlx::AssertSqlSafe(statement.clone()))
@@ -586,11 +589,26 @@ fn component_schema_migration_for_step<'schema, 'a>(
 		})
 }
 
+fn is_pg_ascii_whitespace_only(sql: &str) -> bool {
+	sql.as_bytes()
+		.iter()
+		.all(|&byte| is_pg_ascii_whitespace(byte))
+}
+
+fn trim_pg_ascii_whitespace_start(sql: &str) -> &str {
+	let bytes = sql.as_bytes();
+	let start = bytes
+		.iter()
+		.position(|&byte| !is_pg_ascii_whitespace(byte))
+		.unwrap_or(bytes.len());
+	&sql[start..]
+}
+
 fn validate_component_schema_sql(
 	sql: &str,
 	label: &'static str,
 ) -> Result<(), ComponentSchemaError> {
-	if sql.trim().is_empty() {
+	if is_pg_ascii_whitespace_only(sql) {
 		return Err(ComponentSchemaError::new(format!(
 			"{label} must not be empty"
 		)));
@@ -615,7 +633,7 @@ fn validate_component_schema_sql_unit(
 	);
 	let mut tokens = lexer.filter_map(|lexeme| match lexeme {
 		Ok(PgLexeme::Protected(text)) if text.starts_with("--") || text.starts_with("/*") => None,
-		Ok(PgLexeme::Code(code)) if code.trim().is_empty() => None,
+		Ok(PgLexeme::Code(code)) if is_pg_ascii_whitespace_only(code) => None,
 		lexeme => Some(lexeme),
 	});
 	let first = tokens
@@ -655,18 +673,21 @@ fn require_no_statement_separator(
 	Ok(())
 }
 
-/// Whether the statement that begins with `code` is a transaction control statement.
+/// Whether the statement that begins with `code` is a transaction control or `EXECUTE` statement.
 fn controls_transaction(code: &str) -> bool {
-	let first_word = code
-		.trim_start()
-		.split(|character: char| !character.is_ascii_alphabetic())
-		.next()
-		.unwrap_or_default();
+	let trimmed = trim_pg_ascii_whitespace_start(code);
+	let bytes = trimmed.as_bytes();
+	let word_end = bytes
+		.iter()
+		.position(|&byte| !is_identifier_byte(byte))
+		.unwrap_or(bytes.len());
+	let first_word = &trimmed[..word_end];
 	[
 		"abort",
 		"begin",
 		"commit",
 		"end",
+		"execute",
 		"prepare",
 		"release",
 		"rollback",

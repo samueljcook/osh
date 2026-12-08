@@ -7,19 +7,19 @@ use html5ever::tree_builder::{
 	ElemName, ElementFlags, NodeOrText, QuirksMode, TreeBuilderOpts, TreeSink,
 };
 use html5ever::{Attribute, LocalName, Namespace, ParseOpts, QualName};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha512};
 
 /// Returns the Content-Security-Policy hash-source token for `content_bytes`:
-/// `sha256-` followed by the standard-Base64 SHA-256 digest of the exact
+/// `sha512-` followed by the standard-Base64 SHA-512 digest of the exact
 /// bytes. Wrap the token in single quotes when placing it in a policy
-/// directive (for example `script-src 'sha256-…'`). For the content of an
+/// directive (for example `script-src 'sha512-…'`). For the content of an
 /// inline `<script>` or `<style>` element in an HTML text, use
-/// [`csp_sha256_inline_content_hash_source`], which hashes the text that a
+/// [`csp_sha512_inline_content_hash_source`], which hashes the text that a
 /// browser builds from that content.
-pub fn csp_sha256_hash_source(content_bytes: &[u8]) -> String {
-	let digest = Sha256::digest(content_bytes);
+pub fn csp_sha512_hash_source(content_bytes: &[u8]) -> String {
+	let digest = Sha512::digest(content_bytes);
 	format!(
-		"sha256-{}",
+		"sha512-{}",
 		crate::encoding::binary_to_text::ByteEncoding::Base64.encode(&digest)
 	)
 }
@@ -32,12 +32,12 @@ pub fn csp_sha256_hash_source(content_bytes: &[u8]) -> String {
 /// text of the HTML document. Before it tokenizes the document, the parser
 /// replaces each CR LF pair and each other CR with LF, and it reads each NUL
 /// character in script or style text as U+FFFD. This function applies the same
-/// replacements and returns [`csp_sha256_hash_source`] of the UTF-8 result:
-/// `sha256-` followed by the standard-Base64 SHA-256 digest. Script and style
+/// replacements and returns [`csp_sha512_hash_source`] of the UTF-8 result:
+/// `sha512-` followed by the standard-Base64 SHA-512 digest. Script and style
 /// text has no character references, so the function decodes none. Wrap the
 /// token in single quotes when placing it in a policy directive.
-pub fn csp_sha256_inline_content_hash_source(content: &str) -> String {
-	csp_sha256_hash_source(normalize_inline_text(content).as_bytes())
+pub fn csp_sha512_inline_content_hash_source(content: &str) -> String {
+	csp_sha512_hash_source(normalize_inline_text(content).as_bytes())
 }
 
 /// The text that the HTML parser builds from the content of a script or style
@@ -63,9 +63,9 @@ fn normalize_inline_text(content: &str) -> Cow<'_, str> {
 }
 
 /// The hash sources that a Content-Security-Policy needs for the inline
-/// scripts and styles of an HTML text, as [`csp_sha256_inline_hash_sources`]
+/// scripts and styles of an HTML text, as [`csp_sha512_inline_hash_sources`]
 /// finds them. Each source is a token of
-/// [`csp_sha256_inline_content_hash_source`], without quotes, in the order of
+/// [`csp_sha512_inline_content_hash_source`], without quotes, in the order of
 /// the elements in the text.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CspInlineHashSources {
@@ -88,7 +88,7 @@ pub struct CspInlineHashSources {
 /// Supply trusted HTML only. A browser that enforces a policy containing a returned script hash
 /// permits matching inline script content anywhere in any document served with that policy; this
 /// function does not sanitize HTML.
-pub fn csp_sha256_inline_hash_sources(html: &str) -> CspInlineHashSources {
+pub fn csp_sha512_inline_hash_sources(html: &str) -> CspInlineHashSources {
 	let parse_opts = ParseOpts {
 		tree_builder: TreeBuilderOpts {
 			scripting_enabled: true,
@@ -124,13 +124,13 @@ pub fn csp_sha256_inline_hash_sources(html: &str) -> CspInlineHashSources {
 				let content = collect_direct_child_text(&nodes, node_id);
 				sources
 					.script_src
-					.push(csp_sha256_hash_source(content.as_bytes()));
+					.push(csp_sha512_hash_source(content.as_bytes()));
 			}
 			"style" => {
 				let content = collect_direct_child_text(&nodes, node_id);
 				sources
 					.style_src
-					.push(csp_sha256_hash_source(content.as_bytes()));
+					.push(csp_sha512_hash_source(content.as_bytes()));
 			}
 			_ => {}
 		}

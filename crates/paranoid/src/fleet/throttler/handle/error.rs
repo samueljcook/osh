@@ -13,7 +13,6 @@ enum Cause {
 	Point(NativeThrottlerPointError),
 	Native(Arc<NativeThrottlerError>),
 	Randomness(RandomnessError),
-	RetryInterval,
 }
 
 /// A failed Throttler operation, with its complete cause chain.
@@ -64,15 +63,9 @@ impl PgThrottlerError {
 	pub(super) fn randomness(source: RandomnessError) -> Self {
 		Self(Box::new(Cause::Randomness(source)))
 	}
-	pub(super) fn retry_interval() -> Self {
-		Self(Box::new(Cause::RetryInterval))
-	}
 
 	/// The class of the failure.
 	pub fn kind(&self) -> PgThrottlerErrorKind {
-		if matches!(self.0.as_ref(), Cause::RetryInterval) {
-			return PgThrottlerErrorKind::InvalidTiming;
-		}
 		if self.database_error().is_some() {
 			return PgThrottlerErrorKind::Database;
 		}
@@ -81,7 +74,6 @@ impl PgThrottlerError {
 			Cause::Point(e) => cause::point_kind(e),
 			Cause::Construction(e) => cause::construction_kind(e),
 			Cause::Randomness(_) => PgThrottlerErrorKind::Internal,
-			Cause::RetryInterval => PgThrottlerErrorKind::InvalidTiming,
 		}
 	}
 
@@ -93,7 +85,7 @@ impl PgThrottlerError {
 			Cause::Construction(NativeRuntimeThrottlerHandleError::Throttler(e)) => {
 				cause::native_database_error(e)
 			}
-			Cause::Construction(_) | Cause::Randomness(_) | Cause::RetryInterval => None,
+			Cause::Construction(_) | Cause::Randomness(_) => None,
 		}
 	}
 
@@ -106,7 +98,7 @@ impl PgThrottlerError {
 			Cause::Construction(NativeRuntimeThrottlerHandleError::Throttler(e)) => {
 				e.commit_outcome_is_unknown()
 			}
-			Cause::Construction(_) | Cause::Randomness(_) | Cause::RetryInterval => false,
+			Cause::Construction(_) | Cause::Randomness(_) => false,
 		}
 	}
 }
@@ -124,13 +116,7 @@ impl fmt::Debug for PgThrottlerError {
 }
 impl fmt::Display for PgThrottlerError {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		match self.0.as_ref() {
-			Cause::RetryInterval => f.write_str(
-				"the Throttler's acquire retry interval must be positive and within the local \
-				 monotonic clock domain",
-			),
-			_ => f.write_str("Throttler operation failed"),
-		}
+		f.write_str("Throttler operation failed")
 	}
 }
 impl Error for PgThrottlerError {
@@ -140,7 +126,6 @@ impl Error for PgThrottlerError {
 			Cause::Point(source) => source,
 			Cause::Native(source) => source.as_ref(),
 			Cause::Randomness(source) => source,
-			Cause::RetryInterval => return None,
 		})
 	}
 }

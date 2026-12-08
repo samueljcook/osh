@@ -5,8 +5,8 @@ mod task;
 
 pub use error::{PgSemaphoreError, PgSemaphoreErrorKind};
 pub use task::{
-	PgSemaphoreHold, PgSemaphoreRelease, PgSemaphoreTaskCtx, PgSemaphoreTaskResult,
-	PgSemaphoreTryRunTaskResult,
+	PgSemaphoreHold, PgSemaphoreRelease, PgSemaphoreRunUntilStoppedResult, PgSemaphoreTaskCtx,
+	PgSemaphoreTaskResult, PgSemaphoreTryRunTaskResult,
 };
 
 use crate::db::{Database, WriteDatabase};
@@ -26,13 +26,10 @@ pub struct PgSemaphoreFields {
 	/// The Semaphore's capacity and hold window, which every operation checks against the
 	/// stored record.
 	pub settings: SemaphoreSettings,
-	/// The positive delay between a waiting run's acquisition attempts.
-	pub acquire_retry_interval: std::time::Duration,
 }
 pub(crate) struct PgSemaphoreNativeFields {
 	/// The execution bindings, which also hold the Semaphore that the handle reads and resets.
 	pub(crate) execution: Arc<NativeSemaphoreExecutionBindings>,
-	pub(crate) waiting: crate::fleet::semaphore::engine::NativeSemaphoreWaitingPolicy,
 	pub(crate) holder_prefix: crate::fleet::HolderPrefix,
 }
 /// One Semaphore in a declared Semaphore scope of the runtime's installation.
@@ -46,14 +43,12 @@ pub(crate) struct PgSemaphoreNativeFields {
 #[derive(Clone)]
 pub struct PgSemaphore {
 	execution: Arc<NativeSemaphoreExecutionBindings>,
-	waiting: crate::fleet::semaphore::engine::NativeSemaphoreWaitingPolicy,
 	holder_prefix: crate::fleet::HolderPrefix,
 }
 impl PgSemaphore {
 	pub(crate) fn from_native(fields: PgSemaphoreNativeFields) -> Self {
 		Self {
 			execution: fields.execution,
-			waiting: fields.waiting,
 			holder_prefix: fields.holder_prefix,
 		}
 	}

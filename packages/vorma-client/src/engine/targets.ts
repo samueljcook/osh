@@ -13,14 +13,25 @@ export function readDocumentBaseHref(): string {
 		: DEFAULT_BASE_HREF;
 }
 
-/** Whether the URL is a `javascript:` URL, which runs script when a browser follows it, so that no target accepts it. */
-export function checkJavascriptUrl(url: URL): boolean {
-	return url.protocol === "javascript:";
+/** Whether a link target URL uses an allowed scheme (`http:`, `https:`, `mailto:`, or `tel:`). */
+export function checkAllowedLinkProtocol(url: URL): boolean {
+	return (
+		url.protocol === "http:" ||
+		url.protocol === "https:" ||
+		url.protocol === "mailto:" ||
+		url.protocol === "tel:"
+	);
+}
+
+/** Whether a navigation URL uses an allowed HTTP(S) scheme (`http:` or `https:`). */
+export function checkAllowedNavProtocol(url: URL): boolean {
+	return url.protocol === "http:" || url.protocol === "https:";
 }
 
 /**
- * Turns a target into an origin-relative href, or an error message. A raw
- * href is used as written, except that a `javascript:` URL is an error.
+ * Turns a target into a validated href, or an error message. A raw href must
+ * parse as a URL and use an allowed link scheme (`http:`, `https:`, `mailto:`,
+ * or `tel:`).
  */
 export function resolveTargetHref(
 	target: RawTarget,
@@ -29,9 +40,15 @@ export function resolveTargetHref(
 		const url = Result.try(
 			() => new URL(target.href, readDocumentBaseHref()),
 		);
-		return Result.isSuccess(url) && checkJavascriptUrl(url.success)
-			? Result.fail("a target does not accept a javascript: URL")
-			: Result.succeed(target.href);
+		if (Result.isFailure(url)) {
+			return Result.fail("a target href must be a valid URL");
+		}
+		if (!checkAllowedLinkProtocol(url.success)) {
+			return Result.fail(
+				`a target does not accept a ${url.success.protocol} URL`,
+			);
+		}
+		return Result.succeed(target.href);
 	}
 	if (typeof target.pattern !== "string") {
 		return Result.fail("a target needs an href or a pattern");

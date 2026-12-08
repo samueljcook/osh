@@ -16,7 +16,9 @@ use primitives_rs::tsgen::{self as tsgen, TsGen, TypePhase, TypeRef, TypeRegistr
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::ctx::{ApiEndpointCtx, HandlerFacts, RequestFacts, TaskMiddlewareCtx, ViewLoaderCtx};
+use crate::ctx::{
+	ApiEndpointCtx, HandlerFacts, NotFoundLoaderCtx, RequestFacts, TaskMiddlewareCtx, ViewLoaderCtx,
+};
 use crate::form::{FormBody, FormInput};
 use crate::json_objects::JsonObjectPositions;
 use crate::outcome::{
@@ -28,7 +30,9 @@ use crate::pattern::{
 	ApiPatternParams, DecodedMatch, ParamDecodeError, ViewPatternParams, ViewPatternSearch,
 };
 use crate::result::{ApiEndpointResult, Continue, Render, RequestRejected, TerminalOutcome};
-use crate::search::{SearchShape, SearchShapeError, derive_search_shape};
+use crate::search::{
+	SearchShape, SearchShapeError, derive_client_only_search_shape, derive_search_shape,
+};
 use primitives_rs::http::form_data::{
 	FormContentType, FormDecodeConfig, FormDecodeError, decode_form_data,
 };
@@ -102,8 +106,25 @@ fn derive_view_search_shape<Input: TsGen + 'static>()
 	derive_search_shape::<Input>().map(Some)
 }
 
+fn collect_client_only_search_type<Search: TsGen>(
+	registry: &mut TypeRegistry,
+) -> tsgen::Result<TypeRef> {
+	Search::collect_type_defs_for(TypePhase::Deserialize, registry)?;
+	let type_ref = Search::type_ref_for(TypePhase::Deserialize);
+	primitives_rs::tsgen::TypeGraph::new(type_ref.clone(), registry.clone())?;
+	Ok(type_ref)
+}
+
 fn is_search_input_valid<Input: DeserializeOwned>(value: serde_json::Value) -> bool {
 	serde_json::from_value::<Input>(value).is_ok()
+}
+
+/// A view's declared client-only search contract.
+#[derive(Clone, Copy)]
+pub(crate) struct ClientOnlySearchSpec {
+	pub(crate) derive_search_shape_fn: fn() -> Result<SearchShape, SearchShapeError>,
+	pub(crate) is_search_input_valid_fn: fn(serde_json::Value) -> bool,
+	pub(crate) collect_type_fn: fn(&mut TypeRegistry) -> tsgen::Result<TypeRef>,
 }
 
 impl<State> ViewLoader<State> {
@@ -202,7 +223,7 @@ pub struct ViewLoader<State> {
 	/// Where the application declared the view.
 	pub(crate) location: &'static Location<'static>,
 	pub(crate) pattern: &'static str,
-	pub(crate) client_only_search_params: Vec<String>,
+	pub(crate) client_only_search: Option<ClientOnlySearchSpec>,
 	pub(crate) kind: ViewLoaderKind<State>,
 }
 
@@ -211,7 +232,7 @@ impl<State> Clone for ViewLoader<State> {
 		Self {
 			location: self.location,
 			pattern: self.pattern,
-			client_only_search_params: self.client_only_search_params.clone(),
+			client_only_search: self.client_only_search,
 			kind: self.kind.clone(),
 		}
 	}
@@ -320,7 +341,7 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 		Self {
 			location: Location::caller(),
 			pattern,
-			client_only_search_params: Vec::new(),
+			client_only_search: None,
 			kind: ViewLoaderKind::ServerLoader {
 				client_view_file: None,
 				server: ServerViewLoader {
@@ -364,21 +385,27 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 		self
 	}
 
-	/// Declares query parameter keys that the browser client may update locally
-	/// without a server round trip while staying on the same path.
+	/// Declares a typed client-only search parameter struct that the browser
+	/// client may update locally without a server round trip while staying on
+	/// the same path.
 	///
-	/// Declared keys apply to this view and any descendant view rendered under
-	/// it. Keys must be non-empty, must not name Vorma's reserved transport
+	/// `Search` must be a non-empty struct with every top-level field optional
+	/// (`#[serde(default)]`) and non-empty field names. Declared fields apply to
+	/// this view and any descendant view rendered under it, flow into generated
+	/// TypeScript `input` and `search` types, work with [`crate::PageTarget`]
+	/// and [`crate::PageHrefs`], must not name Vorma's reserved transport
 	/// parameter (`vorma-json`), and must not collide with any server loader
-	/// search parameter on a route chain that contains this view.
-	pub fn set_client_only_search_params<Keys, Key>(mut self, keys: Keys) -> Self
+	/// search parameter or other client-only search parameter on a route chain
+	/// that contains this view.
+	pub fn set_client_only_search<Search>(mut self) -> Self
 	where
-		Keys: IntoIterator<Item = Key>,
-		Key: Into<String>,
+		Search: DeserializeOwned + TsGen,
 	{
-		self.client_only_search_params = keys.into_iter().map(Into::into).collect();
-		self.client_only_search_params.sort();
-		self.client_only_search_params.dedup();
+		self.client_only_search = Some(ClientOnlySearchSpec {
+			derive_search_shape_fn: derive_client_only_search_shape::<Search>,
+			is_search_input_valid_fn: is_search_input_valid::<Search>,
+			collect_type_fn: collect_client_only_search_type::<Search>,
+		});
 		self
 	}
 
@@ -392,8 +419,154 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 		Self {
 			location: Location::caller(),
 			pattern: Params::PATTERN,
-			client_only_search_params: Vec::new(),
+			client_only_search: None,
 			kind: ViewLoaderKind::ClientOnly(file.into()),
+		}
+	}
+}
+
+/// A dedicated not-found view loader's compiled metadata and handler invoker.
+pub(crate) struct ServerNotFoundLoader<State> {
+	pub(crate) collect_types_fn: CollectTypes,
+	pub(crate) invoke_handler_fn: HandlerInvoker<Invocation<State, ()>>,
+}
+
+impl<State> Clone for ServerNotFoundLoader<State> {
+	fn clone(&self) -> Self {
+		Self {
+			collect_types_fn: self.collect_types_fn,
+			invoke_handler_fn: Arc::clone(&self.invoke_handler_fn),
+		}
+	}
+}
+
+/// Whether a dedicated not-found view declaration runs a server loader or declares only a client view.
+pub(crate) enum NotFoundViewKind<State> {
+	ServerLoader {
+		server: ServerNotFoundLoader<State>,
+		client_view_file: Option<PathBuf>,
+	},
+	ClientOnly(PathBuf),
+}
+
+impl<State> Clone for NotFoundViewKind<State> {
+	fn clone(&self) -> Self {
+		match self {
+			Self::ServerLoader {
+				server,
+				client_view_file,
+			} => Self::ServerLoader {
+				server: server.clone(),
+				client_view_file: client_view_file.clone(),
+			},
+			Self::ClientOnly(file) => Self::ClientOnly(file.clone()),
+		}
+	}
+}
+
+/// A dedicated in-layout not-found view declaration: a server loader, a
+/// client-only view, or both together.
+///
+/// Unlike [`ViewLoader`], a `NotFoundView` never enters Vorma's route matcher,
+/// `ViewPattern`, or [`crate::PageTarget`]. The application explicitly mounts
+/// [`crate::AppService::not_found_service`] or
+/// [`crate::LoadedApp::not_found_service`] at the point in its fallback chain
+/// where unmatched browser page requests should render HTTP 404 inside the root
+/// layout.
+pub struct NotFoundView<State> {
+	pub(crate) location: &'static Location<'static>,
+	pub(crate) kind: NotFoundViewKind<State>,
+}
+
+impl<State> Clone for NotFoundView<State> {
+	fn clone(&self) -> Self {
+		Self {
+			location: self.location,
+			kind: self.kind.clone(),
+		}
+	}
+}
+
+impl<State> fmt::Debug for NotFoundView<State> {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter
+			.debug_struct("NotFoundView")
+			.finish_non_exhaustive()
+	}
+}
+
+impl<State> NotFoundView<State> {
+	pub(crate) fn client_view_file(&self) -> Option<&std::path::Path> {
+		match &self.kind {
+			NotFoundViewKind::ServerLoader {
+				client_view_file, ..
+			} => client_view_file.as_deref(),
+			NotFoundViewKind::ClientOnly(file) => Some(file),
+		}
+	}
+
+	pub(crate) fn describe(&self) -> String {
+		format!("{} not_found_view", self.location)
+	}
+}
+
+impl<State: Send + Sync + 'static> NotFoundView<State> {
+	/// Declares a dedicated not-found view with a Rust server loader.
+	#[track_caller]
+	pub fn new<Output, DeclaredError, HandlerFn, Fut>(handler: HandlerFn) -> Self
+	where
+		Output: Serialize + TsGen,
+		DeclaredError: Serialize + TsGen,
+		HandlerFn: Fn(NotFoundLoaderCtx<State>) -> Fut + Send + Sync + 'static,
+		Fut: Future<Output = Result<Render<Output>, TerminalOutcome<DeclaredError>>>
+			+ Send
+			+ 'static,
+	{
+		let handler = Arc::new(handler);
+		let invoke_handler =
+			move |invocation: Invocation<State, ()>| -> BoxFuture<'static, Outcome> {
+				let handler = Arc::clone(&handler);
+				async move {
+					let facts = invocation.facts;
+					let ctx = facts.to_not_found_loader_ctx(invocation.state, invocation.task_ctx);
+					from_view_loader_result(
+						&invocation.label,
+						handler(ctx).await,
+						&*facts.target_resolver,
+						facts.response_target(),
+					)
+				}
+				.boxed()
+			};
+		Self {
+			location: Location::caller(),
+			kind: NotFoundViewKind::ServerLoader {
+				client_view_file: None,
+				server: ServerNotFoundLoader {
+					collect_types_fn: collect_types::<(), Output, DeclaredError>,
+					invoke_handler_fn: Arc::new(invoke_handler),
+				},
+			},
+		}
+	}
+
+	/// Associates a browser client view module file with this not-found view declaration.
+	pub fn set_client_view(mut self, file: impl Into<PathBuf>) -> Self {
+		match &mut self.kind {
+			NotFoundViewKind::ServerLoader {
+				client_view_file, ..
+			} => *client_view_file = Some(file.into()),
+			NotFoundViewKind::ClientOnly(client_view_file) => *client_view_file = file.into(),
+		}
+		self
+	}
+
+	/// Declares a client-only not-found view with no Rust server loader.
+	#[track_caller]
+	pub fn client_only(file: impl Into<PathBuf>) -> Self {
+		Self {
+			location: Location::caller(),
+			kind: NotFoundViewKind::ClientOnly(file.into()),
 		}
 	}
 }
@@ -963,17 +1136,27 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 		self
 	}
 
-	/// Opts this [`ApiEndpointKind::Mutation`] endpoint out of Vorma's default
+	/// Opts this mutation or non-safe-method endpoint out of Vorma's default
 	/// `Sec-Fetch-Site` and `Origin` cross-origin protection.
 	///
 	/// Use this only for endpoints that intentionally accept cross-origin
 	/// browser requests, such as public webhooks or cross-origin form targets.
-	/// Calling this on an [`ApiEndpointKind::Query`] endpoint fails when loading
-	/// the app.
+	/// Calling this on a safe-method (`GET`, `HEAD`, or `OPTIONS`)
+	/// [`ApiEndpointKind::Query`] endpoint fails when loading the app.
 	pub fn allow_cross_origin(mut self) -> Self {
 		self.allow_cross_origin = true;
 		self
 	}
+}
+
+/// Whether Vorma enforces default `Sec-Fetch-Site` and `Origin` cross-origin
+/// protection for an API endpoint with the given kind and HTTP method.
+pub(crate) fn endpoint_requires_cross_origin_protection(
+	kind: ApiEndpointKind,
+	method: &Method,
+) -> bool {
+	kind == ApiEndpointKind::Mutation
+		|| !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
 /// A path filter registered on a [`TaskMiddleware`].

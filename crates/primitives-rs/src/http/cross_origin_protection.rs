@@ -233,18 +233,43 @@ impl fmt::Display for CrossOriginRejection {
 
 impl std::error::Error for CrossOriginRejection {}
 
+/// Expected transport scheme policy for verifying `Origin` headers when `Sec-Fetch-Site`
+/// is absent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OriginSchemePolicy {
+	/// Requires `https://` when matching `Origin` against the request authority,
+	/// including loopback hosts.
+	Https,
+	/// Requires `https://` for all non-loopback hosts, and permits `http://` on
+	/// loopback hosts (`localhost`, `127.0.0.0/8`, and `[::1]`) for local development
+	/// and local previews.
+	HttpsOrLoopbackHttp,
+}
+
+impl OriginSchemePolicy {
+	fn allows_scheme_for_host(self, scheme: OriginScheme, host: &str) -> bool {
+		match self {
+			Self::Https => scheme == OriginScheme::Https,
+			Self::HttpsOrLoopbackHttp => scheme == OriginScheme::Https || is_loopback_host(host),
+		}
+	}
+}
+
 /// Stateless W3C Fetch Metadata (`Sec-Fetch-Site`) and `Origin` verifier.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CrossOriginProtection {
+	scheme_policy: OriginSchemePolicy,
 	trusted_origins: Vec<TrustedOrigin>,
 }
 
 impl CrossOriginProtection {
-	/// Creates a verifier with an explicit list of trusted cross-origin origins.
+	/// Creates a verifier with an explicit transport scheme policy and an explicit
+	/// list of trusted cross-origin origins.
 	///
 	/// Pass an empty `Vec` to allow only same-origin browser requests and non-browser
 	/// requests without `Sec-Fetch-Site` or `Origin`.
 	pub fn new(
+		scheme_policy: OriginSchemePolicy,
 		mut trusted_origins: Vec<TrustedOrigin>,
 	) -> Result<Self, CrossOriginProtectionConfigError> {
 		if trusted_origins.len() > MAX_TRUSTED_ORIGINS {
@@ -255,7 +280,15 @@ impl CrossOriginProtection {
 		}
 		trusted_origins.sort();
 		trusted_origins.dedup();
-		Ok(Self { trusted_origins })
+		Ok(Self {
+			scheme_policy,
+			trusted_origins,
+		})
+	}
+
+	/// Returns the configured scheme policy for `Origin`-fallback verification.
+	pub const fn scheme_policy(&self) -> OriginSchemePolicy {
+		self.scheme_policy
 	}
 
 	/// Returns the deduplicated, normalized trusted cross-origin origins.
@@ -334,8 +367,19 @@ impl CrossOriginProtection {
 		if self.is_trusted_origin(&origin) {
 			return Ok(());
 		}
-		let request_authority = extract_request_authority(headers, uri)?;
-		if origin.matches_request_authority(&request_authority) {
+		let request_target = extract_request_target(headers, uri)?;
+		if let Some(uri_scheme) = request_target.scheme
+			&& origin.scheme != uri_scheme
+		{
+			return Err(CrossOriginRejection::OriginMismatch);
+		}
+		if !self
+			.scheme_policy
+			.allows_scheme_for_host(origin.scheme, &request_target.authority.host)
+		{
+			return Err(CrossOriginRejection::OriginMismatch);
+		}
+		if origin.matches_request_authority(&request_target.authority) {
 			Ok(())
 		} else {
 			Err(CrossOriginRejection::OriginMismatch)
@@ -377,10 +421,22 @@ struct RequestAuthority {
 	port: Option<u16>,
 }
 
-fn extract_request_authority(
+#[derive(Debug, Eq, PartialEq)]
+struct RequestTarget {
+	scheme: Option<OriginScheme>,
+	authority: RequestAuthority,
+}
+
+fn extract_request_target(
 	headers: &HeaderMap,
 	uri: &Uri,
-) -> Result<RequestAuthority, CrossOriginRejection> {
+) -> Result<RequestTarget, CrossOriginRejection> {
+	let uri_scheme = match uri.scheme() {
+		None => None,
+		Some(scheme) if scheme.as_str().eq_ignore_ascii_case("http") => Some(OriginScheme::Http),
+		Some(scheme) if scheme.as_str().eq_ignore_ascii_case("https") => Some(OriginScheme::Https),
+		Some(_) => return Err(CrossOriginRejection::InvalidRequestAuthority),
+	};
 	let mut host_values = headers.get_all(HOST).iter();
 	let host_authority = match (host_values.next(), host_values.next()) {
 		(None, _) => None,
@@ -396,21 +452,55 @@ fn extract_request_authority(
 		}
 	};
 	let uri_authority = match uri.authority() {
-		None => None,
+		None => {
+			if uri_scheme.is_some() {
+				return Err(CrossOriginRejection::InvalidRequestAuthority);
+			}
+			None
+		}
 		Some(authority) => {
 			let text = authority.as_str();
 			if text.len() > MAX_REQUEST_AUTHORITY_SIZE {
 				return Err(CrossOriginRejection::InvalidRequestAuthority);
 			}
-			Some(parse_authority(text).ok_or(CrossOriginRejection::InvalidRequestAuthority)?)
+			let mut parsed =
+				parse_authority(text).ok_or(CrossOriginRejection::InvalidRequestAuthority)?;
+			if let Some(scheme) = uri_scheme {
+				parsed.port = parsed.port.filter(|&port| port != scheme.default_port());
+			}
+			Some(parsed)
 		}
 	};
-	match (host_authority, uri_authority) {
-		(None, None) => Err(CrossOriginRejection::MissingRequestAuthority),
-		(Some(authority), None) | (None, Some(authority)) => Ok(authority),
-		(Some(host), Some(uri_auth)) if host == uri_auth => Ok(host),
-		(Some(_), Some(_)) => Err(CrossOriginRejection::InvalidRequestAuthority),
+	let authority = match (host_authority, uri_authority) {
+		(None, None) => return Err(CrossOriginRejection::MissingRequestAuthority),
+		(Some(authority), None) | (None, Some(authority)) => authority,
+		(Some(mut host), Some(uri_auth)) => {
+			if let Some(scheme) = uri_scheme {
+				host.port = host.port.filter(|&port| port != scheme.default_port());
+			}
+			if host == uri_auth {
+				host
+			} else {
+				return Err(CrossOriginRejection::InvalidRequestAuthority);
+			}
+		}
+	};
+	Ok(RequestTarget {
+		scheme: uri_scheme,
+		authority,
+	})
+}
+
+fn is_loopback_host(host: &str) -> bool {
+	if host == "localhost" {
+		return true;
 	}
+	if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+		return inner.parse::<Ipv6Addr>().is_ok_and(|ip| {
+			ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+		});
+	}
+	host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn parse_authority(raw: &str) -> Option<RequestAuthority> {

@@ -3,7 +3,8 @@
 //! An application opens its installation with [`installation::PgInstallation::open`] and starts
 //! one [`runtime::PgRuntime`] in each process with [`runtime::PgRuntime::start`]. Every handle
 //! comes from the runtime: Raw bytes and typed documents, Counters, leases, Mutexes, Crons, Once,
-//! coalescing caches, Semaphores, Throttlers, the Queue, and Topics. An application can upgrade
+//! coalescing caches, Semaphores, Throttlers, Rate limiters ([`fleet::PgRateLimiter`]), the Queue,
+//! and Topics. An application can upgrade
 //! an installation from Paranoid 0.0.0-pre.10 to this version in place: a deployment on this
 //! version opens the installation alongside the running 0.0.0-pre.10 deployment
 //! ([`installation::PgOpenInstallationFields::v10`]), and [`runtime::PgRuntime::retire_v10`]

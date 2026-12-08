@@ -545,6 +545,8 @@ function executeRevalidationAttempt(
 							next: previewPage({
 								prepared: outcome,
 								href: run.href,
+								historyEntryKey:
+									getCoreState(ctx).frame?.entryKey,
 								historyState: run.historyState,
 								reason: "revalidation",
 							}),

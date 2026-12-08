@@ -2,13 +2,14 @@
 
 use super::PgSemaphore;
 use super::error::PgSemaphoreError;
-use crate::fleet::SemaphoreClaimSnapshot;
 use crate::fleet::semaphore::engine::{
 	NativeSemaphoreAccountingObservation, NativeSemaphoreAcquisitionChoice,
 	NativeSemaphoreCallerCtx, NativeSemaphoreCleanupObservation, NativeSemaphoreClient,
 	NativeSemaphoreLocalObservation, NativeSemaphoreObserver, NativeSemaphoreReleaseObservation,
 	NativeSemaphoreStartOptions, NativeSemaphoreStartOptionsFields, NativeSemaphoreStartResult,
+	NativeSemaphoreWaitingPolicy,
 };
+use crate::fleet::{PgAcquireRetryInterval, SemaphoreClaimSnapshot};
 
 /// What a task receives while its acquisition holds a Semaphore slot.
 pub struct PgSemaphoreTaskCtx {
@@ -97,6 +98,15 @@ pub struct PgSemaphoreTaskResult<T, E> {
 	pub release: PgSemaphoreRelease,
 }
 
+/// The result of a Semaphore run that waits until stopped.
+#[derive(Debug)]
+pub enum PgSemaphoreRunUntilStoppedResult<T, E> {
+	/// This run held a slot and ran the task.
+	Ran(PgSemaphoreTaskResult<T, E>),
+	/// The stop signal resolved before this run acquired a slot, so the task did not run.
+	Stopped,
+}
+
 /// The result of a Semaphore run that does not wait.
 #[derive(Debug)]
 pub enum PgSemaphoreTryRunTaskResult<T, E> {
@@ -108,32 +118,89 @@ pub enum PgSemaphoreTryRunTaskResult<T, E> {
 
 impl PgSemaphore {
 	/// Waits until this run holds a slot, runs `task_fn`, and releases the slot. The run retries
-	/// after each settled denial with the handle's acquire retry interval.
+	/// after each settled denial using `retry_interval`.
 	///
 	/// An error means that the task did not run.
+	///
+	/// To stop waiting cleanly on shutdown or timeout without interrupting an acquired task, use
+	/// [`run_task_until_stopped`](Self::run_task_until_stopped).
 	pub fn run_task<T, E, TaskFn>(
 		&self,
+		retry_interval: PgAcquireRetryInterval,
 		task_fn: TaskFn,
 	) -> impl Future<Output = Result<PgSemaphoreTaskResult<T, E>, PgSemaphoreError>>
 	where
 		TaskFn: AsyncFnOnce(PgSemaphoreTaskCtx) -> Result<T, E>,
 	{
 		// The boxed task keeps its captured state out of the futures that run it.
-		self.run_task_boxed(Box::new(task_fn))
+		self.run_task_boxed(retry_interval, Box::new(task_fn))
 	}
 
 	async fn run_task_boxed<T, E, TaskFn>(
 		&self,
+		retry_interval: PgAcquireRetryInterval,
 		task_fn: Box<TaskFn>,
 	) -> Result<PgSemaphoreTaskResult<T, E>, PgSemaphoreError>
 	where
 		TaskFn: AsyncFnOnce(PgSemaphoreTaskCtx) -> Result<T, E>,
 	{
+		let waiting = NativeSemaphoreWaitingPolicy::from_retry_interval(retry_interval);
 		match self
-			.start(NativeSemaphoreAcquisitionChoice::Waiting(self.waiting))
+			.start(NativeSemaphoreAcquisitionChoice::Waiting(waiting))
 			.await?
 		{
 			NativeSemaphoreStartResult::Acquired(client) => run(client, task_fn).await,
+			NativeSemaphoreStartResult::Unavailable => {
+				unreachable!("a waiting acquisition returns only when it acquires")
+			}
+		}
+	}
+
+	/// Waits until this run holds a slot using `retry_interval` or until `stop_signal` resolves,
+	/// then runs `task_fn` and releases the slot.
+	///
+	/// `stop_signal` applies only while waiting to acquire a slot. If `stop_signal` resolves
+	/// before acquisition succeeds, this method returns
+	/// `Ok(PgSemaphoreRunUntilStoppedResult::Stopped)` without running `task_fn`. Once this run
+	/// acquires a slot, `stop_signal` is no longer polled and `task_fn` runs to completion
+	/// before the slot is released.
+	///
+	/// An error means that the task did not run.
+	pub fn run_task_until_stopped<T, E, StopSignal, TaskFn>(
+		&self,
+		retry_interval: PgAcquireRetryInterval,
+		stop_signal: StopSignal,
+		task_fn: TaskFn,
+	) -> impl Future<Output = Result<PgSemaphoreRunUntilStoppedResult<T, E>, PgSemaphoreError>>
+	where
+		StopSignal: Future<Output = ()>,
+		TaskFn: AsyncFnOnce(PgSemaphoreTaskCtx) -> Result<T, E>,
+	{
+		// The boxed task keeps its captured state out of the futures that run it.
+		self.run_task_until_stopped_boxed(retry_interval, stop_signal, Box::new(task_fn))
+	}
+
+	async fn run_task_until_stopped_boxed<T, E, StopSignal, TaskFn>(
+		&self,
+		retry_interval: PgAcquireRetryInterval,
+		stop_signal: StopSignal,
+		task_fn: Box<TaskFn>,
+	) -> Result<PgSemaphoreRunUntilStoppedResult<T, E>, PgSemaphoreError>
+	where
+		StopSignal: Future<Output = ()>,
+		TaskFn: AsyncFnOnce(PgSemaphoreTaskCtx) -> Result<T, E>,
+	{
+		tokio::pin!(stop_signal);
+		let waiting = NativeSemaphoreWaitingPolicy::from_retry_interval(retry_interval);
+		let start = tokio::select! {
+			biased;
+			() = &mut stop_signal => return Ok(PgSemaphoreRunUntilStoppedResult::Stopped),
+			start = self.start(NativeSemaphoreAcquisitionChoice::Waiting(waiting)) => start,
+		}?;
+		match start {
+			NativeSemaphoreStartResult::Acquired(client) => run(client, task_fn)
+				.await
+				.map(PgSemaphoreRunUntilStoppedResult::Ran),
 			NativeSemaphoreStartResult::Unavailable => {
 				unreachable!("a waiting acquisition returns only when it acquires")
 			}

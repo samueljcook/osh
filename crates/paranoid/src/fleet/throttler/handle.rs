@@ -5,8 +5,8 @@ mod task;
 
 pub use error::{PgThrottlerError, PgThrottlerErrorKind};
 pub use task::{
-	PgThrottlerHold, PgThrottlerRelease, PgThrottlerTaskCtx, PgThrottlerTaskResult,
-	PgThrottlerTryRunTaskResult,
+	PgThrottlerHold, PgThrottlerRelease, PgThrottlerRunUntilStoppedResult, PgThrottlerTaskCtx,
+	PgThrottlerTaskResult, PgThrottlerTryRunTaskResult,
 };
 
 use crate::db::{Database, WriteDatabase};
@@ -44,10 +44,6 @@ pub struct PgThrottlerFields {
 	/// How a probe renews its reservation. It must be `NoCircuit` exactly when `settings` has
 	/// no circuit.
 	pub probe_heartbeat: PgThrottlerProbeHeartbeat,
-	/// The positive wait of [`PgThrottler::run_task`] before its next attempt after a denial
-	/// that reports no wait of its own: a denial by the concurrency limit, or an open circuit.
-	/// A denial by the rate limit reports the wait until the next token.
-	pub acquire_retry_interval: std::time::Duration,
 }
 
 /// One Throttler in a declared Throttler scope of the runtime's installation.
@@ -66,20 +62,13 @@ pub struct PgThrottler {
 	probe_heartbeat:
 		Option<crate::fleet::throttler::engine::NativeThrottlerProbeHeartbeatPolicyFields>,
 	holder_prefix: crate::fleet::HolderPrefix,
-	acquire_retry_interval: std::time::Duration,
 }
 impl PgThrottler {
 	pub(crate) fn from_native(
 		handle: PgNativeThrottler,
 		probe_heartbeat: PgThrottlerProbeHeartbeat,
 		holder_prefix: crate::fleet::HolderPrefix,
-		acquire_retry_interval: std::time::Duration,
 	) -> Result<Self, PgThrottlerError> {
-		if acquire_retry_interval.is_zero()
-			|| primitives_rs::time::Deadline::new_after(acquire_retry_interval).is_err()
-		{
-			return Err(PgThrottlerError::retry_interval());
-		}
 		let probe_heartbeat = match probe_heartbeat {
 			PgThrottlerProbeHeartbeat::NoCircuit => None,
 			PgThrottlerProbeHeartbeat::Every {
@@ -106,7 +95,6 @@ impl PgThrottler {
 			handle,
 			probe_heartbeat,
 			holder_prefix,
-			acquire_retry_interval,
 		})
 	}
 	pub(crate) fn construction_error(

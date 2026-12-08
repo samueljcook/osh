@@ -274,6 +274,21 @@ impl Dir {
 		parent.remove_dir(name)
 	}
 
+	/// Returns whether an entry exists at `path` inside this dir without following
+	/// links in its ancestors or on the final component.
+	pub fn has_entry(&self, path: &RelativePath) -> io::Result<bool> {
+		let (parent, name) = match self.open_parent_dir(path) {
+			Ok(resolved) => resolved,
+			Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+			Err(error) => return Err(error),
+		};
+		match parent.symlink_metadata(name) {
+			Ok(_) => Ok(true),
+			Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+			Err(error) => Err(error),
+		}
+	}
+
 	pub(crate) fn open_parent_dir<'a>(
 		&self,
 		path: &'a RelativePath,

@@ -8,8 +8,8 @@ import * as Scope from "effect/Scope";
 import type { CompiledNestedPattern } from "primitives-ts/path-matcher";
 import { PATTERN_PROTOCOL } from "../protocol/contract.ts";
 import { canonicalizeRequestPath } from "../protocol/path.ts";
-import type { SearchShape } from "../protocol/search.ts";
-import { parseSearch } from "../protocol/search.ts";
+import type { SearchObjectShape, SearchShape } from "../protocol/search.ts";
+import { mergeSearchInput, parseSearch } from "../protocol/search.ts";
 import type { RouteRecord } from "../protocol/wire.ts";
 import type {
 	ClientOutputResources,
@@ -47,6 +47,7 @@ type PatternFacts = {
 	/** Every segment is static or the index; a static match is the branch that the server's tree also takes. */
 	readonly isStatic: boolean;
 	readonly searchShape: SearchShape | undefined;
+	readonly clientOnlySearchShape: SearchObjectShape | undefined;
 	readonly staticAncestors: ReadonlyArray<PatternFacts>;
 	view: RendererNeutralViewDef | undefined;
 };
@@ -93,6 +94,8 @@ export type ClientLoaderRegistry = {
 		}>;
 	}) => void;
 	readonly installMatching: (matching: LearnedMatching) => void;
+	/** Discards cached confirmed paths after session or client-data invalidation. */
+	readonly clearConfirmedPaths: () => void;
 	/** The proven chain prefix for `url`, with each position's search input parsed but not validated. */
 	readonly findEligibleMatches: (url: URL) => ReadonlyArray<EligibleMatch>;
 };
@@ -261,10 +264,15 @@ export function createClientLoaderRegistry(
 		recordConfirmedChain: ({ url, positions }) => {
 			const proven: Array<ProvenMatch> = [];
 			const ancestorsSoFar: Array<PatternFacts> = [];
+			let hasNotFoundPosition = false;
 			for (const [
 				positionIndex,
 				{ record, view },
 			] of positions.entries()) {
+				if (record.pattern === PATTERN_PROTOCOL.notFoundPattern) {
+					hasNotFoundPosition = true;
+					continue;
+				}
 				const isStatic = checkPatternStatic(record);
 				let own = facts.get(record.pattern);
 				if (own === undefined) {
@@ -274,6 +282,7 @@ export function createClientLoaderRegistry(
 						compiled: record.compiledPattern,
 						isStatic,
 						searchShape: record.searchShape,
+						clientOnlySearchShape: record.clientOnlySearchShape,
 						staticAncestors: isStatic ? ancestorsSoFar.slice() : [],
 						view,
 					};
@@ -302,6 +311,9 @@ export function createClientLoaderRegistry(
 					facts: own,
 				});
 			}
+			if (hasNotFoundPosition) {
+				return;
+			}
 			const path = canonicalizeRequestPath(url.pathname);
 			if (Result.isSuccess(path)) {
 				recordConfirmedPath(path.success, proven);
@@ -309,6 +321,9 @@ export function createClientLoaderRegistry(
 		},
 		installMatching: (installed) => {
 			matching = { kind: "dirty", implementation: installed };
+		},
+		clearConfirmedPaths: () => {
+			confirmedPaths.clear();
 		},
 		findEligibleMatches: (url) => {
 			if (matching.kind === "uninstalled") {
@@ -325,7 +340,11 @@ export function createClientLoaderRegistry(
 			}
 			const eligible: Array<EligibleMatch> = [];
 			for (const match of proved.success) {
-				let input: unknown;
+				let serverInput:
+					| { readonly kind: "absent" }
+					| { readonly kind: "present"; readonly value: unknown } = {
+					kind: "absent",
+				};
 				if (match.facts.searchShape !== undefined) {
 					// The parser refuses input that the contract does not describe.
 					const parsed = parseSearch({
@@ -335,8 +354,13 @@ export function createClientLoaderRegistry(
 					if (Result.isFailure(parsed)) {
 						break;
 					}
-					input = parsed.success;
+					serverInput = { kind: "present", value: parsed.success };
 				}
+				const input = mergeSearchInput({
+					serverInput,
+					clientOnlySearchShape: match.facts.clientOnlySearchShape,
+					params: url.searchParams,
+				});
 				eligible.push({
 					positionIndex: match.positionIndex,
 					match: {
@@ -369,15 +393,19 @@ export function createConfirmation(): Confirmation {
 	};
 }
 
-export function toKnownMatch(record: RouteRecord): PatternMatchSummary {
+export function toKnownMatch(
+	record: RouteRecord,
+	params: URLSearchParams,
+): PatternMatchSummary {
 	return {
 		pattern: record.pattern,
 		params: record.params,
 		splatValues: record.splatValues,
-		input:
-			record.searchInput.kind === "present"
-				? record.searchInput.value
-				: undefined,
+		input: mergeSearchInput({
+			serverInput: record.searchInput,
+			clientOnlySearchShape: record.clientOnlySearchShape,
+			params,
+		}),
 	};
 }
 
@@ -405,6 +433,7 @@ export function startClientLoader(input: {
 	readonly view: RendererNeutralViewDef;
 	readonly positionIndex: number;
 	readonly href: string;
+	readonly params: URLSearchParams;
 	readonly historyState: unknown;
 	readonly match: PatternMatchSummary;
 	readonly known: ReadonlyArray<PatternMatchSummary>;
@@ -426,7 +455,7 @@ export function startClientLoader(input: {
 		input: match.input,
 		knownPatternMatches: input.known,
 		serverConfirmedPatternMatches: Effect.map(recordsEffect, (records) =>
-			records.map(toKnownMatch),
+			records.map((record) => toKnownMatch(record, input.params)),
 		),
 		serverOutput: Effect.flatMap(recordsEffect, (records) => {
 			const record = records[positionIndex];

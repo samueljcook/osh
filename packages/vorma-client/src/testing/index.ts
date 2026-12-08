@@ -91,6 +91,8 @@ export type VormaTestStateSeed = {
 	readonly href?: string;
 	/** Base origin used to resolve relative `href` values; defaults to `"http://localhost"`. */
 	readonly origin?: string;
+	/** Cross-browser history entry key recorded on the committed page entry. */
+	readonly historyEntryKey?: string | undefined;
 	/** History state attached to the committed page entry. */
 	readonly historyState?: unknown;
 	/** Ordered matched route positions from root layout to leaf view; defaults to `[]`. */
@@ -306,11 +308,11 @@ function buildCoreState(input: {
 		preparedAt: 0,
 		records: [],
 		serverFailure: undefined,
-		entryKey: undefined,
+		entryKey: seed.historyEntryKey,
 		entryPosition: undefined,
 		entryNavigationIndex: undefined,
 		commitReason: seed.commitReason ?? "boot",
-		clientOnlySearchParams: new Set<string>(),
+		clientOnlySearchShapes: [],
 		scrollIntent: undefined,
 	};
 	return {

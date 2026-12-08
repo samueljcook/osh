@@ -492,7 +492,7 @@ pub const PG_RECORD_EXPIRY_INDEX_CHECK_SUFFIX_SQL: &str = concat!(
               )
         )"#
 );
-/// Suffix of the catalog predicate checking the Queue task due-job index (reusing built-in btree checks).
+/// Suffix of the catalog predicate checking the legacy v1 Queue task due-job index (reusing built-in btree checks).
 pub const PG_QUEUE_TASK_DUE_INDEX_CHECK_SUFFIX_SQL: &str = concat!(
 	r#", 'UTF8'))
               AND am.amname OPERATOR(pg_catalog.=) 'btree'
@@ -522,6 +522,125 @@ pub const PG_QUEUE_TASK_DUE_INDEX_CHECK_SUFFIX_SQL: &str = concat!(
                          WHEN 3 THEN 'int8_ops'
                          ELSE 'bytea_ops'
                      END
+              )
+        )"#
+);
+/// Suffix of the catalog predicate checking the v2 Queue task due-job index (`COLLATE pg_catalog."C"`).
+pub const PG_QUEUE_TASK_DUE_INDEX_V2_CHECK_SUFFIX_SQL: &str = concat!(
+	r#", 'UTF8'))
+              AND am.amname OPERATOR(pg_catalog.=) 'btree'
+              AND NOT idx.indisunique"#,
+	builtin_btree_index_conditions!(),
+	r#"
+              AND idx.indnatts OPERATOR(pg_catalog.=) 4 AND idx.indnkeyatts OPERATOR(pg_catalog.=) 4
+              AND idx.indoption OPERATOR(pg_catalog.=) '0 0 0 0'::pg_catalog.int2vector
+              AND idx.indcollation[0] OPERATOR(pg_catalog.=) 0::pg_catalog.oid
+              AND idx.indcollation[1] OPERATOR(pg_catalog.=) 'pg_catalog."C"'::pg_catalog.regcollation::pg_catalog.oid
+              AND idx.indcollation[2] OPERATOR(pg_catalog.=) 0::pg_catalog.oid
+              AND idx.indcollation[3] OPERATOR(pg_catalog.=) 0::pg_catalog.oid
+              AND pg_catalog.regexp_replace(pg_catalog.pg_get_expr(idx.indpred, idx.indrelid, false), '[()]', '', 'g')
+                  OPERATOR(pg_catalog.=) 'body IS NOT NULL AND index_fields -> ''737461747573''::text ->> ''value''::text COLLATE "C" = ''70656e64696e67''::text'
+              AND pg_catalog.pg_get_indexdef(idx.indexrelid, 1, false) OPERATOR(pg_catalog.=) 'namespace'
+              AND pg_catalog.pg_get_indexdef(idx.indexrelid, 4, false) OPERATOR(pg_catalog.=) 'key'
+              AND pg_catalog.regexp_replace(pg_catalog.pg_get_indexdef(idx.indexrelid, 2, false), '[()]', '', 'g')
+                  OPERATOR(pg_catalog.=) 'index_fields -> ''7461736b5f6e616d65''::text ->> ''value''::text'
+              AND pg_catalog.regexp_replace(pg_catalog.pg_get_indexdef(idx.indexrelid, 3, false), '[()]', '', 'g')
+                  OPERATOR(pg_catalog.=) 'index_fields -> ''72756e5f61745f6f725f6166746572''::text ->> ''value''::text::bigint'
+              AND NOT EXISTS (
+                  SELECT 1 FROM pg_catalog.unnest(idx.indclass::pg_catalog.oid[]) WITH ORDINALITY AS classes(oid, position)
+                  JOIN pg_catalog.pg_opclass op ON op.oid OPERATOR(pg_catalog.=) classes.oid
+                  WHERE op.opcnamespace OPERATOR(pg_catalog.<>) 'pg_catalog'::pg_catalog.regnamespace
+                     OR op.opcname OPERATOR(pg_catalog.<>) CASE classes.position
+                         WHEN 2 THEN 'text_ops'
+                         WHEN 3 THEN 'int8_ops'
+                         ELSE 'bytea_ops'
+                     END
+              )
+        )"#
+);
+macro_rules! queue_status_time_index_check_suffix {
+	($time_field_hex:literal, $collation_reg:literal) => {
+		concat!(
+			r#", 'UTF8'))
+              AND am.amname OPERATOR(pg_catalog.=) 'btree'
+              AND NOT idx.indisunique"#,
+			builtin_btree_index_conditions!(),
+			r#"
+              AND idx.indnatts OPERATOR(pg_catalog.=) 4 AND idx.indnkeyatts OPERATOR(pg_catalog.=) 4
+              AND idx.indoption OPERATOR(pg_catalog.=) '0 0 0 0'::pg_catalog.int2vector
+              AND idx.indcollation[0] OPERATOR(pg_catalog.=) 0::pg_catalog.oid
+              AND idx.indcollation[1] OPERATOR(pg_catalog.=) '"#,
+			$collation_reg,
+			r#"'::pg_catalog.regcollation::pg_catalog.oid
+              AND idx.indcollation[2] OPERATOR(pg_catalog.=) 0::pg_catalog.oid
+              AND idx.indcollation[3] OPERATOR(pg_catalog.=) 0::pg_catalog.oid
+              AND idx.indpred IS NULL
+              AND pg_catalog.pg_get_indexdef(idx.indexrelid, 1, false) OPERATOR(pg_catalog.=) 'namespace'
+              AND pg_catalog.pg_get_indexdef(idx.indexrelid, 4, false) OPERATOR(pg_catalog.=) 'key'
+              AND pg_catalog.regexp_replace(pg_catalog.pg_get_indexdef(idx.indexrelid, 2, false), '[()]', '', 'g')
+                  OPERATOR(pg_catalog.=) 'index_fields -> ''737461747573''::text ->> ''value''::text'
+              AND pg_catalog.regexp_replace(pg_catalog.pg_get_indexdef(idx.indexrelid, 3, false), '[()]', '', 'g')
+                  OPERATOR(pg_catalog.=) 'index_fields -> ''"#,
+			$time_field_hex,
+			r#"''::text ->> ''value''::text::bigint'
+              AND NOT EXISTS (
+                  SELECT 1 FROM pg_catalog.unnest(idx.indclass::pg_catalog.oid[]) WITH ORDINALITY AS classes(oid, position)
+                  JOIN pg_catalog.pg_opclass op ON op.oid OPERATOR(pg_catalog.=) classes.oid
+                  WHERE op.opcnamespace OPERATOR(pg_catalog.<>) 'pg_catalog'::pg_catalog.regnamespace
+                     OR op.opcname OPERATOR(pg_catalog.<>) CASE classes.position
+                         WHEN 2 THEN 'text_ops'
+                         WHEN 3 THEN 'int8_ops'
+                         ELSE 'bytea_ops'
+                     END
+              )
+        )"#
+		)
+	};
+}
+/// Suffix of the catalog predicate checking the Queue due-job selection index (`COLLATE pg_catalog."C"`).
+pub const PG_QUEUE_DUE_INDEX_CHECK_SUFFIX_SQL: &str =
+	queue_status_time_index_check_suffix!("72756e5f61745f6f725f6166746572", r#"pg_catalog."C""#);
+/// Suffix of the catalog predicate checking the legacy Queue due-job selection index (ambient collation).
+pub const PG_QUEUE_DUE_INDEX_LEGACY_CHECK_SUFFIX_SQL: &str = queue_status_time_index_check_suffix!(
+	"72756e5f61745f6f725f6166746572",
+	r#"pg_catalog."default""#
+);
+/// Suffix of the catalog predicate checking the Queue running-job selection index (`COLLATE pg_catalog."C"`).
+pub const PG_QUEUE_RUNNING_INDEX_CHECK_SUFFIX_SQL: &str = queue_status_time_index_check_suffix!(
+	"657865637574696f6e5f6865617274626561745f6174",
+	r#"pg_catalog."C""#
+);
+/// Suffix of the catalog predicate checking the legacy Queue running-job selection index (ambient collation).
+pub const PG_QUEUE_RUNNING_INDEX_LEGACY_CHECK_SUFFIX_SQL: &str = queue_status_time_index_check_suffix!(
+	"657865637574696f6e5f6865617274626561745f6174",
+	r#"pg_catalog."default""#
+);
+/// Suffix of the catalog predicate checking the Queue finished-job selection index (`COLLATE pg_catalog."C"`).
+pub const PG_QUEUE_FINISHED_INDEX_CHECK_SUFFIX_SQL: &str =
+	queue_status_time_index_check_suffix!("66696e69736865645f6174", r#"pg_catalog."C""#);
+/// Suffix of the catalog predicate checking the legacy Queue finished-job selection index (ambient collation).
+pub const PG_QUEUE_FINISHED_INDEX_LEGACY_CHECK_SUFFIX_SQL: &str =
+	queue_status_time_index_check_suffix!("66696e69736865645f6174", r#"pg_catalog."default""#);
+/// Suffix of the catalog predicate checking the Queue dead-letters selection index.
+pub const PG_QUEUE_DEAD_LETTERS_INDEX_CHECK_SUFFIX_SQL: &str = concat!(
+	r#", 'UTF8'))
+              AND am.amname OPERATOR(pg_catalog.=) 'btree'
+              AND NOT idx.indisunique"#,
+	builtin_btree_index_conditions!(),
+	r#"
+              AND idx.indnatts OPERATOR(pg_catalog.=) 3 AND idx.indnkeyatts OPERATOR(pg_catalog.=) 3
+              AND idx.indoption OPERATOR(pg_catalog.=) '0 0 0'::pg_catalog.int2vector
+              AND idx.indcollation OPERATOR(pg_catalog.=) '0 0 0'::pg_catalog.oidvector
+              AND idx.indpred IS NULL
+              AND pg_catalog.pg_get_indexdef(idx.indexrelid, 1, false) OPERATOR(pg_catalog.=) 'namespace'
+              AND pg_catalog.pg_get_indexdef(idx.indexrelid, 3, false) OPERATOR(pg_catalog.=) 'key'
+              AND pg_catalog.regexp_replace(pg_catalog.pg_get_indexdef(idx.indexrelid, 2, false), '[()]', '', 'g')
+                  OPERATOR(pg_catalog.=) 'index_fields -> ''646561645f6c657474657265645f6174''::text ->> ''value''::text::bigint'
+              AND NOT EXISTS (
+                  SELECT 1 FROM pg_catalog.unnest(idx.indclass::pg_catalog.oid[]) WITH ORDINALITY AS classes(oid, position)
+                  JOIN pg_catalog.pg_opclass op ON op.oid OPERATOR(pg_catalog.=) classes.oid
+                  WHERE op.opcnamespace OPERATOR(pg_catalog.<>) 'pg_catalog'::pg_catalog.regnamespace
+                     OR op.opcname OPERATOR(pg_catalog.<>) CASE WHEN classes.position OPERATOR(pg_catalog.=) 2 THEN 'int8_ops' ELSE 'bytea_ops' END
               )
         )"#
 );
@@ -597,6 +716,10 @@ pub const INDEX_PARANOID_QUEUE_DEAD_LETTERS: &str = "paranoid_queue_dead_letters
 pub const INDEX_PARANOID_QUEUE_TASK_KEY: &str = "paranoid_queue_task_key";
 /// Index name for task-filtered due queue job selection.
 pub const INDEX_PARANOID_QUEUE_DUE_TASK: &str = "paranoid_queue_due_task";
+/// Suffix appended to a selection index name while building its online replacement concurrently.
+pub const INDEX_SUFFIX_SELECTION_STAGING: &str = "_c_next";
+/// Suffix appended to a superseded legacy selection index name before concurrent removal.
+pub const INDEX_SUFFIX_SELECTION_RETIRED: &str = "_c_old";
 /// Prefix for generated record-expiry index names.
 pub const INDEX_PREFIX_PARANOID_RECORD_EXPIRY: &str = "paranoid_record_expiry_";
 /// Prefix for generated document selection index names.
@@ -759,8 +882,32 @@ pub const QUEUE_TASK_LIST_INDEX_COMPONENT: &str = "paranoid.queue-task-list-inde
 pub const QUEUE_TASK_LIST_INDEX_FINGERPRINT: &str = "valued.namespace-task-c-key.btree.v1";
 /// Schema-ledger component name for the queue task selection index.
 pub const QUEUE_TASK_SELECTION_INDEX_COMPONENT: &str = "paranoid.queue-task-selection-index";
-/// Schema-ledger fingerprint for the queue task selection index.
+/// Schema-ledger fingerprint for the legacy v1 queue task selection index.
 pub const QUEUE_TASK_SELECTION_INDEX_FINGERPRINT: &str = "pending.namespace-task-due-key.btree.v1";
+/// Schema-ledger fingerprint for the v2 queue task selection index (`COLLATE pg_catalog."C"`).
+pub const QUEUE_TASK_SELECTION_INDEX_V2_FINGERPRINT: &str =
+	"pending.namespace-task-c-due-key.btree.v2";
+/// Schema-ledger component name for the queue due-job selection index.
+pub const QUEUE_DUE_SELECTION_INDEX_COMPONENT: &str = "paranoid.queue-due-selection-index";
+/// Schema-ledger fingerprint for the queue due-job selection index (`COLLATE pg_catalog."C"`).
+pub const QUEUE_DUE_SELECTION_INDEX_FINGERPRINT: &str = "namespace-status-c-due-key.btree.v1";
+/// Schema-ledger component name for the queue running-job selection index.
+pub const QUEUE_RUNNING_SELECTION_INDEX_COMPONENT: &str = "paranoid.queue-running-selection-index";
+/// Schema-ledger fingerprint for the queue running-job selection index (`COLLATE pg_catalog."C"`).
+pub const QUEUE_RUNNING_SELECTION_INDEX_FINGERPRINT: &str =
+	"namespace-status-c-heartbeat-key.btree.v1";
+/// Schema-ledger component name for the queue finished-job selection index.
+pub const QUEUE_FINISHED_SELECTION_INDEX_COMPONENT: &str =
+	"paranoid.queue-finished-selection-index";
+/// Schema-ledger fingerprint for the queue finished-job selection index (`COLLATE pg_catalog."C"`).
+pub const QUEUE_FINISHED_SELECTION_INDEX_FINGERPRINT: &str =
+	"namespace-status-c-finished-key.btree.v1";
+/// Schema-ledger component name for the queue dead-letters selection index.
+pub const QUEUE_DEAD_LETTERS_SELECTION_INDEX_COMPONENT: &str =
+	"paranoid.queue-dead-letters-selection-index";
+/// Schema-ledger fingerprint for the queue dead-letters selection index.
+pub const QUEUE_DEAD_LETTERS_SELECTION_INDEX_FINGERPRINT: &str =
+	"namespace-dead-lettered-key.btree.v1";
 /// Schema-ledger component name for the record-expiry index.
 pub const RECORD_EXPIRY_INDEX_COMPONENT: &str = "paranoid.record-expiry-index";
 /// Schema-ledger fingerprint for the record-expiry index.
@@ -1295,6 +1442,10 @@ pub const DB_CHECK_SELECTION_INDEX_LABEL: &str = "db.check_selection_index";
 pub const DB_INSPECT_SELECTION_INDEX_LABEL: &str = "db.inspect_selection_index";
 /// Operation label emitted when dropping an abandoned invalid selection index concurrently.
 pub const DB_DROP_INVALID_SELECTION_INDEX_LABEL: &str = "db.drop_invalid_selection_index";
+/// Operation label emitted when dropping a retired or unused companion selection index concurrently.
+pub const DB_DROP_RETIRED_SELECTION_INDEX_LABEL: &str = "db.drop_retired_selection_index";
+/// Operation label emitted when checking a selection index catalog predicate.
+pub const DB_CHECK_SELECTION_INDEX_PREDICATE_LABEL: &str = "db.check_selection_index_predicate";
 /// Operation label emitted when creating a selection index concurrently.
 pub const DB_CREATE_SELECTION_INDEX_CONCURRENTLY_LABEL: &str =
 	"db.create_selection_index_concurrently";
@@ -1607,6 +1758,8 @@ pub const KV_NATIVE_STORE_EXISTS_LABEL: &str = "kv.native_store.exists";
 pub const KV_NATIVE_STORE_SET_BYTES_LABEL: &str = "kv.native_store.set_bytes";
 /// Transaction label emitted when conditionally inserting raw KV bytes in the core store.
 pub const KV_NATIVE_STORE_SET_BYTES_IF_ABSENT_LABEL: &str = "kv.native_store.set_bytes_if_absent";
+/// Transaction label emitted when deleting a raw KV entry from the core store.
+pub const KV_NATIVE_STORE_DELETE_LABEL: &str = "kv.native_store.delete";
 /// Transaction label emitted when deleting a live raw KV entry from the core store.
 pub const KV_NATIVE_STORE_DELETE_LIVE_LABEL: &str = "kv.native_store.delete_live";
 /// Transaction label emitted when mutating a raw KV entry in the core store.
@@ -1655,6 +1808,8 @@ pub const KV_NATIVE_SCOPE_EXISTS_LABEL: &str = "kv.native_scope.exists";
 pub const KV_NATIVE_SCOPE_SET_BYTES_LABEL: &str = "kv.native_scope.set_bytes";
 /// Transaction label emitted when conditionally inserting raw KV bytes in a scope.
 pub const KV_NATIVE_SCOPE_SET_BYTES_IF_ABSENT_LABEL: &str = "kv.native_scope.set_bytes_if_absent";
+/// Transaction label emitted when deleting a raw KV entry in a scope.
+pub const KV_NATIVE_SCOPE_DELETE_LABEL: &str = "kv.native_scope.delete";
 /// Transaction label emitted when deleting a live raw KV entry in a scope.
 pub const KV_NATIVE_SCOPE_DELETE_LIVE_LABEL: &str = "kv.native_scope.delete_live";
 /// Transaction label emitted when mutating a raw KV entry in a scope.

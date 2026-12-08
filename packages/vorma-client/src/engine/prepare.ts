@@ -10,6 +10,7 @@ import type { PageStylesheets } from "../dom/stylesheets.ts";
 import { prepareStylesheets } from "../dom/stylesheets.ts";
 import type { RedirectStatus } from "../protocol/contract.ts";
 import type { AnyPatternMatch } from "../protocol/generated-types.ts";
+import { mergeSearchInput } from "../protocol/search.ts";
 import type {
 	DocumentAttrs,
 	HeadItem,
@@ -209,6 +210,7 @@ function preparePage(
 									view: entry.view,
 									positionIndex: entry.positionIndex,
 									href: url.href,
+									params: url.searchParams,
 									historyState: input.historyState,
 									match: entry.match,
 									known,
@@ -336,7 +338,9 @@ function completePages(
 				prestarted.delete(index);
 			}
 		}
-		const known = records.map(toKnownMatch);
+		const known = records.map((record) =>
+			toKnownMatch(record, input.url.searchParams),
+		);
 		const loaders = new Map<number, RunningLoader>();
 		let boundary = Number.POSITIVE_INFINITY;
 		function lowerBoundary(index: number): void {
@@ -383,8 +387,9 @@ function completePages(
 					view,
 					positionIndex: index,
 					href: input.url.href,
+					params: input.url.searchParams,
 					historyState: input.historyState,
-					match: toKnownMatch(record),
+					match: toKnownMatch(record, input.url.searchParams),
 					known,
 					confirmation: input.confirmation,
 					parentScope: scope,
@@ -537,10 +542,11 @@ function completePages(
 				outcome?.kind === "success" && loaderOpen
 					? outcome.value
 					: undefined;
-			const searchInput =
-				record.searchInput.kind === "present"
-					? record.searchInput.value
-					: undefined;
+			const searchInput = mergeSearchInput({
+				serverInput: record.searchInput,
+				clientOnlySearchShape: record.clientOnlySearchShape,
+				params: input.url.searchParams,
+			});
 			const serverOutput =
 				record.loaderOutput.kind === "present"
 					? record.loaderOutput.value

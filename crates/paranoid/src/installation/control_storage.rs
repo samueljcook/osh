@@ -336,16 +336,16 @@ impl PgControlStorage {
 		point_storage: &PgPointStorage,
 		point: RecordIdentity,
 	) -> PgSharedPinWithPoint {
-		// PostgreSQL core has no built-in BLAKE3 function, so this query uses `pg_catalog.sha256`
-		// solely to compare cached row bytes against PostgreSQL's built-in `pg_catalog.sha256(bytea)`
+		// PostgreSQL core has no built-in BLAKE3 function, so this query uses `pg_catalog.sha512`
+		// solely to compare cached row bytes against PostgreSQL's built-in `pg_catalog.sha512(bytea)`
 		// SQL function without requiring PostgreSQL extensions.
 		let query = crate::audited_sql!(
 			r#"
 LOCK TABLE ONLY {control} IN ACCESS SHARE MODE;
 WITH observed AS MATERIALIZED (
 SELECT record AS control_record, point AS point_record,
-    pg_catalog.sha256(record.body) AS control_digest,
-    pg_catalog.sha256(point.body) AS point_digest
+    pg_catalog.sha512(record.body) AS control_digest,
+    pg_catalog.sha512(point.body) AS point_digest
 FROM (SELECT 1) observation
 LEFT JOIN ONLY {control} record
     ON record.namespace OPERATOR(pg_catalog.=) $1
@@ -574,7 +574,7 @@ impl<'a, 'tx> PgControlRecordLock<'a, 'tx> {
 	}
 }
 
-/// This function restores a cached body only when its SHA-256 digest matched in this observation.
+/// This function restores a cached body only when its SHA-512 digest matched in this observation.
 /// Physical metadata and database time always come from the fresh query result.
 fn restore_matching_body(
 	body: Option<Bytea>,

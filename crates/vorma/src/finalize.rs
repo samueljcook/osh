@@ -25,7 +25,9 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use http::header::{CACHE_CONTROL, CONTENT_TYPE, LOCATION, SET_COOKIE, VARY};
+use http::header::{
+	CACHE_CONTROL, CONTENT_TYPE, LOCATION, SET_COOKIE, VARY, X_CONTENT_TYPE_OPTIONS,
+};
 use http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
 use http_body::{Body, Frame, SizeHint};
 use primitives_rs::http::media_types::MediaTypeEssence;
@@ -42,7 +44,7 @@ use vorma_path_wire::contract::{
 	CLIENT_BUILD_ID_HEADER_NAME, CLIENT_REDIRECT_HEADER_NAME, CLIENT_REDIRECT_STATUS_HEADER_NAME,
 	CONTRACT_VERSION_HEADER_NAME, CSS_CONTENT_TYPE, DEV_READINESS_BODY, HEADER_FLAG_VALUE,
 	HTML_CONTENT_TYPE, JSON_CONTENT_TYPE, NO_OUTPUT_HEADER_NAME, NO_STORE_CACHE_CONTROL,
-	TEXT_CONTENT_TYPE, VIEW_CACHE_CONTROL,
+	TEXT_CONTENT_TYPE, VIEW_CACHE_CONTROL, X_CONTENT_TYPE_OPTIONS_NOSNIFF,
 };
 
 /// The body of every response that Vorma makes itself.
@@ -323,6 +325,12 @@ fn finalize_with(input: Finalization<'_>) -> Result<Response<VormaBody>, Finaliz
 			bytes
 		}
 	};
+	if !headers.contains_key(X_CONTENT_TYPE_OPTIONS) {
+		headers.insert(
+			X_CONTENT_TYPE_OPTIONS,
+			HeaderValue::from_static(X_CONTENT_TYPE_OPTIONS_NOSNIFF),
+		);
+	}
 	let mut response = Response::new(VormaBody::from_bytes(bytes));
 	*response.headers_mut() = headers;
 	*response.status_mut() = status;
@@ -489,6 +497,10 @@ pub(crate) fn finalize_build_skew(client_build_id: &ClientBuildId) -> Response<V
 	let headers = response.headers_mut();
 	headers.insert(CONTENT_TYPE, HeaderValue::from_static(JSON_CONTENT_TYPE));
 	headers.insert(
+		X_CONTENT_TYPE_OPTIONS,
+		HeaderValue::from_static(X_CONTENT_TYPE_OPTIONS_NOSNIFF),
+	);
+	headers.insert(
 		CLIENT_BUILD_ID_HEADER,
 		client_build_id.header_value().clone(),
 	);
@@ -513,6 +525,10 @@ pub(crate) fn finalize_status(
 	*response.status_mut() = status;
 	let headers = response.headers_mut();
 	headers.insert(CONTENT_TYPE, HeaderValue::from_static(TEXT_CONTENT_TYPE));
+	headers.insert(
+		X_CONTENT_TYPE_OPTIONS,
+		HeaderValue::from_static(X_CONTENT_TYPE_OPTIONS_NOSNIFF),
+	);
 	if let Some(client_build_id) = client_build_id {
 		headers.insert(
 			CLIENT_BUILD_ID_HEADER,
@@ -567,6 +583,10 @@ pub(crate) fn finalize_readiness(client_build_id: &ClientBuildId) -> Response<Vo
 	let headers = response.headers_mut();
 	headers.insert(CONTENT_TYPE, HeaderValue::from_static(TEXT_CONTENT_TYPE));
 	headers.insert(
+		X_CONTENT_TYPE_OPTIONS,
+		HeaderValue::from_static(X_CONTENT_TYPE_OPTIONS_NOSNIFF),
+	);
+	headers.insert(
 		CLIENT_BUILD_ID_HEADER,
 		client_build_id.header_value().clone(),
 	);
@@ -579,6 +599,10 @@ pub(crate) fn finalize_dev_critical_css(css: &str) -> Response<VormaBody> {
 	)));
 	let headers = response.headers_mut();
 	headers.insert(CONTENT_TYPE, HeaderValue::from_static(CSS_CONTENT_TYPE));
+	headers.insert(
+		X_CONTENT_TYPE_OPTIONS,
+		HeaderValue::from_static(X_CONTENT_TYPE_OPTIONS_NOSNIFF),
+	);
 	headers.insert(
 		CACHE_CONTROL,
 		HeaderValue::from_static(NO_STORE_CACHE_CONTROL),

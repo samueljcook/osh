@@ -4,7 +4,8 @@
 //! [`normalize_email`] trims surrounding whitespace, parses one mailbox (with an optional
 //! display name), lowercases its ASCII local part, and converts its domain to lowercase IDNA
 //! ASCII. The returned mailbox preserves the trimmed input for delivery and display.
-//! Only the BLAKE3 digest of the normalized address is exposed as its identity.
+//! Only a domain-separated hedged 128-byte `SHA-512 || SHA3-512` digest of the
+//! normalized address is exposed as its identity.
 //! Display names do not contribute to the normalized identity. Local parts must contain
 //! 1 to 64 ASCII letters, digits, `.`, `_`, `+`, or `-`, with no leading, trailing, or
 //! consecutive dots. Quoted local parts, RFC comments, recipient groups, internationalized
@@ -21,6 +22,10 @@
 //! [`EmailAddress`] parses an address alone, without a display name, a comment, or other text
 //! that a mailbox can carry.
 
+/// Maximum byte length accepted by [`normalize_email`], [`normalize_email_with_identity`],
+/// and [`NormalizedEmail::parse`] (matching RFC 5322's 998-byte line limit).
+pub const MAX_MAILBOX_INPUT_SIZE: usize = 998;
+
 /// An input that an email parser or the selected normalization policy rejects.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InvalidEmail;
@@ -33,22 +38,32 @@ impl std::fmt::Display for InvalidEmail {
 
 impl std::error::Error for InvalidEmail {}
 
-/// A BLAKE3 digest of an application's normalized email identity.
+/// A domain-separated hedged 128-byte (`SHA-512 || SHA3-512`) digest of an
+/// application's normalized email identity.
 ///
-/// Anyone can recover a guessable address from its unkeyed digest by hashing
-/// candidate addresses, so `Debug` output omits the digest bytes.
+/// The unkeyed digest preserves collision and second-preimage resistance while
+/// either SHA-512 or SHA3-512 holds. Anyone can recover a guessable address
+/// from its unkeyed digest by hashing candidate addresses, so `Debug` output
+/// omits the digest bytes. Applications that encrypt stored mailboxes and need
+/// a keyed lookup index can use [`normalize_email_with_identity`] with
+/// [`crate::crypto::keyed_content_address`] or [`crate::crypto::secret_verifier`].
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
-pub struct EmailIdentity([u8; 32]);
+pub struct EmailIdentity([u8; crate::crypto::hash::DIGEST_LEN]);
 
 impl EmailIdentity {
-	/// Hashes a policy's temporary canonical identity as UTF-8 bytes.
+	/// Hashes a policy's temporary canonical identity as UTF-8 bytes under
+	/// `primitives-rs/email-identity/v1`.
 	#[must_use]
 	pub fn from_normalized(normalized: &str) -> Self {
-		Self(*blake3::hash(normalized.as_bytes()).as_bytes())
+		let digest = crate::crypto::hash::hash_fields(crate::crypto::hash::Fields {
+			purpose: crate::contract::EMAIL_IDENTITY_V1_DOMAIN,
+			fields: &[normalized.as_bytes()],
+		});
+		Self(*digest.as_bytes())
 	}
 
-	/// Returns the 32-byte identity digest.
-	pub fn as_bytes(&self) -> &[u8; 32] {
+	/// Returns the 128-byte hedged identity digest.
+	pub fn as_bytes(&self) -> &[u8; crate::crypto::hash::DIGEST_LEN] {
 		&self.0
 	}
 }
@@ -286,8 +301,16 @@ pub fn normalize_email_with_identity<I>(
 		return Err(InvalidEmail);
 	}
 	let domain_owned = idna::domain_to_ascii_strict(original_domain).map_err(|_| InvalidEmail)?;
+	let last_label_numeric = domain_owned.rsplit('.').next().is_some_and(|label| {
+		!label.is_empty()
+			&& (label.bytes().all(|byte| byte.is_ascii_digit())
+				|| label
+					.strip_prefix("0x")
+					.is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit())))
+	});
 	if !domain_owned.contains('.')
 		|| domain_owned.ends_with('.')
+		|| last_label_numeric
 		|| original_local.len() + 1 + domain_owned.len() > 254
 	{
 		return Err(InvalidEmail);
@@ -326,8 +349,15 @@ pub fn normalize_email_with_identity<I>(
 }
 
 fn parse_mailbox_input(input: &str) -> Result<&str, InvalidEmail> {
+	if input.len() > MAX_MAILBOX_INPUT_SIZE {
+		return Err(InvalidEmail);
+	}
 	let input = input.trim();
-	if input.chars().any(|ch| ch.is_control() && ch != '\t') {
+	if input.chars().any(|ch| {
+		(ch.is_control() && ch != '\t')
+			|| matches!(ch, '\u{2028}' | '\u{2029}')
+			|| is_invisible_format_character(ch, AddressPart::Domain)
+	}) {
 		return Err(InvalidEmail);
 	}
 	input

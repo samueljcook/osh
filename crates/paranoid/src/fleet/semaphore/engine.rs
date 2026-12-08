@@ -26,7 +26,6 @@ mod pending;
 pub(crate) use options::{
 	NativeSemaphoreAcquisitionChoice, NativeSemaphoreStartOptions,
 	NativeSemaphoreStartOptionsFields, NativeSemaphoreWaitingPolicy,
-	NativeSemaphoreWaitingPolicyFields,
 };
 // The runtime factory supplies actual control-pool/timing composition in its own slice.
 pub(crate) use execution::{

@@ -305,6 +305,14 @@ pub(super) async fn set_bytes_if_absent<L: RecordMetadataMutationLock>(
 		.map(ConditionalRawWriteResult::Created)
 }
 
+/// Deletes any stored value (live or expired) without reading its bytes and returns whether a
+/// value was stored.
+pub(super) async fn delete<L: RecordMetadataMutationLock>(
+	lock: L,
+) -> Result<bool, RecordMutationError<Infallible, L::Error>> {
+	lock.delete().await.map_err(RecordMutationError::Storage)
+}
+
 /// Deletes only a live value and retains cleanup failures after a rejected deletion.
 pub(super) async fn delete_live<L: RecordMetadataMutationLock>(
 	lock: L,

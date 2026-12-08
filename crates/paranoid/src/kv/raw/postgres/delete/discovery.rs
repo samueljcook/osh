@@ -328,7 +328,7 @@ fn build_query<Clock>(
 		}
 		RawDeleteLayout::Relocating(_) => {}
 	}
-	sql.push_text(" ORDER BY tag,rank");
+	sql.push_text(" ORDER BY tag USING OPERATOR(pg_catalog.<),rank USING OPERATOR(pg_catalog.<)");
 	if observation.is_timed() {
 		super::acquire::append_clock(&mut sql);
 	}

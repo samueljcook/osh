@@ -1,6 +1,6 @@
 {
 	"name": "primitives-ts",
-	"version": "0.0.1-pre.13",
+	"version": "0.0.1-pre.14",
 	"private": true,
 	"release": {
 		"family": "primitives",
@@ -156,7 +156,7 @@
 	"devDependencies": {
 		"@noble/hashes": "^2.4.0",
 		"@sjcx/repo-tooling": "workspace:*",
-		"effect": "^4.2.0",
+		"effect": "^4.2.1",
 		"typescript": "^7.0.2"
 	},
 	"sideEffects": false

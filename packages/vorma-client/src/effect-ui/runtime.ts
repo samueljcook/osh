@@ -336,7 +336,7 @@ const VormaPositionOutlet = Html.component({
 	reads: {
 		adapterCtx: VormaAdapterCtxShared,
 		slot: {
-			owner: VormaPositionSlot,
+			provider: VormaPositionSlot,
 			select: (_model, props) => props.positionIndex,
 			onChange: () => PositionOutletMessage.SlotChanged(),
 		},

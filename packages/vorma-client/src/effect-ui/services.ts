@@ -250,7 +250,7 @@ function canonicalizeSelectionValue(
 		seen.delete(value);
 		return Result.fail(undefined);
 	}
-	const sorted: Record<string, unknown> = {};
+	const sorted = Object.create(null) as Record<string, unknown>;
 	for (const key of Object.keys(value).sort()) {
 		const entry = (value as Record<string, unknown>)[key];
 		if (entry !== undefined) {
@@ -259,7 +259,12 @@ function canonicalizeSelectionValue(
 				seen.delete(value);
 				return normalized;
 			}
-			sorted[key] = normalized.success;
+			Object.defineProperty(sorted, key, {
+				value: normalized.success,
+				enumerable: true,
+				writable: true,
+				configurable: true,
+			});
 		}
 	}
 	seen.delete(value);

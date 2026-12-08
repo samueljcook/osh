@@ -15,7 +15,7 @@ use std::sync::Arc;
 use http::HeaderValue;
 use primitives_rs::html::escaping::escape_style_text_content;
 use primitives_rs::http::csp::{
-	csp_sha256_inline_content_hash_source, csp_sha256_inline_hash_sources,
+	csp_sha512_inline_content_hash_source, csp_sha512_inline_hash_sources,
 };
 use primitives_rs::io::bounded_reads::{ReadError, ReadOptions, read_to_end_async};
 use primitives_rs::serialization::json::{JsonError, JsonLimits, deserialize_slice};
@@ -145,6 +145,8 @@ pub(crate) struct BuildMetadata {
 	pub(crate) client_entry: ClientModule,
 	/// Each view's module, by the pattern that the view states.
 	pub(crate) client_views: BTreeMap<String, ClientModule>,
+	/// Optional module for the declared not-found view.
+	pub(crate) not_found_view: Option<ClientModule>,
 }
 
 /// Each static public asset's published URL by its source file name.
@@ -219,6 +221,15 @@ impl TestBuild {
 			.collect()
 	}
 
+	/// Builds placeholder client module metadata for a declared not-found view.
+	pub(crate) fn not_found_view(has_client_view: bool) -> Option<ClientModule> {
+		has_client_view.then(|| {
+			test_module(format!(
+				"{DEFAULT_ASSET_URL_PREFIX}vorma-test-not-found-view.js"
+			))
+		})
+	}
+
 	/// The metadata of the stand-in build with this client build ID, built
 	/// for the declarations with this hash.
 	pub(crate) fn into_metadata(
@@ -226,6 +237,7 @@ impl TestBuild {
 		client_build_id: ClientBuildId,
 		declarations_hash: DeclarationsHash,
 		client_view_patterns: impl Iterator<Item = &'static str>,
+		has_not_found_client_view: bool,
 	) -> BuildMetadata {
 		BuildMetadata {
 			client_build_id,
@@ -242,6 +254,7 @@ impl TestBuild {
 				"{DEFAULT_ASSET_URL_PREFIX}vorma-test-build-client-entry.js"
 			)),
 			client_views: Self::client_views(client_view_patterns),
+			not_found_view: Self::not_found_view(has_not_found_client_view),
 		}
 	}
 }
@@ -257,7 +270,7 @@ fn test_module(import_url: String) -> ClientModule {
 
 /// For each Content-Security-Policy directive, every source that Vorma's own
 /// content needs. Each source is complete and quoted where CSP requires it,
-/// such as `'self'` or `'sha256-…'`, so an application can put a list into its
+/// such as `'self'` or `'sha512-…'`, so an application can put a list into its
 /// directive as it is. A directive that Vorma's content does not use has an
 /// empty list.
 ///
@@ -313,7 +326,7 @@ pub(crate) struct BuildSnapshot {
 /// element that Vorma writes, as a browser hashes the text that it builds from
 /// that content.
 fn to_csp_hash(content: &str) -> String {
-	quote_csp_source(&csp_sha256_inline_content_hash_source(content))
+	quote_csp_source(&csp_sha512_inline_content_hash_source(content))
 }
 
 fn quote_csp_source(source: &str) -> String {
@@ -354,7 +367,7 @@ fn read_csp_sources(metadata: &BuildMetadata) -> CspSources {
 	{
 		// The hashes of the inline script and style contents of the
 		// development HTML that `vorma-build` and Vorma generate.
-		let inline = csp_sha256_inline_hash_sources(html);
+		let inline = csp_sha512_inline_hash_sources(html);
 		sources.script_src.extend(
 			inline
 				.script_src
@@ -373,7 +386,10 @@ fn read_csp_sources(metadata: &BuildMetadata) -> CspSources {
 	{
 		sources.connect_src.push(dev_csp.events_origin.clone());
 	}
-	for module in std::iter::once(&metadata.client_entry).chain(metadata.client_views.values()) {
+	for module in std::iter::once(&metadata.client_entry)
+		.chain(metadata.client_views.values())
+		.chain(metadata.not_found_view.iter())
+	{
 		for script_url in std::iter::once(&module.import_url).chain(module.dep_urls.iter()) {
 			if let Some(origin) = extract_external_csp_source(script_url) {
 				push_unique_csp_source(&mut sources.script_src, origin);
@@ -787,6 +803,17 @@ fn parse_metadata(path: &Path, bytes: &[u8]) -> Result<BuildMetadata, BuildOutpu
 			});
 		}
 	}
+	if doc.runtime_mode == RuntimeMode::Prod
+		&& (doc.dev_head_html.is_some() || doc.dev_body_html.is_some() || doc.dev_csp.is_some())
+	{
+		return Err(BuildOutputError {
+			message: format!(
+				"{} is invalid: production build metadata must not contain devHeadHtml, devBodyHtml, or devCsp",
+				path.display()
+			),
+			source: None,
+		});
+	}
 	Ok(BuildMetadata {
 		client_build_id,
 		declarations_hash,
@@ -802,5 +829,6 @@ fn parse_metadata(path: &Path, bytes: &[u8]) -> Result<BuildMetadata, BuildOutpu
 		dev_csp: doc.dev_csp,
 		client_entry: doc.client_entry,
 		client_views: doc.client_views,
+		not_found_view: doc.not_found_view,
 	})
 }

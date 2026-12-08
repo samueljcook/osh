@@ -9,10 +9,11 @@ use primitives_rs::fs::{
 	CreateDirOptions, Dir, Durability, FileMoveSource, Permissions, RelativePath, WriteMode,
 	WriteOptions,
 };
-use primitives_rs::processes::local_locks::{LockOptions, ProcessLock};
+use primitives_rs::processes::local_locks::{ExistingLockPermissions, LockOptions, ProcessLock};
 
 use crate::contract::{
-	BUILD_METADATA_FILE_NAME, BUILD_METADATA_FORMAT_VERSION, BUILD_PUBLIC_DIR_NAME, RuntimeMode,
+	BUILD_METADATA_FILE_NAME, BUILD_METADATA_FORMAT_VERSION, BUILD_PUBLIC_DIR_NAME,
+	BUILD_SOURCEMAPS_DIR_NAME, RuntimeMode,
 };
 use crate::error::BuildError;
 use crate::metadata::{
@@ -65,6 +66,7 @@ pub(crate) fn lock_output(dist: &Path, name: &str) -> Result<ProcessLock, BuildE
 		&RelativePath::new(name).map_err(publication_error)?,
 		LockOptions {
 			permissions: Permissions::PlatformDefault,
+			existing_permissions: ExistingLockPermissions::AllowAny,
 		},
 	)
 	.map_err(|err| {
@@ -267,6 +269,20 @@ pub(crate) fn promote_staged_build(
 			)));
 		}
 		prune_empty_ancestors(&public_root, path.as_path());
+	}
+	sync_hidden_sourcemaps_dir(
+		&stage.join(BUILD_SOURCEMAPS_DIR_NAME),
+		&target.join(BUILD_SOURCEMAPS_DIR_NAME),
+	)?;
+	Ok(())
+}
+
+fn sync_hidden_sourcemaps_dir(stage_maps: &Path, target_maps: &Path) -> Result<(), BuildError> {
+	if target_maps.exists() {
+		fs::remove_dir_all(target_maps).map_err(|err| BuildError::io(target_maps, err))?;
+	}
+	if stage_maps.exists() {
+		fs::rename(stage_maps, target_maps).map_err(|err| BuildError::io(target_maps, err))?;
 	}
 	Ok(())
 }

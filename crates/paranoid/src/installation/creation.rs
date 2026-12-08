@@ -3,7 +3,6 @@
 //! PostgreSQL interprets the neutral control record's opaque backend registration.
 //! Recorded origin and source phase bind explicit mappings; preparation does not retire source writers.
 
-use primitives_rs::crypto::algorithms::blake3;
 use std::{
 	fmt,
 	num::{NonZeroU32, NonZeroU64},

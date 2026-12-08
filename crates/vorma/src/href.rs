@@ -594,7 +594,7 @@ fn resolve_search<State>(
 	node: &ViewNode<State>,
 	target: &PageTarget,
 ) -> Result<Vec<(String, String)>, String> {
-	let owners: Vec<SearchOwner<'_>> = node
+	let mut owners: Vec<SearchOwner<'_>> = node
 		.search_owners
 		.iter()
 		.filter_map(|owner| {
@@ -609,14 +609,24 @@ fn resolve_search<State>(
 			})
 		})
 		.collect();
+	for owner in &node.client_only_search_owners {
+		owners.push(SearchOwner {
+			shape: &owner.shape,
+			validate_fn: owner.is_search_input_valid_fn,
+			invalid_message: format!(
+				"the search input does not satisfy the client-only search input of the view {:?}",
+				owner.pattern
+			),
+		});
+	}
 	resolve_target_search(
 		&target.input,
 		&owners,
 		PatternKind::View,
 		ResolveSearchMessages {
-			no_owner: "no loader at or above this pattern declares search input",
-			unread_by: "no loader at or above this pattern reads",
-			missed_by: "no loader at or above this pattern receives in its input",
+			no_owner: "no view at or above this pattern declares search input",
+			unread_by: "no view at or above this pattern reads",
+			missed_by: "no view at or above this pattern receives in its input",
 		},
 	)
 }

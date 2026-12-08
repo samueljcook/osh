@@ -120,6 +120,12 @@ impl RawKvComponent {
 	) -> Result<ConditionalRawWriteResult, RecordMutationError<Infallible, L::Error>> {
 		state::set_bytes_if_absent(lock, value, ttl).await
 	}
+	pub(in crate::kv) async fn delete<L: RecordMetadataMutationLock>(
+		&self,
+		lock: L,
+	) -> Result<bool, RecordMutationError<Infallible, L::Error>> {
+		state::delete(lock).await
+	}
 	pub(in crate::kv) async fn delete_live<L: RecordMetadataMutationLock>(
 		&self,
 		lock: L,

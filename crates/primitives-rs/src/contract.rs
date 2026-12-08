@@ -261,20 +261,19 @@ pub const SQLITE_STAGED_RECOVERED_FILE_NAME: &str = "recovered.db";
 #[cfg(feature = "crypto")]
 pub const CRYPTO_ENVELOPE_MAGIC: &[u8; 4] = b"ENVL";
 
-/// Derivation purpose label for the envelope v2 XChaCha20-Poly1305 layer.
+/// Derivation purpose label for the envelope v3 XChaCha20-Poly1305 layer.
 #[cfg(feature = "crypto")]
-pub const CRYPTO_ENVELOPE_V2_XCHACHA_PURPOSE: &[u8] =
-	b"primitives-rs/envelope/v2/xchacha20-poly1305";
+pub const CRYPTO_ENVELOPE_V3_XCHACHA_PURPOSE: &[u8] =
+	b"primitives-rs/envelope/v3/xchacha20-poly1305";
 
-/// Derivation purpose label for the envelope v2 AES-256-GCM-SIV layer.
+/// Derivation purpose label for the envelope v3 AES-256-GCM-SIV layer.
 #[cfg(feature = "crypto")]
-pub const CRYPTO_ENVELOPE_V2_AES_GCM_SIV_PURPOSE: &[u8] =
-	b"primitives-rs/envelope/v2/aes256-gcm-siv";
+pub const CRYPTO_ENVELOPE_V3_AES_GCM_SIV_PURPOSE: &[u8] =
+	b"primitives-rs/envelope/v3/aes256-gcm-siv";
 
-/// Derivation purpose label for the envelope v2 hedged key commitment.
+/// Derivation purpose label for the envelope v3 outer hedged MAC.
 #[cfg(feature = "crypto")]
-pub const CRYPTO_ENVELOPE_V2_KEY_COMMITMENT_PURPOSE: &[u8] =
-	b"primitives-rs/envelope/v2/key-commitment";
+pub const CRYPTO_ENVELOPE_V3_OUTER_MAC_PURPOSE: &[u8] = b"primitives-rs/envelope/v3/outer-mac";
 
 /// Domain label for version 1 hedged byte-stream hashing.
 #[cfg(feature = "crypto")]
@@ -325,48 +324,62 @@ pub const CRYPTO_MAC_V1_HMAC_SHA512_PURPOSE: &[u8] = b"primitives-rs/mac/v1/hmac
 #[cfg(feature = "crypto")]
 pub const CRYPTO_MAC_V1_KMAC256_PURPOSE: &[u8] = b"primitives-rs/mac/v1/kmac256";
 
-/// Derivation purpose label for version 1 secret verifiers.
+/// Derivation purpose label for version 2 secret verifiers.
 #[cfg(feature = "crypto")]
-pub const CRYPTO_SECRET_VERIFIER_V1_PURPOSE: &[u8] = b"primitives-rs/secret-verifier/v1";
+pub const CRYPTO_SECRET_VERIFIER_V2_PURPOSE: &[u8] = b"primitives-rs/secret-verifier/v2";
 
-/// Domain label for version 2 SHA-256 proof-of-work digests.
+/// Domain label for version 1 hedged proof-of-work digests.
 #[cfg(feature = "crypto")]
-pub const CRYPTO_SHA256_WORK_V2_DOMAIN: &[u8] = b"primitives-rs/sha256-work/v2";
+pub const CRYPTO_HEDGED_WORK_V1_DOMAIN: &[u8] = b"primitives-rs/hedged-work/v1";
 
-/// Header prefix for version 1 password-derivation parameters.
-#[cfg(feature = "password-derivation")]
-pub const CRYPTO_PASSWORD_DERIVATION_V1_PREFIX: &[u8; 5] = b"PWDK\x01";
+/// Domain label for version 1 hedged email-identity digests.
+#[cfg(feature = "email")]
+pub const EMAIL_IDENTITY_V1_DOMAIN: &[u8] = b"primitives-rs/email-identity/v1";
 
-/// Derivation purpose label binding password-derivation parameters into the root key.
+/// Domain label for version 1 Balloon(SHA3-512) password hashing.
 #[cfg(feature = "password-derivation")]
-pub const CRYPTO_PASSWORD_DERIVATION_V1_PURPOSE: &[u8] = b"primitives-rs/password-derivation/v1";
+pub const CRYPTO_BALLOON_SHA3_512_V1_DOMAIN: &[u8] = b"primitives-rs/balloon-sha3-512/v1";
 
-/// Header prefix for version 2 password-sealed key records.
+/// Header prefix for version 2 hedged password-derivation parameters.
 #[cfg(feature = "password-derivation")]
-pub const CRYPTO_PASSWORD_SEALED_KEY_V2_PREFIX: &[u8; 5] = b"PSKY\x02";
+pub const CRYPTO_PASSWORD_DERIVATION_V2_PREFIX: &[u8; 5] = b"PWDK\x02";
 
-/// Keyset purpose string for version 2 password-sealed key records.
+/// Derivation purpose label binding the Argon2id branch and encoded parameters into the root key.
 #[cfg(feature = "password-derivation")]
-pub const CRYPTO_PASSWORD_SEALED_KEY_V2_KEY_PURPOSE: &str = "primitives-rs.password-sealed-key.v2";
+pub const CRYPTO_PASSWORD_DERIVATION_V2_ARGON2ID_PURPOSE: &[u8] =
+	b"primitives-rs/password-derivation/v2/argon2id";
 
-/// Associated-data context purpose label for version 2 password-sealed key records.
+/// Derivation purpose label binding the Balloon(SHA3-512) branch and encoded parameters into the root key.
 #[cfg(feature = "password-derivation")]
-pub const CRYPTO_PASSWORD_SEALED_KEY_V2_CONTEXT_PURPOSE: &[u8] =
-	b"primitives-rs/password-sealed-key/v2";
+pub const CRYPTO_PASSWORD_DERIVATION_V2_BALLOON_PURPOSE: &[u8] =
+	b"primitives-rs/password-derivation/v2/balloon-sha3-512";
 
-/// Header prefix for version 2 password-encrypted value records.
+/// Header prefix for version 3 password-sealed key records.
 #[cfg(feature = "password-derivation")]
-pub const CRYPTO_PASSWORD_ENCRYPTED_VALUE_V2_PREFIX: &[u8; 5] = b"PSVL\x02";
+pub const CRYPTO_PASSWORD_SEALED_KEY_V3_PREFIX: &[u8; 5] = b"PSKY\x03";
 
-/// Keyset purpose string for version 2 password-encrypted value records.
+/// Keyset purpose string for version 3 password-sealed key records.
 #[cfg(feature = "password-derivation")]
-pub const CRYPTO_PASSWORD_ENCRYPTED_VALUE_V2_KEY_PURPOSE: &str =
-	"primitives-rs.password-encrypted-value.v2";
+pub const CRYPTO_PASSWORD_SEALED_KEY_V3_KEY_PURPOSE: &str = "primitives-rs.password-sealed-key.v3";
 
-/// Associated-data context purpose label for version 2 password-encrypted value records.
+/// Associated-data context purpose label for version 3 password-sealed key records.
 #[cfg(feature = "password-derivation")]
-pub const CRYPTO_PASSWORD_ENCRYPTED_VALUE_V2_CONTEXT_PURPOSE: &[u8] =
-	b"primitives-rs/password-encrypted-value/v2";
+pub const CRYPTO_PASSWORD_SEALED_KEY_V3_CONTEXT_PURPOSE: &[u8] =
+	b"primitives-rs/password-sealed-key/v3";
+
+/// Header prefix for version 3 password-encrypted value records.
+#[cfg(feature = "password-derivation")]
+pub const CRYPTO_PASSWORD_ENCRYPTED_VALUE_V3_PREFIX: &[u8; 5] = b"PSVL\x03";
+
+/// Keyset purpose string for version 3 password-encrypted value records.
+#[cfg(feature = "password-derivation")]
+pub const CRYPTO_PASSWORD_ENCRYPTED_VALUE_V3_KEY_PURPOSE: &str =
+	"primitives-rs.password-encrypted-value.v3";
+
+/// Associated-data context purpose label for version 3 password-encrypted value records.
+#[cfg(feature = "password-derivation")]
+pub const CRYPTO_PASSWORD_ENCRYPTED_VALUE_V3_CONTEXT_PURPOSE: &[u8] =
+	b"primitives-rs/password-encrypted-value/v3";
 
 /// Transcript domain label for version 1 hedged post-quantum signatures.
 #[cfg(feature = "signatures")]
@@ -411,10 +424,6 @@ pub const TOTP_URI_DIGITS_7_PARAM: &str = "&digits=7";
 /// Query parameter selecting eight TOTP digits.
 #[cfg(feature = "totp")]
 pub const TOTP_URI_DIGITS_8_PARAM: &str = "&digits=8";
-
-/// Query parameter selecting SHA-256 for TOTP.
-#[cfg(feature = "totp")]
-pub const TOTP_URI_ALGORITHM_SHA256_PARAM: &str = "&algorithm=SHA256";
 
 /// Query parameter selecting SHA-512 for TOTP.
 #[cfg(feature = "totp")]

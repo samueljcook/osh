@@ -1,13 +1,16 @@
-//! The version 2 hedged encrypted envelope protocol.
+//! The version 3 hedged encrypted envelope protocol.
 //!
 //! The payload is padded, encrypted with XChaCha20-Poly1305, and encrypted with
-//! AES-256-GCM-SIV. A hedged key commitment binds the header to the purpose key.
-//! Both AEADs authenticate the complete header and caller-associated data.
-//! Every operation key comes from the shared hedged derivation protocol.
+//! AES-256-GCM-SIV. Both AEADs authenticate the base header and caller-associated
+//! data. A complete 128-byte outer hedged MAC (`64B HMAC-SHA512 || 64B KMAC256`)
+//! authenticates the base header, caller-associated data, and outer ciphertext,
+//! providing both full key commitment (CMT-4) and non-polynomial ciphertext
+//! integrity before either AEAD decrypts. Every operation key comes from the
+//! shared hedged derivation protocol.
 
 use crate::contract::{
-	CRYPTO_ENVELOPE_MAGIC, CRYPTO_ENVELOPE_V2_AES_GCM_SIV_PURPOSE,
-	CRYPTO_ENVELOPE_V2_KEY_COMMITMENT_PURPOSE, CRYPTO_ENVELOPE_V2_XCHACHA_PURPOSE,
+	CRYPTO_ENVELOPE_MAGIC, CRYPTO_ENVELOPE_V3_AES_GCM_SIV_PURPOSE,
+	CRYPTO_ENVELOPE_V3_OUTER_MAC_PURPOSE, CRYPTO_ENVELOPE_V3_XCHACHA_PURPOSE,
 };
 pub use crate::crypto::error::{DecryptError, EncryptError};
 use crate::crypto::{
@@ -32,14 +35,14 @@ pub const MAX_ASSOCIATED_DATA_LEN: usize = 1 << 20;
 /// Four bytes opening every envelope, identifying the format.
 pub const MAGIC: &[u8; 4] = CRYPTO_ENVELOPE_MAGIC;
 /// Format version byte following [`MAGIC`].
-pub const VERSION: u8 = 2;
-/// Suite identifier for XChaCha20-Poly1305, AES-256-GCM-SIV, and a hedged key commitment.
-pub const SUITE_V2: u8 = 2;
+pub const VERSION: u8 = 3;
+/// Suite identifier for XChaCha20-Poly1305, AES-256-GCM-SIV, and the full 128-byte outer MAC.
+pub const SUITE_V3: u8 = 3;
 /// Size, in bytes, of the per-envelope derivation salt.
 pub const SALT_LEN: usize = 32;
 /// Size, in bytes, of the true-length prefix inside a padded payload.
 pub const TRUE_LENGTH_FIELD_LEN: usize = 8;
-/// Combined authentication-tag bytes the two cascade layers add.
+/// Combined authentication-tag bytes that the two cascade AEAD layers add.
 pub const CASCADE_TAG_OVERHEAD_LEN: usize = xchacha20_poly1305::TAG_LEN + aes256_gcm_siv::TAG_LEN;
 /// Header offset, in bytes, at which the derivation salt begins.
 pub const SALT_OFFSET: usize = MAGIC.len() + 2;
@@ -47,17 +50,15 @@ pub const SALT_OFFSET: usize = MAGIC.len() + 2;
 pub const XCHACHA_NONCE_OFFSET: usize = SALT_OFFSET + SALT_LEN;
 /// Header offset, in bytes, at which the AES-256-GCM-SIV nonce begins.
 pub const AES_GCM_SIV_NONCE_OFFSET: usize = XCHACHA_NONCE_OFFSET + xchacha20_poly1305::NONCE_LEN;
-/// Header size, in bytes, before the key commitment.
+/// Header size, in bytes, before the outer hedged MAC.
 pub const BASE_HEADER_LEN: usize = AES_GCM_SIV_NONCE_OFFSET + aes256_gcm_siv::NONCE_LEN;
-/// Bytes retained from each independent MAC component for key commitment.
-pub const KEY_COMMITMENT_COMPONENT_LEN: usize = 32;
-/// Total bytes in the two-component key commitment.
-pub const KEY_COMMITMENT_LEN: usize = 2 * KEY_COMMITMENT_COMPONENT_LEN;
+/// Total bytes in the untruncated two-component outer hedged MAC (`HMAC-SHA512 || KMAC256`).
+pub const OUTER_MAC_LEN: usize = mac::TAG_LEN;
 /// Total header size, in bytes, preceding the cascade ciphertext.
-pub const HEADER_LEN: usize = BASE_HEADER_LEN + KEY_COMMITMENT_LEN;
+pub const HEADER_LEN: usize = BASE_HEADER_LEN + OUTER_MAC_LEN;
 const ENVELOPE_OVERHEAD_LEN: usize = HEADER_LEN + CASCADE_TAG_OVERHEAD_LEN;
 const FIXED_OVERHEAD_LEN: usize = ENVELOPE_OVERHEAD_LEN + TRUE_LENGTH_FIELD_LEN;
-/// Smallest byte length any well-formed envelope can have.
+/// Smallest byte length that any well-formed envelope can have.
 pub const MIN_ENVELOPE_LEN: usize = round_up_to_padme_len(FIXED_OVERHEAD_LEN);
 
 /// Maximum envelope size accepted by decryption.
@@ -110,14 +111,10 @@ pub(crate) fn decrypt_with_key_match(
 	validate_envelope_size(envelope)?;
 	let parsed = ParsedEnvelope::parse(envelope)?;
 	validate_decrypt_associated_data_len(input.associated_data.len())?;
-	let associated_data_for_layers = build_layer_associated_data(LayerAssociatedDataInput {
-		header: parsed.header,
-		associated_data: input.associated_data,
-	})?;
 
 	let mut decrypted = None;
 	for (index, key) in keyset.latest_first_keys().iter().enumerate() {
-		match decrypt_parsed_with_key(parsed, &associated_data_for_layers, key) {
+		match decrypt_parsed_with_key(parsed, input.associated_data, key) {
 			Ok(plaintext) if decrypted.is_none() => {
 				decrypted = Some((plaintext, KeyMatch { index }));
 			}
@@ -171,10 +168,8 @@ pub fn encrypt_with_key_and_fill(
 	let mut aes_gcm_siv_nonce = [0_u8; aes256_gcm_siv::NONCE_LEN];
 	fill_random_bytes_with_source(&mut aes_gcm_siv_nonce, &mut random_fill_fn)?;
 	let base_header = build_base_header(&salt, &xchacha_nonce, &aes_gcm_siv_nonce);
-	let commitment = key_commitment_for_base_header(key, &base_header);
-	let header = build_header(&base_header, &commitment);
 	let associated_data_for_layers = build_layer_associated_data(LayerAssociatedDataInput {
-		header: &header,
+		base_header: &base_header,
 		associated_data,
 	})?;
 	let keys = derive_envelope_keys(key, &salt);
@@ -202,6 +197,9 @@ pub fn encrypt_with_key_and_fill(
 	drop(inner_ciphertext);
 	drop(keys);
 	drop(associated_data_for_layers);
+
+	let outer_mac = outer_mac_for_envelope(key, &base_header, associated_data, &ciphertext);
+	let header = build_header(&base_header, &outer_mac);
 	let mut envelope = allocate_byte_buffer(header.len() + ciphertext.len())?;
 	envelope.extend_from_slice(&header);
 	envelope.extend_from_slice(&ciphertext);
@@ -212,21 +210,29 @@ pub fn encrypt_with_key_and_fill(
 
 fn decrypt_parsed_with_key(
 	parsed: ParsedEnvelope<'_>,
-	associated_data_for_layers: &[u8],
+	associated_data: &[u8],
 	key: &Key32,
 ) -> Result<SecretBytes, DecryptError> {
-	let expected_commitment =
-		Zeroizing::new(key_commitment_for_base_header(key, parsed.base_header));
-	if !bool::from(expected_commitment.as_slice().ct_eq(parsed.commitment)) {
+	let expected_outer_mac = Zeroizing::new(outer_mac_for_envelope(
+		key,
+		parsed.base_header,
+		associated_data,
+		parsed.ciphertext,
+	));
+	if !bool::from(expected_outer_mac.as_slice().ct_eq(parsed.outer_mac)) {
 		return Err(DecryptError::DecryptionFailed);
 	}
-	drop(expected_commitment);
+	drop(expected_outer_mac);
+	let associated_data_for_layers = build_layer_associated_data(LayerAssociatedDataInput {
+		base_header: parsed.base_header,
+		associated_data,
+	})?;
 	let keys = derive_envelope_keys(key, parsed.salt);
 	let inner_ciphertext = aes256_gcm_siv::decrypt(
 		&keys.aes_gcm_siv,
 		aes256_gcm_siv::DecryptInput {
 			nonce: parsed.aes_gcm_siv_nonce,
-			associated_data: associated_data_for_layers,
+			associated_data: &associated_data_for_layers,
 			ciphertext: parsed.ciphertext,
 		},
 	)
@@ -235,7 +241,7 @@ fn decrypt_parsed_with_key(
 		&keys.xchacha,
 		xchacha20_poly1305::DecryptInput {
 			nonce: parsed.xchacha_nonce,
-			associated_data: associated_data_for_layers,
+			associated_data: &associated_data_for_layers,
 			ciphertext: inner_ciphertext.expose_secret(),
 		},
 	)
@@ -280,35 +286,35 @@ fn derive_envelope_keys(key: &Key32, salt: &[u8; SALT_LEN]) -> EnvelopeKeys {
 		)
 	};
 	EnvelopeKeys {
-		xchacha: derive(CRYPTO_ENVELOPE_V2_XCHACHA_PURPOSE),
-		aes_gcm_siv: derive(CRYPTO_ENVELOPE_V2_AES_GCM_SIV_PURPOSE),
+		xchacha: derive(CRYPTO_ENVELOPE_V3_XCHACHA_PURPOSE),
+		aes_gcm_siv: derive(CRYPTO_ENVELOPE_V3_AES_GCM_SIV_PURPOSE),
 	}
 }
 
-fn key_commitment_for_base_header(
+fn outer_mac_for_envelope(
 	key: &Key32,
 	base_header: &[u8; BASE_HEADER_LEN],
-) -> [u8; KEY_COMMITMENT_LEN] {
-	let commitment_key = key_derivation::derive_key(
+	associated_data: &[u8],
+	ciphertext: &[u8],
+) -> [u8; OUTER_MAC_LEN] {
+	let outer_mac_key = key_derivation::derive_key(
 		key,
 		key_derivation::Context {
 			salt: &base_header[SALT_OFFSET..XCHACHA_NONCE_OFFSET],
-			purpose: CRYPTO_ENVELOPE_V2_KEY_COMMITMENT_PURPOSE,
+			purpose: CRYPTO_ENVELOPE_V3_OUTER_MAC_PURPOSE,
 			fields: &[],
 		},
 	);
-	let mut tag = Zeroizing::new([0_u8; mac::TAG_LEN]);
-	mac::authenticate_fields_with_key_into(&commitment_key, &[base_header], &mut tag);
-	let mut commitment = [0; KEY_COMMITMENT_LEN];
-	commitment[..KEY_COMMITMENT_COMPONENT_LEN]
-		.copy_from_slice(&tag[..KEY_COMMITMENT_COMPONENT_LEN]);
-	commitment[KEY_COMMITMENT_COMPONENT_LEN..].copy_from_slice(
-		&tag[mac::COMPONENT_TAG_LEN..mac::COMPONENT_TAG_LEN + KEY_COMMITMENT_COMPONENT_LEN],
+	let mut tag = [0_u8; OUTER_MAC_LEN];
+	mac::authenticate_fields_with_key_into(
+		&outer_mac_key,
+		&[base_header, associated_data, ciphertext],
+		&mut tag,
 	);
-	commitment
+	tag
 }
 
-/// Assembles the fixed header fields that the key commitment binds.
+/// Assembles the fixed base header fields authenticated by both AEADs and the outer MAC.
 pub fn build_base_header(
 	salt: &[u8; SALT_LEN],
 	xchacha_nonce: &[u8; xchacha20_poly1305::NONCE_LEN],
@@ -317,35 +323,35 @@ pub fn build_base_header(
 	let mut header = [0_u8; BASE_HEADER_LEN];
 	header[..MAGIC.len()].copy_from_slice(MAGIC);
 	header[MAGIC.len()] = VERSION;
-	header[MAGIC.len() + 1] = SUITE_V2;
+	header[MAGIC.len() + 1] = SUITE_V3;
 	header[SALT_OFFSET..XCHACHA_NONCE_OFFSET].copy_from_slice(salt);
 	header[XCHACHA_NONCE_OFFSET..AES_GCM_SIV_NONCE_OFFSET].copy_from_slice(xchacha_nonce);
 	header[AES_GCM_SIV_NONCE_OFFSET..BASE_HEADER_LEN].copy_from_slice(aes_gcm_siv_nonce);
 	header
 }
 
-/// Appends the commitment to the fixed header fields.
+/// Appends the full 128-byte outer hedged MAC to the fixed base header fields.
 pub fn build_header(
 	base_header: &[u8; BASE_HEADER_LEN],
-	commitment: &[u8; KEY_COMMITMENT_LEN],
+	outer_mac: &[u8; OUTER_MAC_LEN],
 ) -> [u8; HEADER_LEN] {
 	let mut header = [0; HEADER_LEN];
 	header[..BASE_HEADER_LEN].copy_from_slice(base_header);
-	header[BASE_HEADER_LEN..].copy_from_slice(commitment);
+	header[BASE_HEADER_LEN..].copy_from_slice(outer_mac);
 	header
 }
 
 /// The inputs of [`build_layer_associated_data`].
 #[derive(Clone, Copy)]
 pub struct LayerAssociatedDataInput<'a> {
-	/// The complete envelope header, including the key commitment.
-	pub header: &'a [u8],
+	/// The 74-byte base header preceding the outer hedged MAC.
+	pub base_header: &'a [u8],
 	/// The caller associated data.
 	pub associated_data: &'a [u8],
 }
 
-/// Concatenates the header and caller associated data into the byte string
-/// both cascade layers authenticate.
+/// Concatenates the base header and caller associated data into the byte string
+/// that both cascade AEAD layers authenticate.
 ///
 /// The caller checks `associated_data` against [`MAX_ASSOCIATED_DATA_LEN`]
 /// first.
@@ -353,12 +359,12 @@ pub fn build_layer_associated_data(
 	input: LayerAssociatedDataInput<'_>,
 ) -> Result<Vec<u8>, AllocationFailedError> {
 	let total_len = input
-		.header
+		.base_header
 		.len()
 		.checked_add(input.associated_data.len())
 		.ok_or(AllocationFailedError)?;
 	let mut combined = allocate_byte_buffer(total_len)?;
-	combined.extend_from_slice(input.header);
+	combined.extend_from_slice(input.base_header);
 	combined.extend_from_slice(input.associated_data);
 	Ok(combined)
 }
@@ -366,11 +372,11 @@ pub fn build_layer_associated_data(
 /// Returns the exact envelope length in bytes for a plaintext length, or `None`
 /// when the plaintext length exceeds [`MAX_PLAINTEXT_LEN`].
 ///
-/// The length includes the encrypted length field, padding, public header, and
-/// authentication tags. Subtract `plaintext_len` from the result to obtain the
-/// complete size overhead. Associated data and the keyset purpose are not stored
-/// in the envelope and do not affect its length. This calculation allocates
-/// nothing and does not encrypt or validate associated data.
+/// The length includes the encrypted length field, padding, public header, outer
+/// hedged MAC, and AEAD authentication tags. Subtract `plaintext_len` from the
+/// result to obtain the complete size overhead. Associated data and the keyset
+/// purpose are not stored in the envelope and do not affect its length. This
+/// calculation allocates nothing and does not encrypt or validate associated data.
 pub const fn envelope_len_for_plaintext_len(plaintext_len: usize) -> Option<usize> {
 	if plaintext_len > MAX_PLAINTEXT_LEN {
 		return None;
@@ -412,7 +418,7 @@ const fn round_up_to_padme_len(unpadded_envelope_len: usize) -> usize {
 	(unpadded_envelope_len + multiple - 1) & !(multiple - 1)
 }
 
-/// Returns the padding-bucket size a plaintext of the given length occupies,
+/// Returns the padding-bucket size that a plaintext of the given length occupies,
 /// or `None` when `plaintext_len` exceeds [`MAX_PLAINTEXT_LEN`].
 pub fn padded_payload_len_for_plaintext_len(plaintext_len: usize) -> Option<usize> {
 	envelope_len_for_plaintext_len(plaintext_len)
@@ -488,7 +494,7 @@ pub(crate) fn validate_prefix(prefix: &[u8; SALT_OFFSET]) -> Result<(), DecryptE
 		return Err(DecryptError::UnsupportedVersion { version });
 	}
 	let suite = prefix[MAGIC.len() + 1];
-	if suite != SUITE_V2 {
+	if suite != SUITE_V3 {
 		return Err(DecryptError::UnsupportedSuite { suite });
 	}
 	Ok(())
@@ -496,13 +502,12 @@ pub(crate) fn validate_prefix(prefix: &[u8; SALT_OFFSET]) -> Result<(), DecryptE
 
 #[derive(Clone, Copy)]
 struct ParsedEnvelope<'a> {
-	header: &'a [u8],
 	base_header: &'a [u8; BASE_HEADER_LEN],
 	salt: &'a [u8; SALT_LEN],
 	xchacha_nonce: &'a [u8; xchacha20_poly1305::NONCE_LEN],
 	aes_gcm_siv_nonce: &'a [u8; aes256_gcm_siv::NONCE_LEN],
 	ciphertext: &'a [u8],
-	commitment: &'a [u8; KEY_COMMITMENT_LEN],
+	outer_mac: &'a [u8; OUTER_MAC_LEN],
 }
 
 impl<'a> ParsedEnvelope<'a> {
@@ -528,7 +533,6 @@ impl<'a> ParsedEnvelope<'a> {
 		}
 
 		Ok(Self {
-			header: &envelope[..HEADER_LEN],
 			base_header: envelope[..BASE_HEADER_LEN]
 				.try_into()
 				.expect("the parsed base header has a fixed size"),
@@ -542,9 +546,9 @@ impl<'a> ParsedEnvelope<'a> {
 				.try_into()
 				.expect("the parsed AES-256-GCM-SIV nonce has a fixed size"),
 			ciphertext: &envelope[HEADER_LEN..],
-			commitment: envelope[BASE_HEADER_LEN..HEADER_LEN]
+			outer_mac: envelope[BASE_HEADER_LEN..HEADER_LEN]
 				.try_into()
-				.expect("the parsed commitment has a fixed size"),
+				.expect("the parsed outer MAC has a fixed size"),
 		})
 	}
 }

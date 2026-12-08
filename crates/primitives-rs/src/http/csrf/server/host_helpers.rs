@@ -76,6 +76,7 @@ fn parse_loopback_authority(
 	if (!port_suffix.is_empty() && !port_suffix.starts_with(':'))
 		|| port_suffix == ":"
 		|| (!port_suffix.is_empty() && authority.port_u16().is_none())
+		|| authority.port_u16() == Some(0)
 	{
 		return Err(Error::DevModeInvalidRequestAuthority { label });
 	}

@@ -19,6 +19,11 @@ import {
 	listStylesheetBundles,
 	prepareStylesheets,
 } from "../dom/stylesheets.ts";
+import type { AnyPatternMatch } from "../protocol/generated-types.ts";
+import {
+	checkOnlyClientOnlySearchChanged,
+	mergeSearchInput,
+} from "../protocol/search.ts";
 import { getActiveCandidate, transitionNav } from "./candidate-slot.ts";
 import { retainClientOutputs } from "./client-output-resources.ts";
 import type { HistoryEntryWrite } from "./commit.ts";
@@ -84,7 +89,7 @@ import {
 } from "./runtime.ts";
 import { getCoreState, patchState, updateState } from "./state.ts";
 import {
-	checkJavascriptUrl,
+	checkAllowedNavProtocol,
 	checkNavigableOrigin,
 	readDestination,
 	resolveHttpRedirectUrl,
@@ -408,38 +413,6 @@ function checkSameDestination(input: {
 	return readDestination(input.left) === readDestination(input.right);
 }
 
-/**
- * Checks whether two same-pathname URLs differ exclusively in query parameters
- * that the committed frame explicitly declared as client-only.
- */
-function checkOnlyClientOnlySearchChanged(input: {
-	readonly currentUrl: URL;
-	readonly nextUrl: URL;
-	readonly clientOnlyKeys: ReadonlySet<string>;
-}): boolean {
-	if (
-		input.clientOnlyKeys.size === 0 ||
-		input.currentUrl.pathname !== input.nextUrl.pathname
-	) {
-		return false;
-	}
-	const allKeys = new Set<string>([
-		...input.currentUrl.searchParams.keys(),
-		...input.nextUrl.searchParams.keys(),
-	]);
-	for (const key of allKeys) {
-		const leftValues = input.currentUrl.searchParams.getAll(key);
-		const rightValues = input.nextUrl.searchParams.getAll(key);
-		const sameValues =
-			leftValues.length === rightValues.length &&
-			leftValues.every((value, index) => value === rightValues[index]);
-		if (!sameValues && !input.clientOnlyKeys.has(key)) {
-			return false;
-		}
-	}
-	return true;
-}
-
 function checkLocalNavigationEligible(input: {
 	readonly frame: CommittedFrame;
 	readonly url: URL;
@@ -454,7 +427,7 @@ function checkLocalNavigationEligible(input: {
 		checkOnlyClientOnlySearchChanged({
 			currentUrl,
 			nextUrl: input.url,
-			clientOnlyKeys: input.frame.clientOnlySearchParams,
+			clientOnlySearchShapes: input.frame.clientOnlySearchShapes,
 		})
 	);
 }
@@ -536,8 +509,8 @@ export function startNav(
 		);
 	}
 	const url = parsed.success;
-	if (checkJavascriptUrl(url)) {
-		const msg = "navigate does not accept a javascript: URL.";
+	if (!checkAllowedNavProtocol(url)) {
+		const msg = `navigate does not accept a ${url.protocol} URL.`;
 		return Effect.fail(
 			new NavError({ stage: "target", msg, cause: new Error(msg) }),
 		);
@@ -717,7 +690,7 @@ function commitToCommittedDestination(
 		checkOnlyClientOnlySearchChanged({
 			currentUrl,
 			nextUrl: url,
-			clientOnlyKeys: frame.clientOnlySearchParams,
+			clientOnlySearchShapes: frame.clientOnlySearchShapes,
 		});
 	const isUnchanged =
 		role.kind === "push" &&
@@ -757,8 +730,32 @@ function commitToCommittedDestination(
 		kind: "committed",
 		href: intent.href,
 	});
+	const prepared = isClientOnlySearchUpdate
+		? {
+				...frame,
+				entries: frame.entries.map((entry, index) => {
+					const record = frame.records[index];
+					if (record?.clientOnlySearchShape === undefined) {
+						return entry;
+					}
+					const nextInput = mergeSearchInput({
+						serverInput: record.searchInput,
+						clientOnlySearchShape: record.clientOnlySearchShape,
+						params: url.searchParams,
+					});
+					return {
+						...entry,
+						input: nextInput,
+						match: {
+							...entry.match,
+							input: nextInput,
+						} as AnyPatternMatch,
+					};
+				}),
+			}
+		: frame;
 	const committed = commitFrame(ctx, {
-		prepared: frame,
+		prepared,
 		href: intent.href,
 		historyState: intent.historyState,
 		reason: selectCommitReason(role),
@@ -1255,6 +1252,12 @@ function acceptPrepared(
 			next: previewPage({
 				prepared,
 				href: candidate.intent.href,
+				historyEntryKey:
+					candidate.role.kind === "push"
+						? undefined
+						: candidate.role.kind === "replace"
+							? getCoreState(ctx).frame?.entryKey
+							: candidate.role.arrived.entryKey,
 				historyState: candidate.intent.historyState,
 				reason,
 			}),

@@ -217,7 +217,7 @@ pub(crate) use error::{
 };
 pub use error::{
 	DatabaseError, LiteralEncodingError, PortableQueryBindError, PortableQueryTemplateError,
-	ProtocolError, RetryClassification, SchemaError, TransactionPhase,
+	ProtocolError, RetryClassification, SchemaError, TransactionError, TransactionPhase,
 };
 pub(crate) use identifier::pg_table_name_set_contains_duplicate;
 #[cfg(test)]

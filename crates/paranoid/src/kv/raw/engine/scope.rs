@@ -351,6 +351,21 @@ impl<'a> PgNativeRawScope<'a> {
 		)
 		.await
 	}
+	/// Deletes any stored value (live or expired) with writer access and returns whether a value
+	/// was stored.
+	pub(in crate::kv) async fn delete(
+		&self,
+		database: impl WriteDatabase,
+		key: &RecordKey,
+	) -> Result<bool, NativeRawKvError<Infallible>> {
+		self.write_header(
+			database,
+			key,
+			crate::contract::constants::KV_NATIVE_SCOPE_DELETE_LABEL,
+			async |component, lock| component.delete(lock).await.map_err(mutation_error),
+		)
+		.await
+	}
 	/// Deletes a live value with writer access; a missing or expired value is an identified error.
 	pub(in crate::kv) async fn delete_live(
 		&self,

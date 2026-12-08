@@ -1,6 +1,5 @@
 //! Exact scalar Fleet placement without schema, participant or mutation authority.
 
-use primitives_rs::crypto::algorithms::blake3;
 use std::{borrow::Cow, fmt};
 
 use serde::{Deserialize, Serialize};

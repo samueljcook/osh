@@ -38,12 +38,7 @@ impl PgRuntime {
 				settings: fields.settings,
 			})
 			.map_err(PgThrottler::construction_error)?;
-		PgThrottler::from_native(
-			handle,
-			fields.probe_heartbeat,
-			self.holder_prefix.clone(),
-			fields.acquire_retry_interval,
-		)
+		PgThrottler::from_native(handle, fields.probe_heartbeat, self.holder_prefix.clone())
 	}
 
 	/// A retained handle authenticates current installed policy and use at each operation.

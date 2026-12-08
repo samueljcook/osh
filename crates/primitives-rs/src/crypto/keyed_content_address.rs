@@ -71,7 +71,16 @@ impl Address {
 	/// Computes the version 1 address under an explicit, stable addressing key.
 	pub fn new(addressing_key: &Key32, input: Input<'_>) -> Self {
 		let mut bytes = [0_u8; ENCODED_LEN];
-		bytes[0] = VERSION;
+		Self::fill_with_key(addressing_key, input, &mut bytes);
+		Self(bytes)
+	}
+
+	fn fill_with_key(
+		addressing_key: &Key32,
+		input: Input<'_>,
+		destination: &mut [u8; ENCODED_LEN],
+	) {
+		destination[0] = VERSION;
 		key_derivation::derive_into(
 			addressing_key,
 			key_derivation::Context {
@@ -79,10 +88,9 @@ impl Address {
 				purpose: crate::contract::CRYPTO_KEYED_CONTENT_ADDRESS_V1_PURPOSE,
 				fields: &[input.context, input.content],
 			},
-			&mut bytes[1..],
+			&mut destination[1..],
 		)
 		.expect("64 bytes fit the derivation limit");
-		Self(bytes)
 	}
 
 	/// Parses the exact versioned representation without allocating.
@@ -107,7 +115,8 @@ impl Address {
 		addressing_key: &Key32,
 		input: Input<'_>,
 	) -> Result<(), VerificationError> {
-		let expected = Zeroizing::new(Self::new(addressing_key, input).0);
+		let mut expected = Zeroizing::new([0_u8; ENCODED_LEN]);
+		Self::fill_with_key(addressing_key, input, &mut expected);
 		if self.0.ct_eq(expected.as_slice()).into() {
 			Ok(())
 		} else {

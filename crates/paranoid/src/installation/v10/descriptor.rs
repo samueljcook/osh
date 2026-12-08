@@ -8,7 +8,6 @@ use super::{
 };
 use crate::db::{PgIdentifier, PgSchemaName, WriteTx};
 use crate::fleet::RootKey;
-use primitives_rs::crypto::algorithms::blake3;
 
 const DESCRIPTOR_VERSION: u32 = 1;
 

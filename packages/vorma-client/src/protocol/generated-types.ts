@@ -20,6 +20,9 @@ type DynamicParamPrefix = (typeof PATTERN_PROTOCOL)["dynamicParamPrefix"];
 type SplatSegment = (typeof PATTERN_PROTOCOL)["splatSegment"];
 type IndexSegment = (typeof PATTERN_PROTOCOL)["indexSegment"];
 
+/** Reserved wire identity for an application's dedicated in-layout not-found view. */
+export type NotFoundViewPattern = (typeof PATTERN_PROTOCOL)["notFoundPattern"];
+
 /** Augmented by the build's generated file. */
 // oxlint-disable-next-line typescript/no-empty-object-type
 export interface VormaGeneratedTypes {}
@@ -214,14 +217,110 @@ export type ViewDeclaredErrorOf<Pattern extends ViewPattern> = {
 		: never;
 }[Pattern];
 
-/** The declared errors of a page's immediate children's loaders. */
-export type ViewChildDeclaredErrorOf<Pattern extends ViewPattern> = {
-	[Each in Pattern]: ViewContracts[Each] extends {
-		readonly childPatterns: infer Children extends ViewPattern;
+type UntypedNotFoundView = {
+	/** Server loader output of the not-found view. */
+	readonly output: any;
+	/** Client loader contract of the not-found view. */
+	readonly clientLoader: { readonly success: any };
+	/** Declared server loader error of the not-found view. */
+	readonly error: any;
+};
+
+/** Generated contract for the dedicated in-layout not-found view, falling back to untyped before the first build. */
+export type NotFoundViewContract = VormaGeneratedTypes extends {
+	readonly views: unknown;
+}
+	? VormaGeneratedTypes extends {
+			readonly notFoundView: infer Contract;
+		}
+		? Contract
+		: never
+	: UntypedNotFoundView;
+
+/** Server loader output of the dedicated not-found view; `undefined` when it has no server loader. */
+export type NotFoundViewServerOutput = NotFoundViewContract extends {
+	readonly output: infer Output;
+}
+	? Output
+	: undefined;
+
+/** Client loader output of the dedicated not-found view; `undefined` when it has no client loader. */
+export type NotFoundViewClientOutput = NotFoundViewContract extends {
+	readonly clientLoader: { readonly success: infer Success };
+}
+	? Success
+	: undefined;
+
+/** Declared error type of the dedicated not-found view's server loader, or `never` when none is declared. */
+export type NotFoundViewDeclaredError = NotFoundViewContract extends {
+	readonly error: infer DeclaredError;
+}
+	? DeclaredError
+	: never;
+
+/** Pattern match entry emitted when the server renders the dedicated in-layout not-found view. */
+export type NotFoundPatternMatch = [NotFoundViewContract] extends [never]
+	? never
+	: {
+			/** Wire pattern identifying the dedicated not-found view. */
+			readonly pattern: NotFoundViewPattern;
+			/** Always empty because the not-found view has no path parameters. */
+			readonly params: Readonly<Record<never, string>>;
+			/** Always empty because the not-found view has no splat segments. */
+			readonly splatValues: ReadonlyArray<string>;
+			/** Always `undefined` because the not-found view declares no typed search input. */
+			readonly input: undefined;
+			/** Server loader output for the not-found view. */
+			readonly serverOutput: NotFoundViewServerOutput;
+			/** Client loader output for the not-found view, when present. */
+			readonly clientOutput: OrUndefined<NotFoundViewClientOutput>;
+		};
+
+type ViewDeclaredErrorInMap<
+	Views,
+	Pattern extends Extract<keyof Views, string>,
+> = {
+	[Each in Pattern]: Views[Each] extends {
+		readonly error: infer DeclaredError;
 	}
-		? ViewDeclaredErrorOf<Children>
+		? DeclaredError
 		: never;
 }[Pattern];
+
+type NotFoundDeclaredErrorInGenerated<Generated> = Generated extends {
+	readonly notFoundView: { readonly error: infer DeclaredError };
+}
+	? DeclaredError
+	: never;
+
+type ViewChildDeclaredErrorInMap<
+	Views,
+	NotFoundError,
+	Pattern extends Extract<keyof Views, string>,
+> = {
+	[Each in Pattern]:
+		| (Views[Each] extends {
+				readonly childPatterns: infer Children extends Extract<
+					keyof Views,
+					string
+				>;
+		  }
+				? ViewDeclaredErrorInMap<Views, Children>
+				: never)
+		| (Each extends "/" ? NotFoundError : never);
+}[Pattern];
+
+/** The declared errors of a page's immediate children's loaders. */
+export type ViewChildDeclaredErrorOf<Pattern extends ViewPattern> =
+	VormaGeneratedTypes extends { readonly views: infer Views }
+		? Pattern extends Extract<keyof Views, string>
+			? ViewChildDeclaredErrorInMap<
+					Views,
+					NotFoundDeclaredErrorInGenerated<VormaGeneratedTypes>,
+					Pattern
+				>
+			: never
+		: any;
 
 /** One page's facts as a view or the state reads them. */
 export type PatternMatch<Pattern extends ViewPattern = ViewPattern> = {
@@ -239,10 +338,12 @@ export type PatternMatch<Pattern extends ViewPattern = ViewPattern> = {
 	readonly clientOutput: OrUndefined<ViewClientOutputOf<Pattern>>;
 };
 
-/** Discriminated union of `PatternMatch` across every route pattern declared in the application. */
-export type AnyPatternMatch = {
-	[Pattern in ViewPattern]: PatternMatch<Pattern>;
-}[ViewPattern];
+/** Discriminated union of `PatternMatch` across every route pattern declared in the application (plus the dedicated not-found view when declared). */
+export type AnyPatternMatch =
+	| {
+			[Pattern in ViewPattern]: PatternMatch<Pattern>;
+	  }[ViewPattern]
+	| NotFoundPatternMatch;
 
 /** A page given by one of the application's patterns, with its params, splat values, search input, and hash. */
 export type PageTarget<Pattern extends ViewPattern = ViewPattern> =

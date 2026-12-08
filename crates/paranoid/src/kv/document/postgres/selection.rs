@@ -15,6 +15,7 @@ use crate::kv::document::query::{
 use crate::records::{IndexScalar, RecordIdentity, RecordKey, StateTimestampMicros, StoredRecord};
 
 use super::index::{PgDocumentIndexError, PgDocumentIndexProjectionError, PgDocumentQueryBinding};
+use super::projection_sql::SelectionBind;
 use crate::db::bytea::Bytea;
 use crate::db::{
 	AuditedSql, AuditedSqlBuilder, DatabaseError, DatabaseOperationKind, Tx,
@@ -157,7 +158,7 @@ pub(in crate::kv) async fn select_opaque<T, C, P>(
 	tx: &mut Tx<'_>,
 	request: &PgDocumentSelectionRequest<'_, '_, '_, '_, T, C, P>,
 ) -> Result<PgPhysicalDocumentSelectionPage, PgPhysicalDocumentSelectionError> {
-	let query = build_selection_query(request)?;
+	let (sql, binds) = build_selection_query(request)?;
 	let deadline = Deadline::new_from_base(
 		tokio::time::Instant::now().into_std(),
 		request.statement_wait_timeout,
@@ -168,11 +169,19 @@ pub(in crate::kv) async fn select_opaque<T, C, P>(
 	tx.record_database_operation(
 		DatabaseOperationKind::FetchAll,
 		SELECT_LABEL,
-		Some(query.as_str()),
+		Some(sql.as_str()),
 	);
+	let mut portable = owned_portable_query_as::<SelectionRow>(sql);
+	for bind in binds {
+		portable = match bind {
+			SelectionBind::Bool(value) => portable.bind_validated(value),
+			SelectionBind::Int64(value) => portable.bind_validated(value),
+			SelectionBind::Bytes(value) => portable.bind_validated(value),
+		};
+	}
 	let fetched = tokio::time::timeout_at(
 		tokio::time::Instant::from_std(deadline.instant()),
-		owned_portable_query_as::<SelectionRow>(query).fetch_all(tx.inner.as_mut()),
+		portable.fetch_all(tx.inner.as_mut()),
 	)
 	.await
 	.map_err(|_| PgPhysicalDocumentSelectionError::StatementWaitElapsed)?;
@@ -183,13 +192,14 @@ pub(in crate::kv) async fn select_opaque<T, C, P>(
 	Ok(page)
 }
 
-fn build_selection_query<T, C, P>(
-	request: &PgDocumentSelectionRequest<'_, '_, '_, '_, T, C, P>,
-) -> Result<AuditedSql, PgPhysicalDocumentSelectionError> {
+fn build_selection_query<'r, T, C, P>(
+	request: &'r PgDocumentSelectionRequest<'r, '_, '_, '_, T, C, P>,
+) -> Result<(AuditedSql, Vec<SelectionBind<'r>>), PgPhysicalDocumentSelectionError> {
 	let binding = request.binding;
 	let query = request.query;
 	binding.require_query(query)?;
 	let mut sql = AuditedSqlBuilder::new();
+	let mut binds = Vec::new();
 	sql.push_text("WITH observation AS MATERIALIZED (SELECT ");
 	sql.push_text(crate::contract::constants::PG_CLOCK_TIMESTAMP_UNIX_MICROS_SQL);
 	sql.push_text(
@@ -210,7 +220,7 @@ fn build_selection_query<T, C, P>(
 		sql.push_text(" AND ");
 		binding.append_field_expression(field_index, &mut sql)?;
 		sql.push_text(" OPERATOR(pg_catalog.=) ");
-		binding.append_field_literal(field_index, value, &mut sql)?;
+		binding.append_field_parameter(field_index, value, &mut sql, &mut binds)?;
 	}
 	if let Some(range) = query.range() {
 		let field_index = query.equality_prefix().len();
@@ -234,7 +244,7 @@ fn build_selection_query<T, C, P>(
 			sql.push_text(" AND ");
 			binding.append_field_expression(field_index, &mut sql)?;
 			sql.push_text(operator);
-			binding.append_field_literal(field_index, value, &mut sql)?;
+			binding.append_field_parameter(field_index, value, &mut sql, &mut binds)?;
 		}
 	}
 	if let Some(cursor) = query.cursor() {
@@ -259,10 +269,12 @@ fn build_selection_query<T, C, P>(
 			sql.push_text("ROW(");
 		}
 		for (field_index, value) in cursor.values().iter().enumerate() {
-			binding.append_field_literal(field_index, value, &mut sql)?;
+			binding.append_field_parameter(field_index, value, &mut sql, &mut binds)?;
 			sql.push_text(", ");
 		}
-		sql.push_argument(cursor.key().as_bytes());
+		let key_param_index = binds.len() + 1;
+		sql.push_parameter(key_param_index);
+		binds.push(SelectionBind::Bytes(cursor.key().as_bytes()));
 		if compound {
 			sql.push_text(")");
 		}
@@ -270,10 +282,12 @@ fn build_selection_query<T, C, P>(
 	sql.push_text(" ORDER BY ");
 	append_order(binding, query.direction(), &mut sql)?;
 	sql.push_text(" LIMIT ");
-	sql.push_argument(&i64::from(query.limit().get()));
+	let limit_param_index = binds.len() + 1;
+	sql.push_parameter(limit_param_index);
+	binds.push(SelectionBind::Int64(i64::from(query.limit().get())));
 	sql.push_text(") selected ON true ORDER BY ");
 	append_order(binding, query.direction(), &mut sql)?;
-	Ok(sql.finish())
+	Ok((sql.finish(), binds))
 }
 
 fn append_order<T, C, P>(

@@ -55,11 +55,13 @@ export type BeforeLeaveDecision =
 export function previewPage(input: {
 	readonly prepared: PreparedPage;
 	readonly href: string;
+	readonly historyEntryKey: string | undefined;
 	readonly historyState: unknown;
 	readonly reason: CommitReason;
 }): PageState {
 	return {
 		href: input.href,
+		historyEntryKey: input.historyEntryKey,
 		historyState: input.historyState,
 		matches: input.prepared.entries.map((entry) => entry.match),
 		error: input.prepared.error?.error,

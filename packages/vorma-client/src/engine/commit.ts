@@ -18,6 +18,7 @@ import { applyScroll } from "../dom/scroll.ts";
 import type { StylesheetsPlan } from "../dom/stylesheets.ts";
 import { applyStylesheetsPlan, planStylesheets } from "../dom/stylesheets.ts";
 import type { AnyPatternMatch } from "../protocol/generated-types.ts";
+import type { SearchObjectShape } from "../protocol/search.ts";
 import type { DocumentAttrs } from "../protocol/wire.ts";
 import { createRandomId } from "../random-id.ts";
 import { retainClientOutputs } from "./client-output-resources.ts";
@@ -343,10 +344,10 @@ export function commitFrame(
 			? routeEntry
 			: reuseEntry({ previous: earlier, next: routeEntry });
 	});
-	const clientOnlySearchParams = new Set<string>();
+	const clientOnlySearchShapes: Array<SearchObjectShape> = [];
 	for (const record of prepared.records) {
-		for (const key of record.clientOnlySearchParams) {
-			clientOnlySearchParams.add(key);
+		if (record.clientOnlySearchShape !== undefined) {
+			clientOnlySearchShapes.push(record.clientOnlySearchShape);
 		}
 	}
 	const takesBrowserEntry =
@@ -364,7 +365,7 @@ export function commitFrame(
 		entryNavigationIndex: entry.navigationIndex,
 		entries,
 		commitReason: input.reason,
-		clientOnlySearchParams,
+		clientOnlySearchShapes,
 		scrollIntent: input.scrollIntent,
 	};
 	type PublicationState =

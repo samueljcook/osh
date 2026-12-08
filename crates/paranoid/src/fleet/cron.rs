@@ -10,7 +10,8 @@ use tokio::time::{Instant, sleep, sleep_until};
 use crate::db::Database;
 use crate::fleet::lease::PgNativeLease;
 use crate::fleet::lease::handle::{
-	PgLeaseKeyError, PgLeaseRelease, PgLeaseRunError, PgLeaseRunOptions, PgLeaseTaskCtx,
+	PgLeaseAcquireWaitOptions, PgLeaseKeyError, PgLeaseRelease, PgLeaseRunError, PgLeaseRunOptions,
+	PgLeaseTaskCtx,
 };
 use crate::fleet::lease::owned_driver::acquire::{
 	NativeLeaseAcquireError, NativeLeaseAcquireFields, NativeLeaseAcquisition,
@@ -35,6 +36,8 @@ pub struct PgCronFields {
 	pub interval: Duration,
 	/// The lease options of the cron's leadership.
 	pub lease_options: PgLeaseRunOptions,
+	/// The acquire retry delays while the cron waits for leadership.
+	pub acquire_wait_options: PgLeaseAcquireWaitOptions,
 }
 
 /// One cron of the runtime's installation: a task that runs periodically on whichever process
@@ -49,6 +52,7 @@ pub struct PgCron {
 	native: PgNativeLease,
 	holder_prefix: HolderPrefix,
 	lease_options: PgLeaseRunOptions,
+	acquire_wait_options: PgLeaseAcquireWaitOptions,
 	close_wait: NativeLeaseCloseWait,
 }
 
@@ -71,6 +75,7 @@ impl PgCron {
 			native,
 			holder_prefix,
 			lease_options: fields.lease_options,
+			acquire_wait_options: fields.acquire_wait_options,
 			close_wait,
 		})
 	}
@@ -138,7 +143,9 @@ impl PgCron {
 				() = &mut stop_signal => return Ok(()),
 				acquired = self.native.acquire_owned(NativeLeaseAcquireFields {
 					options: &owner,
-					acquisition: NativeLeaseAcquisitionChoice::Waiting(self.lease_options.waiting),
+					acquisition: NativeLeaseAcquisitionChoice::Waiting(
+						self.acquire_wait_options.waiting,
+					),
 				}) => acquired,
 			};
 			match acquired {
@@ -172,7 +179,7 @@ impl PgCron {
 				}
 			}
 			let delay = generate_jittered_acquire_retry_delay(
-				self.lease_options.waiting.acquire_retry_interval,
+				self.acquire_wait_options.waiting.acquire_retry_interval,
 			)
 			.map_err(PgCronRunError::Randomness)?;
 			tokio::select! {

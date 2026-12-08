@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 import type { RedirectStatus } from "../protocol/contract.ts";
-import { HTTP_PROTOCOL } from "../protocol/contract.ts";
+import { HTTP_PROTOCOL, PATTERN_PROTOCOL } from "../protocol/contract.ts";
 import type { NavPayload } from "../protocol/wire.ts";
 import { readNavPayload } from "../protocol/wire.ts";
 import { getBootMetadata } from "./boot-metadata.ts";
@@ -229,9 +229,15 @@ export function readPage(
 				return { kind: "failure", cause: payload.failure };
 			}
 			const failure = payload.success.failure;
+			const isNotFoundPage =
+				failure === undefined &&
+				payload.success.routes.at(-1)?.pattern ===
+					PATTERN_PROTOCOL.notFoundPattern;
 			if (
 				failure === undefined
-					? !response.ok
+					? isNotFoundPage
+						? response.status !== 404
+						: !response.ok
 					: failure.status !== response.status
 			) {
 				return {

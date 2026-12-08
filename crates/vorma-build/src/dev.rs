@@ -969,22 +969,48 @@ async fn start_dev_events_server(
 	let addr: SocketAddr = listener
 		.local_addr()
 		.map_err(|err| BuildError::Dev(format!("failed to read dev events address: {err}")))?;
-	let origin = format!("http://127.0.0.1:{}", addr.port());
+	let sse_port = addr.port();
+	let origin = format!("http://127.0.0.1:{sse_port}");
 	let accept_tx = sender.clone();
 	let handle = tokio::spawn(async move {
 		let mut connections = tokio::task::JoinSet::new();
 		loop {
 			tokio::select! {
 				accepted = listener.accept() => {
-					let Ok((stream, _)) = accepted else { break; };
+					let Ok((mut stream, _)) = accepted else { break; };
+					while connections.try_join_next().is_some() {}
+					if connections.len() >= crate::contract::MAX_DEV_SSE_CONNECTIONS {
+						let _ = stream
+							.write_all(
+								b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+							)
+							.await;
+						continue;
+					}
 					let port = Arc::clone(&app_port);
-					connections.spawn(handle_dev_sse_connection(stream, accept_tx.subscribe(), port));
+					connections.spawn(handle_dev_sse_connection(
+						stream,
+						accept_tx.subscribe(),
+						port,
+						sse_port,
+					));
 				}
 				_ = connections.join_next(), if !connections.is_empty() => {}
 			}
 		}
 	});
 	Ok((origin, sender, AbortOnDropHandle::new(handle)))
+}
+
+fn is_allowed_loopback_host(host: &str, expected_port: u16) -> bool {
+	if expected_port == 0 {
+		return false;
+	}
+	let Some((name, port_str)) = host.rsplit_once(':') else {
+		return false;
+	};
+	(name == "127.0.0.1" || name == "[::1]" || name.eq_ignore_ascii_case("localhost"))
+		&& port_str == expected_port.to_string()
 }
 
 fn is_allowed_loopback_origin(origin: &str, allowed_port: u16) -> bool {
@@ -994,17 +1020,14 @@ fn is_allowed_loopback_origin(origin: &str, allowed_port: u16) -> bool {
 	let Some(rest) = origin.strip_prefix("http://") else {
 		return false;
 	};
-	let Some((host, port_str)) = rest.rsplit_once(':') else {
-		return false;
-	};
-	matches!(host, "127.0.0.1" | "localhost" | "[::1]")
-		&& port_str.parse::<u16>() == Ok(allowed_port)
+	is_allowed_loopback_host(rest, allowed_port)
 }
 
 async fn handle_dev_sse_connection(
 	mut stream: TcpStream,
 	mut rx: broadcast::Receiver<DevEvent>,
 	app_port: Arc<AtomicU16>,
+	sse_port: u16,
 ) -> std::io::Result<()> {
 	let mut req_buf = Vec::with_capacity(512);
 	let mut chunk = [0u8; 512];
@@ -1062,29 +1085,64 @@ async fn handle_dev_sse_connection(
 		return Ok(());
 	}
 
-	let origin = lines
-		.filter_map(|line| line.split_once(':'))
-		.find(|(name, _)| name.eq_ignore_ascii_case("origin"))
-		.map(|(_, value)| value.trim());
-	let allowed_port = app_port.load(Ordering::Acquire);
-	let cors = match origin {
-		Some(origin) if is_allowed_loopback_origin(origin, allowed_port) => {
-			format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n")
-		}
-		Some(_) => {
-			stream
+	let mut host_header: Option<&str> = None;
+	let mut origin_header: Option<&str> = None;
+	for line in lines {
+		let Some((name, value)) = line.split_once(':') else {
+			let _ = stream
 				.write_all(
-					b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+					b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
 				)
-				.await?;
+				.await;
+			return Ok(());
+		};
+		let trimmed = value.trim();
+		if name.eq_ignore_ascii_case("host") {
+			if host_header.replace(trimmed).is_some() {
+				let _ = stream
+					.write_all(
+						b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+					)
+					.await;
+				return Ok(());
+			}
+		} else if name.eq_ignore_ascii_case("origin") && origin_header.replace(trimmed).is_some() {
+			let _ = stream
+				.write_all(
+					b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+				)
+				.await;
 			return Ok(());
 		}
-		None => String::new(),
+	}
+	let Some(host) = host_header else {
+		let _ = stream
+			.write_all(
+				b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+			)
+			.await;
+		return Ok(());
 	};
+	if !is_allowed_loopback_host(host, sse_port) {
+		stream
+			.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			.await?;
+		return Ok(());
+	}
+	let allowed_port = app_port.load(Ordering::Acquire);
+	let Some(origin) =
+		origin_header.filter(|origin| is_allowed_loopback_origin(origin, allowed_port))
+	else {
+		stream
+			.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			.await?;
+		return Ok(());
+	};
+	let cors = format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n");
 	stream
 		.write_all(
 			format!(
-				"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nConnection: keep-alive\r\n{cors}\r\n: connected\n\n"
+				"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-cache, no-transform\r\nConnection: keep-alive\r\n{cors}\r\n: connected\n\n"
 			)
 			.as_bytes(),
 		)

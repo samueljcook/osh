@@ -31,18 +31,29 @@ pub(in crate::fleet::once::engine) enum NativeOnceStarted {
 		completion: NativeOnceCompletion,
 	},
 	AlreadyRunning,
+	Stopped,
 }
 pub(in crate::fleet::once::engine) async fn start(
 	fields: NativeOnceStartFields<'_>,
 ) -> Result<NativeOnceStarted, NativeOnceManagedError> {
+	start_until_stopped(fields, std::future::pending()).await
+}
+pub(in crate::fleet::once::engine) async fn start_until_stopped(
+	fields: NativeOnceStartFields<'_>,
+	stop_signal: impl Future<Output = ()>,
+) -> Result<NativeOnceStarted, NativeOnceManagedError> {
 	let fail = NativeOnceManagedError::new;
-	let mut client = match acquire(NativeOnceAcquireFields {
-		once: fields.once,
-		pool: fields.pool,
-		options: fields.options,
-	})
-	.await?
-	{
+	tokio::pin!(stop_signal);
+	let acquisition = tokio::select! {
+		biased;
+		() = &mut stop_signal => return Ok(NativeOnceStarted::Stopped),
+		acquisition = acquire(NativeOnceAcquireFields {
+			once: fields.once,
+			pool: fields.pool,
+			options: fields.options,
+		}) => acquisition?,
+	};
+	let mut client = match acquisition {
 		NativeOnceAcquisition::Acquired(client) => client,
 		NativeOnceAcquisition::AlreadyDone { completion } => {
 			return Ok(NativeOnceStarted::AlreadyDone { completion });

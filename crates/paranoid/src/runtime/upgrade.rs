@@ -61,6 +61,10 @@ pub(crate) enum NativeRuntimeUpgradeStartError {
 	QueueTaskIndex(
 		#[source] Box<crate::installation::component_ledger::NativeComponentLedgerError>,
 	),
+	#[error("installing or replacing a Queue selection index failed")]
+	QueueSelectionIndex(
+		#[source] Box<crate::installation::component_ledger::NativeComponentLedgerError>,
+	),
 	#[error("installing the Queue job-listing index failed")]
 	QueueListIndex(
 		#[source] Box<crate::installation::component_ledger::NativeComponentLedgerError>,
@@ -130,13 +134,18 @@ impl PgRuntime {
 	/// release that stops reading a version must therefore follow a release with a completed
 	/// upgrade.
 	///
-	/// Before starting the upgrade task, this method ensures that the additive Queue
-	/// task-selection index, the Queue job-listing index, and the Raw record expiry indexes
-	/// exist and are recorded in the schema ledger. Missing indexes are built online with
-	/// `CREATE INDEX CONCURRENTLY` outside a transaction so concurrent reads and writes on
-	/// populated tables are not blocked, and abandoned invalid indexes left by interrupted builds
-	/// are dropped with `DROP INDEX CONCURRENTLY` before rebuilding. Each index and its ledger
-	/// entry commit independently of later scope conversion.
+	/// Before starting the upgrade task, this method ensures that the Queue task-selection index,
+	/// the Queue selection indexes (`due`, `running`, `finished`, and `dead_letters`), the Queue
+	/// job-listing index, and the Raw record expiry indexes exist with explicit
+	/// `pg_catalog.*_ops` operator classes (and `COLLATE pg_catalog."C"` on text expression keys)
+	/// and are recorded in the schema ledger. Missing indexes are built online with
+	/// `CREATE INDEX CONCURRENTLY` outside a transaction so that concurrent reads and writes on
+	/// populated tables are not blocked. Legacy Queue selection indexes that used the ambient
+	/// default collation are replaced online by building a staging index concurrently, swapping
+	/// names atomically under the component schema ledger lock, and dropping the superseded index
+	/// with `DROP INDEX CONCURRENTLY`. Abandoned invalid indexes left by interrupted builds are
+	/// dropped with `DROP INDEX CONCURRENTLY` before rebuilding. Each index and its ledger entry
+	/// commit independently of later scope conversion.
 	///
 	/// The upgrade runs as a task of this runtime. Dropping the controller does not stop the
 	/// task; the Tokio runtime that started it must stay alive while the upgrade runs. The
@@ -278,6 +287,11 @@ impl PgRuntime {
 		self.install_queue_task_index()
 			.await
 			.map_err(|error| NativeRuntimeUpgradeStartError::QueueTaskIndex(Box::new(error)))?;
+		self.install_queue_selection_indexes()
+			.await
+			.map_err(|error| {
+				NativeRuntimeUpgradeStartError::QueueSelectionIndex(Box::new(error))
+			})?;
 		self.install_queue_list_index()
 			.await
 			.map_err(|error| NativeRuntimeUpgradeStartError::QueueListIndex(Box::new(error)))?;

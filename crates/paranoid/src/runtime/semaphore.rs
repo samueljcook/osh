@@ -50,21 +50,8 @@ impl PgRuntime {
 	}
 
 	/// Builds the handle of one Semaphore without database work. It fails when the scope is not
-	/// a declared Semaphore scope or when the acquire retry interval is zero or exceeds the local
-	/// monotonic clock domain.
+	/// a declared Semaphore scope.
 	pub fn semaphore(&self, fields: PgSemaphoreFields) -> Result<PgSemaphore, PgSemaphoreError> {
-		let waiting = match crate::fleet::semaphore::engine::NativeSemaphoreWaitingPolicy::new(
-			crate::fleet::semaphore::engine::NativeSemaphoreWaitingPolicyFields {
-				acquire_retry_interval: fields.acquire_retry_interval,
-			},
-		) {
-			Ok(waiting) => waiting,
-			Err(source) => {
-				return Err(PgSemaphore::construction_error(
-					NativeRuntimeSemaphoreHandleError::Semaphore(Box::new(source)),
-				));
-			}
-		};
 		let handle = self
 			.native_semaphore(NativeRuntimeSemaphoreHandleFields {
 				scope: fields.scope.clone(),
@@ -78,7 +65,6 @@ impl PgRuntime {
 		});
 		Ok(PgSemaphore::from_native(PgSemaphoreNativeFields {
 			execution,
-			waiting,
 			holder_prefix: self.holder_prefix.clone(),
 		}))
 	}

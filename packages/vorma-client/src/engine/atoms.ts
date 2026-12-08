@@ -84,6 +84,7 @@ function derivePage(frame: Frame, previous: PageState | undefined): PageState {
 			: matches;
 	const page: PageState = {
 		href: frame.href,
+		historyEntryKey: frame.entryKey,
 		historyState: frame.historyState,
 		matches: reused,
 		error: frame.error?.error,

@@ -44,8 +44,8 @@ pub struct Input<'a> {
 impl Profile {
 	/// Checks the algorithm's cost bounds without allocating memory.
 	pub fn new(costs: Costs) -> Result<Self, Error> {
-		// RustCrypto 0.5 evaluates eight times the lane count before its upper
-		// bound check. Check that bound first so arbitrary input cannot overflow.
+		// Check the lane bound explicitly before calling `Params::new` so arbitrary
+		// input cannot overflow intermediate lane arithmetic.
 		if costs.lanes > Params::MAX_P_COST {
 			return Err(Error::InvalidProfile);
 		}

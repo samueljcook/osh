@@ -80,6 +80,8 @@ pub struct SigningKey {
 	ml: ml_dsa_87::SigningKey,
 	public_key: VerifyingKey,
 }
+
+impl zeroize::ZeroizeOnDrop for SigningKey {}
 impl SigningKey {
 	/// Derives this protocol's component keys from a high-entropy root.
 	///

@@ -35,6 +35,9 @@ export const COOKIE_PREFIX_SECURE = "__Secure-";
 /** Maximum accepted serialized browser cookie length in UTF-16 code units. */
 export const MAX_COOKIE_SIZE = 4096;
 
+/** Maximum accepted individual cookie attribute value length per RFC 6265bis §5.6. */
+export const MAX_COOKIE_ATTRIBUTE_VALUE_SIZE = 1024;
+
 /** Maximum accepted Cookie header length in UTF-16 code units (exclusive upper bound). */
 export const MAX_COOKIE_HEADER_SIZE = 16 * 1024;
 

@@ -476,7 +476,7 @@ export const Link = Html.component({
 	reads: {
 		adapterCtx: VormaAdapterCtxShared,
 		resolved: {
-			owner: VormaLinkResolved,
+			provider: VormaLinkResolved,
 			select: (_model, props) =>
 				encodeLinkSelection(props as RuntimeLinkProps),
 		},

@@ -456,3 +456,97 @@ fn encode_base32_ct(bytes: &[u8], map_fn: fn(u8) -> u8, padded: bool, output: &m
 		_ => unreachable!("remainder of 5-byte chunks has at most four bytes"),
 	}
 }
+
+/// Branchless, lookup-table-free unpadded Base64url decoder for secret material.
+///
+/// Always inspects every input byte without early exit and clears `output` on
+/// any length, alphabet, or non-zero trailing-bit error.
+#[cfg(feature = "crypto")]
+pub(crate) fn decode_base64url_unpadded_constant_time(
+	text: &str,
+	output: &mut [u8],
+) -> Result<usize, ()> {
+	let bytes = text.as_bytes();
+	let rem = bytes.len() % 4;
+	if rem == 1 {
+		output.zeroize();
+		return Err(());
+	}
+	let decoded_len = (bytes.len() / 4) * 3
+		+ match rem {
+			0 => 0,
+			2 => 1,
+			3 => 2,
+			_ => unreachable!(),
+		};
+	if decoded_len > output.len() {
+		output.zeroize();
+		return Err(());
+	}
+	let mut all_valid: u8 = 0xff;
+	let mut out_index = 0;
+	let (chunks, remainder) = bytes.as_chunks::<4>();
+	for &[c0, c1, c2, c3] in chunks {
+		let (v0, ok0) = ct_base64url_value(c0);
+		let (v1, ok1) = ct_base64url_value(c1);
+		let (v2, ok2) = ct_base64url_value(c2);
+		let (v3, ok3) = ct_base64url_value(c3);
+		all_valid &= ok0 & ok1 & ok2 & ok3;
+		output[out_index] = (v0 << 2) | (v1 >> 4);
+		output[out_index + 1] = (v1 << 4) | (v2 >> 2);
+		output[out_index + 2] = (v2 << 6) | v3;
+		out_index += 3;
+	}
+	match remainder {
+		[] => {}
+		&[c0, c1] => {
+			let (v0, ok0) = ct_base64url_value(c0);
+			let (v1, ok1) = ct_base64url_value(c1);
+			let trailing_zero = ct_in_range(v1 & 0x0f, 0, 0) as u8;
+			all_valid &= ok0 & ok1 & trailing_zero;
+			output[out_index] = (v0 << 2) | (v1 >> 4);
+			out_index += 1;
+		}
+		&[c0, c1, c2] => {
+			let (v0, ok0) = ct_base64url_value(c0);
+			let (v1, ok1) = ct_base64url_value(c1);
+			let (v2, ok2) = ct_base64url_value(c2);
+			let trailing_zero = ct_in_range(v2 & 0x03, 0, 0) as u8;
+			all_valid &= ok0 & ok1 & ok2 & trailing_zero;
+			output[out_index] = (v0 << 2) | (v1 >> 4);
+			output[out_index + 1] = (v1 << 4) | (v2 >> 2);
+			out_index += 2;
+		}
+		_ => unreachable!("remainder length 1 is rejected above"),
+	}
+	debug_assert_eq!(out_index, decoded_len);
+	if all_valid == 0xff {
+		Ok(decoded_len)
+	} else {
+		output.zeroize();
+		Err(())
+	}
+}
+
+#[cfg(feature = "crypto")]
+#[inline]
+fn ct_in_range(byte: u8, lo: u8, hi: u8) -> i16 {
+	let ge_lo = (i16::from(lo) - 1 - i16::from(byte)) >> 8;
+	let le_hi = (i16::from(byte) - 1 - i16::from(hi)) >> 8;
+	ge_lo & le_hi
+}
+
+#[cfg(feature = "crypto")]
+#[inline]
+fn ct_base64url_value(byte: u8) -> (u8, u8) {
+	let upper = ct_in_range(byte, b'A', b'Z');
+	let lower = ct_in_range(byte, b'a', b'z');
+	let digit = ct_in_range(byte, b'0', b'9');
+	let dash = ct_in_range(byte, b'-', b'-');
+	let under = ct_in_range(byte, b'_', b'_');
+	let valid = upper | lower | digit | dash | under;
+	let b = i16::from(byte);
+	let value =
+		(upper & (b - 65)) | (lower & (b - 71)) | (digit & (b + 4)) | (dash & 62) | (under & 63);
+	(value as u8, valid as u8)
+}

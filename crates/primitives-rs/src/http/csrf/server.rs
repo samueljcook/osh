@@ -58,7 +58,7 @@ use crate::http::cookies::manager::{
 use crate::random::secure_bytes::generate_random_byte_array;
 use crate::secret_bytes::SecretBytes;
 
-const CSRF_NONCE_SIZE: usize = 16;
+const CSRF_NONCE_SIZE: usize = 32;
 
 /// Maximum CSRF binding byte length.
 pub const MAX_CSRF_BINDING_SIZE: usize = 1024;

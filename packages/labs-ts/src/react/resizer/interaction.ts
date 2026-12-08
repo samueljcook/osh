@@ -381,9 +381,14 @@ export function useGrabAreaInteraction({
 			} of ownership.drag.positions) {
 				const delta =
 					toPointerCoordinate(state.edge, event) - startCoordinate;
+				const nextSize =
+					startSize + delta * toResizeDirection(state.edge);
+				if (!Number.isFinite(nextSize)) {
+					continue;
+				}
 				applyRegionSizeUpdate({
 					state,
-					nextSize: startSize + delta * toResizeDirection(state.edge),
+					nextSize,
 					allowSnapCollapse: true,
 					restoreSizeOnCollapse,
 				});

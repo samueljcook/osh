@@ -1,5 +1,8 @@
 use super::transaction_ending::{PendingTransactionEnding, TransactionEndingReceipt};
-use super::{DatabaseError, DatabaseOperationKind, DatabaseOperationObserver, TransactionPhase};
+use super::{
+	DatabaseError, DatabaseOperationKind, DatabaseOperationObserver, TransactionError,
+	TransactionPhase,
+};
 use crate::contract::constants::{
 	DB_BEGIN_READ_ONLY_SQL as BEGIN_READ_ONLY_SQL,
 	DB_BEGIN_TRANSACTION_LABEL as BEGIN_TRANSACTION_LABEL,
@@ -226,6 +229,30 @@ impl Pool {
 			.await
 	}
 
+	/// Runs `work_fn` inside a `READ COMMITTED`, `READ ONLY` transaction begun from this pool,
+	/// and ends that transaction with an explicit rollback so that the pooled connection returns
+	/// to the pool instead of closing on drop.
+	///
+	/// PostgreSQL rejects any write inside the transaction with SQLSTATE 25006. Dropping the
+	/// returned future while `work_fn` runs drops the transaction and closes its connection, as
+	/// [`Tx`] documents.
+	pub async fn run_read_transaction<R, E>(
+		&self,
+		work_fn: impl AsyncFnOnce(&mut Tx<'_>) -> Result<R, E>,
+	) -> Result<R, TransactionError<E>> {
+		let mut tx = self
+			.begin_transaction()
+			.await
+			.map_err(TransactionError::Begin)?;
+		match work_fn(&mut tx).await {
+			Ok(value) => {
+				tx.rollback().await.map_err(TransactionError::Rollback)?;
+				Ok(value)
+			}
+			Err(error) => Err(rollback_failed_user_transaction(tx, error).await),
+		}
+	}
+
 	/// Begins a READ ONLY transaction, as [`begin_transaction`](Self::begin_transaction) does,
 	/// for the Paranoid operation `transaction_label`, which names the transaction in an
 	/// observer's records.
@@ -441,6 +468,29 @@ impl WritePool {
 		})
 	}
 
+	/// Runs `work_fn` inside a `READ COMMITTED` transaction begun from this pool, committing on
+	/// `Ok` and rolling back explicitly on `Err` so that the pooled connection returns to the
+	/// pool instead of closing on drop.
+	///
+	/// Dropping the returned future while `work_fn` runs drops the transaction and closes its
+	/// connection, as [`Tx`] documents.
+	pub async fn run_write_transaction<R, E>(
+		&self,
+		work_fn: impl AsyncFnOnce(&mut WriteTx<'_>) -> Result<R, E>,
+	) -> Result<R, TransactionError<E>> {
+		let mut tx = self
+			.begin_transaction()
+			.await
+			.map_err(TransactionError::Begin)?;
+		match work_fn(&mut tx).await {
+			Ok(value) => {
+				tx.commit().await.map_err(TransactionError::Commit)?;
+				Ok(value)
+			}
+			Err(error) => Err(rollback_failed_user_transaction(tx.tx, error).await),
+		}
+	}
+
 	/// Begins a transaction, as [`begin_transaction`](Self::begin_transaction) does, for the
 	/// Paranoid operation `transaction_label`, which names the transaction in an observer's
 	/// records.
@@ -514,6 +564,18 @@ impl Deref for WritePool {
 
 	fn deref(&self) -> &Self::Target {
 		&self.pool
+	}
+}
+
+async fn rollback_failed_user_transaction<E>(tx: Tx<'_>, error: E) -> TransactionError<E> {
+	let statement_was_interrupted = tx.statement_was_interrupted();
+	match tx.rollback().await {
+		Ok(()) => TransactionError::Work(error),
+		Err(_) if statement_was_interrupted => TransactionError::Work(error),
+		Err(rollback_error) => TransactionError::RollbackFailed {
+			error,
+			rollback_error,
+		},
 	}
 }
 

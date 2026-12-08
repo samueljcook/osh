@@ -4,7 +4,6 @@ use super::{DatabaseOperationKind, PgPointStorage, SchemaError, WriteTx, owned_p
 use crate::db::{
 	AuditedSql, AuditedSqlBuilder, IndexCreationMode, PgIdentifier, PgQualifiedTableName,
 };
-use primitives_rs::crypto::algorithms::blake3;
 
 pub fn record_expiry_index_name(table: &PgQualifiedTableName) -> PgIdentifier {
 	let digest = blake3::hash(table.quoted().to_string().as_bytes()).to_hex();

@@ -5,8 +5,8 @@ import type {
 } from "primitives-ts/path-matcher";
 import type { RedirectStatus } from "./contract.ts";
 import { HTTP_PROTOCOL } from "./contract.ts";
-import type { SearchShape } from "./search.ts";
-import { readSearchShape } from "./search.ts";
+import type { SearchObjectShape, SearchShape } from "./search.ts";
+import { readClientOnlySearchShape, readSearchShape } from "./search.ts";
 
 /*
 The payloads that the server writes, read from `JSON.parse` output. Every
@@ -38,6 +38,11 @@ export type HeadRawHtml = { readonly rawHtml: string; readonly key: string };
 /** Whether the text is a 32-character lowercase hexadecimal key. */
 export function checkHexKey32(text: string): boolean {
 	return /^[0-9a-f]{32}$/.test(text);
+}
+
+/** Whether the text is a 128-character lowercase hexadecimal key. */
+export function checkHexKey128(text: string): boolean {
+	return /^[0-9a-f]{128}$/.test(text);
 }
 
 export type HeadItem = HeadEl | HeadRawHtml;
@@ -81,8 +86,8 @@ export type RouteRecord = {
 	readonly searchShape: SearchShape | undefined;
 	/** The search that the server parsed for the position's loader; the server writes it for a position with a search shape. */
 	readonly searchInput: RouteRecordField;
-	/** Explicitly declared query parameter keys that the browser may update locally without a server round trip. */
-	readonly clientOnlySearchParams: ReadonlyArray<string>;
+	/** Explicitly declared client-only search parameter shape that the browser may update locally without a server round trip. */
+	readonly clientOnlySearchShape: SearchObjectShape | undefined;
 	/** The view module; null for a view without a client definition. */
 	readonly moduleUrl: string | null;
 	/** The loader output; absent for a position without one, and present as `null` for a JSON null output. */
@@ -332,15 +337,19 @@ function readRouteRecord(
 			expected: "a string or null",
 		});
 	}
-	const clientOnlySearchParams =
-		fields["clientOnlySearchParams"] === undefined
-			? Result.succeed<ReadonlyArray<string>>([])
-			: readStringArray(
-					fields["clientOnlySearchParams"],
-					`${path}.clientOnlySearchParams`,
-				);
-	if (Result.isFailure(clientOnlySearchParams)) {
-		return Result.fail(clientOnlySearchParams.failure);
+	let clientOnlySearchShape: SearchObjectShape | undefined;
+	if (fields["clientOnlySearchShape"] !== undefined) {
+		const shape = readClientOnlySearchShape(
+			fields["clientOnlySearchShape"],
+			`${path}.clientOnlySearchShape`,
+		);
+		if (Result.isFailure(shape)) {
+			return failRead({
+				path: `${path}.clientOnlySearchShape`,
+				expected: shape.failure,
+			});
+		}
+		clientOnlySearchShape = shape.success;
 	}
 	return Result.succeed({
 		pattern,
@@ -349,7 +358,7 @@ function readRouteRecord(
 		compiledPattern,
 		searchShape,
 		searchInput: readRouteRecordField(fields, "searchInput"),
-		clientOnlySearchParams: clientOnlySearchParams.success,
+		clientOnlySearchShape,
 		moduleUrl,
 		loaderOutput: readRouteRecordField(fields, "loaderOutput"),
 	});
@@ -621,11 +630,11 @@ export function readBootstrapPayload(
 	const destinationKey = record.success["destinationKey"];
 	if (
 		destinationKey !== undefined &&
-		(typeof destinationKey !== "string" || !checkHexKey32(destinationKey))
+		(typeof destinationKey !== "string" || !checkHexKey128(destinationKey))
 	) {
 		return failRead({
 			path: "$.destinationKey",
-			expected: "a 32-character lowercase hexadecimal string",
+			expected: "a 128-character lowercase hexadecimal string",
 		});
 	}
 	const documentAttrs = readDocumentAttrs(record.success["documentAttrs"]);

@@ -16,11 +16,11 @@ use crate::contract::{
 	AMBIENT_TYPES_FILE_SUFFIX, ApiEndpointInputKind, CLIENT_DEFINITION_SERVICES_PROP_NAME,
 	CLIENT_DEFINITION_TYPE_NAME, CLIENT_FACTORY_EXPORT_NAME, CSS_FILE_SUFFIX,
 	CSS_MODULE_FILE_SUFFIX, DEFAULT_EXPORT_NAME, DEFAULT_TS_GEN_FILE_NAME, GENERATED_SOURCE_HEADER,
-	GENERATED_TYPES_INTERFACE_NAME, GENERATED_TYPES_MODULE_SPECIFIER,
+	GENERATED_TYPES_INTERFACE_NAME, GENERATED_TYPES_MODULE_SPECIFIER, NOT_FOUND_VIEW_PATTERN,
 	PUBLIC_ASSET_SPECIFIER_PREFIX, VIEW_CLIENT_LOADER_PROP_NAME, VIEW_PATTERN_PROP_NAME,
 };
 use crate::declaration_contract::{
-	DeclarationContractFile, TypeDeclaration, TypeText, ViewLoaderContract,
+	ClientViewContract, DeclarationContractFile, TypeDeclaration, TypeText, ViewLoaderContract,
 };
 use crate::error::BuildError;
 use crate::public_assets::StaticPublicAssetProjection;
@@ -34,6 +34,7 @@ const GEN_CLIENT_LOADER_SUCCESS: &str = "$ClientLoaderSuccess";
 const GEN_EXTRACT: &str = "$Extract";
 const GEN_SELECT_VIEW: &str = "$SelectView";
 const GEN_VIEWS: &str = "$Views";
+const GEN_NOT_FOUND_VIEW: &str = "$NotFoundView";
 const GEN_API_ENDPOINTS: &str = "$ApiEndpoints";
 const GEN_ASSETS: &str = "$Assets";
 const GEN_CLIENT_VIEW_MODULE_PREFIX: &str = "$ClientViewModule";
@@ -47,16 +48,19 @@ const RESERVED_GENERATED_IDENTIFIERS: &[&str] = &[
 	GEN_EXTRACT,
 	GEN_SELECT_VIEW,
 	GEN_VIEWS,
+	GEN_NOT_FOUND_VIEW,
 	GEN_API_ENDPOINTS,
 	GEN_ASSETS,
 ];
 
 /// Renders `vorma.gen.ts` from the server declaration contract, optional client
-/// entry module, resolved client view paths, and static public asset keys.
+/// entry module, resolved client view paths, optional not-found view path, and
+/// static public asset keys.
 pub(crate) fn render_generated_types(
 	contract: &DeclarationContractFile,
 	client_entry_file: Option<&Path>,
 	view_files_by_pattern: &BTreeMap<String, PathBuf>,
+	not_found_view_file: Option<&Path>,
 	public_assets: &StaticPublicAssetProjection,
 	ts_gen_out_file: &Path,
 ) -> Result<String, BuildError> {
@@ -76,9 +80,18 @@ pub(crate) fn render_generated_types(
 			.entry(loader.pattern.clone())
 			.or_insert(loader);
 	}
+	let mut client_views_by_pattern: BTreeMap<String, &ClientViewContract> = BTreeMap::new();
+	for client_view in &body.client_views {
+		client_views_by_pattern
+			.entry(client_view.pattern.clone())
+			.or_insert(client_view);
+	}
 
 	let mut all_patterns = BTreeSet::new();
 	for pattern in loaders_by_pattern.keys() {
+		all_patterns.insert(pattern.clone());
+	}
+	for pattern in client_views_by_pattern.keys() {
 		all_patterns.insert(pattern.clone());
 	}
 	for pattern in view_files_by_pattern.keys() {
@@ -89,6 +102,7 @@ pub(crate) fn render_generated_types(
 		pattern: String,
 		compiled: NestedPattern,
 		loader: Option<&'a ViewLoaderContract>,
+		client_only_search_type: Option<&'a TypeText>,
 		client_view_file: Option<&'a Path>,
 	}
 
@@ -96,8 +110,14 @@ pub(crate) fn render_generated_types(
 	for pattern in all_patterns {
 		let compiled = compile_view_pattern(&pattern)
 			.map_err(|err| BuildError::TsGen(format!("invalid view pattern {pattern:?}: {err}")))?;
+		let loader = loaders_by_pattern.get(&pattern).copied();
+		let client_view = client_views_by_pattern.get(&pattern).copied();
+		let client_only_search_type = loader
+			.and_then(|l| l.client_only_search_type.as_ref())
+			.or_else(|| client_view.and_then(|v| v.client_only_search_type.as_ref()));
 		views.push(LinkedView {
-			loader: loaders_by_pattern.get(&pattern).copied(),
+			loader,
+			client_only_search_type,
 			client_view_file: view_files_by_pattern.get(&pattern).map(PathBuf::as_path),
 			pattern,
 			compiled,
@@ -119,6 +139,9 @@ pub(crate) fn render_generated_types(
 			unique_modules.insert(path);
 		}
 	}
+	if let Some(path) = not_found_view_file {
+		unique_modules.insert(path);
+	}
 	let module_ids: BTreeMap<&Path, String> = unique_modules
 		.iter()
 		.enumerate()
@@ -132,10 +155,23 @@ pub(crate) fn render_generated_types(
 			&loader.types.input,
 			&loader.types.output,
 			&loader.types.error,
+			&loader.client_only_search_type,
 		]
 		.into_iter()
 		.flatten()
 		{
+			root_refs.extend(text.references.iter().cloned());
+		}
+	}
+	for client_view in &body.client_views {
+		if let Some(text) = &client_view.client_only_search_type {
+			root_refs.extend(text.references.iter().cloned());
+		}
+	}
+	if let Some(not_found_view) = &body.not_found_view
+		&& let Some(types) = &not_found_view.types
+	{
+		for text in [&types.output, &types.error].into_iter().flatten() {
 			root_refs.extend(text.references.iter().cloned());
 		}
 	}
@@ -258,17 +294,32 @@ pub(crate) fn render_generated_types(
 
 	lines.push(format!("type {GEN_VIEWS} = {{"));
 	for (index, view) in views.iter().enumerate() {
-		let input_type = view
-			.loader
-			.and_then(|l| l.types.input.as_ref())
-			.map_or("undefined", |t| t.text.as_str());
+		let own_inputs: Vec<&str> = [
+			view.loader.and_then(|l| l.types.input.as_ref()),
+			view.client_only_search_type,
+		]
+		.into_iter()
+		.flatten()
+		.map(|t| t.text.as_str())
+		.collect();
+		let input_type = if own_inputs.is_empty() {
+			"undefined".to_owned()
+		} else {
+			own_inputs.join(" &\n\t\t\t")
+		};
 		let output_type = view
 			.loader
 			.and_then(|l| l.types.output.as_ref())
 			.map_or("undefined", |t| t.text.as_str());
 		let chain_inputs: Vec<&str> = chains[index]
 			.iter()
-			.filter_map(|&anc| views[anc].loader.and_then(|l| l.types.input.as_ref()))
+			.flat_map(|&anc| {
+				[
+					views[anc].loader.and_then(|l| l.types.input.as_ref()),
+					views[anc].client_only_search_type,
+				]
+			})
+			.flatten()
 			.map(|t| t.text.as_str())
 			.collect();
 		let search_type = if chain_inputs.is_empty() {
@@ -313,6 +364,35 @@ pub(crate) fn render_generated_types(
 	}
 	lines.push("};".to_owned());
 	lines.push(String::new());
+
+	if let Some(not_found_view) = &body.not_found_view {
+		let output_type = not_found_view
+			.types
+			.as_ref()
+			.and_then(|t| t.output.as_ref())
+			.map_or("undefined", |t| t.text.as_str());
+		let error_type =
+			render_error_type(not_found_view.types.as_ref().and_then(|t| t.error.as_ref()));
+		let client_loader_type = match not_found_view_file {
+			Some(path) => {
+				let ident = &module_ids[path];
+				let pat_lit =
+					serde_json::to_string(NOT_FOUND_VIEW_PATTERN).expect("pattern serializes");
+				format!(
+					"{{ readonly success: {GEN_CLIENT_LOADER_SUCCESS}<{GEN_SELECT_VIEW}<(typeof {ident})[\"default\"], {pat_lit}>> }}"
+				)
+			}
+			None => "{ readonly success: undefined }".to_owned(),
+		};
+		lines.push(format!("type {GEN_NOT_FOUND_VIEW} = {{"));
+		lines.push(format!("\treadonly output: {output_type};"));
+		lines.push(format!(
+			"\treadonly {VIEW_CLIENT_LOADER_PROP_NAME}: {client_loader_type};"
+		));
+		lines.push(format!("\treadonly error: {error_type};"));
+		lines.push("};".to_owned());
+		lines.push(String::new());
+	}
 
 	lines.push(format!("type {GEN_API_ENDPOINTS} = {{"));
 	for endpoint in &body.api_endpoints {
@@ -370,6 +450,9 @@ pub(crate) fn render_generated_types(
 		));
 	}
 	lines.push(format!("\t\treadonly views: {GEN_VIEWS};"));
+	if body.not_found_view.is_some() {
+		lines.push(format!("\t\treadonly notFoundView: {GEN_NOT_FOUND_VIEW};"));
+	}
 	lines.push(format!("\t\treadonly apiEndpoints: {GEN_API_ENDPOINTS};"));
 	lines.push(format!("\t\treadonly assets: {GEN_ASSETS};"));
 	lines.push("\t}".to_owned());

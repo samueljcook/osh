@@ -54,6 +54,8 @@ pub struct Keyset {
 	latest_first_keys: Vec<Key32>,
 }
 
+impl zeroize::ZeroizeOnDrop for Keyset {}
+
 /// Derives a latest-first keyset from latest-first `Key32` values and a purpose string.
 pub fn derive_keyset_from_latest_first_keys<I>(
 	latest_first_keys: I,

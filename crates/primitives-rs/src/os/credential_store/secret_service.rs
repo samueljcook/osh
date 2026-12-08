@@ -13,6 +13,9 @@ pub(super) struct Store(Arc<SecretService<'static>>);
 
 impl Store {
 	pub(super) fn secret_service() -> Result<Self, Error> {
+		// The Freedesktop Secret Service D-Bus specification permits only `plain` or
+		// `dh-ietf1024-sha256-aes128-cbc-pkcs7` over the local Unix session socket, with
+		// no post-quantum or AES-256 transport option.
 		let session = SecretService::connect(EncryptionType::Dh).map_err(map_error)?;
 		Ok(Self(Arc::new(session)))
 	}

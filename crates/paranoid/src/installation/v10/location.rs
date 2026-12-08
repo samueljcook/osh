@@ -17,7 +17,6 @@ use crate::installation::protocol_schema::{
 use crate::installation::schema_ledger::{
 	SCHEMA_LEDGER_SCHEMA_COMPONENT, schema_ledger_schema_instance_key,
 };
-use primitives_rs::crypto::algorithms::blake3;
 
 use crate::contract::constants::DB_V10_SOURCE_DROP_TABLE_LABEL as DROP_V10_TABLE_LABEL;
 

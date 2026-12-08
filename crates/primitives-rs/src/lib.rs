@@ -18,8 +18,8 @@
 //! | `id` | Random text, random words, and time-sortable IDs | `id` |
 //! | `random` | Secure entropy, unit float sampling, and symmetric duration jitter | `random` |
 //! | `secret_bytes` | Owned variable-length and fixed-length zeroizing secret buffers | `secret-bytes` |
-//! | `crypto` | Hedged protocols and individually named algorithms | `crypto`, `crypto-json`, `password-derivation`, `signatures`, `ed25519` |
-//! | `crypto::totp` | RFC 6238 codes, bounded time windows, and enrollment URIs | `totp` |
+//! | `crypto` | Hedged protocols and individually named algorithms | `crypto`, `crypto-json`, `password-derivation`, `signatures` |
+//! | `crypto::totp` | RFC 6238 HMAC-SHA512 codes, bounded time windows, and enrollment URIs | `totp` |
 //! | `rate_limit` | Token buckets and bounded per-key concurrency admission | `rate-limit` |
 //! | `http` | Form data, cookies, CSRF, CSP hashes, conditional responses, and security headers | `form-data`, `form-data-multipart`, `cookie-headers`, `cookies`, `csrf`, `csp`, `conditional-responses`, `security-headers` |
 //! | `http::media_types` | Media type parsing and the media type of a file name's extension | `media-types`, `media-types-by-extension` |
@@ -65,10 +65,10 @@ pub mod __internal {
 	#[cfg(feature = "crypto")]
 	pub mod crypto_envelope {
 		pub use crate::crypto::encryption::envelope::{
-			AES_GCM_SIV_NONCE_OFFSET, CASCADE_TAG_OVERHEAD_LEN, HEADER_LEN,
+			AES_GCM_SIV_NONCE_OFFSET, BASE_HEADER_LEN, CASCADE_TAG_OVERHEAD_LEN, HEADER_LEN,
 			LayerAssociatedDataInput, MAGIC, MAX_PADDED_PAYLOAD_LEN, MIN_PADDED_PAYLOAD_LEN,
-			SALT_LEN, SALT_OFFSET, SUITE_V2, TRUE_LENGTH_FIELD_LEN, VERSION, XCHACHA_NONCE_OFFSET,
-			build_base_header, build_header, build_layer_associated_data,
+			OUTER_MAC_LEN, SALT_LEN, SALT_OFFSET, SUITE_V3, TRUE_LENGTH_FIELD_LEN, VERSION,
+			XCHACHA_NONCE_OFFSET, build_base_header, build_header, build_layer_associated_data,
 			encrypt_with_key_and_fill, padded_payload_len_for_plaintext_len,
 		};
 

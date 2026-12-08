@@ -316,9 +316,12 @@ fn validate_redirect_url(url: &str) -> Result<String, String> {
 			"the redirect URL {url:?} has characters outside ASCII; percent-encode its path and query, and write an internationalized host in its ASCII form"
 		));
 	}
-	if url.bytes().any(|byte| byte <= 0x1f || byte == 0x7f) {
+	if url
+		.bytes()
+		.any(|byte| byte <= 0x20 || byte == 0x7f || byte == b'\\')
+	{
 		return Err(format!(
-			"the redirect URL {url:?} contains an ASCII control character"
+			"the redirect URL {url:?} contains ASCII control characters, whitespace, or a backslash"
 		));
 	}
 	if let Some(scheme) = url_scheme_prefix(url) {

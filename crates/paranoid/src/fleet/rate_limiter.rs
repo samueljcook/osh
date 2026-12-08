@@ -11,7 +11,6 @@ use crate::fleet::RateLimit;
 use crate::kv::{AtomicMutation, MIN_TTL, PgRawFields, RecordKey, Ttl};
 use crate::runtime::PgRuntime;
 use crate::scope::ScopeIdentity;
-use primitives_rs::crypto::algorithms::blake3;
 use primitives_rs::rate_limit::token_bucket;
 use std::{
 	num::{NonZeroU32, NonZeroU64},

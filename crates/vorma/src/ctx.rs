@@ -48,8 +48,8 @@ pub(crate) enum RequestKind {
 }
 
 /// What a page request asks for.
-#[derive(Clone)]
-pub(crate) enum PageRequestMode {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PageRequestMode {
 	/// The page's HTML document, for a request without `vorma-json`.
 	Document,
 	/// The page's navigation payload, for a request with `vorma-json`.
@@ -57,8 +57,8 @@ pub(crate) enum PageRequestMode {
 }
 
 /// The build that a navigation payload request names in `vorma-json`.
-#[derive(Clone)]
-pub(crate) enum RequestedBuild {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RequestedBuild {
 	/// The browser client's build ID. A request from another build than the
 	/// server's gets the build-skew answer.
 	Named(String),
@@ -70,7 +70,10 @@ pub(crate) enum RequestedBuild {
 impl RequestKind {
 	fn to_request_match(&self) -> RequestMatch {
 		match self {
-			Self::Page { matched, .. } => RequestMatch::Page(matched.clone()),
+			Self::Page { matched, mode, .. } => RequestMatch::Page {
+				matched: matched.clone(),
+				mode: mode.clone(),
+			},
 			Self::ApiEndpoint { matched, .. } => RequestMatch::ApiEndpoint(matched.clone()),
 		}
 	}
@@ -107,8 +110,13 @@ impl RequestKind {
 /// The page or endpoint that Vorma matched for a request.
 #[derive(Clone, Debug)]
 pub enum RequestMatch {
-	/// A page request, with its view pattern matches.
-	Page(MatchedPage),
+	/// A page request, with its view pattern matches and requested representation mode.
+	Page {
+		/// The view pattern matches for this page, outermost first.
+		matched: MatchedPage,
+		/// Whether the request asks for the HTML document or a navigation payload.
+		mode: PageRequestMode,
+	},
 	/// An endpoint call.
 	ApiEndpoint(MatchedApiEndpoint),
 }
@@ -314,6 +322,47 @@ impl<State, Params, Input> ViewLoaderCtx<State, Params, Input> {
 	}
 }
 
+/// What a dedicated not-found view loader receives.
+pub struct NotFoundLoaderCtx<State> {
+	/// The state of the task runtime that the application gave to
+	/// [`crate::LoadedApp::service`] or [`crate::LoadedApp::not_found_service`].
+	pub state: Arc<State>,
+	/// All view positions rendered for this not-found response, outermost first.
+	pub matched_page: MatchedPage,
+	/// The request's method, URI, headers, and extensions.
+	///
+	/// The URI omits Vorma's transport parameter, `vorma-json`, so that a link
+	/// built from it opens the page as a document even when the request is a
+	/// client navigation's data request.
+	pub request_parts: Arc<Parts>,
+	/// Typed request-scoped values attached by [`crate::TaskMiddleware`] via
+	/// [`Continue::set_extension`](crate::Continue::set_extension).
+	pub middleware_extensions: Arc<http::Extensions>,
+	/// The request's task context, which the request's task middleware and
+	/// handlers share.
+	pub task_ctx: TaskCtx<State>,
+	/// Each static public asset's published URL by its source file name.
+	pub static_public_assets: Arc<StaticPublicAssets>,
+	/// Turns page targets into hrefs.
+	pub page_hrefs: PageHrefs,
+	/// The sources that Vorma's own content needs for each Content-Security-Policy
+	/// directive.
+	pub csp_sources: Arc<CspSources>,
+	/// The build that this server uses for the response.
+	pub latest_known_client_build_id: String,
+}
+
+impl<State> NotFoundLoaderCtx<State> {
+	/// Reads a typed request-scoped extension contributed by task middleware
+	/// (`Continue::set_extension`), falling back to the incoming request's
+	/// extensions (`request_parts.extensions`).
+	pub fn extension<Value: Send + Sync + 'static>(&self) -> Option<&Value> {
+		self.middleware_extensions
+			.get::<Value>()
+			.or_else(|| self.request_parts.extensions.get::<Value>())
+	}
+}
+
 /// What an API endpoint receives.
 pub struct ApiEndpointCtx<State, Params, Input> {
 	/// The state of the task runtime that the application gave to
@@ -407,6 +456,32 @@ impl RequestFacts {
 			request_parts: Arc::clone(&self.request_parts),
 			middleware_extensions: Arc::clone(&self.middleware_extensions),
 			task_ctx: handler_facts.task_ctx,
+			static_public_assets: Arc::clone(&self.static_public_assets),
+			page_hrefs: self.to_page_hrefs(),
+			csp_sources: Arc::clone(csp_sources),
+			latest_known_client_build_id: self.latest_known_client_build_id.clone(),
+		}
+	}
+
+	pub(crate) fn to_not_found_loader_ctx<State>(
+		&self,
+		state: Arc<State>,
+		task_ctx: TaskCtx<State>,
+	) -> NotFoundLoaderCtx<State> {
+		let RequestKind::Page {
+			matched,
+			csp_sources,
+			..
+		} = &self.kind
+		else {
+			unreachable!("only a page request invokes a not-found view loader");
+		};
+		NotFoundLoaderCtx {
+			matched_page: matched.clone(),
+			state,
+			request_parts: Arc::clone(&self.request_parts),
+			middleware_extensions: Arc::clone(&self.middleware_extensions),
+			task_ctx,
 			static_public_assets: Arc::clone(&self.static_public_assets),
 			page_hrefs: self.to_page_hrefs(),
 			csp_sources: Arc::clone(csp_sources),

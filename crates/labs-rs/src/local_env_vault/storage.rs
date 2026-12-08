@@ -8,7 +8,7 @@ use primitives_rs::fs::{
 	UnixMode, WriteError, WriteMode, WriteOptions,
 };
 use primitives_rs::io::bounded_reads::{ReadError, ReadOptions};
-use primitives_rs::processes::local_locks::{LockOptions, ProcessLock};
+use primitives_rs::processes::local_locks::{ExistingLockPermissions, LockOptions, ProcessLock};
 use primitives_rs::serialization::json::{self as json, JsonFormat, SerializeOptions};
 use std::io;
 
@@ -33,22 +33,31 @@ impl LocalEnvVault {
 	}
 	pub(super) fn lock_existing_dir(&self) -> Result<(Dir, ProcessLock), VaultError> {
 		let dir = self.open_dir()?;
-		// Verify that a vault file exists before touching the lock file so editing a missing
-		// vault never creates lock files in an empty or absent directory.
-		drop(
-			dir.open_file(&relative_path(VAULT_FILE))
-				.map_err(map_missing)?,
-		);
+		// Verify that a valid, owner-only vault file exists before touching the lock file
+		// so editing a missing, hard-linked, or permission-drifted vault never creates or
+		// mutates `vault.lock`.
+		dir.verify_file_owner_only_permissions(&relative_path(VAULT_FILE))
+			.map_err(map_missing)?;
 		let lock = ProcessLock::try_acquire(
 			&dir,
 			&relative_path(LOCK_FILE),
 			LockOptions {
 				permissions: Permissions::Unix(UnixMode::OWNER_READ_WRITE),
+				existing_permissions: ExistingLockPermissions::RequireOwnerOnly,
 			},
 		)?;
 		Ok((dir, lock))
 	}
 	pub(super) fn create_and_lock_dir(&self) -> Result<(Dir, ProcessLock), VaultError> {
+		match self.root_dir.open_dir(&self.relative_vault_path) {
+			Ok(existing_dir) => {
+				if existing_dir.has_entry(&relative_path(VAULT_FILE))? {
+					return Err(VaultError::VaultAlreadyExists);
+				}
+			}
+			Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+			Err(error) => return Err(error.into()),
+		}
 		let dir = self.root_dir.create_dir_all(
 			&self.relative_vault_path,
 			CreateDirOptions {
@@ -68,8 +77,12 @@ impl LocalEnvVault {
 			&relative_path(LOCK_FILE),
 			LockOptions {
 				permissions: Permissions::Unix(UnixMode::OWNER_READ_WRITE),
+				existing_permissions: ExistingLockPermissions::RequireOwnerOnly,
 			},
 		)?;
+		if dir.has_entry(&relative_path(VAULT_FILE))? {
+			return Err(VaultError::VaultAlreadyExists);
+		}
 		ensure_ignore_file(&dir)?;
 		Ok((dir, lock))
 	}

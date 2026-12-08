@@ -115,6 +115,8 @@ export type CommitReason = "boot" | "nav" | "popstate" | "revalidation";
 export type PageState = {
 	/** Canonical URL of the committed page. */
 	readonly href: string;
+	/** Stable cross-browser key identifying this history entry, or `undefined` when unavailable. */
+	readonly historyEntryKey: string | undefined;
 	/** History state of the committed entry, or `undefined` when the entry has none. */
 	readonly historyState: unknown;
 	/** Ordered list of matched view positions from root layout to leaf view. */

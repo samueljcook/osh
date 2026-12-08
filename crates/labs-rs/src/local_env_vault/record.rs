@@ -1,11 +1,11 @@
-//! Version 1 stores an object with `body` and `authentication_tag` fields.
+//! Version 2 stores an object with `body` and `authentication_tag` fields.
 //! The authenticated body has fields in this order: `version`, `vault_id`,
 //! `encrypted_master_key`, and `entries`. Its compact Serde JSON representation
 //! uses sorted entry names. Names, format metadata, and ciphertext are public;
 //! all binary fields use canonical unpadded Base64URL. The outer JSON may use
 //! arbitrary whitespace and field ordering, but duplicate fields are rejected.
 //!
-//! A 16-byte random vault identity binds the password-encrypted key and individual
+//! A 32-byte random vault identity binds the password-encrypted key and individual
 //! values. One random 32-byte master key supplies a purpose-bound keyset, with
 //! separate child keysets for value encryption and complete-record authentication.
 //! The record MAC covers the compact body as one framed field. A password change
@@ -114,7 +114,7 @@ impl AuthenticatedBodyBuilder {
 		password: &[u8],
 		options: &VaultPasswordOptions,
 	) -> Result<Self, VaultError> {
-		let id = generate_random_byte_array::<16>().map_err(|_| VaultError::Crypto)?;
+		let id = generate_random_byte_array::<32>().map_err(|_| VaultError::Crypto)?;
 		Self::new(ENCODING.encode(&id), master_key, password, options)
 	}
 
@@ -238,7 +238,7 @@ impl RawStoredVault {
 		{
 			return Err(VaultError::InvalidRecord);
 		}
-		decode_array::<16>(&self.body.vault_id)?;
+		decode_array::<32>(&self.body.vault_id)?;
 		let authentication_tag = mac::Tag::from_array(decode_array(&self.authentication_tag)?);
 		let key_record = self.body.parse_key_record()?;
 		if key_record.requires_additional_secret() {
@@ -435,7 +435,7 @@ fn encrypt_master_key(
 				password,
 				additional_secret: None,
 			},
-			profile: options.argon2id_profile.clone(),
+			profile: options.profile.clone(),
 			limits: options.limits,
 			context: context.as_ref(),
 		},

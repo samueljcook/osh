@@ -1,7 +1,9 @@
 //! Public Once operations of the native runtime.
 
 use crate::db::{Database, TransactionFailure, WritePool};
-use crate::fleet::lease::handle::{PgLeaseRelease, PgLeaseRunOptions, PgLeaseTaskCtx};
+use crate::fleet::lease::handle::{
+	PgLeaseAcquireWaitOptions, PgLeaseRelease, PgLeaseRunOptions, PgLeaseTaskCtx,
+};
 use crate::fleet::lease::owned_driver::NativeLeaseDriverError;
 use crate::fleet::lease::owned_driver::close::NativeLeaseCloseWait;
 use crate::fleet::lease::owned_driver::loss::NativeLeaseCallerCtx;
@@ -89,31 +91,37 @@ impl PgOnce {
 			.map_err(|error| PgOnceError::new(PgOnceErrorCause::Read(error)))
 	}
 
-	/// Runs `task_fn` unless the Once already has a recorded completion, waiting while another
-	/// run holds the Once's lease, and records the completion when the task succeeds.
+	/// Runs `task_fn` unless the Once already has a recorded completion, waiting with
+	/// `wait_options` while another run holds the Once's lease, and records the completion when
+	/// the task succeeds.
 	///
 	/// An error means that the task did not run. When the task ran, the result holds the task's
 	/// own output, whether the completion was recorded, and whether the lease release was
 	/// confirmed.
+	///
+	/// To stop waiting cleanly on shutdown or timeout without interrupting an acquired task, use
+	/// [`run_task_until_stopped`](Self::run_task_until_stopped).
 	pub fn run_task<T, E, TaskFn>(
 		&self,
+		wait_options: PgLeaseAcquireWaitOptions,
 		task_fn: TaskFn,
 	) -> impl Future<Output = Result<PgOnceRunTaskResult<T, E>, PgOnceError>>
 	where
 		TaskFn: AsyncFnOnce(PgLeaseTaskCtx) -> Result<T, E>,
 	{
 		// The boxed task keeps its captured state out of the futures that run it.
-		self.run_task_boxed(Box::new(task_fn))
+		self.run_task_boxed(wait_options, Box::new(task_fn))
 	}
 
 	async fn run_task_boxed<T, E, TaskFn>(
 		&self,
+		wait_options: PgLeaseAcquireWaitOptions,
 		task_fn: Box<TaskFn>,
 	) -> Result<PgOnceRunTaskResult<T, E>, PgOnceError>
 	where
 		TaskFn: AsyncFnOnce(PgLeaseTaskCtx) -> Result<T, E>,
 	{
-		let choice = NativeLeaseAcquisitionChoice::Waiting(self.lease_options.waiting);
+		let choice = NativeLeaseAcquisitionChoice::Waiting(wait_options.waiting);
 		Ok(match self.run(choice, task_fn).await? {
 			PgOnceTryRunTaskResult::Ran(ran) => PgOnceRunTaskResult::Ran(ran),
 			PgOnceTryRunTaskResult::AlreadyDone(completion) => {
@@ -121,6 +129,76 @@ impl PgOnce {
 			}
 			PgOnceTryRunTaskResult::AlreadyRunning => {
 				unreachable!("a waiting run returns only after it acquires the lease")
+			}
+		})
+	}
+
+	/// Runs `task_fn` unless the Once already has a recorded completion or `stop_signal` resolves
+	/// before this run acquires the Once's lease, waiting with `wait_options` while another run
+	/// holds the lease, and records the completion when the task succeeds.
+	///
+	/// `stop_signal` applies only while waiting to acquire the lease. Once this run acquires the
+	/// lease, `stop_signal` is no longer polled and `task_fn` runs to completion before completion
+	/// recording and lease release.
+	///
+	/// An error means that the task did not run.
+	pub fn run_task_until_stopped<T, E, StopSignal, TaskFn>(
+		&self,
+		wait_options: PgLeaseAcquireWaitOptions,
+		stop_signal: StopSignal,
+		task_fn: TaskFn,
+	) -> impl Future<Output = Result<PgOnceRunUntilStoppedResult<T, E>, PgOnceError>>
+	where
+		StopSignal: Future<Output = ()>,
+		TaskFn: AsyncFnOnce(PgLeaseTaskCtx) -> Result<T, E>,
+	{
+		// The boxed task keeps its captured state out of the futures that run it.
+		self.run_task_until_stopped_boxed(wait_options, stop_signal, Box::new(task_fn))
+	}
+
+	async fn run_task_until_stopped_boxed<T, E, StopSignal, TaskFn>(
+		&self,
+		wait_options: PgLeaseAcquireWaitOptions,
+		stop_signal: StopSignal,
+		task_fn: Box<TaskFn>,
+	) -> Result<PgOnceRunUntilStoppedResult<T, E>, PgOnceError>
+	where
+		StopSignal: Future<Output = ()>,
+		TaskFn: AsyncFnOnce(PgLeaseTaskCtx) -> Result<T, E>,
+	{
+		let options = NativeOnceManagedOptions::new(NativeOnceManagedOptionsFields {
+			lease: self.lease_options.owner_options(&self.holder_prefix),
+			acquisition: NativeLeaseAcquisitionChoice::Waiting(wait_options.waiting),
+			close_wait: self.close_wait.clone(),
+		});
+		let result = self
+			.native
+			.run_task_until_stopped(
+				NativeOnceManagedFields {
+					pool: &self.pool,
+					options: &options,
+					task_fn: async move |ctx: NativeLeaseCallerCtx| {
+						Box::pin(task_fn(PgLeaseTaskCtx::from(ctx))).await
+					},
+				},
+				stop_signal,
+			)
+			.await
+			.map_err(|error| PgOnceError::new(PgOnceErrorCause::Start(error)))?;
+		Ok(match result {
+			NativeOnceManagedResult::AlreadyDone { completion, .. } => {
+				PgOnceRunUntilStoppedResult::AlreadyDone(PgOnceCompletion::from_record(&completion))
+			}
+			NativeOnceManagedResult::Stopped => PgOnceRunUntilStoppedResult::Stopped,
+			NativeOnceManagedResult::AlreadyRunning => {
+				unreachable!("a waiting run returns only after acquiring or stopping")
+			}
+			NativeOnceManagedResult::Ran(ran) => {
+				PgOnceRunUntilStoppedResult::Ran(PgOnceTaskResult {
+					task: ran.task,
+					completion: PgOnceCompletionResult::from_native(ran.completion),
+					release: PgLeaseRelease::from_close_wait(&ran.release.wait),
+				})
 			}
 		})
 	}
@@ -183,6 +261,9 @@ impl PgOnce {
 				PgOnceTryRunTaskResult::AlreadyDone(PgOnceCompletion::from_record(&completion))
 			}
 			NativeOnceManagedResult::AlreadyRunning => PgOnceTryRunTaskResult::AlreadyRunning,
+			NativeOnceManagedResult::Stopped => {
+				unreachable!("run without a stop signal never reports Stopped")
+			}
 			NativeOnceManagedResult::Ran(ran) => PgOnceTryRunTaskResult::Ran(PgOnceTaskResult {
 				task: ran.task,
 				completion: PgOnceCompletionResult::from_native(ran.completion),
@@ -199,6 +280,17 @@ pub enum PgOnceRunTaskResult<T, E> {
 	Ran(PgOnceTaskResult<T, E>),
 	/// The Once already had a recorded completion, so the run did not run the task.
 	AlreadyDone(PgOnceCompletion),
+}
+
+/// The result of a Once run that waits until stopped.
+#[derive(Debug)]
+pub enum PgOnceRunUntilStoppedResult<T, E> {
+	/// This run ran the task.
+	Ran(PgOnceTaskResult<T, E>),
+	/// The Once already had a recorded completion, so the run did not run the task.
+	AlreadyDone(PgOnceCompletion),
+	/// The stop signal resolved before this run acquired the lease, so the task did not run.
+	Stopped,
 }
 
 /// The result of a Once run that does not wait.

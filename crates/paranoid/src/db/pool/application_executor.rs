@@ -86,15 +86,6 @@ impl<'a> ApplicationTransactionState<'a> {
 			}
 		}
 	}
-
-	fn expect_ready_stream(self) -> &'a mut TransactionConnection {
-		match self {
-			Self::Ready { connection, .. } => connection,
-			Self::InterruptedStatement | Self::AbandonedStateMutation => {
-				unreachable!("prepare_query rejects non-ready transaction states before execution")
-			}
-		}
-	}
 }
 
 #[derive(Debug)]
@@ -343,6 +334,51 @@ impl<'e, T> futures_core::Stream for OwnedConnectionStream<'e, T> {
 	}
 }
 
+/// Guards a pooled connection executing a streaming query so dropping the stream before full
+/// drain closes the connection rather than returning an unknown-state connection to the pool.
+struct PoolStreamConnection(Option<sqlx::pool::PoolConnection<Postgres>>);
+
+impl PoolStreamConnection {
+	fn connection_mut(&mut self) -> &mut sqlx::PgConnection {
+		self.0
+			.as_mut()
+			.expect("pool stream connection is present until returned or dropped")
+	}
+
+	async fn return_to_pool(mut self) {
+		if let Some(mut pooled) = self.0.take() {
+			pooled.return_to_pool().await;
+		}
+	}
+}
+
+impl Drop for PoolStreamConnection {
+	fn drop(&mut self) {
+		if let Some(mut pooled) = self.0.take() {
+			pooled.close_on_drop();
+		}
+	}
+}
+
+/// Holds a transaction's [`StatementInterruptionGuard`] for the lifetime of a streaming statement
+/// and disarms it only once the stream terminates (`None` or a driver/server `Err`).
+struct GuardedTransactionStream<'e, T> {
+	stream: BoxStream<'e, Result<T, sqlx::Error>>,
+	interruption: StatementInterruptionGuard,
+}
+
+impl<T> futures_core::Stream for GuardedTransactionStream<'_, T> {
+	type Item = Result<T, sqlx::Error>;
+
+	fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+		let poll = self.stream.as_mut().poll_next(cx);
+		if matches!(&poll, Poll::Ready(None | Some(Err(_)))) {
+			self.interruption.complete();
+		}
+		poll
+	}
+}
+
 macro_rules! observed_query_stream {
 	($method:ident, $kind:ident, $output:ty) => {
 		fn $method<'e, 'q: 'e, E>(self, query: E) -> BoxStream<'e, Result<$output, sqlx::Error>>
@@ -359,7 +395,7 @@ macro_rules! observed_query_stream {
 					} => {
 						let (sender, receiver) = tokio::sync::mpsc::channel(1);
 						let producer: BoxFuture<'e, ()> = Box::pin(async move {
-							let (_permit, mut pooled) = match acquire_pool_connection(
+							let (_permit, pooled) = match acquire_pool_connection(
 								&pool,
 								connection_reserve.reserved_semaphore(),
 							)
@@ -371,17 +407,26 @@ macro_rules! observed_query_stream {
 									return;
 								}
 							};
-							let mut inner = (&mut *pooled).$method(query);
-							while let Some(item) = inner.next().await {
-								if sender.send(item).await.is_err() {
-									return;
+							let mut conn = PoolStreamConnection(Some(pooled));
+							{
+								let mut inner = conn.connection_mut().$method(query);
+								while let Some(item) = inner.next().await {
+									if sender.send(item).await.is_err() {
+										return;
+									}
 								}
 							}
+							conn.return_to_pool().await;
 						});
 						OwnedConnectionStream::new(producer, receiver).boxed()
 					}
 					ApplicationConnection::Transaction(state) => {
-						state.expect_ready_stream().$method(query)
+						let (connection, interruption) = state.expect_ready_statement();
+						GuardedTransactionStream {
+							stream: connection.$method(query),
+							interruption,
+						}
+						.boxed()
 					}
 				};
 				Ok::<_, sqlx::Error>(stream)

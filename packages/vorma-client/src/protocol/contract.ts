@@ -111,6 +111,8 @@ export const PATTERN_PROTOCOL = {
 	dynamicParamPrefix: ":",
 	splatSegment: "*",
 	indexSegment: "_index",
+	/** Reserved wire identity for an application's dedicated in-layout not-found view. */
+	notFoundPattern: "not-found",
 } as const;
 
 /** Escaping and reserved-value tokens of Vorma's search-parameter wire grammar. */

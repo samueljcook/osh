@@ -6,20 +6,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use primitives_rs::async_work::memoized_tasks::TaskRuntime;
-use primitives_rs::http::cross_origin_protection::{CrossOriginProtection, TrustedOrigin};
+use primitives_rs::http::cross_origin_protection::{
+	CrossOriginProtection, OriginSchemePolicy, TrustedOrigin,
+};
 
 use crate::build_output::{
 	BuildOutput, BuildSnapshot, ClientBuildId, ClientModule, DeclarationsHash, RuntimeMode,
 	StaticPublicAssets, TestBuild,
 };
-use crate::declarations::{ApiEndpoint, TaskMiddleware, ViewLoader};
+use crate::declarations::{ApiEndpoint, NotFoundView, TaskMiddleware, ViewLoader};
 use crate::declarations_export::{
 	ContractError, DeclarationDescription, describe, write_contract_file,
 };
 use crate::document::{HeadDedupeRule, HeadRules};
 use crate::href::{CurrentPlanTargetResolver, PageHrefs};
 use crate::plan::{CurrentPlan, Declarations, Plan, PlanError, UnavailableBuildError};
-use crate::service::{AppService, AppServiceInner, StaticPublicAssetsLayer};
+use crate::service::{AppService, AppServiceInner, NotFoundPageService, StaticPublicAssetsLayer};
 use vorma_path_wire::contract::{DEV_BUILD_DIR_NAME, DEV_DIST_DIR_ENV_VAR, PROD_BUILD_DIR_NAME};
 
 /// Whether `vorma dev` started this process.
@@ -47,6 +49,9 @@ pub struct App<State> {
 	pub task_middlewares: Vec<TaskMiddleware<State>>,
 	/// View loaders.
 	pub view_loaders: Vec<ViewLoader<State>>,
+	/// Dedicated in-layout not-found view rendered by [`NotFoundPageService`]
+	/// when mounted explicitly by the host server.
+	pub not_found_view: Option<NotFoundView<State>>,
 	/// API endpoints.
 	pub api_endpoints: Vec<ApiEndpoint<State>>,
 	/// Application head identities evaluated before the built-in identities.
@@ -77,11 +82,18 @@ pub struct App<State> {
 	/// endpoints.
 	///
 	/// By default, Vorma rejects cross-site and same-site cross-origin browser
-	/// requests to mutation endpoints using W3C Fetch Metadata (`Sec-Fetch-Site`)
-	/// and an `Origin`-versus-`Host` fallback, unless the endpoint opts out with
-	/// [`ApiEndpoint::allow_cross_origin`]. Non-browser requests that omit both
-	/// `Sec-Fetch-Site` and `Origin` are allowed.
+	/// requests to mutation and non-safe API endpoints using W3C Fetch Metadata
+	/// (`Sec-Fetch-Site`) and an `Origin`-versus-`Host` fallback, unless the
+	/// endpoint opts out with [`ApiEndpoint::allow_cross_origin`]. Non-browser
+	/// requests that omit both `Sec-Fetch-Site` and `Origin` are allowed.
 	pub trusted_origins: Vec<TrustedOrigin>,
+	/// Transport scheme policy applied during `Origin`-versus-authority fallback
+	/// checks when `Sec-Fetch-Site` is absent.
+	///
+	/// [`App::builder`] defaults to [`OriginSchemePolicy::HttpsOrLoopbackHttp`],
+	/// which requires `https://` for every non-loopback host while allowing
+	/// `http://` on loopback hosts for local development and local previews.
+	pub cross_origin_scheme_policy: OriginSchemePolicy,
 }
 
 /// Default maximum request body size (1 MiB) for [`AppBuilder`].
@@ -101,10 +113,12 @@ impl<State> App<State> {
 				dist_dir: dist_dir.into(),
 				task_middlewares: Vec::new(),
 				view_loaders: Vec::new(),
+				not_found_view: None,
 				api_endpoints: Vec::new(),
 				head_dedupe_rules: Vec::new(),
 				max_request_body_size: DEFAULT_MAX_REQUEST_BODY_SIZE,
 				trusted_origins: Vec::new(),
+				cross_origin_scheme_policy: OriginSchemePolicy::HttpsOrLoopbackHttp,
 			},
 		}
 	}
@@ -120,6 +134,13 @@ impl<State> AppBuilder<State> {
 	/// Registers multiple [`ViewLoader`]s.
 	pub fn views(mut self, loaders: impl IntoIterator<Item = ViewLoader<State>>) -> Self {
 		self.app.view_loaders.extend(loaders);
+		self
+	}
+
+	/// Registers the dedicated in-layout [`NotFoundView`] served by
+	/// [`AppService::not_found_service`] and [`LoadedApp::not_found_service`].
+	pub fn not_found_view(mut self, view: NotFoundView<State>) -> Self {
+		self.app.not_found_view = Some(view);
 		self
 	}
 
@@ -177,6 +198,12 @@ impl<State> AppBuilder<State> {
 	/// Adds multiple cross-origin [`TrustedOrigin`]s allowed to call mutation endpoints.
 	pub fn trusted_origins(mut self, origins: impl IntoIterator<Item = TrustedOrigin>) -> Self {
 		self.app.trusted_origins.extend(origins);
+		self
+	}
+
+	/// Sets [`App::cross_origin_scheme_policy`].
+	pub fn cross_origin_scheme_policy(mut self, policy: OriginSchemePolicy) -> Self {
+		self.app.cross_origin_scheme_policy = policy;
 		self
 	}
 
@@ -283,6 +310,7 @@ impl<State: Send + Sync + 'static> App<State> {
 		Declarations {
 			task_middlewares: std::mem::take(&mut self.task_middlewares),
 			view_loaders: std::mem::take(&mut self.view_loaders),
+			not_found_view: self.not_found_view.take(),
 			api_endpoints: std::mem::take(&mut self.api_endpoints),
 		}
 	}
@@ -292,9 +320,13 @@ impl<State: Send + Sync + 'static> App<State> {
 	/// `vorma-build` writes this hash into the build directory's metadata file,
 	/// and [`App::load`] verifies that the build directory matches this hash.
 	pub fn declarations_hash(&self) -> Result<String, StartupError> {
-		describe(&self.view_loaders, &self.api_endpoints)
-			.map(DeclarationDescription::into_declarations_hash)
-			.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
+		describe(
+			&self.view_loaders,
+			self.not_found_view.as_ref(),
+			&self.api_endpoints,
+		)
+		.map(DeclarationDescription::into_declarations_hash)
+		.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
 	}
 
 	/// Builds the app's typed declaration contract synchronously without
@@ -304,9 +336,13 @@ impl<State: Send + Sync + 'static> App<State> {
 	/// `vorma-build` Rust entrypoint can pass this value directly to
 	/// `vorma_build::ContractSource::Inline`.
 	pub fn export_contract(&self) -> Result<crate::DeclarationContract, StartupError> {
-		describe(&self.view_loaders, &self.api_endpoints)
-			.map(DeclarationDescription::into_build_contract)
-			.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
+		describe(
+			&self.view_loaders,
+			self.not_found_view.as_ref(),
+			&self.api_endpoints,
+		)
+		.map(DeclarationDescription::into_build_contract)
+		.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
 	}
 
 	/// Serializes the app's declaration contract JSON synchronously without
@@ -315,9 +351,13 @@ impl<State: Send + Sync + 'static> App<State> {
 	/// Prefer [`App::export_contract`] when calling `vorma-build` in-process so
 	/// that declarations transfer directly without a JSON round-trip.
 	pub fn export_contract_json(&self) -> Result<String, StartupError> {
-		describe(&self.view_loaders, &self.api_endpoints)
-			.map(|description| description.to_json_string())
-			.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
+		describe(
+			&self.view_loaders,
+			self.not_found_view.as_ref(),
+			&self.api_endpoints,
+		)
+		.map(|description| description.to_json_string())
+		.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
 	}
 
 	/// Atomically writes the app's declaration contract JSON to `path` without
@@ -332,7 +372,11 @@ impl<State: Send + Sync + 'static> App<State> {
 	/// request plan without starting a server or ending the process.
 	pub async fn verify_build_dir(mut self, build_dir: &Path) -> Result<(), StartupError> {
 		let declarations = self.take_declarations();
-		let description = describe(&declarations.view_loaders, &declarations.api_endpoints);
+		let description = describe(
+			&declarations.view_loaders,
+			declarations.not_found_view.as_ref(),
+			&declarations.api_endpoints,
+		);
 		self.load_from_explicit_build_dir(build_dir, declarations, description, None)
 			.await?;
 		Ok(())
@@ -379,12 +423,21 @@ impl<State: Send + Sync + 'static> App<State> {
 	/// starting the server.
 	pub async fn load(mut self) -> Result<LoadedApp<State>, StartupError> {
 		let declarations = self.take_declarations();
-		let description = describe(&declarations.view_loaders, &declarations.api_endpoints);
+		let description = describe(
+			&declarations.view_loaders,
+			declarations.not_found_view.as_ref(),
+			&declarations.api_endpoints,
+		);
 		let (build_dir, mode) = match self.build_dir_to_read() {
 			Ok(dir) => dir,
 			Err(config_err) => {
 				if let Err(desc_err) = description {
-					return Err(report_description_error(desc_err, &declarations, None));
+					return Err(report_description_error(
+						desc_err,
+						&declarations,
+						None,
+						None,
+					));
 				}
 				return Err(config_err);
 			}
@@ -413,6 +466,9 @@ impl<State: Send + Sync + 'static> App<State> {
 					snapshot
 						.as_ref()
 						.map(|snapshot| &snapshot.metadata.client_views),
+					snapshot
+						.as_ref()
+						.and_then(|snapshot| snapshot.metadata.not_found_view.as_ref()),
 				));
 			}
 		};
@@ -488,14 +544,25 @@ impl<State: Send + Sync + 'static> App<State> {
 				.filter(|view| view.client_view_file().is_some())
 				.map(|view| view.pattern)
 		};
-		let description = match describe(&declarations.view_loaders, &declarations.api_endpoints) {
+		let has_not_found_client_view = declarations
+			.not_found_view
+			.as_ref()
+			.and_then(NotFoundView::client_view_file)
+			.is_some();
+		let description = match describe(
+			&declarations.view_loaders,
+			declarations.not_found_view.as_ref(),
+			&declarations.api_endpoints,
+		) {
 			Ok(description) => description,
 			Err(error) => {
 				let client_views = TestBuild::client_views(client_view_patterns());
+				let not_found_view = TestBuild::not_found_view(has_not_found_client_view);
 				return Err(report_description_error(
 					error,
 					&declarations,
 					Some(&client_views),
+					not_found_view.as_ref(),
 				));
 			}
 		};
@@ -510,6 +577,7 @@ impl<State: Send + Sync + 'static> App<State> {
 			client_build_id,
 			declarations_hash,
 			client_view_patterns(),
+			has_not_found_client_view,
 		)));
 		let build = BuildOutput::from_snapshot(Arc::clone(&snapshot));
 		self.finish_load(declarations, build, snapshot)
@@ -523,12 +591,15 @@ impl<State: Send + Sync + 'static> App<State> {
 		snapshot: Arc<BuildSnapshot>,
 	) -> Result<LoadedApp<State>, StartupError> {
 		let contract_version = snapshot.metadata.declarations_hash.as_str().to_owned();
+		let has_not_found_view = declarations.not_found_view.is_some();
 		let plan = Plan::compile(&declarations, snapshot)
 			.map_err(|error| StartupError::from_error(StartupErrorKind::Plan, error))?;
-		let cross_origin_protection = CrossOriginProtection::new(self.trusted_origins)
-			.map_err(|error| StartupError::from_error(StartupErrorKind::Config, error))?;
+		let cross_origin_protection =
+			CrossOriginProtection::new(self.cross_origin_scheme_policy, self.trusted_origins)
+				.map_err(|error| StartupError::from_error(StartupErrorKind::Config, error))?;
 		Ok(LoadedApp {
 			contract_version,
+			has_not_found_view,
 			head_rules: Arc::new(HeadRules::new(&self.head_dedupe_rules)),
 			build: Arc::new(build),
 			plan: Arc::new(CurrentPlan::new(Arc::new(plan), declarations)),
@@ -546,9 +617,10 @@ fn report_description_error<State: Send + Sync + 'static>(
 	error: ContractError,
 	declarations: &Declarations<State>,
 	client_views: Option<&std::collections::BTreeMap<String, ClientModule>>,
+	not_found_view: Option<&ClientModule>,
 ) -> StartupError {
-	let plan_error =
-		client_views.and_then(|views| Plan::check_declarations(declarations, views).err());
+	let plan_error = client_views
+		.and_then(|views| Plan::check_declarations(declarations, views, not_found_view).err());
 	let mut message = error.to_string();
 	if let Some(plan_error) = plan_error {
 		let unreported: Vec<String> = plan_error
@@ -577,6 +649,7 @@ fn report_description_error<State: Send + Sync + 'static>(
 /// static public assets layer that the application mounts.
 pub struct LoadedApp<State> {
 	contract_version: String,
+	has_not_found_view: bool,
 	head_rules: Arc<HeadRules>,
 	build: Arc<BuildOutput>,
 	plan: Arc<CurrentPlan<State>>,
@@ -591,6 +664,18 @@ impl<State: Send + Sync + 'static> LoadedApp<State> {
 		&self.contract_version
 	}
 
+	fn service_inner(&self, task_runtime: TaskRuntime<State>) -> AppServiceInner<State> {
+		AppServiceInner {
+			has_not_found_view: self.has_not_found_view,
+			head_rules: Arc::clone(&self.head_rules),
+			build: Arc::clone(&self.build),
+			plan: Arc::clone(&self.plan),
+			max_request_body_size: self.max_request_body_size,
+			tasks: task_runtime,
+			cross_origin_protection: Arc::clone(&self.cross_origin_protection),
+		}
+	}
+
 	/// Makes the service that the application mounts. The service's state is
 	/// the state of `task_runtime`, and the service creates each request's
 	/// task context from `task_runtime`.
@@ -602,14 +687,23 @@ impl<State: Send + Sync + 'static> LoadedApp<State> {
 	/// The runtime closes when every clone is dropped or when the application
 	/// calls [`TaskRuntime::close`].
 	pub fn service(&self, task_runtime: TaskRuntime<State>) -> AppService<State> {
-		AppService::new(AppServiceInner {
-			head_rules: Arc::clone(&self.head_rules),
-			build: Arc::clone(&self.build),
-			plan: Arc::clone(&self.plan),
-			max_request_body_size: self.max_request_body_size,
-			tasks: task_runtime,
-			cross_origin_protection: Arc::clone(&self.cross_origin_protection),
-		})
+		AppService::new(self.service_inner(task_runtime))
+	}
+
+	/// Makes the composable in-layout not-found Tower service when the
+	/// application declared [`App::not_found_view`], or returns `None` when no
+	/// not-found view was declared.
+	///
+	/// Mount the returned service explicitly at the bottom of the host server's
+	/// fallback chain (after host routes, API 404 handlers, and missing static
+	/// asset handling) so unmatched `GET` and `HEAD` requests render HTTP 404
+	/// documents and navigation payloads inside the root layout.
+	pub fn not_found_service(
+		&self,
+		task_runtime: TaskRuntime<State>,
+	) -> Option<NotFoundPageService<State>> {
+		self.has_not_found_view
+			.then(|| NotFoundPageService::new(Arc::new(self.service_inner(task_runtime))))
 	}
 
 	/// Returns the [`PageHrefs`] for code outside a request, such as host

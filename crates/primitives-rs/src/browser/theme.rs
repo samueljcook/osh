@@ -9,7 +9,7 @@
 //! The script does not write storage or cookies. Missing, invalid, or inaccessible
 //! storage uses the application's explicit default preference. The HTML response
 //! need not vary by theme. Applications retain their CSS, controls, script element,
-//! and CSP authorization. `primitives_rs::http::csp::csp_sha256_inline_content_hash_source`
+//! and CSP authorization. `primitives_rs::http::csp::csp_sha512_inline_content_hash_source`
 //! (re-exported through `primitives_rs::http::csp`) returns the hash source of
 //! the script text as a browser builds it from an inline `<script>` element.
 

@@ -20,6 +20,8 @@ pub const SIGNATURE_LEN: usize = 49_856;
 
 /// A signing key with zeroizing stored secrets and redacted diagnostics.
 pub struct SigningKey(slh_dsa::SigningKey<Sha2_256f>);
+
+impl zeroize::ZeroizeOnDrop for SigningKey {}
 impl SigningKey {
 	/// Consumes exactly the supplied FIPS 205 seed material in field order.
 	///

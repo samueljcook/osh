@@ -29,10 +29,10 @@ use rolldown_plugin::{
 use crate::config::{BuildMode, ClientConfig, JsxMode, SourcemapMode};
 use crate::contract::{
 	CLIENT_ENTRY_CHUNK_NAME, ClientModuleMetadata, EFFECT_UI_ADAPTER_MODULE_SPECIFIER,
-	PUBLIC_ASSET_SPECIFIER_PREFIX, PUBLIC_ASSETS_PLUGIN_NAME, REACT_ADAPTER_MODULE_SPECIFIER,
-	RESOLVE_CONDITION_DEVELOPMENT, RESOLVE_CONDITION_PRODUCTION, VIEW_CLIENT_LOADER_PROP_NAME,
-	VIEW_FACTORY_EXPORT_NAME, VIEW_LOADERS_PLUGIN_NAME, VIEW_PATTERN_PROP_NAME,
-	VIRTUAL_PUBLIC_PREFIX,
+	NOT_FOUND_VIEW_CHUNK_NAME, PUBLIC_ASSET_SPECIFIER_PREFIX, PUBLIC_ASSETS_PLUGIN_NAME,
+	REACT_ADAPTER_MODULE_SPECIFIER, RESOLVE_CONDITION_DEVELOPMENT, RESOLVE_CONDITION_PRODUCTION,
+	VIEW_CLIENT_LOADER_PROP_NAME, VIEW_FACTORY_EXPORT_NAME, VIEW_LOADERS_PLUGIN_NAME,
+	VIEW_PATTERN_PROP_NAME, VIRTUAL_PUBLIC_PREFIX,
 };
 use crate::css::{CssBuildTracker, VormaCssPlugin, css_module_path, static_chunk_imports};
 use crate::error::BuildError;
@@ -140,12 +140,14 @@ impl Plugin for VormaViewLoaderPlugin {
 pub(crate) struct ClientBundleOutput {
 	pub(crate) client_entry: ClientModuleMetadata,
 	pub(crate) client_views: BTreeMap<String, ClientModuleMetadata>,
+	pub(crate) not_found_view: Option<ClientModuleMetadata>,
 	pub(crate) emitted_files: Vec<PublishedOutputFile>,
 	pub(crate) watched_files: BTreeSet<PathBuf>,
 }
 
 /// Bundles `entry_file` and every unique view file in `view_files_by_pattern`
-/// into `out_public_dir` with Rolldown and LightningCSS.
+/// (plus any dedicated `not_found_view_file`) into `out_public_dir` with
+/// Rolldown and LightningCSS.
 pub(crate) async fn bundle_client(
 	input: BundleClientInput<'_>,
 ) -> Result<ClientBundleOutput, BuildError> {
@@ -170,6 +172,22 @@ pub(crate) async fn bundle_client(
 			.clone();
 		pattern_to_entry_name.insert(pattern.clone(), (entry_name, canonical));
 	}
+	let not_found_entry_name = match input.not_found_view_file {
+		Some(file_path) => {
+			let canonical = std::fs::canonicalize(file_path).map_err(|err| {
+				BuildError::InvalidConfig(format!(
+					"not-found client view file does not exist at {}: {err}",
+					file_path.display()
+				))
+			})?;
+			let entry_name = unique_view_files
+				.entry(canonical)
+				.or_insert_with(|| NOT_FOUND_VIEW_CHUNK_NAME.to_owned())
+				.clone();
+			Some(entry_name)
+		}
+		None => None,
+	};
 
 	let entry_canonical = std::fs::canonicalize(input.entry_file)
 		.map_err(|err| BuildError::io(input.entry_file, err))?;
@@ -304,6 +322,17 @@ pub(crate) async fn bundle_client(
 
 	let mut chunks: Vec<Arc<OutputChunk>> = Vec::new();
 	let mut emitted_files: Vec<PublishedOutputFile> = Vec::new();
+	let is_hidden_sourcemap = input.client.sourcemap == SourcemapMode::Hidden;
+	let mut hidden_sourcemaps: BTreeSet<String> = BTreeSet::new();
+	if is_hidden_sourcemap {
+		for asset in &bundle_output.assets {
+			if let Output::Chunk(chunk) = asset
+				&& let Some(map_filename) = &chunk.sourcemap_filename
+			{
+				hidden_sourcemaps.insert(map_filename.clone());
+			}
+		}
+	}
 
 	for asset in bundle_output.assets {
 		match asset {
@@ -317,19 +346,30 @@ pub(crate) async fn bundle_client(
 					hash_hex,
 				});
 				if let Some(map_filename) = &chunk.sourcemap_filename {
-					let map_path = input.out_public_dir.join(map_filename);
-					let bytes =
-						std::fs::read(&map_path).map_err(|err| BuildError::io(&map_path, err))?;
-					emitted_files.push(PublishedOutputFile {
-						file_name: map_filename.clone(),
-						url: to_published_file_url(input.serve_url_path_prefix, map_filename),
-						hash_hex: blake3::hash(&bytes).to_hex().to_string(),
-					});
+					if is_hidden_sourcemap {
+						move_hidden_sourcemap(
+							input.out_public_dir,
+							input.out_sourcemaps_dir,
+							map_filename,
+						)?;
+					} else {
+						let map_path = input.out_public_dir.join(map_filename);
+						let bytes = std::fs::read(&map_path)
+							.map_err(|err| BuildError::io(&map_path, err))?;
+						emitted_files.push(PublishedOutputFile {
+							file_name: map_filename.clone(),
+							url: to_published_file_url(input.serve_url_path_prefix, map_filename),
+							hash_hex: blake3::hash(&bytes).to_hex().to_string(),
+						});
+					}
 				}
 				chunks.push(chunk);
 			}
 			Output::Asset(file) => {
 				let file_name = file.filename.to_string();
+				if hidden_sourcemaps.contains(&file_name) {
+					continue;
+				}
 				let url = to_published_file_url(input.serve_url_path_prefix, &file_name);
 				let hash_hex = blake3::hash(file.source.as_bytes()).to_hex().to_string();
 				emitted_files.push(PublishedOutputFile {
@@ -407,9 +447,26 @@ pub(crate) async fn bundle_client(
 		client_views.insert(pattern.clone(), module_meta);
 	}
 
+	let not_found_view = match not_found_entry_name {
+		Some(entry_name) => {
+			let mut module_meta = entry_modules_by_name
+				.get(&entry_name)
+				.ok_or_else(|| {
+					BuildError::Bundle(format!(
+						"Rolldown did not emit entry chunk {entry_name:?} for not-found view"
+					))
+				})?
+				.clone();
+			module_meta.has_client_loader = false;
+			Some(module_meta)
+		}
+		None => None,
+	};
+
 	Ok(ClientBundleOutput {
 		client_entry,
 		client_views,
+		not_found_view,
 		emitted_files,
 		watched_files,
 	})
@@ -419,12 +476,32 @@ pub(crate) async fn bundle_client(
 pub(crate) struct BundleClientInput<'a> {
 	pub(crate) root_dir: &'a Path,
 	pub(crate) out_public_dir: &'a Path,
+	pub(crate) out_sourcemaps_dir: &'a Path,
 	pub(crate) serve_url_path_prefix: &'a str,
 	pub(crate) entry_file: &'a Path,
 	pub(crate) view_files_by_pattern: &'a BTreeMap<String, PathBuf>,
+	pub(crate) not_found_view_file: Option<&'a Path>,
 	pub(crate) client: &'a ClientConfig,
 	pub(crate) public_assets: &'a Arc<StaticPublicAssetProjection>,
 	pub(crate) mode: BuildMode,
+}
+
+fn move_hidden_sourcemap(
+	out_public_dir: &Path,
+	out_sourcemaps_dir: &Path,
+	map_filename: &str,
+) -> Result<(), BuildError> {
+	let source = out_public_dir.join(map_filename);
+	let destination = out_sourcemaps_dir.join(map_filename);
+	if let Some(parent) = destination.parent() {
+		std::fs::create_dir_all(parent).map_err(|err| BuildError::io(parent, err))?;
+	}
+	if std::fs::rename(&source, &destination).is_err() {
+		let bytes = std::fs::read(&source).map_err(|err| BuildError::io(&source, err))?;
+		std::fs::write(&destination, &bytes).map_err(|err| BuildError::io(&destination, err))?;
+		std::fs::remove_file(&source).map_err(|err| BuildError::io(&source, err))?;
+	}
+	Ok(())
 }
 
 fn build_transform_options(client: &ClientConfig, mode: BuildMode) -> BundlerTransformOptions {

@@ -25,6 +25,13 @@ pub const SPLAT_SEGMENT: char = '*';
 /// Complete final segment that identifies a view pattern's index, such as `/_index`.
 pub const INDEX_SEGMENT: &str = "_index";
 
+/// Reserved wire identity for an application's dedicated in-layout not-found view.
+///
+/// Every normal Vorma route pattern starts with `/`, so this identifier is
+/// disjoint from every route pattern and never enters `ViewPattern` or route
+/// matching.
+pub const NOT_FOUND_VIEW_PATTERN: &str = "not-found";
+
 /// Build subdirectory under `dist_dir` that `vorma build` writes.
 pub const PROD_BUILD_DIR_NAME: &str = "prod";
 
@@ -109,6 +116,9 @@ pub const UNKNOWN_CONTENT_TYPE: &str = "application/octet-stream";
 
 /// `Accept-Ranges` header value advertised on static public asset responses.
 pub const ACCEPT_RANGES_BYTES: &str = "bytes";
+
+/// `X-Content-Type-Options` header value emitted by default on Vorma responses.
+pub const X_CONTENT_TYPE_OPTIONS_NOSNIFF: &str = "nosniff";
 
 /// JSON response body returned on build-skew navigation and endpoint responses.
 pub const BUILD_SKEW_BODY: &str = r#"{"ok":true}"#;
@@ -351,6 +361,9 @@ mod wire_types {
 		pub client_entry: ClientModuleMetadata,
 		/// View module metadata keyed by route pattern.
 		pub client_views: BTreeMap<String, ClientModuleMetadata>,
+		/// Optional bundled module metadata for the declared not-found view.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		pub not_found_view: Option<ClientModuleMetadata>,
 	}
 
 	/// One TypeScript type expression and the named declarations that it references directly.
@@ -401,20 +414,26 @@ mod wire_types {
 		/// Optional client view source file path relative to the build root.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub client_view_file: Option<String>,
-		/// Client-only search parameter names declared for this view.
-		#[serde(default, skip_serializing_if = "Vec::is_empty")]
-		pub client_only_search_params: Vec<String>,
-		/// Optional URL search parameter shape.
+		/// Optional URL search parameter shape for server-parsed search input.
 		#[serde(default)]
 		pub search_shape: Option<Search>,
+		/// Optional URL search parameter shape for browser-only search input.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		pub client_only_search_shape: Option<Search>,
+		/// Optional TypeScript type text for browser-only search input.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		pub client_only_search_type: Option<TypeTextContract>,
 		/// Handler TypeScript input, output, and declared error types.
 		pub types: TypesContract,
 	}
 
 	/// One client-only view declaration in the declaration contract.
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-	#[serde(rename_all = "camelCase")]
-	pub struct ClientViewContract {
+	#[serde(
+		rename_all = "camelCase",
+		bound(deserialize = "Search: Deserialize<'de>")
+	)]
+	pub struct ClientViewContract<Search = ()> {
 		/// Source location string for diagnostics.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub location: Option<String>,
@@ -422,9 +441,27 @@ mod wire_types {
 		pub pattern: String,
 		/// Client view source file path relative to the build root.
 		pub client_view_file: String,
-		/// Client-only search parameter names declared for this view.
-		#[serde(default, skip_serializing_if = "Vec::is_empty")]
-		pub client_only_search_params: Vec<String>,
+		/// Optional URL search parameter shape for browser-only search input.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		pub client_only_search_shape: Option<Search>,
+		/// Optional TypeScript type text for browser-only search input.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		pub client_only_search_type: Option<TypeTextContract>,
+	}
+
+	/// Dedicated in-layout not-found view declaration in the declaration contract.
+	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+	#[serde(rename_all = "camelCase")]
+	pub struct NotFoundViewContract {
+		/// Source location string for diagnostics.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		pub location: Option<String>,
+		/// Optional client view source file path relative to the build root.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		pub client_view_file: Option<String>,
+		/// Server loader output and declared error types, absent for a client-only not-found view.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		pub types: Option<TypesContract>,
 	}
 
 	/// One API endpoint declaration in the declaration contract.
@@ -469,7 +506,10 @@ mod wire_types {
 		pub view_loaders: Vec<ViewLoaderContract<Search>>,
 		/// Client-only view declarations sorted by pattern.
 		#[serde(default)]
-		pub client_views: Vec<ClientViewContract>,
+		pub client_views: Vec<ClientViewContract<Search>>,
+		/// Optional dedicated in-layout not-found view declaration.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		pub not_found_view: Option<Box<NotFoundViewContract>>,
 		/// API endpoint declarations sorted by method and pattern.
 		#[serde(default)]
 		pub api_endpoints: Vec<ApiEndpointContract<Search>>,
@@ -498,6 +538,12 @@ mod wire_types {
 						..view.clone()
 					})
 					.collect(),
+				not_found_view: self.not_found_view.as_deref().map(|view| {
+					Box::new(NotFoundViewContract {
+						location: None,
+						..view.clone()
+					})
+				}),
 				api_endpoints: self
 					.api_endpoints
 					.iter()
@@ -544,12 +590,29 @@ mod wire_types {
 							location: loader.location,
 							pattern: loader.pattern,
 							client_view_file: loader.client_view_file,
-							client_only_search_params: loader.client_only_search_params,
 							search_shape: loader.search_shape.map(|_| IgnoredSearchShape),
+							client_only_search_shape: loader
+								.client_only_search_shape
+								.map(|_| IgnoredSearchShape),
+							client_only_search_type: loader.client_only_search_type,
 							types: loader.types,
 						})
 						.collect(),
-					client_views: self.contract.client_views,
+					client_views: self
+						.contract
+						.client_views
+						.into_iter()
+						.map(|view| ClientViewContract {
+							location: view.location,
+							pattern: view.pattern,
+							client_view_file: view.client_view_file,
+							client_only_search_shape: view
+								.client_only_search_shape
+								.map(|_| IgnoredSearchShape),
+							client_only_search_type: view.client_only_search_type,
+						})
+						.collect(),
+					not_found_view: self.contract.not_found_view,
 					api_endpoints: self
 						.contract
 						.api_endpoints
@@ -573,6 +636,6 @@ mod wire_types {
 pub use wire_types::{
 	ApiEndpointContract, ApiEndpointInputKind, ApiEndpointKind, BuildMetadataDocument,
 	ClientModuleMetadata, ClientViewContract, DeclarationContract, DeclarationContractBody,
-	DeclarationContractFile, DevCspMetadata, IgnoredSearchShape, RuntimeMode,
+	DeclarationContractFile, DevCspMetadata, IgnoredSearchShape, NotFoundViewContract, RuntimeMode,
 	TypeDeclarationContract, TypeTextContract, TypesContract, ViewLoaderContract,
 };

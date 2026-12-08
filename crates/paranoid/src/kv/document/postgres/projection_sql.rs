@@ -49,26 +49,48 @@ impl fmt::Debug for ProjectionFieldKey {
 #[error("projection scalar has another declared type")]
 pub(crate) struct ProjectionScalarTypeMismatchError;
 
-pub(super) fn append_scalar_literal(
+/// One runtime bind value for a parameterized document selection query.
+pub(crate) enum SelectionBind<'a> {
+	Bool(bool),
+	Int64(i64),
+	Bytes(&'a [u8]),
+}
+
+pub(super) fn append_scalar_parameter<'a>(
 	kind: IndexScalarType,
-	value: &IndexScalar,
+	value: &'a IndexScalar,
 	sql: &mut AuditedSqlBuilder,
+	binds: &mut Vec<SelectionBind<'a>>,
 ) -> Result<(), ProjectionScalarTypeMismatchError> {
 	if !kind.matches(value) {
 		return Err(ProjectionScalarTypeMismatchError);
 	}
+	let param_index = binds.len() + 1;
 	match value {
-		IndexScalar::Boolean(value) => sql.push_argument(value),
-		IndexScalar::SignedInteger(value) => sql.push_argument(value),
-		IndexScalar::Timestamp(value) => sql.push_argument(&value.as_i64()),
+		IndexScalar::Boolean(value) => {
+			sql.push_parameter(param_index);
+			binds.push(SelectionBind::Bool(*value));
+		}
+		IndexScalar::SignedInteger(value) => {
+			sql.push_parameter(param_index);
+			binds.push(SelectionBind::Int64(*value));
+		}
+		IndexScalar::Timestamp(value) => {
+			sql.push_parameter(param_index);
+			binds.push(SelectionBind::Int64(value.as_i64()));
+		}
 		IndexScalar::BytewiseText(value) => {
 			sql.push_text("(pg_catalog.encode(");
-			sql.push_argument(value.as_bytes());
+			sql.push_parameter(param_index);
 			sql.push_text(", '");
 			sql.push_text(PROJECTION_WIRE_HEX_FORMAT);
 			sql.push_text("') COLLATE pg_catalog.\"C\")");
+			binds.push(SelectionBind::Bytes(value.as_bytes()));
 		}
-		IndexScalar::Bytes(value) => sql.push_argument(value),
+		IndexScalar::Bytes(value) => {
+			sql.push_parameter(param_index);
+			binds.push(SelectionBind::Bytes(value.as_slice()));
+		}
 	}
 	Ok(())
 }

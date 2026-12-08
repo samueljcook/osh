@@ -44,6 +44,7 @@ use std::fmt;
 use std::time::Duration;
 
 // Shared with `db` internals; externally invisible.
+mod acquire_retry_interval;
 pub(crate) mod acquire_retry_jitter;
 mod acquisition_capability;
 mod constants;
@@ -76,6 +77,7 @@ pub(crate) mod scalar_codec;
 pub(crate) mod semaphore;
 pub(crate) mod v10;
 
+pub use acquire_retry_interval::{PgAcquireRetryInterval, PgAcquireRetryIntervalError};
 pub(crate) use constants::*;
 pub use constants::{MAX_SETTINGS_DURATION, MAX_SLOT_COUNT};
 pub(crate) use error::{InvalidTopicEventSequenceSuffixError, NegativeTopicSequenceError};
@@ -88,7 +90,8 @@ pub use keys::{
 	SubscriptionKey, ThrottlerKey, TopicKey,
 };
 pub use mutex::{
-	MutexLeadership, PgMutex, PgMutexFields, PgMutexTaskResult, PgMutexTryRunTaskResult,
+	MutexLeadership, PgMutex, PgMutexFields, PgMutexRunUntilStoppedResult, PgMutexTaskResult,
+	PgMutexTryRunTaskResult,
 };
 pub(crate) use semaphore::model::SemaphoreClaim;
 pub use semaphore::model::{SemaphoreClaimSnapshot, SemaphoreStatus};
@@ -103,25 +106,27 @@ pub use cache::handle::{
 pub use counter::handle::{PgCounter, PgCounterError, PgCounterErrorKind, PgCounterFields};
 pub use cron::{PgCron, PgCronError, PgCronFields, PgCronRunError, PgCronTaskErrorAction};
 pub use lease::handle::{
-	PgLeadership, PgLease, PgLeaseClaim, PgLeaseError, PgLeaseErrorKind, PgLeaseFields,
+	PgLeadership, PgLease, PgLeaseAcquireWaitOptions, PgLeaseAcquireWaitOptionsError,
+	PgLeaseAcquireWaitOptionsFields, PgLeaseClaim, PgLeaseError, PgLeaseErrorKind, PgLeaseFields,
 	PgLeaseHolder, PgLeaseKeyError, PgLeaseRelease, PgLeaseRunError, PgLeaseRunErrorKind,
 	PgLeaseRunOptions, PgLeaseRunOptionsError, PgLeaseRunOptionsFields, PgLeaseTaskCtx,
 };
 pub use once::handle::{
 	PgOnce, PgOnceCompletion, PgOnceCompletionResult, PgOnceError, PgOnceErrorKind, PgOnceFields,
-	PgOnceRunTaskResult, PgOnceTaskResult, PgOnceTryRunTaskResult,
+	PgOnceRunTaskResult, PgOnceRunUntilStoppedResult, PgOnceTaskResult, PgOnceTryRunTaskResult,
 };
 pub use rate_limiter::{
 	PgRateLimitInput, PgRateLimitResult, PgRateLimiter, PgRateLimiterError, PgRateLimiterFields,
 };
 pub use semaphore::handle::{
 	PgSemaphore, PgSemaphoreError, PgSemaphoreErrorKind, PgSemaphoreFields, PgSemaphoreHold,
-	PgSemaphoreRelease, PgSemaphoreTaskCtx, PgSemaphoreTaskResult, PgSemaphoreTryRunTaskResult,
+	PgSemaphoreRelease, PgSemaphoreRunUntilStoppedResult, PgSemaphoreTaskCtx,
+	PgSemaphoreTaskResult, PgSemaphoreTryRunTaskResult,
 };
 pub use throttler::handle::{
 	PgThrottler, PgThrottlerError, PgThrottlerErrorKind, PgThrottlerFields, PgThrottlerHold,
-	PgThrottlerProbeHeartbeat, PgThrottlerRelease, PgThrottlerTaskCtx, PgThrottlerTaskResult,
-	PgThrottlerTryRunTaskResult,
+	PgThrottlerProbeHeartbeat, PgThrottlerRelease, PgThrottlerRunUntilStoppedResult,
+	PgThrottlerTaskCtx, PgThrottlerTaskResult, PgThrottlerTryRunTaskResult,
 };
 pub use topic::handle::{
 	PgTopic, PgTopicCursorFields, PgTopicError, PgTopicErrorKind, PgTopicEvent, PgTopicFields,

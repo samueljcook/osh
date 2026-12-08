@@ -128,6 +128,24 @@ impl PgRaw<'_> {
 		.map_err(|error| self.point_error(key, error))
 	}
 
+	/// Deletes the stored record of a key, including an expired record, without reading its value,
+	/// and returns whether a record was stored.
+	///
+	/// In an app Raw scope, this operation requires only the writer role. An absent key and a slot
+	/// reservation return `false`. When `database` is a caller's transaction, the change becomes
+	/// durable only when the caller commits.
+	pub async fn delete(
+		&self,
+		database: impl WriteDatabase,
+		key: &RecordKey,
+	) -> Result<bool, PgRawError<Infallible>> {
+		match &self.owner {
+			RawHandleOwner::Core(store) => store.delete(database, key).await,
+			RawHandleOwner::Scope(store) => store.delete(database, key).await,
+		}
+		.map_err(|error| self.point_error(key, error))
+	}
+
 	/// Deletes a live record. An absent or expired record fails with the kind `NotLive`.
 	pub async fn delete_live(
 		&self,

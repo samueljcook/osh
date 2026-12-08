@@ -23,6 +23,12 @@
 //! same identity. Ambiguous existing entries produce an error instead of selecting
 //! or deleting an arbitrary entry. Password recovery should remain independent of
 //! this device-local convenience facility.
+//!
+//! On Linux, the Freedesktop Secret Service D-Bus specification mandates
+//! `dh-ietf1024-sha256-aes128-cbc-pkcs7` (classical 1024-bit Diffie-Hellman and
+//! unauthenticated AES-128-CBC) over the local Unix session socket and defines no
+//! post-quantum or AES-256 transport option. Treat this store strictly as
+//! same-user local OS IPC rather than a hedged post-quantum transport boundary.
 
 //! ```no_run
 //! use primitives_rs::os::credential_store::{Store, EntryIdentity, EntryOptions};

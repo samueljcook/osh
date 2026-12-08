@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use primitives_rs::encoding::decimal::parse_canonical_decimal;
-use primitives_rs::serialization::json::JsonDecodeFailureSummary;
+use primitives_rs::serialization::json::{JsonDecodeFailureSummary, JsonLimits, deserialize_slice};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -15,6 +15,10 @@ use crate::records::StateTimestampMicros;
 use crate::scope::wire::{IndexWire, ScopeIdentityWire};
 
 const VERSION: u32 = 1;
+const CURSOR_JSON_LIMITS: JsonLimits = JsonLimits {
+	max_size: 1 << 20,
+	max_depth: 16,
+};
 
 #[derive(Deserialize)]
 struct VersionHeader {
@@ -197,13 +201,16 @@ pub(super) fn decode<T, C, P>(
 	query: &ScopedDocumentIndexQuery<'_, '_, '_, T, C, P>,
 	cursor_json: &RawValue,
 ) -> Result<DocumentQueryCursor, DocumentQueryInnerError> {
-	let header: VersionHeader = serde_json::from_str(cursor_json.get()).map_err(json_error)?;
+	let bytes = cursor_json.get().as_bytes();
+	let header: VersionHeader = deserialize_slice(bytes, CURSOR_JSON_LIMITS)
+		.map_err(|error| json_error(error.into_serde_json_error()))?;
 	if header.version != VERSION {
 		return Err(DocumentQueryInnerError::UnsupportedCursorVersion {
 			version: header.version,
 		});
 	}
-	let wire: CursorWire<'static> = serde_json::from_str(cursor_json.get()).map_err(json_error)?;
+	let wire: CursorWire<'static> = deserialize_slice(bytes, CURSOR_JSON_LIMITS)
+		.map_err(|error| json_error(error.into_serde_json_error()))?;
 	if wire.version != VERSION {
 		return Err(DocumentQueryInnerError::UnsupportedCursorVersion {
 			version: wire.version,

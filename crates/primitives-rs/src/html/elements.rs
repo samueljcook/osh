@@ -578,37 +578,113 @@ enum ElementNamespace {
 	Html,
 	ForeignSvg,
 	ForeignMath,
+	MathTextIntegrationPoint,
+	MathAnnotationXml,
 }
 
 impl ElementNamespace {
-	fn child_namespace(self, tag: &str, attrs: &[(String, String)]) -> Self {
+	/// Reports whether a direct child start tag `tag` is parsed using HTML
+	/// insertion rules rather than WHATWG HTML5 foreign-content rules.
+	fn uses_html_rules_for_child(self, tag: &str) -> bool {
 		match self {
-			Self::Html => match tag {
+			Self::Html => true,
+			Self::MathTextIntegrationPoint => !matches!(tag, "mglyph" | "malignmark"),
+			Self::MathAnnotationXml => tag == "svg",
+			Self::ForeignSvg | Self::ForeignMath => false,
+		}
+	}
+
+	fn child_namespace(self, tag: &str, attrs: &[(String, String)]) -> Self {
+		if self.uses_html_rules_for_child(tag) {
+			return match tag {
 				"svg" => Self::ForeignSvg,
 				"math" => Self::ForeignMath,
 				_ => Self::Html,
-			},
+			};
+		}
+		match self {
 			Self::ForeignSvg => match tag {
 				// WHATWG HTML5 SVG HTML integration points.
 				"foreignobject" | "desc" | "title" => Self::Html,
 				_ => Self::ForeignSvg,
 			},
-			Self::ForeignMath => match tag {
-				// WHATWG HTML5 MathML text integration points.
-				"mi" | "mo" | "mn" | "ms" | "mtext" => Self::Html,
-				"annotation-xml"
-					if attrs.iter().any(|(name, value)| {
-						name == "encoding"
-							&& (value.eq_ignore_ascii_case("text/html")
-								|| value.eq_ignore_ascii_case("application/xhtml+xml"))
-					}) =>
-				{
-					Self::Html
+			Self::ForeignMath | Self::MathAnnotationXml | Self::MathTextIntegrationPoint => {
+				match tag {
+					// WHATWG HTML5 MathML text integration points.
+					"mi" | "mo" | "mn" | "ms" | "mtext" => Self::MathTextIntegrationPoint,
+					"annotation-xml"
+						if attrs.iter().any(|(name, value)| {
+							name == "encoding"
+								&& (value.eq_ignore_ascii_case("text/html")
+									|| value.eq_ignore_ascii_case("application/xhtml+xml"))
+						}) =>
+					{
+						Self::Html
+					}
+					"annotation-xml" => Self::MathAnnotationXml,
+					_ => Self::ForeignMath,
 				}
-				_ => Self::ForeignMath,
-			},
+			}
+			Self::Html => unreachable!("HTML parent always uses HTML child rules"),
 		}
 	}
+}
+
+/// Reports whether a start tag triggers WHATWG HTML5 foreign-content breakout,
+/// popping open SVG or MathML ancestors back to the HTML namespace.
+fn is_foreign_content_breakout_start_tag(tag: &str, attrs: &[(String, String)]) -> bool {
+	if matches!(
+		tag,
+		"b" | "big"
+			| "blockquote"
+			| "body"
+			| "br"
+			| "center"
+			| "code"
+			| "dd"
+			| "div"
+			| "dl"
+			| "dt"
+			| "em"
+			| "embed"
+			| "h1"
+			| "h2"
+			| "h3"
+			| "h4"
+			| "h5"
+			| "h6"
+			| "head"
+			| "hr"
+			| "i"
+			| "img"
+			| "li"
+			| "listing"
+			| "menu"
+			| "meta"
+			| "nobr"
+			| "ol"
+			| "p"
+			| "pre"
+			| "ruby"
+			| "s"
+			| "small"
+			| "span"
+			| "strong"
+			| "strike"
+			| "sub"
+			| "sup"
+			| "table"
+			| "tt"
+			| "u"
+			| "ul"
+			| "var"
+	) {
+		return true;
+	}
+	tag == "font"
+		&& attrs
+			.iter()
+			.any(|(name, _)| matches!(name.as_str(), "color" | "face" | "size"))
 }
 
 #[derive(Clone, Copy)]
@@ -627,7 +703,7 @@ impl ElementContext {
 		Self {
 			namespace: self.namespace.child_namespace(tag, attrs),
 			inside_noscript: self.inside_noscript
-				|| (self.namespace == ElementNamespace::Html && tag == "noscript"),
+				|| (self.namespace.uses_html_rules_for_child(tag) && tag == "noscript"),
 		}
 	}
 }
@@ -657,6 +733,7 @@ fn check_and_prepare_el_header(
 	el_tag: String,
 	el_attrs: Vec<(String, AttrValue)>,
 	path: &str,
+	context: ElementContext,
 ) -> Result<(String, Vec<(String, String)>), Error> {
 	let tag = el_tag.to_ascii_lowercase();
 	if !is_valid_html_name(&tag) {
@@ -690,11 +767,21 @@ fn check_and_prepare_el_header(
 		},
 		el_attrs,
 	)?;
+	if !context.namespace.uses_html_rules_for_child(&tag)
+		&& is_foreign_content_breakout_start_tag(&tag, &attrs)
+	{
+		return Err(html_error(
+			path.to_owned(),
+			format!(
+				"<{tag}> breaks out of foreign SVG or MathML content in HTML5 parsers; place it inside an HTML integration point instead"
+			),
+		));
+	}
 	Ok((tag, attrs))
 }
 
 fn prepare_el(el: El, path: &str, context: ElementContext) -> Result<PreparedEl, Error> {
-	let (tag, attrs) = check_and_prepare_el_header(el.tag, el.attrs, path)?;
+	let (tag, attrs) = check_and_prepare_el_header(el.tag, el.attrs, path, context)?;
 	let child_context = context.for_children(&tag, &attrs);
 	let mut inner_html = String::new();
 	render_children_into(
@@ -715,7 +802,7 @@ fn prepare_el(el: El, path: &str, context: ElementContext) -> Result<PreparedEl,
 
 fn preserve_leading_newline(context: ElementContext, tag: &str, out: &mut String, start: usize) {
 	// The HTML parser normalizes leading CR/CRLF to LF and removes one initial LF in these elements.
-	if context.namespace == ElementNamespace::Html
+	if context.namespace.uses_html_rules_for_child(tag)
 		&& matches!(tag, "textarea" | "pre" | "listing")
 		&& out[start..].starts_with(['\n', '\r'])
 	{
@@ -729,7 +816,7 @@ fn render_el_into(
 	context: ElementContext,
 	out: &mut String,
 ) -> Result<(), Error> {
-	let (tag, attrs) = check_and_prepare_el_header(el.tag, el.attrs, path)?;
+	let (tag, attrs) = check_and_prepare_el_header(el.tag, el.attrs, path, context)?;
 	let child_context = context.for_children(&tag, &attrs);
 	out.push('<');
 	out.push_str(&tag);
@@ -864,16 +951,13 @@ fn render_children_into(
 		}
 	}
 	if ctx == ContentCtx::Style {
-		match context.namespace {
-			ElementNamespace::Html => {
-				write_escaped_style(&stylesheet, context.inside_noscript, rendered)
-			}
-			ElementNamespace::ForeignSvg | ElementNamespace::ForeignMath => {
-				write_escaped_text(&stylesheet, rendered)
-			}
+		if context.namespace.uses_html_rules_for_child(tag) {
+			write_escaped_style(&stylesheet, context.inside_noscript, rendered);
+		} else {
+			write_escaped_text(&stylesheet, rendered);
 		}
 	}
-	if context.namespace == ElementNamespace::Html
+	if context.namespace.uses_html_rules_for_child(tag)
 		&& tag == "noscript"
 		&& rendered.as_bytes()[inner_start..]
 			.windows(b"</noscript".len() + 1)

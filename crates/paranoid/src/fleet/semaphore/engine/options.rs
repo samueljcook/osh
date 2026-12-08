@@ -2,7 +2,7 @@
 
 use std::{num::NonZeroUsize, time::Duration};
 
-use super::{NativeSemaphoreError, SemaphoreTimingError};
+use super::SemaphoreTimingError;
 use crate::fleet::HolderId;
 use crate::fleet::resource_driver::ResourceAccountingTiming;
 
@@ -55,26 +55,16 @@ impl SemaphoreDriverTiming {
 	}
 }
 
-pub(crate) struct NativeSemaphoreWaitingPolicyFields {
-	pub(crate) acquire_retry_interval: Duration,
-}
 /// A waiting acquisition retries until its slot is acquired or the caller cancels it.
 #[derive(Clone, Copy)]
 pub(crate) struct NativeSemaphoreWaitingPolicy {
 	pub(super) acquire_retry_interval: Duration,
 }
 impl NativeSemaphoreWaitingPolicy {
-	pub(crate) fn new(
-		fields: NativeSemaphoreWaitingPolicyFields,
-	) -> Result<Self, NativeSemaphoreError> {
-		if fields.acquire_retry_interval.is_zero()
-			|| primitives_rs::time::Deadline::new_after(fields.acquire_retry_interval).is_err()
-		{
-			return Err(NativeSemaphoreError::InvalidTiming);
+	pub(crate) fn from_retry_interval(interval: crate::fleet::PgAcquireRetryInterval) -> Self {
+		Self {
+			acquire_retry_interval: interval.as_duration(),
 		}
-		Ok(Self {
-			acquire_retry_interval: fields.acquire_retry_interval,
-		})
 	}
 }
 #[derive(Clone, Copy)]

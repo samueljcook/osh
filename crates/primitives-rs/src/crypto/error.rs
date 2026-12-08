@@ -138,19 +138,19 @@ pub enum DecryptError {
 		/// Maximum accepted envelope byte length.
 		max: usize,
 	},
-	/// The envelope was too short to contain a valid envelope-v2 payload.
+	/// The envelope was too short to contain a valid envelope-v3 payload.
 	EnvelopeTooShort {
 		/// Actual envelope byte length.
 		actual: usize,
 		/// Minimum accepted envelope byte length.
 		min: usize,
 	},
-	/// The envelope length was not a valid envelope-v2 length bucket.
+	/// The envelope length was not a valid envelope-v3 length bucket.
 	InvalidEnvelopeLength {
 		/// Actual envelope byte length.
 		actual: usize,
 	},
-	/// The envelope did not start with the envelope-v2 magic marker.
+	/// The envelope did not start with the envelope-v3 magic marker.
 	InvalidMagic,
 	/// The envelope used an unsupported version.
 	UnsupportedVersion {

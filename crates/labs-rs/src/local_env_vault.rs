@@ -51,7 +51,9 @@
 //! use labs_rs::local_env_vault::{LocalEnvVault, VaultOptions, VaultProfile,
 //!     VaultLimits, VaultPasswordOptions, EnvironmentVariableName};
 //! use primitives_rs::fs::{Dir, RelativePath};
-//! use primitives_rs::crypto::{algorithms::argon2id, password_derivation::ResourceLimits};
+//! use primitives_rs::crypto::password_derivation::{
+//!     Argon2idCosts, BalloonCosts, Costs, Profile, ResourceLimits,
+//! };
 //!
 //! # fn example(root: &std::path::Path, password: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
 //! let vault = LocalEnvVault::new(VaultOptions {
@@ -59,11 +61,18 @@
 //!     relative_vault_path: RelativePath::new(".local_env_vault")?,
 //!     profiles: vec![VaultProfile::new("app", ["DATABASE_URL"])?],
 //!     password_options: VaultPasswordOptions {
-//!         argon2id_profile: argon2id::Profile::new(argon2id::Costs {
-//!             memory_kib: 65536, iterations: 3, lanes: 4,
+//!         profile: Profile::new(Costs {
+//!             argon2id: Argon2idCosts { memory_kib: 65536, iterations: 3, lanes: 4 },
+//!             balloon: BalloonCosts { space_blocks: 16384, time_rounds: 3 },
 //!         })?,
-//!         limits: ResourceLimits { max_memory_kib: 65536, max_iterations: 3,
-//!             max_lanes: 4, max_password_len: 1024 },
+//!         limits: ResourceLimits {
+//!             max_argon2id_memory_kib: 65536,
+//!             max_argon2id_iterations: 3,
+//!             max_argon2id_lanes: 4,
+//!             max_balloon_space_blocks: 16384,
+//!             max_balloon_time_rounds: 3,
+//!             max_password_len: 1024,
+//!         },
 //!         min_password_len: 12,
 //!     },
 //!     limits: VaultLimits { max_file_size: 4 * 1024 * 1024,
@@ -78,7 +87,7 @@
 //! # Ok(()) }
 //! ```
 
-use primitives_rs::crypto::{Key32, algorithms::argon2id, keysets::Keyset, password_derivation};
+use primitives_rs::crypto::{Key32, keysets::Keyset, password_derivation};
 use primitives_rs::fs::{Dir, RelativePath};
 use primitives_rs::processes::local_locks::ProcessLock;
 use primitives_rs::secret_bytes::SecretBytes;
@@ -180,8 +189,8 @@ pub struct VaultLimits {
 /// records read from disk.
 #[derive(Clone, Debug)]
 pub struct VaultPasswordOptions {
-	/// Costs for creation and password changes.
-	pub argon2id_profile: argon2id::Profile,
+	/// Hedged password-derivation costs for creation and password changes.
+	pub profile: password_derivation::Profile,
 	/// Resource ceilings applied before password derivation.
 	pub limits: password_derivation::ResourceLimits,
 	/// Minimum length in bytes of a password for creation or a password change.
@@ -266,7 +275,7 @@ impl LocalEnvVault {
 		let password_options = &options.password_options;
 		password_options
 			.limits
-			.check(&password_options.argon2id_profile, 0)
+			.check(&password_options.profile, 0)
 			.map_err(|_| VaultError::PasswordPolicy)?;
 		if password_options.min_password_len == 0
 			|| password_options.min_password_len > password_options.limits.max_password_len
@@ -334,11 +343,6 @@ impl LocalEnvVault {
 	pub fn create(&self, password: &[u8]) -> Result<VaultEditSession<'_>, VaultError> {
 		self.password_options.check_new_password(password)?;
 		let (dir, lock) = self.create_and_lock_dir()?;
-		match self.read_record(&dir) {
-			Err(VaultError::MissingVault) => {}
-			Ok(_) => return Err(VaultError::VaultAlreadyExists),
-			Err(error) => return Err(error),
-		}
 		self.create_locked(dir, lock, password)
 	}
 	fn create_locked(

@@ -132,6 +132,13 @@ impl PgNativeRawKvStore {
 		self.change_blind(database, key, SetBytesIfAbsent { value, ttl })
 			.await
 	}
+	pub(in crate::kv) async fn delete(
+		&self,
+		database: impl WriteDatabase,
+		key: &RecordKey,
+	) -> Result<bool, NativeRawKvError<Infallible>> {
+		self.change_blind(database, key, Delete).await
+	}
 	pub(in crate::kv) async fn delete_live(
 		&self,
 		database: impl WriteDatabase,
@@ -344,6 +351,18 @@ impl BlindChange for SetBytesIfAbsent {
 		Output = Result<ConditionalRawWriteResult, RecordMutationError<Infallible, L::Error>>,
 	> + Send {
 		component.set_bytes_if_absent(lock, self.value, self.ttl)
+	}
+}
+struct Delete;
+impl BlindChange for Delete {
+	type Output = bool;
+	const OPERATION: &'static str = crate::contract::constants::KV_NATIVE_STORE_DELETE_LABEL;
+	fn apply<L: RecordMetadataMutationLock>(
+		self,
+		component: &RawKvComponent,
+		lock: L,
+	) -> impl Future<Output = Result<bool, RecordMutationError<Infallible, L::Error>>> + Send {
+		component.delete(lock)
 	}
 }
 struct DeleteLive;

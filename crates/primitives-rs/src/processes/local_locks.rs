@@ -28,12 +28,13 @@
 //!
 //! ```no_run
 //! use primitives_rs::fs::{Dir, Permissions, RelativePath, UnixMode};
-//! use primitives_rs::processes::local_locks::{LockOptions, ProcessLock};
+//! use primitives_rs::processes::local_locks::{ExistingLockPermissions, LockOptions, ProcessLock};
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let dir = Dir::open("./application-state")?;
 //! let path = RelativePath::new("update.lock")?;
 //! let guard = ProcessLock::try_acquire(&dir, &path, LockOptions {
 //!     permissions: Permissions::Unix(UnixMode::OWNER_READ_WRITE),
+//!     existing_permissions: ExistingLockPermissions::RequireOwnerOnly,
 //! })?;
 //! // Perform the application's coordinated work while retaining the guard.
 //! drop(guard);
@@ -78,16 +79,32 @@ pub(crate) mod internal_hooks {
 		path: &RelativePath,
 		file: &File,
 	) -> Result<(), LockError> {
-		super::validate_lock_path(dir, path, file)
+		super::validate_lock_path(dir, path, file, super::ExistingLockPermissions::AllowAny)
 	}
 }
 
-/// Creation policy for a dedicated lock file.
+/// Ownership and permission verification policy for an existing lock file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExistingLockPermissions {
+	/// Accepts any existing singly linked regular lock file without checking
+	/// ownership or Unix mode bits.
+	AllowAny,
+	/// Requires an existing lock file to belong to the effective user and carry
+	/// no group, other, or special permission bits (`mode & 0o7077 == 0`) on
+	/// Unix, failing closed without modifying permissions or contents.
+	/// Returns `Unsupported` on non-Unix platforms.
+	RequireOwnerOnly,
+}
+
+/// Creation and existing-file verification policy for a dedicated lock file.
 #[derive(Clone, Copy, Debug)]
 pub struct LockOptions {
 	/// Permissions for a new file. Existing files retain their permissions.
 	/// Every participant needs read and write access to the file.
 	pub permissions: Permissions,
+	/// Ownership and permission checks enforced on an existing lock file before
+	/// locking or writing.
+	pub existing_permissions: ExistingLockPermissions,
 }
 
 /// A failure to acquire a local process lock.
@@ -176,9 +193,16 @@ impl ProcessLock {
 	) -> Result<Self, LockError> {
 		ensure_supported_platform()?;
 		options.permissions.check_supported()?;
+		if options.existing_permissions == ExistingLockPermissions::RequireOwnerOnly && !cfg!(unix)
+		{
+			return Err(LockError::Io(io::Error::new(
+				io::ErrorKind::Unsupported,
+				"owner-private lock checks are unavailable on this platform",
+			)));
+		}
 		let (parent, name) = dir.open_parent_dir(path)?;
 		let mut file = open_lock_file(&parent, name, options)?;
-		validate_lock_path(dir, path, &file)?;
+		validate_lock_path(dir, path, &file, options.existing_permissions)?;
 		match file.try_lock() {
 			Ok(()) => {}
 			Err(TryLockError::WouldBlock) => {
@@ -190,7 +214,7 @@ impl ProcessLock {
 			}
 			Err(TryLockError::Error(error)) => return Err(error.into()),
 		}
-		validate_lock_path(dir, path, &file)?;
+		validate_lock_path(dir, path, &file, options.existing_permissions)?;
 		let record = read_record(&mut file)?;
 		if !is_complete_or_partial_record(&record) {
 			return Err(LockError::InvalidRecord);
@@ -202,7 +226,7 @@ impl ProcessLock {
 		file.set_len(0)?;
 		file.rewind()?;
 		file.write_all(&serialized)?;
-		validate_lock_path(dir, path, &file)?;
+		validate_lock_path(dir, path, &file, options.existing_permissions)?;
 		Ok(Self { file })
 	}
 
@@ -256,7 +280,7 @@ fn open_lock_file(parent: &CapDir, name: &OsStr, policy: LockOptions) -> Result<
 				}
 				Err(error) => return Err(error.into()),
 			};
-			validate_file_metadata(&metadata)?;
+			validate_file_metadata(&metadata, policy.existing_permissions)?;
 			options.create_new(false);
 			let file = match parent.open_with(name, &options) {
 				Ok(file) => file.into_std(),
@@ -266,7 +290,7 @@ fn open_lock_file(parent: &CapDir, name: &OsStr, policy: LockOptions) -> Result<
 				Err(error) => return Err(error.into()),
 			};
 			let opened = cap_std::fs::Metadata::from_file(&file)?;
-			validate_file_metadata(&opened)?;
+			validate_file_metadata(&opened, policy.existing_permissions)?;
 			clear_nonblocking(&file)?;
 			file
 		}
@@ -275,17 +299,45 @@ fn open_lock_file(parent: &CapDir, name: &OsStr, policy: LockOptions) -> Result<
 	Ok(file)
 }
 
-fn validate_file_metadata(metadata: &cap_std::fs::Metadata) -> Result<(), LockError> {
-	if metadata.is_file() && metadata.nlink() == 1 {
-		Ok(())
-	} else {
-		Err(LockError::InvalidFile)
+fn validate_file_metadata(
+	metadata: &cap_std::fs::Metadata,
+	existing_permissions: ExistingLockPermissions,
+) -> Result<(), LockError> {
+	if !metadata.is_file() || metadata.nlink() != 1 {
+		return Err(LockError::InvalidFile);
 	}
+	if existing_permissions == ExistingLockPermissions::RequireOwnerOnly {
+		#[cfg(unix)]
+		{
+			use cap_std::fs::MetadataExt as CapUnixMetadataExt;
+			if metadata.uid() != rustix::process::geteuid().as_raw()
+				|| metadata.mode() & 0o7077 != 0
+			{
+				return Err(LockError::Io(io::Error::new(
+					io::ErrorKind::PermissionDenied,
+					"lock file must belong to the effective user and have only owner permissions",
+				)));
+			}
+		}
+		#[cfg(not(unix))]
+		{
+			return Err(LockError::Io(io::Error::new(
+				io::ErrorKind::Unsupported,
+				"owner-private lock checks are unavailable on this platform",
+			)));
+		}
+	}
+	Ok(())
 }
 
-fn validate_lock_path(dir: &Dir, path: &RelativePath, file: &File) -> Result<(), LockError> {
+fn validate_lock_path(
+	dir: &Dir,
+	path: &RelativePath,
+	file: &File,
+	existing_permissions: ExistingLockPermissions,
+) -> Result<(), LockError> {
 	let opened = cap_std::fs::Metadata::from_file(file)?;
-	validate_file_metadata(&opened)?;
+	validate_file_metadata(&opened, existing_permissions)?;
 	// Resolve from the root again to detect replacement of a parent directory.
 	let (parent, name) = dir.open_parent_dir(path)?;
 	let current = match parent.symlink_metadata(name) {
@@ -294,7 +346,7 @@ fn validate_lock_path(dir: &Dir, path: &RelativePath, file: &File) -> Result<(),
 		}
 		result => result?,
 	};
-	validate_file_metadata(&current)?;
+	validate_file_metadata(&current, existing_permissions)?;
 	if opened.dev() == current.dev() && opened.ino() == current.ino() {
 		Ok(())
 	} else {

@@ -3,6 +3,7 @@ import * as Option from "effect/Option";
 import type { HistoryPosition } from "../dom/history.ts";
 import type { ScrollTarget } from "../dom/scroll.ts";
 import type { AnyPatternMatch } from "../protocol/generated-types.ts";
+import type { SearchObjectShape } from "../protocol/search.ts";
 import type { ClientOutputResources } from "./client-output-resources.ts";
 import type { NavError } from "./errors.ts";
 import type { PreparedPage } from "./prepare.ts";
@@ -75,8 +76,8 @@ export type Frame = Pick<
 	/** The history entry's index in the Navigation API's entries; undefined where the browser has no Navigation API. */
 	readonly entryNavigationIndex: number | undefined;
 	readonly commitReason: CommitReason;
-	/** Explicitly declared client-only search parameter keys active on this frame. */
-	readonly clientOnlySearchParams: ReadonlySet<string>;
+	/** Explicitly declared client-only search parameter shapes active on this frame. */
+	readonly clientOnlySearchShapes: ReadonlyArray<SearchObjectShape>;
 	/**
 	 * The scroll that the renderer applies once, when the destination exists in
 	 * the DOM; `ClientCtx.scrollApplication` records whether it was applied.

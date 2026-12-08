@@ -1,7 +1,6 @@
 //! The application scope table, without scoped admission or source assignment.
 
 use crate::scope::ScopeIdentity;
-use primitives_rs::crypto::algorithms::blake3;
 
 use super::super::binding_fingerprint::frame_fingerprint_input;
 use super::{NativeInstallationError, PgNativeStorageBindings};

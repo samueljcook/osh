@@ -16,7 +16,6 @@ use crate::installation::schema_ledger::{
 use crate::installation::{
 	ComponentSchemaRegistration, ComponentSchemaVersion, schema_instance_key_for_parts,
 };
-use primitives_rs::crypto::algorithms::blake3;
 use primitives_rs::id::time_sortable::SortableId;
 
 pub(crate) use crate::contract::constants::V10_IMPORT_BINDING_COMPONENT as IMPORT_BINDING_COMPONENT;

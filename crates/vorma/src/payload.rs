@@ -9,7 +9,7 @@ use primitives_rs::path_matcher::Segment;
 use serde::Serialize;
 use serde::ser::{SerializeMap, Serializer};
 use serde_json::value::RawValue;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha512};
 
 use crate::build_output::ClientModule;
 use crate::document::{
@@ -67,8 +67,8 @@ pub(crate) struct RouteRecordWire<'a> {
 	pub(crate) search_shape: Option<&'a SearchShape>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub(crate) search_input: Option<&'a serde_json::Value>,
-	#[serde(skip_serializing_if = "<[String]>::is_empty")]
-	pub(crate) client_only_search_params: &'a [String],
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub(crate) client_only_search_shape: Option<&'a SearchShape>,
 	/// The view module; null for a view without a client definition.
 	pub(crate) import_url: Option<&'a str>,
 	/// Absent for a position without a loader or with a loader that has output
@@ -195,15 +195,15 @@ pub(crate) struct NavPayload<'a> {
 	pub(crate) css_bundles: &'a [String],
 }
 
-/// Computes a 32-character lowercase hexadecimal SHA-256 prefix (first 16 bytes)
+/// Computes the 128-character lowercase hexadecimal SHA-512 digest
 /// for the canonical request destination (path and query without a lone trailing `?`).
 pub fn create_destination_key(path_and_query: &str) -> String {
 	let canonical = match path_and_query.split_once('?') {
 		Some((path, "")) => path,
 		_ => path_and_query,
 	};
-	let digest = Sha256::digest(canonical.as_bytes());
-	ByteEncoding::HexLower.encode(&digest[..16])
+	let digest = Sha512::digest(canonical.as_bytes());
+	ByteEncoding::HexLower.encode(&digest)
 }
 
 /// The initial HTML document's bootstrap payload.

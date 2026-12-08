@@ -552,6 +552,103 @@ impl fmt::Display for DatabaseError {
 
 impl StdError for DatabaseError {}
 
+/// A failure returned by [`Pool::run_read_transaction`](super::Pool::run_read_transaction) or
+/// [`WritePool::run_write_transaction`](super::WritePool::run_write_transaction).
+#[derive(Debug)]
+pub enum TransactionError<E> {
+	/// Starting the transaction failed before the closure ran.
+	Begin(DatabaseError),
+	/// The closure returned an error, and the transaction rolled back.
+	Work(E),
+	/// The closure succeeded, and committing the transaction failed.
+	///
+	/// Inspect [`commit_outcome_is_unknown`](Self::commit_outcome_is_unknown) to check whether
+	/// PostgreSQL may have committed the transaction.
+	Commit(DatabaseError),
+	/// The closure succeeded in a read-only transaction, and rolling back the transaction failed.
+	Rollback(DatabaseError),
+	/// The closure returned an error, and rolling back the transaction also failed.
+	RollbackFailed {
+		/// The error returned by the closure.
+		error: E,
+		/// The database error returned while rolling back the transaction.
+		rollback_error: DatabaseError,
+	},
+}
+
+impl<E> TransactionError<E> {
+	/// Whether a failed commit attempt may have persisted the transaction's work.
+	///
+	/// See [`DatabaseError::commit_outcome_is_unknown`].
+	pub fn commit_outcome_is_unknown(&self) -> bool {
+		matches!(self, Self::Commit(error) if error.commit_outcome_is_unknown())
+	}
+
+	/// The database error of a begin, commit, or rollback failure, if any.
+	pub fn database_error(&self) -> Option<&DatabaseError> {
+		match self {
+			Self::Begin(error) | Self::Commit(error) | Self::Rollback(error) => Some(error),
+			Self::RollbackFailed { rollback_error, .. } => Some(rollback_error),
+			Self::Work(_) => None,
+		}
+	}
+
+	/// The closure's error, when the closure failed.
+	pub fn work_error(&self) -> Option<&E> {
+		match self {
+			Self::Work(error) | Self::RollbackFailed { error, .. } => Some(error),
+			Self::Begin(_) | Self::Commit(_) | Self::Rollback(_) => None,
+		}
+	}
+
+	/// The rollback failure, when ending or rolling back the transaction failed.
+	pub fn rollback_error(&self) -> Option<&DatabaseError> {
+		match self {
+			Self::Rollback(error)
+			| Self::RollbackFailed {
+				rollback_error: error,
+				..
+			} => Some(error),
+			Self::Commit(error) => error.rollback_error(),
+			Self::Begin(_) | Self::Work(_) => None,
+		}
+	}
+}
+
+impl<E: fmt::Display> fmt::Display for TransactionError<E> {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::Begin(error) => {
+				write!(formatter, "starting database transaction failed: {error}")
+			}
+			Self::Work(error) => write!(formatter, "database transaction work failed: {error}"),
+			Self::Commit(error) => {
+				write!(formatter, "committing database transaction failed: {error}")
+			}
+			Self::Rollback(error) => write!(
+				formatter,
+				"rolling back read-only database transaction failed: {error}"
+			),
+			Self::RollbackFailed {
+				error,
+				rollback_error,
+			} => write!(
+				formatter,
+				"database transaction work failed ({error}), and rollback also failed ({rollback_error})"
+			),
+		}
+	}
+}
+
+impl<E: StdError + 'static> StdError for TransactionError<E> {
+	fn source(&self) -> Option<&(dyn StdError + 'static)> {
+		match self {
+			Self::Begin(error) | Self::Commit(error) | Self::Rollback(error) => Some(error),
+			Self::Work(error) | Self::RollbackFailed { error, .. } => Some(error),
+		}
+	}
+}
+
 /// Admission of a transaction under the installation's protocol failed. Every operation that
 /// admits converts this into its own error type.
 #[derive(Debug)]
