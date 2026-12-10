@@ -999,9 +999,18 @@ impl<State> Plan<State> {
 			.map(|index| &self.api_endpoint_nodes[*index])
 	}
 
-	/// A view position by the pattern that an application names: the position's
-	/// index position first, then the position itself.
-	pub(crate) fn find_view_node(&self, pattern: &str) -> Option<&ViewNode<State>> {
+	/// Returns the view node that has this exact authored pattern, without
+	/// checking for an `_index` leaf view.
+	pub(crate) fn find_exact_view_node(&self, pattern: &str) -> Option<&ViewNode<State>> {
+		self.view_by_authored_pattern
+			.get(pattern)
+			.map(|index| &self.view_nodes[*index])
+	}
+
+	/// Returns the view node for a `PageTarget` pattern by checking for the
+	/// pattern's `_index` leaf view first and then checking the exact authored
+	/// pattern.
+	pub(crate) fn find_page_target_view_node(&self, pattern: &str) -> Option<&ViewNode<State>> {
 		let index_pattern = format!(
 			"{}/{INDEX_SEGMENT}",
 			if pattern == "/" { "" } else { pattern }

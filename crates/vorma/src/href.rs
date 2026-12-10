@@ -189,7 +189,7 @@ impl<State> Plan<State> {
 	/// The href of a page target.
 	fn resolve_page_target(&self, target: &PageTarget) -> Result<String, String> {
 		let node = self
-			.find_view_node(target.pattern)
+			.find_page_target_view_node(target.pattern)
 			.ok_or_else(|| "no view loader or view declares this pattern".to_owned())?;
 		let search_entries = resolve_search(node, target)?;
 		let parts = HrefParts {

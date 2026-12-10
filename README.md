@@ -8,14 +8,14 @@ The open source home (osh) for Vorma, Paranoid, and more.
 
 | Package                                             | Version       | Documentation                                              |
 | --------------------------------------------------- | ------------- | ---------------------------------------------------------- |
-| [vorma](https://crates.io/crates/vorma)             | 0.86.0-pre.12 | [docs.rs](https://docs.rs/crate/vorma/0.86.0-pre.12)       |
-| [vorma-build](https://crates.io/crates/vorma-build) | 0.86.0-pre.12 | [docs.rs](https://docs.rs/crate/vorma-build/0.86.0-pre.12) |
+| [vorma](https://crates.io/crates/vorma)             | 0.86.0-pre.13 | [docs.rs](https://docs.rs/crate/vorma/0.86.0-pre.13)       |
+| [vorma-build](https://crates.io/crates/vorma-build) | 0.86.0-pre.13 | [docs.rs](https://docs.rs/crate/vorma-build/0.86.0-pre.13) |
 
 ### npm
 
 | Package                                                 | Version       | Documentation                                                           |
 | ------------------------------------------------------- | ------------- | ----------------------------------------------------------------------- |
-| [@vorma/client](https://npmx.dev/package/@vorma/client) | 0.86.0-pre.12 | [npmx.dev](https://npmx.dev/package-docs/@vorma/client/v/0.86.0-pre.12) |
+| [@vorma/client](https://npmx.dev/package/@vorma/client) | 0.86.0-pre.13 | [npmx.dev](https://npmx.dev/package-docs/@vorma/client/v/0.86.0-pre.13) |
 
 ## Paranoid
 

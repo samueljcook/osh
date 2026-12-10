@@ -1,6 +1,6 @@
 [package]
 name = "vorma-macros"
-version = "0.86.0-pre.12"
+version = "0.86.0-pre.13"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
@@ -20,7 +20,7 @@ primitives-rs-macros-core = { path = "../primitives-rs-macros-core", version = "
 proc-macro2 = "1"
 quote = "1"
 syn = "3"
-vorma-path-wire = { path = "../vorma-path-wire", version = "0.86.0-pre.12" }
+vorma-path-wire = { path = "../vorma-path-wire", version = "0.86.0-pre.13" }
 
 [package.metadata.release]
 family = "vorma"

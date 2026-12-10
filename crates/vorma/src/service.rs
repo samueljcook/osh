@@ -871,7 +871,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		};
 		search_entries.retain(|(key, _)| !is_transport_param(key));
 		parts.uri = without_transport_params(&parts.uri);
-		let root_node = plan.find_view_node("/");
+		let root_node = plan.find_exact_view_node("/");
 		let mut pattern_matches = Vec::with_capacity(if root_node.is_some() { 2 } else { 1 });
 		if let Some(root) = root_node {
 			pattern_matches.push(PatternMatch {
