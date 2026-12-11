@@ -97,13 +97,13 @@ pub enum BodyError<E> {
 	/// The producer returned an application error.
 	Producer(E),
 	/// The producer panicked or its Tokio task failed.
-	Task(JoinError),
+	ProducerTask(JoinError),
 }
 impl<E: fmt::Display> fmt::Display for BodyError<E> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
 			Self::Producer(e) => write!(f, "SSE producer: {e}"),
-			Self::Task(e) => write!(f, "SSE producer task: {e}"),
+			Self::ProducerTask(e) => write!(f, "SSE producer task: {e}"),
 		}
 	}
 }
@@ -111,7 +111,7 @@ impl<E: std::error::Error + 'static> std::error::Error for BodyError<E> {
 	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
 		match self {
 			Self::Producer(error) => Some(error),
-			Self::Task(error) => Some(error),
+			Self::ProducerTask(error) => Some(error),
 		}
 	}
 }
@@ -188,7 +188,7 @@ impl<E> HttpBody for Body<E> {
 		{
 			*producer = ProducerState::Completed(match result {
 				Ok(result) => result.map_err(BodyError::Producer),
-				Err(error) => Err(BodyError::Task(error)),
+				Err(error) => Err(BodyError::ProducerTask(error)),
 			});
 			delivery.receiver.close();
 		}

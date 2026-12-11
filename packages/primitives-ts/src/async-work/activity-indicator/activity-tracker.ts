@@ -1,5 +1,4 @@
 import * as Effect from "effect/Effect";
-import * as Result from "effect/Result";
 import type * as Scope from "effect/Scope";
 import { createObservableValue } from "../../observable-values/index.ts";
 
@@ -52,10 +51,7 @@ export function createActivityTracker(input: {
 		getActiveCount: count.getValue,
 		subscribe: (listener) => {
 			return count.subscribe(() => {
-				const called = Result.try(listener);
-				if (Result.isFailure(called)) {
-					input.onListenerErrorFn(called.failure);
-				}
+				listener();
 			});
 		},
 		track: <A, E, R>(effect: Effect.Effect<A, E, R>) => {

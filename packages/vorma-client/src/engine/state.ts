@@ -12,13 +12,10 @@ export function getCoreState(ctx: ClientCtx): CoreState {
 
 /** Writes the client's internal state into its `AtomRegistry`, isolating subscriber errors. */
 export function writeCoreState(ctx: ClientCtx, next: CoreState): void {
-	if (ctx.coreState === next) {
+	if (ctx.coreState === next || ctx.coreState.lifecycle === "disposed") {
 		return;
 	}
 	ctx.coreState = next;
-	if (ctx.disposed) {
-		return;
-	}
 	const notified = Result.try(() => {
 		ctx.registry.set(coreStateAtom, next);
 	});
@@ -53,6 +50,7 @@ export function updateState(
  * not the last one is recorded again.
  */
 export function reportBuildSkew(ctx: ClientCtx, skew: BuildSkew): void {
+	ctx.immediatePacks.clear();
 	const key = `${skew.requestKind} ${skew.requestedHref} ${skew.serverBuildId ?? ""}`;
 	if (ctx.lastSkewKey === key) {
 		return;

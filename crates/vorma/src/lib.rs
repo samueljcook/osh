@@ -24,6 +24,34 @@
 //! `Err`, and `?` converts either of them into a [`TerminalOutcome`].
 //! Unexpected internal errors convert explicitly via [`TerminalOutcome::internal`]
 //! or [`Failure::from_undeclared`].
+//!
+//! # Key application controls
+//!
+//! - **Blocking and immediate transitions:** View routes default to
+//!   [`TransitionMode::Blocking`], waiting for server loaders, `clientLoader`s,
+//!   view modules, and managed stylesheets before committing. Call
+//!   [`ViewLoader::immediate`] on interactive routes that should commit at
+//!   `t = 0 ms` with `LayerDataState`, and group web immediate routes under an
+//!   enclosing shell with [`AppBuilder::immediate_pack`] for `t = 0 ms` cold
+//!   first visits without a global browser route manifest.
+//! - **Typed URL search parameters:** Top-level search fields use three
+//!   value-disjoint forms: plain single values for non-nullable scalars and
+//!   `Option<Scalar>`, repeated plain keys (`?tag=a&tag=b`) for `Vec<Scalar>`,
+//!   and compact canonical JSON for nested structs, maps, tagged enums, and
+//!   non-scalar arrays. Every top-level query key across a route chain must
+//!   have one owner, and unknown query keys are ignored by default unless a
+//!   route or `GET` endpoint calls `reject_unknown_search_params`.
+//! - **Default strict CSP:** HTML document responses emit
+//!   [`DefaultCsp::Strict`] by default, hashing built assets and structured
+//!   `<style>` head elements automatically. Extend directives with
+//!   [`AppBuilder::csp_policy`], override per route via response headers, or
+//!   opt out explicitly with [`AppBuilder::dangerous_disable_default_csp`].
+//! - **Opt-in build-time visibility scopes:** Runtime middleware and loaders
+//!   always suppress denied descendant routes in HTTP responses. Attach
+//!   [`TaskMiddleware::visibility_scope`] or [`ViewLoader::visibility_scope`]
+//!   when you also want `vorma-build` to isolate stricter-tier JS and CSS
+//!   chunks, prevent cross-tier view-file sharing, and enforce matching scope
+//!   sets inside [`AppBuilder::immediate_pack`].
 
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
@@ -40,7 +68,6 @@ mod execution;
 mod finalize;
 mod form;
 mod href;
-mod json_objects;
 mod outcome;
 mod pattern;
 mod payload;
@@ -52,14 +79,14 @@ mod static_public_asset;
 
 pub use app::{App, AppBuilder, LoadedApp, StartupError, StartupErrorKind, is_dev};
 pub use build_output::{CspSources, StaticPublicAssets, TestBuild};
-pub use csp::{CspPolicy, CspPolicyError};
+pub use csp::{CspPolicy, CspPolicyError, DefaultCsp};
 pub use ctx::{
 	ApiEndpointCtx, MatchedApiEndpoint, MatchedPage, NotFoundLoaderCtx, PageRequestMode,
 	PatternMatch, RequestMatch, RequestedBuild, TaskMiddlewareCtx, ViewLoaderCtx,
 };
 pub use declarations::{
-	ApiEndpoint, ApiEndpointInput, ApiEndpointKind, FormInputLimits, NotFoundView, TaskMiddleware,
-	UploadDir, ViewLoader,
+	ApiEndpoint, ApiEndpointInput, ApiEndpointKind, FormInputLimits, ImmediatePackDeclaration,
+	NotFoundView, TaskMiddleware, UploadDir, ViewLoader,
 };
 pub use document::{
 	AttrMatch, AttrValue, HeadChild, HeadDedupeRule, HeadEl, HeadItem, HeadReplacement,
@@ -83,10 +110,10 @@ pub use service::{
 };
 pub use static_public_asset::StaticPublicAssetBody;
 pub use tsgen::TsGen;
-pub use vorma_macros::{api_pattern, view_pattern};
-pub use vorma_path_wire::contract::{
-	DEV_SERVER_PORT_ENV_VAR, DeclarationContract, EXPORT_CONTRACT_ARG,
+pub use vorma_contract::contract::{
+	DEV_SERVER_PORT_ENV_VAR, DeclarationContract, EXPORT_CONTRACT_ARG, TransitionMode,
 };
+pub use vorma_macros::{api_pattern, view_pattern};
 
 /// TypeScript generation: the [`TsGen`](trait@tsgen::TsGen) trait that
 /// declared inputs, outputs, and errors implement, the types that describe
@@ -110,18 +137,28 @@ pub mod __internal {
 	pub use crate::declarations::{ApiEndpointInputKind, ApiEndpointInputSource, InputError};
 	pub use crate::form::FormBody;
 	pub use crate::pattern::DecodedMatch;
-	pub use crate::payload::create_destination_key;
+	pub use vorma_contract::{canonicalize_destination, compile_view_pattern};
 
-	/// Shared Vorma protocol constants, filename helpers, and wire types.
+	/// Shared Vorma protocol constants, filename helpers, and build/declaration contract types.
 	pub mod contract {
-		pub use vorma_path_wire::contract::*;
+		pub use vorma_contract::contract::*;
+	}
+
+	/// Static development browser assets shared between `vorma` and `vorma-build`.
+	pub mod dev_assets {
+		pub use vorma_contract::dev_assets::*;
+	}
+
+	/// Shared Vorma HTTP/JSON wire payload types.
+	pub mod wire {
+		pub use vorma_contract::wire::*;
 	}
 
 	/// Search parameter contract and parsing internals for workspace tests.
 	pub mod search {
 		pub use crate::search::{
-			PermittedStrings, QueryIndex, SearchField, SearchParamsError, SearchScalar,
-			SearchScalarKind, SearchSerializeError, SearchShape, SearchShapeError,
+			PermittedStrings, QueryIndex, SearchField, SearchFieldShape, SearchJsonKind,
+			SearchParamsError, SearchScalar, SearchSerializeError, SearchShape, SearchShapeError,
 			derive_search_shape, serialize_search_params,
 		};
 	}

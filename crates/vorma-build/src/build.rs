@@ -9,10 +9,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::bundler::{BundleClientInput, ClientBundleOutput, bundle_client};
-use crate::config::{BuildMode, ResolvedLayout, VormaBuildConfig, resolve_path};
+use crate::config::{ResolvedLayout, VormaBuildConfig, resolve_path};
 use crate::contract::{
 	BUILD_METADATA_FILE_NAME, BUILD_PUBLIC_DIR_NAME, PROD_LOCK_FILE_NAME, PROD_STAGING_DIR_PREFIX,
-	STAGING_DIR_NAME, VERIFY_BUILD_DIR_ARG_PLACEHOLDER,
+	RuntimeMode, STAGING_DIR_NAME, VERIFY_BUILD_DIR_ARG_PLACEHOLDER,
 };
 use crate::css::bundle_critical_css;
 use crate::declaration_contract::{DeclarationContractFile, load_contract};
@@ -25,7 +25,9 @@ use crate::process::{run_pre_build_hooks, run_supervised_command, substitute_or_
 use crate::public_assets::{
 	collect_and_publish_static_public_assets, scan_static_public_assets_for_gen,
 };
-use crate::publication::{lock_output, promote_staged_build, prune_obsolete_dev_public_files};
+use crate::publication::{
+	hash_staged_public_files, lock_output, promote_staged_build, prune_obsolete_dev_public_files,
+};
 use crate::tsgen::{
 	ambient_types_path, render_ambient_types, render_generated_types,
 	write_generated_types_atomically,
@@ -80,7 +82,7 @@ pub(crate) struct BuildPassInput<'a> {
 	pub(crate) config: &'a VormaBuildConfig,
 	pub(crate) layout: &'a ResolvedLayout,
 	pub(crate) contract: &'a DeclarationContractFile,
-	pub(crate) mode: BuildMode,
+	pub(crate) mode: RuntimeMode,
 	pub(crate) target_build_dir: &'a Path,
 	pub(crate) dev_extras: DevMetadataExtras,
 	pub(crate) metadata_reuse: DevMetadataReuse<'a>,
@@ -138,9 +140,10 @@ fn sweep_abandoned_prod_staging_dirs(staging_parent: &Path) -> Result<(), BuildE
 /// hashing/copying public assets or bundling browser chunks.
 pub async fn generate(config: &VormaBuildConfig) -> Result<GenSummary, BuildError> {
 	let started = Instant::now();
-	let layout = config.resolve_layout(BuildMode::Prod)?;
+	let layout = config.resolve_layout(RuntimeMode::Prod)?;
 
 	run_pre_build_hooks(&config.pre_build_hooks, &layout.root_dir).await?;
+	layout.verify_entry_file_exists()?;
 	let contract = load_contract(&config.contract, &layout.root_dir, &BTreeMap::new()).await?;
 	let view_files = resolve_client_view_files(config, &layout, &contract)?;
 	let not_found_view_file = resolve_not_found_view_file(&layout, &contract)?;
@@ -171,15 +174,17 @@ pub async fn generate(config: &VormaBuildConfig) -> Result<GenSummary, BuildErro
 }
 
 /// Runs a complete production build, stages artifacts under `<dist_dir>/.vorma-staging`,
-/// optionally runs `verify_server_cmd`, and promotes the build atomically into
-/// `<dist_dir>/prod`.
+/// optionally runs `verify_server_cmd`, and publishes the build under `<dist_dir>/prod`.
+/// Use a separate dist directory for each deployment. A build can remove files from the
+/// preceding build in the same directory, and a running production app still uses those files.
 pub async fn build(config: &VormaBuildConfig) -> Result<BuildSummary, BuildError> {
 	build_with_verifier(config, |_stage_dir| async { Ok(()) }).await
 }
 
 /// Runs a complete production build with an explicit in-process async verifier
 /// callback (for example `|stage_dir| async move { declare_app().verify_build_dir(&stage_dir).await... }`)
-/// run against the staged build directory before atomic promotion into `<dist_dir>/prod`.
+/// run against the staged build directory before publication under `<dist_dir>/prod`.
+/// Use a separate dist directory for each deployment as required by [`build`].
 pub async fn build_with_verifier<F, Fut>(
 	config: &VormaBuildConfig,
 	verify_staged_dir: F,
@@ -189,13 +194,14 @@ where
 	Fut: Future<Output = Result<(), BuildError>>,
 {
 	let started = Instant::now();
-	let layout = config.resolve_layout(BuildMode::Prod)?;
+	let layout = config.resolve_layout(RuntimeMode::Prod)?;
 
 	fs::create_dir_all(&layout.dist_dir).map_err(|err| BuildError::io(&layout.dist_dir, err))?;
 	let _lock = lock_output(&layout.dist_dir, PROD_LOCK_FILE_NAME)?;
 	let staging_parent = layout.dist_dir.join(STAGING_DIR_NAME);
 	sweep_abandoned_prod_staging_dirs(&staging_parent)?;
 	run_pre_build_hooks(&config.pre_build_hooks, &layout.root_dir).await?;
+	layout.verify_client_inputs_exist()?;
 	let contract = load_contract(&config.contract, &layout.root_dir, &BTreeMap::new()).await?;
 
 	fs::create_dir_all(&staging_parent).map_err(|err| BuildError::io(&staging_parent, err))?;
@@ -211,13 +217,15 @@ where
 		config,
 		layout: &layout,
 		contract: &contract,
-		mode: BuildMode::Prod,
+		mode: RuntimeMode::Prod,
 		target_build_dir: stage_dir,
 		dev_extras: DevMetadataExtras::default(),
 		metadata_reuse: DevMetadataReuse::NewBuildId,
 		started,
 	})
 	.await?;
+
+	let expected_public_hashes = hash_staged_public_files(stage_dir, &pass.metadata)?;
 
 	verify_staged_dir(stage_dir.to_owned()).await?;
 
@@ -230,7 +238,12 @@ where
 		run_supervised_command(&resolved_cmd, &layout.root_dir, &BTreeMap::new()).await?;
 	}
 
-	promote_staged_build(stage_dir, &layout.build_dir, &pass.metadata)?;
+	promote_staged_build(
+		stage_dir,
+		&layout.build_dir,
+		&pass.metadata,
+		&expected_public_hashes,
+	)?;
 	drop(stage);
 
 	pass.summary.build_dir = layout.build_dir;
@@ -252,6 +265,7 @@ pub(crate) async fn run_build_into_dir(
 		metadata_reuse,
 		started,
 	} = input;
+	layout.verify_client_inputs_exist()?;
 	let target_public_dir = target_build_dir.join(BUILD_PUBLIC_DIR_NAME);
 	let target_sourcemaps_dir = target_build_dir.join(crate::contract::BUILD_SOURCEMAPS_DIR_NAME);
 	let target_metadata_path = target_build_dir.join(BUILD_METADATA_FILE_NAME);
@@ -278,7 +292,7 @@ pub(crate) async fn run_build_into_dir(
 	let ambient_types = render_ambient_types(&public_assets);
 	write_generated_types_atomically(&ambient_path, &ambient_types)?;
 
-	let minify = mode == BuildMode::Prod;
+	let minify = mode == RuntimeMode::Prod;
 	let (critical_css, critical_sources) = bundle_critical_css(
 		layout.critical_css_file.as_deref(),
 		minify,
@@ -289,6 +303,7 @@ pub(crate) async fn run_build_into_dir(
 		client_entry,
 		client_views,
 		not_found_view,
+		immediate_packs,
 		emitted_files,
 		watched_files,
 	} = bundle_client(BundleClientInput {
@@ -297,6 +312,7 @@ pub(crate) async fn run_build_into_dir(
 		out_sourcemaps_dir: &target_sourcemaps_dir,
 		serve_url_path_prefix: &layout.serve_url_path_prefix,
 		entry_file: &layout.entry_file,
+		contract,
 		view_files_by_pattern: &view_files,
 		not_found_view_file: not_found_view_file.as_deref(),
 		client: &config.client,
@@ -304,9 +320,9 @@ pub(crate) async fn run_build_into_dir(
 		mode,
 	})
 	.await?;
-	if config.client.sourcemap != crate::config::SourcemapMode::Hidden
-		&& target_sourcemaps_dir.exists()
-	{
+	let keeps_hidden_sourcemaps = mode == RuntimeMode::Prod
+		&& config.client.prod_sourcemap == crate::config::ProdSourcemapMode::Hidden;
+	if !keeps_hidden_sourcemaps && target_sourcemaps_dir.exists() {
 		fs::remove_dir_all(&target_sourcemaps_dir)
 			.map_err(|err| BuildError::io(&target_sourcemaps_dir, err))?;
 	}
@@ -321,6 +337,7 @@ pub(crate) async fn run_build_into_dir(
 		client_entry,
 		client_views,
 		not_found_view,
+		immediate_packs,
 		dev_extras,
 	})?;
 	let css_link_replacements = match metadata_reuse {
@@ -336,7 +353,7 @@ pub(crate) async fn run_build_into_dir(
 		}
 	};
 	write_metadata_atomically(&target_metadata_path, &target_public_dir, &metadata)?;
-	if mode == BuildMode::Dev {
+	if mode == RuntimeMode::Dev {
 		prune_obsolete_dev_public_files(&target_public_dir, &metadata)?;
 	}
 

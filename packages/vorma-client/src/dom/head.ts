@@ -76,7 +76,12 @@ function findBoundary(region: Region): Boundary | null {
 	if (start === undefined || end === undefined) {
 		return null;
 	}
-	return start.parentNode === end.parentNode ? { start, end } : null;
+	return start.parentNode === end.parentNode &&
+		(start.compareDocumentPosition(end) &
+			Node.DOCUMENT_POSITION_FOLLOWING) !==
+			0
+		? { start, end }
+		: null;
 }
 
 function readRegionNodes(boundary: Boundary): Array<Node> {

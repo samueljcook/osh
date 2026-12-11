@@ -26,26 +26,28 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use http::header::{
-	CACHE_CONTROL, CONTENT_TYPE, LOCATION, SET_COOKIE, VARY, X_CONTENT_TYPE_OPTIONS,
+	CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, LOCATION, SET_COOKIE, VARY,
+	X_CONTENT_TYPE_OPTIONS,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
 use http_body::{Body, Frame, SizeHint};
 use primitives_rs::http::media_types::MediaTypeEssence;
 use serde_json::value::RawValue;
 
-use crate::build_output::ClientBuildId;
+use crate::build_output::{BuildSnapshot, ClientBuildId};
+use crate::csp::{CspPolicyError, DefaultCsp, resolve_default_csp_header};
+use crate::document::PreparedHead;
+use crate::outcome::Contribution;
 use crate::result::{HeaderChange, RedirectStatus};
-use crate::{
-	outcome::{Contribution, PublicError},
-	payload::{EndpointErrorEnvelope, FailureWire},
-};
-use vorma_path_wire::contract::{
+use vorma_contract::contract::{
 	ACCEPTS_CLIENT_REDIRECT_HEADER_NAME, BUILD_SKEW_BODY, BUILD_SKEW_HEADER_NAME,
 	CLIENT_BUILD_ID_HEADER_NAME, CLIENT_REDIRECT_HEADER_NAME, CLIENT_REDIRECT_STATUS_HEADER_NAME,
 	CONTRACT_VERSION_HEADER_NAME, CSS_CONTENT_TYPE, DEV_READINESS_BODY, HEADER_FLAG_VALUE,
-	HTML_CONTENT_TYPE, JSON_CONTENT_TYPE, NO_OUTPUT_HEADER_NAME, NO_STORE_CACHE_CONTROL,
-	TEXT_CONTENT_TYPE, VIEW_CACHE_CONTROL, X_CONTENT_TYPE_OPTIONS_NOSNIFF,
+	HTML_CONTENT_TYPE, JAVASCRIPT_CONTENT_TYPE, JSON_CONTENT_TYPE, NO_OUTPUT_HEADER_NAME,
+	NO_STORE_CACHE_CONTROL, TEXT_CONTENT_TYPE, VIEW_CACHE_CONTROL, X_CONTENT_TYPE_OPTIONS_NOSNIFF,
 };
+use vorma_contract::dev_assets::{dev_client_script, dev_overlay_css};
+use vorma_contract::wire::{EndpointErrorEnvelope, FailureWire, PublicError};
 
 /// The body of every response that Vorma makes itself.
 ///
@@ -163,6 +165,7 @@ pub(crate) enum FinalizeError {
 	FrameworkOwnedHeader(HeaderName),
 	BodyForbiddenByStatus(StatusCode),
 	NonJsonContentType(HeaderValue),
+	InvalidCspPolicy(CspPolicyError),
 	Serialization(serde_json::Error),
 }
 
@@ -183,6 +186,12 @@ impl fmt::Display for FinalizeError {
 				"a handler set the content-type header to {:?} on a JSON response, and a JSON response needs application/json or a media type that ends in +json",
 				String::from_utf8_lossy(value.as_bytes())
 			),
+			Self::InvalidCspPolicy(error) => {
+				write!(
+					formatter,
+					"the default Content-Security-Policy is invalid: {error}"
+				)
+			}
 			Self::Serialization(error) => {
 				write!(formatter, "the response could not be serialized: {error}")
 			}
@@ -371,20 +380,38 @@ pub(crate) fn finalize_json(
 	.map(with_default_cache_control)
 }
 
+/// Inputs for assembling an HTML document response.
+pub(crate) struct HtmlFinalization<'a> {
+	pub(crate) html: String,
+	pub(crate) contribution: &'a Contribution,
+	pub(crate) client_build_id: &'a ClientBuildId,
+	pub(crate) contract_version: &'a HeaderValue,
+	pub(crate) default_csp: &'a DefaultCsp,
+	pub(crate) snapshot: &'a BuildSnapshot,
+	pub(crate) head: &'a PreparedHead,
+}
+
 /// A first load's HTML.
 pub(crate) fn finalize_html(
-	html: String,
-	contribution: &Contribution,
-	client_build_id: &ClientBuildId,
-	contract_version: &HeaderValue,
+	input: HtmlFinalization<'_>,
 ) -> Result<Response<VormaBody>, FinalizeError> {
-	finalize_with(Finalization {
-		contribution,
-		client_build_id,
-		contract_version,
-		content: RequestedContent::Body(ResponseBody::Html(Bytes::from(html))),
+	let mut response = finalize_with(Finalization {
+		contribution: input.contribution,
+		client_build_id: input.client_build_id,
+		contract_version: input.contract_version,
+		content: RequestedContent::Body(ResponseBody::Html(Bytes::from(input.html))),
 	})
-	.map(with_default_cache_control)
+	.map(with_default_cache_control)?;
+	if !response.headers().contains_key(CONTENT_SECURITY_POLICY)
+		&& let Some(csp_header) =
+			resolve_default_csp_header(input.default_csp, input.snapshot, input.head)
+				.map_err(FinalizeError::InvalidCspPolicy)?
+	{
+		response
+			.headers_mut()
+			.insert(CONTENT_SECURITY_POLICY, csp_header);
+	}
+	Ok(response)
 }
 
 /// An endpoint's success: its output as JSON, or, when it
@@ -454,27 +481,10 @@ pub(crate) fn finalize_api_endpoint_failure(
 	.map(with_default_cache_control)
 }
 
-/// A redirect of a page request, which carries no body and has the default
-/// dynamic cache policy unless an application set one, because a handler's
-/// decision to redirect is request-dependent data.
-pub(crate) fn finalize_page_redirect(
-	redirect: ResolvedRedirect,
-	contribution: &Contribution,
-	client_build_id: &ClientBuildId,
-	contract_version: &HeaderValue,
-) -> Result<Response<VormaBody>, FinalizeError> {
-	finalize_with(Finalization {
-		contribution,
-		client_build_id,
-		contract_version,
-		content: RequestedContent::Redirect(redirect),
-	})
-	.map(with_default_cache_control)
-}
-
-/// A redirect of an endpoint request, which carries no body and has the default
-/// dynamic cache policy unless an application set one.
-pub(crate) fn finalize_api_endpoint_redirect(
+/// A redirect response, which carries no body and has the default dynamic cache
+/// policy unless an application set one, because a handler's decision to
+/// redirect is request-dependent data.
+pub(crate) fn finalize_redirect(
 	redirect: ResolvedRedirect,
 	contribution: &Contribution,
 	client_build_id: &ClientBuildId,
@@ -596,6 +606,43 @@ pub(crate) fn finalize_readiness(client_build_id: &ClientBuildId) -> Response<Vo
 pub(crate) fn finalize_dev_critical_css(css: &str) -> Response<VormaBody> {
 	let mut response = Response::new(VormaBody::from_bytes(Bytes::copy_from_slice(
 		css.as_bytes(),
+	)));
+	let headers = response.headers_mut();
+	headers.insert(CONTENT_TYPE, HeaderValue::from_static(CSS_CONTENT_TYPE));
+	headers.insert(
+		X_CONTENT_TYPE_OPTIONS,
+		HeaderValue::from_static(X_CONTENT_TYPE_OPTIONS_NOSNIFF),
+	);
+	headers.insert(
+		CACHE_CONTROL,
+		HeaderValue::from_static(NO_STORE_CACHE_CONTROL),
+	);
+	response
+}
+
+pub(crate) fn finalize_dev_client_script() -> Response<VormaBody> {
+	let mut response = Response::new(VormaBody::from_bytes(Bytes::from_static(
+		dev_client_script().as_bytes(),
+	)));
+	let headers = response.headers_mut();
+	headers.insert(
+		CONTENT_TYPE,
+		HeaderValue::from_static(JAVASCRIPT_CONTENT_TYPE),
+	);
+	headers.insert(
+		X_CONTENT_TYPE_OPTIONS,
+		HeaderValue::from_static(X_CONTENT_TYPE_OPTIONS_NOSNIFF),
+	);
+	headers.insert(
+		CACHE_CONTROL,
+		HeaderValue::from_static(NO_STORE_CACHE_CONTROL),
+	);
+	response
+}
+
+pub(crate) fn finalize_dev_overlay_css() -> Response<VormaBody> {
+	let mut response = Response::new(VormaBody::from_bytes(Bytes::from_static(
+		dev_overlay_css().as_bytes(),
 	)));
 	let headers = response.headers_mut();
 	headers.insert(CONTENT_TYPE, HeaderValue::from_static(CSS_CONTENT_TYPE));

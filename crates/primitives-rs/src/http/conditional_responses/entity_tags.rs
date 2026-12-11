@@ -1,6 +1,7 @@
 use http::{HeaderMap, HeaderValue, header::IF_NONE_MATCH};
 
-use crate::http::entity_tag_syntax::{parse_entity_tag, trim_ows};
+use crate::http::entity_tag_syntax::parse_entity_tag;
+use crate::http::syntax::trim_ows_bytes as trim_ows;
 
 /// Compares all `If-None-Match` field lines with a current representation's ETag.
 ///

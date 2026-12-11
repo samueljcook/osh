@@ -5,19 +5,18 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
-import { preloadModules } from "../dom/module-preload.ts";
-import type { PageStylesheets } from "../dom/stylesheets.ts";
-import { prepareStylesheets } from "../dom/stylesheets.ts";
+import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
 import type { RedirectStatus } from "../protocol/contract.ts";
+import { TRANSITION_MODE_PROTOCOL } from "../protocol/contract.ts";
 import type { AnyPatternMatch } from "../protocol/generated-types.ts";
 import { mergeSearchInput } from "../protocol/search.ts";
 import type {
 	DocumentAttrs,
 	HeadItem,
+	ImmediatePack,
 	PageServerFailure,
 	RouteRecord,
 } from "../protocol/wire.ts";
-import { getBootMetadata } from "./boot-metadata.ts";
 import type {
 	Confirmation,
 	LoaderOutcome,
@@ -31,22 +30,27 @@ import {
 import type { FrameError, RouteEntry } from "./core-state.ts";
 import type { ClientCtx } from "./ctx.ts";
 import { reportFailure } from "./events.ts";
+import { getFreshnessDemand } from "./freshness.ts";
+import type { HostStylesheetSet } from "./host.ts";
+import type { LayerResources } from "./layer-resources.ts";
+import { createLayerResources } from "./layer-resources.ts";
 import type { ModuleLoadError } from "./modules.ts";
 import { loadView } from "./modules.ts";
 import { toBrowserPageError, toServerPageError } from "./page-error.ts";
 import { readPage } from "./read-page.ts";
+import type { CachedLayerData } from "./route-cache.ts";
+import { findCachedLayer } from "./route-cache.ts";
 import { addSyncFinalizer, checkScopeClosed, closeScope } from "./runtime.ts";
+import { getCoreState } from "./state.ts";
 import { readDestination } from "./targets.ts";
-import type { BuildSkew, RequestKind } from "./types.ts";
+import type { BuildSkew, LayerDataState, RequestKind } from "./types.ts";
 import type { RendererNeutralViewDef } from "./views.ts";
 
 /*
 Preparation: everything that a page needs before it can replace the committed
-page. A preparation reads the page (or takes it from the document), loads its
-modules, runs its client loaders, and waits for its stylesheets. It changes
-neither the history nor the state. In the document's head, it adds only
-elements that do not change what the document shows: module preloads and the
-destination's stylesheets, which do not apply until the commit applies them.
+page. A preparation reads the page (or takes it from bootstrap data), loads its
+modules, runs its client loaders, and prepares its stylesheets through the
+active `NavigationHost` without mutating history or committed state.
 */
 
 export type PreparedPage = {
@@ -58,7 +62,7 @@ export type PreparedPage = {
 	readonly head: ReadonlyArray<HeadItem>;
 	readonly documentAttrs: DocumentAttrs;
 	/** The page's managed stylesheets, which the commit applies. */
-	readonly stylesheets: PageStylesheets;
+	readonly stylesheets: HostStylesheetSet;
 	/** Orders the read against demands. */
 	readonly readSequence: number;
 	readonly generation: number;
@@ -72,6 +76,10 @@ export type PreparedPage = {
 	/** The records, so that the client loaders can run again over the same server answer. */
 	readonly records: ReadonlyArray<RouteRecord>;
 	readonly serverFailure: PageServerFailure | undefined;
+	/** Authorized immediate transition packs returned for this route chain. */
+	readonly immediatePacks: ReadonlyArray<ImmediatePack>;
+	/** Route position indices whose layer outputs were reused from a fresh cache entry (TTL must not extend). */
+	readonly reusedLayerIndices?: ReadonlySet<number> | undefined;
 };
 
 export type PreparationOutcome =
@@ -185,12 +193,60 @@ function preparePage(
 		const confirmation = createConfirmation();
 		// The read starts first, so that nothing delays the request.
 		const prestarted = new Map<number, RunningLoader>();
-		const eligible = input.mayPrestartLoaders
-			? ctx.loaders.findEligibleMatches(url)
-			: [];
-		const hasPrestartableLoaders = eligible.some(
-			(entry) => entry.view?.clientLoader !== undefined,
+		const allowLayerCacheReuse =
+			input.requestKind === "nav" || input.requestKind === "prefetch";
+		const eligibleByPosition = new Map<
+			number,
+			ReturnType<typeof ctx.loaders.findEligibleMatches>[number]
+		>();
+		if (input.mayPrestartLoaders) {
+			for (const entry of ctx.loaders.findEligibleMatches(url)) {
+				eligibleByPosition.set(entry.positionIndex, entry);
+			}
+			for (const entry of ctx.immediatePacks.findEligibleClientLoaderMatches(
+				getCoreState(ctx).frame,
+				url,
+			)) {
+				if (!eligibleByPosition.has(entry.positionIndex)) {
+					eligibleByPosition.set(entry.positionIndex, entry);
+				}
+			}
+		}
+		const eligible = [...eligibleByPosition.values()].sort(
+			(left, right) => left.positionIndex - right.positionIndex,
 		);
+		const demand = getFreshnessDemand(ctx.freshness);
+		function checkEligibleLayerFresh(
+			entry: (typeof eligible)[number],
+		): boolean {
+			if (
+				!allowLayerCacheReuse ||
+				entry.view?.staleTimeMillis === undefined
+			) {
+				return false;
+			}
+			const cached = findCachedLayer(ctx, {
+				pattern: entry.match.pattern,
+				params: entry.match.params,
+				splatValues: entry.match.splatValues,
+				searchInput: entry.match.input,
+			});
+			return (
+				cached?.kind === "fresh" &&
+				(demand === null ||
+					cached.data.readSequence > demand.afterSequence) &&
+				compareValuesForStructuralEquality({
+					left: cached.data.historyState,
+					right: input.historyState,
+				})
+			);
+		}
+		const hasPrestartableLoaders = eligible.some((entry) => {
+			return (
+				entry.view?.clientLoader !== undefined &&
+				!checkEligibleLayerFresh(entry)
+			);
+		});
 		const result = hasPrestartableLoaders
 			? yield* Effect.gen(function* () {
 					const readFiber = yield* Effect.forkChild(
@@ -202,7 +258,10 @@ function preparePage(
 					);
 					const known = eligible.map((entry) => entry.match);
 					for (const entry of eligible) {
-						if (entry.view?.clientLoader !== undefined) {
+						if (
+							entry.view?.clientLoader !== undefined &&
+							!checkEligibleLayerFresh(entry)
+						) {
 							prestarted.set(
 								entry.positionIndex,
 								startClientLoader({
@@ -254,10 +313,10 @@ function preparePage(
 		if (input.acceptRoutes?.(payload.routes) === false) {
 			return { kind: "invalidated-prefetch" };
 		}
-		const stylesheets = yield* prepareStylesheets(payload.cssBundles);
-		if (!getBootMetadata(ctx).devMode) {
-			preloadModules(payload.modulePreloadUrls);
-		}
+		const stylesheets = yield* ctx.host.prepareStylesheets(
+			payload.cssBundles,
+		);
+		ctx.host.preloadModules(payload.modulePreloadUrls);
 		const completed = yield* completePages(ctx, {
 			scope,
 			url,
@@ -268,6 +327,7 @@ function preparePage(
 			confirmation,
 			views: undefined,
 			stylesheetsReady: stylesheets.ready,
+			allowLayerCacheReuse,
 			onReady: () => input.markReady(true),
 		});
 		if (completed.kind !== "completed") {
@@ -283,10 +343,12 @@ function preparePage(
 			stylesheets: stylesheets.stylesheets,
 			readSequence,
 			generation,
-			preparedAt: ctx.runtime.currentTimeMillis(),
+			preparedAt: ctx.runtime.monotonicTimeMillis(),
 			historyState: input.historyState,
 			records: payload.routes,
 			serverFailure: payload.failure,
+			immediatePacks: payload.immediatePacks,
+			reusedLayerIndices: completed.reusedLayerIndices,
 		};
 	});
 }
@@ -296,6 +358,7 @@ type CompletedPages =
 			readonly kind: "completed";
 			readonly entries: ReadonlyArray<RouteEntry>;
 			readonly error: FrameError | undefined;
+			readonly reusedLayerIndices: ReadonlySet<number> | undefined;
 	  }
 	| {
 			readonly kind: "failure";
@@ -325,6 +388,7 @@ function completePages(
 			| ReadonlyArray<RendererNeutralViewDef | undefined>
 			| undefined;
 		readonly stylesheetsReady: Effect.Effect<void>;
+		readonly allowLayerCacheReuse?: boolean;
 		readonly onReady?: () => void;
 	},
 ): Effect.Effect<CompletedPages> {
@@ -342,6 +406,8 @@ function completePages(
 			toKnownMatch(record, input.url.searchParams),
 		);
 		const loaders = new Map<number, RunningLoader>();
+		const reusedLayers = new Map<number, CachedLayerData>();
+		const demand = getFreshnessDemand(ctx.freshness);
 		let boundary = Number.POSITIVE_INFINITY;
 		function lowerBoundary(index: number): void {
 			if (index >= boundary) {
@@ -365,7 +431,7 @@ function completePages(
 				}),
 			);
 		}
-		/** Starts a position's loader once its module has loaded, unless an earlier loader already failed. */
+		/** Starts a position's loader once its module has loaded, unless an earlier loader already failed or a fresh layer cache entry applies. */
 		function startLearnedLoader(
 			index: number,
 			view: RendererNeutralViewDef | undefined,
@@ -375,10 +441,55 @@ function completePages(
 				record === undefined ||
 				view?.clientLoader === undefined ||
 				loaders.has(index) ||
+				reusedLayers.has(index) ||
 				index > boundary ||
 				checkScopeClosed(scope)
 			) {
 				return;
+			}
+			if (
+				input.allowLayerCacheReuse === true &&
+				view.staleTimeMillis !== undefined &&
+				input.serverFailure === undefined
+			) {
+				const searchInput = mergeSearchInput({
+					serverInput: record.searchInput,
+					clientOnlySearchShape: record.clientOnlySearchShape,
+					params: input.url.searchParams,
+				});
+				const cached = findCachedLayer(ctx, {
+					pattern: record.pattern,
+					params: record.params,
+					splatValues: record.splatValues,
+					searchInput,
+				});
+				const rawServerOutput =
+					record.loaderOutput.kind === "present"
+						? record.loaderOutput.value
+						: undefined;
+				if (
+					cached?.kind === "fresh" &&
+					(demand === null ||
+						cached.data.readSequence > demand.afterSequence) &&
+					compareValuesForStructuralEquality({
+						left: cached.data.historyState,
+						right: input.historyState,
+					}) &&
+					(!record.hasServerLoader ||
+						compareValuesForStructuralEquality({
+							left: cached.data.rawServerOutput,
+							right: rawServerOutput,
+						}))
+				) {
+					const release = cached.data.layerResources.retain();
+					if (release !== undefined) {
+						addSyncFinalizer(scope, release, (cause) => {
+							reportFailure(ctx, "client-output-cleanup", cause);
+						});
+						reusedLayers.set(index, cached.data);
+						return;
+					}
+				}
 			}
 			loaders.set(
 				index,
@@ -405,6 +516,18 @@ function completePages(
 			);
 		}
 
+		function resolveResident(
+			record: RouteRecord,
+		): RendererNeutralViewDef | undefined {
+			return (
+				ctx.immediatePacks.resolveResidentPackView(record.pattern) ??
+				ctx.host.resolveResidentView?.({
+					pattern: record.pattern,
+					url: record.moduleUrl,
+				})
+			);
+		}
+
 		function loadPosition(
 			record: RouteRecord,
 			index: number,
@@ -413,24 +536,24 @@ function completePages(
 		> {
 			return Effect.gen(function* () {
 				const url = record.moduleUrl;
+				const resident = resolveResident(record);
 				const result: Result.Result<
 					RendererNeutralViewDef | undefined,
 					ModuleLoadError
 				> =
-					url === null
-						? Result.succeed(undefined)
-						: yield* Effect.result(
-								loadView({
-									url,
-									pattern: record.pattern,
-									...(ctx.options.loadModuleFn === undefined
-										? {}
-										: {
-												loadModuleFn:
-													ctx.options.loadModuleFn,
-											}),
-								}),
-							);
+					resident !== undefined
+						? Result.succeed(resident)
+						: url === null
+							? Result.succeed(undefined)
+							: yield* Effect.result(
+									loadView({
+										url,
+										pattern: record.pattern,
+										loadModuleFn:
+											ctx.options.loadModuleFn ??
+											ctx.host.loadModule,
+									}),
+								);
 				if (Result.isSuccess(result)) {
 					startLearnedLoader(index, result.success);
 				}
@@ -438,9 +561,18 @@ function completePages(
 			});
 		}
 
+		const residentViews: Array<RendererNeutralViewDef | undefined> =
+			input.views === undefined
+				? records.map((record) => resolveResident(record))
+				: [];
 		const needsModuleLoads =
 			input.views === undefined &&
-			records.some((record) => record.moduleUrl !== null);
+			records.some((record, index) => {
+				return (
+					record.moduleUrl !== null &&
+					residentViews[index] === undefined
+				);
+			});
 		let views: Array<RendererNeutralViewDef | undefined>;
 		if (needsModuleLoads) {
 			const loaded: ReadonlyArray<
@@ -470,7 +602,7 @@ function completePages(
 			}
 		} else {
 			views = records.map((_record, index) => {
-				const view = input.views?.[index];
+				const view = input.views?.[index] ?? residentViews[index];
 				startLearnedLoader(index, view);
 				return view;
 			});
@@ -531,6 +663,8 @@ function completePages(
 			}
 		}
 		const entries = records.map((record, index): RouteEntry => {
+			const view = views[index];
+			const reused = reusedLayers.get(index);
 			const outcome = outcomes.get(index);
 			const loader = loaders.get(index);
 			const loaderOpen =
@@ -538,8 +672,14 @@ function completePages(
 				!checkScopeClosed(loader.scope) &&
 				(loaderFailure === undefined ||
 					index < loaderFailure.positionIndex);
-			const clientOutput =
-				outcome?.kind === "success" && loaderOpen
+			const hasReusedClient =
+				reused !== undefined &&
+				(loaderFailure === undefined ||
+					index < loaderFailure.positionIndex);
+			const hasLoadedClient = outcome?.kind === "success" && loaderOpen;
+			const rawClientOutput = hasReusedClient
+				? reused.rawClientOutput
+				: hasLoadedClient
 					? outcome.value
 					: undefined;
 			const searchInput = mergeSearchInput({
@@ -547,22 +687,48 @@ function completePages(
 				clientOnlySearchShape: record.clientOnlySearchShape,
 				params: input.url.searchParams,
 			});
-			const serverOutput =
+			const rawServerOutput =
 				record.loaderOutput.kind === "present"
 					? record.loaderOutput.value
 					: undefined;
+			const isImmediate =
+				record.transitionMode === TRANSITION_MODE_PROTOCOL.immediate;
+			const serverOutput: unknown = isImmediate
+				? record.hasServerLoader
+					? ({
+							kind: "ready",
+							data: rawServerOutput,
+							revalidating: false,
+						} satisfies LayerDataState<unknown>)
+					: undefined
+				: rawServerOutput;
+			const clientOutput: unknown = isImmediate
+				? view?.clientLoader !== undefined &&
+					(hasReusedClient || hasLoadedClient)
+					? ({
+							kind: "ready",
+							data: rawClientOutput,
+							revalidating: false,
+						} satisfies LayerDataState<unknown>)
+					: undefined
+				: rawClientOutput;
+			const layerResources: LayerResources = hasReusedClient
+				? reused.layerResources
+				: hasLoadedClient
+					? loader.layerResources
+					: createLayerResources({
+							preparationScope: scope,
+							documentScope: ctx.outputResourceScope,
+							retainedResources: ctx.retainedResources,
+							onCleanupErrorFn: (cause) => {
+								reportFailure(
+									ctx,
+									"client-output-cleanup",
+									cause,
+								);
+							},
+						});
 			return {
-				pattern: record.pattern,
-				params: record.params,
-				splatValues: record.splatValues,
-				input: searchInput,
-				view: views[index],
-				serverOutput,
-				clientOutput,
-				clientOutputResources:
-					outcome?.kind === "success" && loaderOpen
-						? loader.outputResources
-						: undefined,
 				match: {
 					pattern: record.pattern,
 					params: record.params,
@@ -571,6 +737,8 @@ function completePages(
 					serverOutput,
 					clientOutput,
 				} as AnyPatternMatch,
+				view,
+				layerResources,
 			};
 		});
 		const serverError: FrameError | undefined =
@@ -585,6 +753,10 @@ function completePages(
 			kind: "completed",
 			entries,
 			error: loaderFailure ?? serverError,
+			reusedLayerIndices:
+				reusedLayers.size > 0
+					? new Set(reusedLayers.keys())
+					: undefined,
 		};
 	});
 }
@@ -632,11 +804,12 @@ export function prepareBootPage(
 	input: {
 		readonly records: ReadonlyArray<RouteRecord>;
 		readonly serverFailure: PageServerFailure | undefined;
+		readonly immediatePacks?: ReadonlyArray<ImmediatePack>;
 		readonly url: URL;
 		readonly historyState: unknown;
 		readonly head: ReadonlyArray<HeadItem>;
 		readonly documentAttrs: DocumentAttrs;
-		readonly stylesheets: PageStylesheets;
+		readonly stylesheets: HostStylesheetSet;
 		readonly scope: Scope.Closeable;
 	},
 ): Effect.Effect<PreparationOutcome> {
@@ -666,10 +839,11 @@ export function prepareBootPage(
 			stylesheets: input.stylesheets,
 			readSequence,
 			generation: ctx.generation,
-			preparedAt: ctx.runtime.currentTimeMillis(),
+			preparedAt: ctx.runtime.monotonicTimeMillis(),
 			historyState: input.historyState,
 			records: input.records,
 			serverFailure: input.serverFailure,
+			immediatePacks: input.immediatePacks ?? [],
 		};
 	});
 }

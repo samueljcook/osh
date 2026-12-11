@@ -191,6 +191,21 @@ function serializeSearchInput(
 			"a search input must be an object of fields or undefined",
 		);
 	}
+	const reserved = HTTP_PROTOCOL.queryKeys.viewPayload;
+	const hasReserved = Result.try(() => {
+		return (
+			Object.hasOwn(input, reserved) &&
+			(input as Record<string, unknown>)[reserved] !== undefined
+		);
+	});
+	if (Result.isFailure(hasReserved)) {
+		return failHref("the fields of the search input could not be read");
+	}
+	if (hasReserved.success) {
+		return failHref(
+			`the search parameter ${JSON.stringify(reserved)} is reserved for Vorma's wire protocol`,
+		);
+	}
 	const isEmpty = Result.try(() =>
 		Object.values(input).every((field) => field === undefined),
 	);

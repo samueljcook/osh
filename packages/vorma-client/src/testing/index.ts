@@ -1,9 +1,11 @@
 /**
  * `@vorma/client/testing` provides renderer-neutral in-memory test helpers
- * backed by a real scoped `AtomRegistry` and `VormaClientService`.
+ * (`createMemoryHost` and `createVormaTestClient`) that execute the real
+ * `@vorma/client` engine against a zero-DOM in-memory `NavigationHost`.
  * Applications importing this entry must declare `effect` 4.2 or later.
  */
 
+import type * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import type * as Exit from "effect/Exit";
@@ -12,32 +14,29 @@ import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import * as Result from "effect/Result";
-import * as Stream from "effect/Stream";
+import { createAdapterHost } from "../engine/adapter-api.ts";
+import type { VormaAdapterHost } from "../engine/adapter-api.ts";
+import { applicationContextsAtom } from "../engine/atoms.ts";
 import {
-	projectAdapterFrame,
-	type LinkIntent,
-	type VormaAdapterHost,
-} from "../adapter/index.ts";
-import {
-	applicationContextsAtom,
-	committedFrameAtom,
-	clientStateAtom,
-	coreStateAtom,
-} from "../engine/atoms.ts";
-import { VormaClient } from "../engine/coordinator.ts";
+	createClientCtx,
+	createManagedClientFromCtx,
+} from "../engine/client.ts";
+import { VormaClient, VormaInternalCtx } from "../engine/coordinator.ts";
 import type {
 	CommittedFrame,
 	CoreState,
 	RouteEntry,
 } from "../engine/core-state.ts";
-import {
-	EndpointTransportError,
-	InvalidTargetError,
-	NavError,
-	PrefetchError,
-	type ApiEndpointError,
-} from "../engine/errors.ts";
-import { registerNavFailureReporter } from "../engine/events.ts";
+import type { ClientCtx } from "../engine/ctx.ts";
+import type { ApiEndpointError } from "../engine/errors.ts";
+import { NavError, PrefetchError } from "../engine/errors.ts";
+import { publishEvent, registerNavFailureReporter } from "../engine/events.ts";
+import { EMPTY_HOST_STYLESHEETS } from "../engine/host.ts";
+import { createLayerResources } from "../engine/layer-resources.ts";
+import { createLinkIntent } from "../engine/link-intent.ts";
+import { startNav } from "../engine/nav.ts";
+import { holdPrefetch } from "../engine/route-cache.ts";
+import { getCoreState, writeCoreState } from "../engine/state.ts";
 import {
 	DEFAULT_BASE_HREF,
 	readDestination,
@@ -45,7 +44,6 @@ import {
 } from "../engine/targets.ts";
 import type {
 	ActiveApiEndpointCall,
-	ApiEndpointCallId,
 	ApiEndpointSuccess,
 	BuildSkew,
 	ClientEvent,
@@ -55,19 +53,48 @@ import type {
 	NavResult,
 	PageError,
 	PendingNav,
-	PrefetchResult,
-	RevalidationResult,
 	RevalidationState,
-	SyncUrlOptions,
 	VormaClientService,
 } from "../engine/types.ts";
+import { syncUrlOnCtx } from "../engine/url-sync.ts";
+import type { RendererNeutralViewDef } from "../engine/views.ts";
 import type {
 	AnyApiEndpointCall,
 	AnyPatternMatch,
 	NavTarget,
 	RawTarget,
 } from "../protocol/generated-types.ts";
-import type { DocumentAttrs, HeadItem } from "../protocol/wire.ts";
+import type {
+	BootstrapPayload,
+	DocumentAttrs,
+	RouteRecord,
+} from "../protocol/wire.ts";
+import { buildMemoryPageResponse, createMemoryHost } from "./memory-host.ts";
+import type {
+	MemoryEndpointHandler,
+	MemoryEndpointReply,
+	MemoryHost,
+	MemoryHostOptions,
+	MemoryRouteHandler,
+	MemoryRoutePayload,
+	MemoryScrollAndFocusCall,
+	MemoryStylesheetMode,
+	MemoryWireRoute,
+} from "./memory-host.ts";
+
+export {
+	buildMemoryPageResponse,
+	createMemoryHost,
+	type MemoryEndpointHandler,
+	type MemoryEndpointReply,
+	type MemoryHost,
+	type MemoryHostOptions,
+	type MemoryRouteHandler,
+	type MemoryRoutePayload,
+	type MemoryScrollAndFocusCall,
+	type MemoryStylesheetMode,
+	type MemoryWireRoute,
+};
 
 /** Seeded route pattern match for a test page state. */
 export type VormaTestPageMatch = {
@@ -119,32 +146,46 @@ export type VormaTestStateSeed = {
 
 /** Optional operation overrides supplied to `createVormaTestClient`. */
 export type VormaTestClientHandlers = {
-	/** Overrides `client.navigate`; defaults to updating the seeded page `href` and `historyState`. */
+	/** Overrides `client.navigate`; when omitted, the real navigation engine runs against `memoryHost`. */
 	readonly navigateFn?: VormaClientService["navigate"];
-	/** Overrides `client.go`; defaults to succeeding after validating and recording the delta. */
+	/** Overrides `client.go`; when omitted, the real engine traverses `memoryHost` history. */
 	readonly goFn?: VormaClientService["go"];
-	/** Overrides `client.prefetch`; defaults to succeeding with `{ kind: "ready" }`. */
+	/** Overrides `client.prefetch`; when omitted, the real engine prefetches via `memoryHost`. */
 	readonly prefetchFn?: VormaClientService["prefetch"];
-	/** Overrides `client.callApiEndpoint`; defaults to failing with `EndpointTransportError`. */
+	/** Overrides `client.callApiEndpoint`; when omitted, the real engine calls `memoryHost.fetch`. */
 	readonly callApiEndpointFn?: (
 		call: AnyApiEndpointCall,
 	) => Effect.Effect<ApiEndpointSuccess, ApiEndpointError>;
-	/** Overrides `client.revalidate`; defaults to succeeding with `{ kind: "revalidated" }`. */
+	/** Overrides `client.revalidate`; when omitted, the real revalidation engine runs against `memoryHost`. */
 	readonly revalidateFn?: VormaClientService["revalidate"];
-	/** Overrides `client.invalidateClientData`; defaults to succeeding with `{ kind: "revalidated" }`. */
+	/** Overrides `client.invalidateClientData`; when omitted, the real invalidation engine runs. */
 	readonly invalidateClientDataFn?: VormaClientService["invalidateClientData"];
 };
 
 /** Options accepted by `createVormaTestClient`. */
 export type VormaTestClientOptions = {
-	/** Initial client state seeded into the test `AtomRegistry`. */
+	/** Initial client state seeded into the real engine at boot. */
 	readonly state?: VormaTestStateSeed;
-	/** Optional operation overrides for the test `VormaClientService`. */
+	/** Optional operation overrides layered over the real `VormaClientService`. */
 	readonly handlers?: VormaTestClientHandlers;
+	/** Optional pre-created `MemoryHost`; creates a fresh `createMemoryHost` when omitted. */
+	readonly memoryHost?: MemoryHost<unknown>;
+	/** Custom HTTP fetch handler forwarded to the internal `MemoryHost`. */
+	readonly fetchFn?: (request: Request) => Promise<Response>;
+	/** Declarative page payload handlers forwarded to the internal `MemoryHost`. */
+	readonly routes?: Readonly<Record<string, MemoryRouteHandler>>;
+	/** Declarative API endpoint handlers forwarded to the internal `MemoryHost`. */
+	readonly endpoints?: Readonly<Record<string, MemoryEndpointHandler>>;
+	/** In-memory dynamic view module map forwarded to the internal `MemoryHost`. */
+	readonly modules?: Readonly<Record<string, unknown>>;
+	/** Resident views forwarded to the internal `MemoryHost`. */
+	readonly views?: ReadonlyArray<RendererNeutralViewDef>;
 	/** Optional existing `AtomRegistry` to populate; creates a fresh isolated registry when omitted. */
 	readonly registry?: AtomRegistry.AtomRegistry;
 	/** Optional extra Effect services merged into the test client's assembled service context. */
 	readonly services?: Context.Context<never>;
+	/** Optional Effect `Clock` injected into the real client runtime. */
+	readonly clock?: Clock.Clock;
 };
 
 /** Recorded `client.navigate` invocation. */
@@ -201,21 +242,23 @@ export type VormaTestCalls = {
 	readonly renderFailures: ReadonlyArray<VormaTestRenderFailure>;
 };
 
-/** Controllable in-memory Vorma test client backed by a real scoped `AtomRegistry`. */
+/** Controllable in-memory Vorma test client running the real `@vorma/client` engine over `MemoryHost`. */
 export type VormaTestClient = {
-	/** Test `VormaClientService` instance wired to `registry` and recording all calls. */
+	/** Real `VormaClientService` instance wired to `registry` and `memoryHost`, recording all calls. */
 	readonly client: VormaClientService;
-	/** Isolated `AtomRegistry` seeded with `coreStateAtom` and `applicationContextsAtom`. */
+	/** Isolated `AtomRegistry` owned or populated by the real client engine. */
 	readonly registry: AtomRegistry.AtomRegistry;
-	/** Adapter host wired to `client` and `registry` for React, Effect UI, and custom adapters. */
+	/** Real `VormaAdapterHost` wired to `client` and `registry` for React, Effect UI, and custom adapters. */
 	readonly host: VormaAdapterHost;
-	/** Effect `Layer` providing `VormaClient` and `AtomRegistry` from this test client. */
+	/** Underlying zero-DOM `MemoryHost` powering the real client engine. */
+	readonly memoryHost: MemoryHost<unknown>;
+	/** Effect `Layer` providing `VormaClient`, `AtomRegistry`, and any `options.services` from this test client. */
 	readonly layer: Layer.Layer<VormaClient | AtomRegistry.AtomRegistry>;
 	/** Live arrays of calls and failures recorded by this test client. */
 	readonly calls: VormaTestCalls;
-	/** Replaces the seeded test state in `registry` and advances the frame revision. */
+	/** Replaces the committed page and state slices in the real client engine and advances the frame revision. */
 	readonly setState: (state: VormaTestStateSeed) => void;
-	/** Updates the current seeded test state in `registry` and advances the frame revision. */
+	/** Updates the current seeded state slices in the real client engine and advances the frame revision. */
 	readonly updateState: (
 		updateFn: (current: VormaTestStateSeed) => VormaTestStateSeed,
 	) => void;
@@ -223,11 +266,9 @@ export type VormaTestClient = {
 	readonly emitEvent: (event: ClientEvent) => void;
 	/** Clears all recorded entries in `calls`. */
 	readonly clearCalls: () => void;
-	/** Disposes `registry` (when created internally) and shuts down the test event PubSub. */
+	/** Disposes the real client engine, cancels timers and fibers, and disposes `registry` when owned. */
 	readonly dispose: () => void;
 };
-
-const EMPTY_HEAD: ReadonlyArray<HeadItem> = [];
 
 const EMPTY_DOCUMENT_ATTRS: DocumentAttrs = {
 	html: {},
@@ -250,42 +291,121 @@ function resolveTestOrigin(seed: VormaTestStateSeed): string {
 	return new URL(DEFAULT_BASE_HREF).origin;
 }
 
-function buildRouteEntries(
+function toBootstrapRoutes(
 	matches: ReadonlyArray<VormaTestPageMatch>,
-): ReadonlyArray<RouteEntry> {
+): ReadonlyArray<RouteRecord> {
 	return matches.map((entry) => {
-		const params = entry.params ?? {};
-		const splatValues = entry.splatValues ?? [];
-		const match = {
-			pattern: entry.pattern,
-			params,
-			splatValues,
-			input: entry.input,
-			serverOutput: entry.serverOutput,
-			clientOutput: entry.clientOutput,
-		} as AnyPatternMatch;
 		return {
 			pattern: entry.pattern,
-			params,
-			splatValues,
-			input: entry.input,
-			view: undefined,
-			serverOutput: entry.serverOutput,
-			clientOutput: entry.clientOutput,
-			match,
+			params: entry.params ?? {},
+			splatValues: entry.splatValues ?? [],
+			compiledPattern: undefined,
+			searchShape: undefined,
+			searchInput:
+				entry.input === undefined
+					? { kind: "absent" }
+					: { kind: "present", value: entry.input },
+			clientOnlySearchShape: undefined,
+			moduleUrl: null,
+			transitionMode: "blocking",
+			hasServerLoader: entry.serverOutput !== undefined,
+			loaderOutput:
+				entry.serverOutput === undefined
+					? { kind: "absent" }
+					: { kind: "present", value: entry.serverOutput },
 		};
 	});
 }
 
-function buildCoreState(input: {
+function toRouteEntries(
+	ctx: ClientCtx,
+	matches: ReadonlyArray<VormaTestPageMatch>,
+): ReadonlyArray<RouteEntry> {
+	return matches.map((entry) => {
+		return {
+			match: {
+				pattern: entry.pattern,
+				params: entry.params ?? {},
+				splatValues: entry.splatValues ?? [],
+				input: entry.input,
+				serverOutput: entry.serverOutput,
+				clientOutput: entry.clientOutput,
+			} as AnyPatternMatch,
+			view: undefined,
+			layerResources: createLayerResources({
+				documentScope: ctx.outputResourceScope,
+				retainedResources: ctx.retainedResources,
+				onCleanupErrorFn: () => undefined,
+			}),
+		};
+	});
+}
+
+function readSeedFromCtx(
+	ctx: ClientCtx,
+	fallbackOrigin: string,
+): VormaTestStateSeed {
+	const core = getCoreState(ctx);
+	const frame = core.frame;
+	return {
+		href: frame?.href ?? ctx.host.getCurrentHref(),
+		origin:
+			frame !== undefined ? new URL(frame.href).origin : fallbackOrigin,
+		historyEntryKey: frame?.entryKey,
+		historyState: frame?.historyState,
+		matches:
+			frame?.entries.map((entry) => {
+				return {
+					pattern: entry.match.pattern,
+					params: entry.match.params,
+					splatValues: entry.match.splatValues,
+					input: entry.match.input,
+					serverOutput: entry.match.serverOutput,
+					clientOutput: entry.match.clientOutput,
+				};
+			}) ?? [],
+		...(frame?.error?.error === undefined
+			? {}
+			: { error: frame.error.error }),
+		...(frame?.commitReason === undefined
+			? {}
+			: { commitReason: frame.commitReason }),
+		...(core.nav === undefined ? {} : { nav: core.nav }),
+		...(core.lastNavResult === undefined
+			? {}
+			: { lastNavResult: core.lastNavResult }),
+		revalidation: core.revalidation,
+		prefetches: core.prefetches,
+		apiEndpointCalls: core.apiEndpointCalls,
+		workIndicatorVisible: core.workIndicatorVisible,
+		...(core.buildSkew === undefined ? {} : { buildSkew: core.buildSkew }),
+	};
+}
+
+function applySeedToCtx(input: {
+	readonly ctx: ClientCtx;
+	readonly memoryHost: MemoryHost<unknown>;
 	readonly seed: VormaTestStateSeed;
-	readonly revision: number;
-}): CoreState {
-	const { seed, revision } = input;
+	readonly advanceRevision: boolean;
+}): void {
+	const { ctx, memoryHost, seed } = input;
 	const origin = resolveTestOrigin(seed);
 	const resolvedUrl = new URL(seed.href ?? "/", origin);
-	const entries = buildRouteEntries(seed.matches ?? []);
-	const frame: CommittedFrame = {
+	memoryHost.setCurrentEntry({
+		href: resolvedUrl.href,
+		userState: seed.historyState,
+		...(seed.historyEntryKey === undefined
+			? {}
+			: { entryKey: seed.historyEntryKey }),
+	});
+	const entry = Result.getOrUndefined(memoryHost.readHistoryEntry());
+	const previous = getCoreState(ctx);
+	const previousFrame = previous.frame;
+	const entries = toRouteEntries(ctx, seed.matches ?? []);
+	const revision = input.advanceRevision
+		? ++ctx.frameRevision
+		: (previousFrame?.revision ?? ++ctx.frameRevision);
+	const nextFrame: CommittedFrame = {
 		kind: "prepared",
 		revision,
 		href: resolvedUrl.href,
@@ -297,28 +417,29 @@ function buildCoreState(input: {
 				? undefined
 				: {
 						positionIndex: 0,
-						pattern: entries[0]?.pattern,
+						pattern: entries[0]?.match.pattern,
 						error: seed.error,
 					},
-		head: EMPTY_HEAD,
-		documentAttrs: EMPTY_DOCUMENT_ATTRS,
-		stylesheets: [],
-		readSequence: revision,
-		generation: 0,
-		preparedAt: 0,
-		records: [],
+		head: previousFrame?.head ?? [],
+		documentAttrs: previousFrame?.documentAttrs ?? EMPTY_DOCUMENT_ATTRS,
+		stylesheets: previousFrame?.stylesheets ?? EMPTY_HOST_STYLESHEETS,
+		readSequence: ++ctx.lastSequence,
+		generation: ctx.generation,
+		preparedAt: ctx.runtime.monotonicTimeMillis(),
+		records: toBootstrapRoutes(seed.matches ?? []),
 		serverFailure: undefined,
-		entryKey: seed.historyEntryKey,
-		entryPosition: undefined,
-		entryNavigationIndex: undefined,
+		immediatePacks: [],
+		entryKey: seed.historyEntryKey ?? entry?.entryKey,
+		entryPosition: entry?.position,
+		entryNavigationIndex: entry?.navigationIndex,
 		commitReason: seed.commitReason ?? "boot",
 		clientOnlySearchShapes: [],
 		scrollIntent: undefined,
 	};
-	return {
+	const nextState: CoreState = {
 		lifecycle:
 			seed.error?.kind === "boot-failure" ? "boot-failed" : "ready",
-		frame,
+		frame: nextFrame,
 		nav: seed.nav,
 		lastNavResult: seed.lastNavResult,
 		revalidation: seed.revalidation ?? IDLE_REVALIDATION,
@@ -327,11 +448,18 @@ function buildCoreState(input: {
 		workIndicatorVisible: seed.workIndicatorVisible ?? false,
 		buildSkew: seed.buildSkew,
 	};
+	writeCoreState(ctx, nextState);
 }
 
 /**
- * Creates a controllable, in-memory Vorma test client backed by a real scoped
- * `AtomRegistry`, real target href encoding, and a `VormaAdapterHost`.
+ * Creates a controllable, zero-DOM Vorma test client backed by the real
+ * `@vorma/client` engine, a real `AtomRegistry`, and `createMemoryHost()`.
+ *
+ * Use this helper to seed route matches, server/client outputs, endpoint
+ * replies, and navigation handlers for isolated unit tests of components,
+ * hooks, and Effect programs. For lower-level engine tests that control raw
+ * wire payloads, history stacks, or immediate packs directly, use
+ * `createMemoryHost()`.
  */
 export function createVormaTestClient(
 	options?: VormaTestClientOptions,
@@ -339,11 +467,44 @@ export function createVormaTestClient(
 	const ownsRegistry = options?.registry === undefined;
 	const registry = options?.registry ?? AtomRegistry.make();
 	const handlers = options?.handlers ?? {};
-	const eventsPubSub = PubSub.unbounded<ClientEvent>().pipe(Effect.runSync);
+	const initialSeed: VormaTestStateSeed = { ...options?.state };
+	const initialOrigin = resolveTestOrigin(initialSeed);
+	const initialUrl = new URL(initialSeed.href ?? "/", initialOrigin);
 
-	let currentSeed: VormaTestStateSeed = { ...options?.state };
-	let revision = 1;
-	let callSequence = 0;
+	const initialBootstrap: BootstrapPayload = {
+		routes: toBootstrapRoutes(initialSeed.matches ?? []),
+		failure: undefined,
+		immediatePacks: [],
+		clientBuildId: "vorma-test",
+		contractVersion: undefined,
+		destination: readDestination(initialUrl),
+		documentAttrs: EMPTY_DOCUMENT_ATTRS,
+		devMode: false,
+	};
+	const memoryHost =
+		options?.memoryHost ??
+		createMemoryHost({
+			initialHref: initialUrl.href,
+			origin: initialOrigin,
+			historyState: initialSeed.historyState,
+			...(initialSeed.historyEntryKey === undefined
+				? {}
+				: { historyEntryKey: initialSeed.historyEntryKey }),
+			bootstrap: { kind: "parsed", payload: initialBootstrap },
+			...(options?.fetchFn === undefined
+				? {}
+				: { fetchFn: options.fetchFn }),
+			...(options?.routes === undefined
+				? {}
+				: { routes: options.routes }),
+			...(options?.endpoints === undefined
+				? {}
+				: { endpoints: options.endpoints }),
+			...(options?.modules === undefined
+				? {}
+				: { modules: options.modules }),
+			...(options?.views === undefined ? {} : { views: options.views }),
+		});
 
 	const navigations: Array<VormaTestNavCall> = [];
 	const historyTraversals: Array<number> = [];
@@ -369,163 +530,113 @@ export function createVormaTestClient(
 		renderFailures,
 	};
 
-	function writeSeed(next: VormaTestStateSeed): void {
-		currentSeed = { ...next };
-		revision += 1;
-		registry.set(
-			coreStateAtom,
-			buildCoreState({ seed: currentSeed, revision }),
-		);
-	}
+	let assembledServices: Context.Context<
+		VormaClient | AtomRegistry.AtomRegistry
+	> = Context.empty() as Context.Context<
+		VormaClient | AtomRegistry.AtomRegistry
+	>;
 
-	registry.set(
-		coreStateAtom,
-		buildCoreState({ seed: currentSeed, revision }),
-	);
-
-	function toHref(
-		target: NavTarget,
-	): Result.Result<string, InvalidTargetError> {
-		const resolved = resolveTargetHref(target as RawTarget);
-		return Result.isSuccess(resolved)
-			? Result.succeed(resolved.success)
-			: Result.fail(new InvalidTargetError({ msg: resolved.failure }));
-	}
-
-	function navigate(
-		target: NavTarget & NavOptions,
-	): Effect.Effect<NavResult, NavError> {
-		return Effect.suspend(() => {
-			const resolved = resolveTargetHref(target as RawTarget);
-			if (Result.isFailure(resolved)) {
-				return Effect.fail(
-					new NavError({
-						stage: "target",
-						msg: resolved.failure,
-						cause: new Error(resolved.failure),
-					}),
-				);
-			}
-			const href = resolved.success;
-			navigations.push({ target, href });
-			if (handlers.navigateFn !== undefined) {
-				return handlers.navigateFn(target);
-			}
-			const origin = resolveTestOrigin(currentSeed);
-			const nextUrl = new URL(href, origin);
-			writeSeed({
-				...currentSeed,
-				href: nextUrl.href,
-				historyState: target.historyState,
-				commitReason: "nav",
-			});
-			return Effect.succeed({ kind: "committed", href: nextUrl.href });
-		});
-	}
-
-	function go(delta: number): Effect.Effect<void, NavError> {
-		return Effect.suspend(() => {
-			if (!Number.isInteger(delta)) {
-				const msg = `History traversal delta must be a finite integer (received ${String(delta)}).`;
-				return Effect.fail(
-					new NavError({
-						stage: "target",
-						msg,
-						cause: new RangeError(msg),
-					}),
-				);
-			}
-			historyTraversals.push(delta);
-			if (handlers.goFn !== undefined) {
-				return handlers.goFn(delta);
-			}
-			return Effect.void;
-		});
-	}
-
-	function back(): Effect.Effect<void, NavError> {
-		return go(-1);
-	}
-
-	function forward(): Effect.Effect<void, NavError> {
-		return go(1);
-	}
-
-	function prefetch(
-		target: NavTarget,
-	): Effect.Effect<PrefetchResult, PrefetchError> {
-		return Effect.suspend(() => {
-			const resolved = resolveTargetHref(target as RawTarget);
-			if (Result.isFailure(resolved)) {
-				return Effect.fail(
-					new PrefetchError({
-						reason: "invalid-target",
-						msg: resolved.failure,
-						cause: new Error(resolved.failure),
-					}),
-				);
-			}
-			const href = resolved.success;
-			prefetches.push({ target, href });
-			if (handlers.prefetchFn !== undefined) {
-				return handlers.prefetchFn(target);
-			}
-			return Effect.succeed({ kind: "ready" as const });
-		});
-	}
-
-	function revalidate(revalidateOptions?: {
-		readonly skipWorkIndicator?: boolean;
-	}): Effect.Effect<RevalidationResult, never> {
-		return Effect.suspend(() => {
-			revalidations.push(revalidateOptions);
-			if (handlers.revalidateFn !== undefined) {
-				return handlers.revalidateFn(
-					revalidateOptions,
-				) as Effect.Effect<RevalidationResult, never>;
-			}
-			return Effect.succeed({ kind: "revalidated" as const });
-		});
-	}
-
-	function invalidateClientData(
-		invalidationOptions?: InvalidateClientDataOptions,
-	): Effect.Effect<RevalidationResult, never> {
-		return Effect.suspend(() => {
-			invalidations.push(invalidationOptions);
-			if (handlers.invalidateClientDataFn !== undefined) {
-				return handlers.invalidateClientDataFn(
-					invalidationOptions,
-				) as Effect.Effect<RevalidationResult, never>;
-			}
-			return Effect.succeed({ kind: "revalidated" as const });
-		});
-	}
-
-	function syncUrl<E, R>(
-		syncOptions: SyncUrlOptions<E, R>,
-	): Effect.Effect<void, E | NavError, R> {
-		return Stream.runForEach(syncOptions.targets, (target) => {
-			return Effect.asVoid(
-				navigate({
-					...target,
-					replace: syncOptions.replace ?? true,
-					scrollToTop: syncOptions.scrollToTop ?? false,
-					scrollToHash: syncOptions.scrollToHash ?? false,
-					skipWorkIndicator: syncOptions.skipWorkIndicator === true,
-				}),
-			);
-		});
-	}
-
-	const client: VormaClientService = {
+	const ctx = createClientCtx({
+		host: memoryHost,
 		registry,
-		navigate,
-		go,
-		back,
-		forward,
-		prefetch,
-		toHref,
+		getServices: () => assembledServices as Context.Context<never>,
+		options: {},
+		renderer: { mountRoot: () => () => undefined },
+		...(options?.clock === undefined ? {} : { clock: options.clock }),
+	});
+	const managed = createManagedClientFromCtx(ctx);
+	Effect.runSync(managed.boot());
+
+	const hasSeedOverlay =
+		initialSeed.error !== undefined ||
+		initialSeed.commitReason !== undefined ||
+		initialSeed.nav !== undefined ||
+		initialSeed.lastNavResult !== undefined ||
+		initialSeed.revalidation !== undefined ||
+		initialSeed.prefetches !== undefined ||
+		initialSeed.apiEndpointCalls !== undefined ||
+		initialSeed.workIndicatorVisible !== undefined ||
+		initialSeed.buildSkew !== undefined ||
+		(initialSeed.matches?.some(
+			(match) => match.clientOutput !== undefined,
+		) ??
+			false);
+	if (hasSeedOverlay) {
+		applySeedToCtx({
+			ctx,
+			memoryHost,
+			seed: initialSeed,
+			advanceRevision: false,
+		});
+	}
+
+	const wrappedClient: VormaClientService = {
+		registry: managed.client.registry,
+		toHref: managed.client.toHref,
+		trackWork: managed.client.trackWork,
+		events: managed.client.events,
+		getState: managed.client.getState,
+		navigate: (target) => {
+			return Effect.suspend(() => {
+				const resolved = resolveTargetHref(
+					target as RawTarget,
+					memoryHost.getCurrentHref(),
+				);
+				if (Result.isFailure(resolved)) {
+					return Effect.fail(
+						new NavError({
+							stage: "target",
+							msg: resolved.failure,
+							cause: new Error(resolved.failure),
+						}),
+					);
+				}
+				navigations.push({ target, href: resolved.success });
+				if (handlers.navigateFn !== undefined) {
+					for (const listener of Array.from(ctx.navStartListeners)) {
+						listener("navigate");
+					}
+					return handlers.navigateFn(target);
+				}
+				return managed.client.navigate(target);
+			});
+		},
+		go: (delta) => {
+			return Effect.suspend(() => {
+				if (!Number.isInteger(delta)) {
+					return managed.client.go(delta);
+				}
+				historyTraversals.push(delta);
+				if (handlers.goFn !== undefined) {
+					return handlers.goFn(delta);
+				}
+				return managed.client.go(delta);
+			});
+		},
+		back: () => wrappedClient.go(-1),
+		forward: () => wrappedClient.go(1),
+		prefetch: (target) => {
+			return Effect.suspend(() => {
+				const resolved = resolveTargetHref(
+					target as RawTarget,
+					memoryHost.getCurrentHref(),
+				);
+				if (Result.isFailure(resolved)) {
+					return Effect.fail(
+						new PrefetchError({
+							reason: "invalid-target",
+							msg: resolved.failure,
+							cause: new Error(resolved.failure),
+						}),
+					);
+				}
+				prefetches.push({ target, href: resolved.success });
+				if (handlers.prefetchFn !== undefined) {
+					return handlers.prefetchFn(target);
+				}
+				return managed.client.prefetch(target);
+			});
+		},
 		callApiEndpoint: (call) => {
 			return Effect.suspend(() => {
 				const rawCall = call as AnyApiEndpointCall;
@@ -533,28 +644,47 @@ export function createVormaTestClient(
 				if (handlers.callApiEndpointFn !== undefined) {
 					return handlers.callApiEndpointFn(rawCall);
 				}
-				callSequence += 1;
-				const msg = `No test handler configured for ${rawCall.method} ${rawCall.pattern}.`;
-				return Effect.fail(
-					new EndpointTransportError({
-						callId: `test-call-${String(callSequence)}` as ApiEndpointCallId,
-						msg,
-						cause: new Error(msg),
-					}),
-				);
+				return managed.client.callApiEndpoint(call);
 			}) as never;
 		},
-		revalidate: revalidate as VormaClientService["revalidate"],
-		invalidateClientData:
-			invalidateClientData as VormaClientService["invalidateClientData"],
-		trackWork: (effect) => effect,
-		events: Stream.fromPubSub(eventsPubSub),
-		syncUrl,
-		getState: Effect.sync(() => registry.get(clientStateAtom)),
+		revalidate: (revalidateOptions) => {
+			return Effect.suspend(() => {
+				revalidations.push(revalidateOptions);
+				if (handlers.revalidateFn !== undefined) {
+					return handlers.revalidateFn(revalidateOptions);
+				}
+				return managed.client.revalidate(revalidateOptions);
+			});
+		},
+		invalidateClientData: (invalidationOptions) => {
+			return Effect.suspend(() => {
+				invalidations.push(invalidationOptions);
+				if (handlers.invalidateClientDataFn !== undefined) {
+					return handlers.invalidateClientDataFn(invalidationOptions);
+				}
+				return managed.client.invalidateClientData(invalidationOptions);
+			});
+		},
+		syncUrl: (syncOptions) => {
+			return syncUrlOnCtx(ctx, syncOptions, (navInput, meta) => {
+				const navTarget = {
+					...meta.target,
+					replace: navInput.replace,
+					scrollToTop: navInput.scrollToTop,
+					scrollToHash: navInput.scrollToHash,
+					skipWorkIndicator: navInput.skipWorkIndicator,
+				} as NavTarget & NavOptions;
+				navigations.push({ target: navTarget, href: meta.rawHref });
+				if (handlers.navigateFn !== undefined) {
+					return handlers.navigateFn(navTarget);
+				}
+				return startNav(ctx, navInput);
+			});
+		},
 	};
-	registerNavFailureReporter(client, (error) => {
+	registerNavFailureReporter(wrappedClient, (error) => {
 		navFailures.push(error);
-		PubSub.publishUnsafe(eventsPubSub, {
+		publishEvent(ctx, {
 			kind: "failure-reported",
 			source: "nav",
 			cause: error,
@@ -562,104 +692,89 @@ export function createVormaTestClient(
 	});
 
 	const baseServices = options?.services ?? Context.empty();
-	const assembledServices = Context.add(
-		Context.add(baseServices, VormaClient, client),
+	assembledServices = Context.add(
+		Context.add(
+			Context.add(baseServices, VormaClient, wrappedClient),
+			VormaInternalCtx,
+			ctx,
+		),
 		AtomRegistry.AtomRegistry,
 		registry,
 	);
 	registry.set(applicationContextsAtom, Option.some(assembledServices));
 
-	function createTestLinkIntent(input: {
-		readonly getHref: () => string | undefined;
-	}): LinkIntent {
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		function clearPendingTimer(): void {
-			if (timer !== undefined) {
-				clearTimeout(timer);
-				timer = undefined;
-			}
-		}
-		function triggerPrefetch(): void {
-			const href = input.getHref();
-			if (href !== undefined) {
-				Effect.runFork(Effect.ignore(prefetch({ href })));
-			}
-		}
-		return {
-			start: (_source, delayMillis) => {
-				clearPendingTimer();
-				if (delayMillis === undefined || delayMillis <= 0) {
-					triggerPrefetch();
-					return;
-				}
-				timer = setTimeout(() => {
-					timer = undefined;
-					triggerPrefetch();
-				}, delayMillis);
-			},
-			end: () => {
-				clearPendingTimer();
-			},
-			cancelPointer: () => {
-				clearPendingTimer();
-			},
-			reset: () => {
-				clearPendingTimer();
-			},
-		};
-	}
-
+	const baseHost = createAdapterHost(
+		ctx,
+		wrappedClient,
+		() => assembledServices,
+	);
 	const host: VormaAdapterHost = {
-		client,
-		registry,
-		getServices: () => assembledServices,
-		getFrame: () => projectAdapterFrame(registry.get(committedFrameAtom)),
-		subscribeToFrame: (listener) => {
-			return registry.subscribe(committedFrameAtom, (frame) => {
-				listener(projectAdapterFrame(frame));
-			});
-		},
-		markFrameCommitted: () => {},
+		...baseHost,
 		reportRenderFailure: (failure) => {
 			renderFailures.push(failure);
-			PubSub.publishUnsafe(eventsPubSub, {
-				kind: "failure-reported",
-				source: "render",
-				cause: failure.cause,
-			});
+			baseHost.reportRenderFailure(failure);
 		},
 		reportLinkFailure: (cause) => {
 			linkFailures.push(cause);
-			PubSub.publishUnsafe(eventsPubSub, {
+			publishEvent(ctx, {
 				kind: "failure-reported",
 				source: "link",
 				cause,
 			});
 		},
-		createLinkIntent: createTestLinkIntent,
+		createLinkIntent: ({ getHref }) => {
+			return createLinkIntent({
+				ctx,
+				getHref,
+				holdPrefetchFn: (url) => {
+					const targetHref = readDestination(url);
+					prefetches.push({
+						target: { href: targetHref },
+						href: targetHref,
+					});
+					if (handlers.prefetchFn !== undefined) {
+						Effect.runFork(
+							Effect.ignore(
+								handlers.prefetchFn({ href: targetHref }),
+							),
+						);
+						return () => undefined;
+					}
+					return holdPrefetch(ctx, url);
+				},
+			});
+		},
 	};
 
 	const layer: Layer.Layer<VormaClient | AtomRegistry.AtomRegistry> =
-		Layer.succeedContext(
-			Context.add(
-				Context.add(Context.empty(), VormaClient, client),
-				AtomRegistry.AtomRegistry,
-				registry,
-			),
-		);
+		Layer.succeedContext(assembledServices);
 
 	return {
-		client,
+		client: wrappedClient,
 		registry,
 		host,
+		memoryHost,
 		layer,
 		calls,
-		setState: writeSeed,
+		setState: (next) => {
+			applySeedToCtx({
+				ctx,
+				memoryHost,
+				seed: next,
+				advanceRevision: true,
+			});
+		},
 		updateState: (updateFn) => {
-			writeSeed(updateFn(currentSeed));
+			const current = readSeedFromCtx(ctx, initialOrigin);
+			applySeedToCtx({
+				ctx,
+				memoryHost,
+				seed: updateFn(current),
+				advanceRevision: true,
+			});
 		},
 		emitEvent: (event) => {
-			Effect.runSync(PubSub.publish(eventsPubSub, event));
+			Effect.runSync(PubSub.publish(ctx.eventsPubSub, event));
 		},
 		clearCalls: () => {
 			navigations.length = 0;
@@ -673,8 +788,9 @@ export function createVormaTestClient(
 			renderFailures.length = 0;
 		},
 		dispose: () => {
-			Effect.runFork(PubSub.shutdown(eventsPubSub));
+			managed.dispose();
 			if (ownsRegistry) {
+				registry.set(applicationContextsAtom, Option.none());
 				registry.dispose();
 			}
 		},

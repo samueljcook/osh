@@ -69,10 +69,16 @@ export function stringifyJsonStable(
 	);
 }
 
+type JsonObjectEntry = {
+	readonly decodedKey: string;
+	readonly rawKey: string;
+	readonly value: JsonNode;
+};
+
 type JsonNode =
 	| { readonly kind: "scalar"; readonly text: string }
 	| { readonly kind: "array"; readonly items: Array<JsonNode> }
-	| { readonly kind: "object"; readonly entries: Map<string, JsonNode> };
+	| { readonly kind: "object"; readonly entries: Array<JsonObjectEntry> };
 
 type ParseFrame =
 	| {
@@ -86,14 +92,15 @@ type ParseFrame =
 	| {
 			readonly kind: "object-value";
 			readonly node: Extract<JsonNode, { kind: "object" }>;
-			readonly key: string;
+			readonly decodedKey: string;
+			readonly rawKey: string;
 	  };
 
 function createJsonNode(token: string): JsonNode {
 	return token === "["
 		? { kind: "array", items: [] }
 		: token === "{"
-			? { kind: "object", entries: new Map() }
+			? { kind: "object", entries: [] }
 			: { kind: "scalar", text: token };
 }
 
@@ -112,8 +119,8 @@ function parseSerializedJson(text: string): JsonNode {
 				break;
 		}
 	}
-	// Scalar tokens retain their exact spelling; only object keys need decoding for sorting.
-	const tokens = text.matchAll(/"(?:[^"\\]|\\.)*"|[{}[\]:,]|[^{}[\]:,"]+/g);
+	// Scalar tokens retain their exact spelling; object keys keep both decoded order and raw token text.
+	const tokens = text.matchAll(/"(?:[^"\\]+|\\.)*"|[{}[\]:,]|[^{}[\]:,"]+/g);
 	const first = tokens.next();
 	if (first.done) {
 		throw new Error("Native JSON output must contain a root value.");
@@ -138,7 +145,8 @@ function parseSerializedJson(text: string): JsonNode {
 			frames[frames.length - 1] = {
 				kind: "object-value",
 				node: parent.node,
-				key: JSON.parse(token) as string,
+				decodedKey: JSON.parse(token) as string,
+				rawKey: token,
 			};
 			continue;
 		}
@@ -146,7 +154,11 @@ function parseSerializedJson(text: string): JsonNode {
 		if (parent.kind === "array") {
 			parent.node.items.push(node);
 		} else {
-			parent.node.entries.set(parent.key, node);
+			parent.node.entries.push({
+				decodedKey: parent.decodedKey,
+				rawKey: parent.rawKey,
+				value: node,
+			});
 			frames[frames.length - 1] = {
 				kind: "object-key",
 				node: parent.node,
@@ -158,6 +170,17 @@ function parseSerializedJson(text: string): JsonNode {
 }
 
 type RenderStep = string | { readonly node: JsonNode; readonly depth: number };
+
+function compareObjectEntries(
+	left: JsonObjectEntry,
+	right: JsonObjectEntry,
+): number {
+	return left.decodedKey < right.decodedKey
+		? -1
+		: left.decodedKey > right.decodedKey
+			? 1
+			: 0;
+}
 
 function renderJson(root: JsonNode, indent: string): string {
 	const pending: Array<RenderStep> = [{ node: root, depth: 0 }];
@@ -173,11 +196,11 @@ function renderJson(root: JsonNode, indent: string): string {
 			output.push(node.text);
 			continue;
 		}
-		const keys =
-			node.kind === "object"
-				? [...node.entries.keys()].sort()
-				: undefined;
-		const count = node.kind === "array" ? node.items.length : keys!.length;
+		if (node.kind === "object") {
+			node.entries.sort(compareObjectEntries);
+		}
+		const count =
+			node.kind === "array" ? node.items.length : node.entries.length;
 		const open = node.kind === "array" ? "[" : "{";
 		const close = node.kind === "array" ? "]" : "}";
 		output.push(open);
@@ -190,18 +213,18 @@ function renderJson(root: JsonNode, indent: string): string {
 			indent === "" ? close : `\n${indent.repeat(depth)}${close}`,
 		);
 		for (let index = count - 1; index >= 0; index--) {
-			const key = keys?.[index];
-			pending.push({
-				node:
-					node.kind === "array"
-						? node.items[index]!
-						: node.entries.get(key!)!,
-				depth: depth + 1,
-			});
-			if (key !== undefined) {
-				pending.push(
-					`${JSON.stringify(key)}:${indent === "" ? "" : " "}`,
-				);
+			if (node.kind === "array") {
+				pending.push({
+					node: node.items[index]!,
+					depth: depth + 1,
+				});
+			} else {
+				const entry = node.entries[index]!;
+				pending.push({
+					node: entry.value,
+					depth: depth + 1,
+				});
+				pending.push(`${entry.rawKey}:${indent === "" ? "" : " "}`);
 			}
 			pending.push(`${index === 0 ? "" : ","}${line}`);
 		}

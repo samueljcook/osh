@@ -16,7 +16,7 @@ use std::process::ExitCode;
 use vorma_build::{
 	BuildError, CLI_BUILD_SUBCOMMAND, CLI_DEV_SUBCOMMAND, CLI_GEN_SUBCOMMAND, ClientConfig,
 	ContractSource, DEFAULT_DEV_PORT, DEFAULT_DIST_DIR, DevConfig, DevServerConfig,
-	EXPORT_CONTRACT_ARG, JsxMode, SourcemapMode, StaticPublicAssetsConfig, VormaBuildConfig,
+	EXPORT_CONTRACT_ARG, JsxMode, ProdSourcemapMode, StaticPublicAssetsConfig, VormaBuildConfig,
 	build_with_verifier, dev, generate,
 };
 use vorma_renderer_example::declare_app;
@@ -46,6 +46,18 @@ async fn main() -> ExitCode {
 				("/".to_owned(), PathBuf::from("client/views/root.ts")),
 				("/_index".to_owned(), PathBuf::from("client/views/home.ts")),
 				("/about".to_owned(), PathBuf::from("client/views/about.ts")),
+				(
+					"/workspace".to_owned(),
+					PathBuf::from("client/views/workspace.ts"),
+				),
+				(
+					"/workspace/:section".to_owned(),
+					PathBuf::from("client/views/workspace-section.ts"),
+				),
+				(
+					"/workspace/notes".to_owned(),
+					PathBuf::from("client/views/workspace-notes.ts"),
+				),
 			]),
 		),
 		other => {
@@ -74,7 +86,7 @@ async fn main() -> ExitCode {
 			critical_css_file: Some(PathBuf::from("client/critical.css")),
 			client_views,
 			jsx,
-			sourcemap: SourcemapMode::DevOnly,
+			prod_sourcemap: ProdSourcemapMode::None,
 			target: None,
 			define: BTreeMap::new(),
 			external: Vec::new(),

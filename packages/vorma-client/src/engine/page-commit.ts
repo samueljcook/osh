@@ -212,7 +212,7 @@ function selectHookTargets(
 		if (entry.view?.beforePageCommit === undefined) {
 			continue;
 		}
-		const staying = next[index]?.pattern === entry.pattern;
+		const staying = next[index]?.match.pattern === entry.match.pattern;
 		targets.push({
 			view: entry.view,
 			presence: staying ? "staying" : "leaving",
@@ -222,12 +222,26 @@ function selectHookTargets(
 		if (entry.view?.beforePageCommit === undefined) {
 			continue;
 		}
-		if (current[index]?.pattern === entry.pattern) {
+		if (current[index]?.match.pattern === entry.match.pattern) {
 			continue;
 		}
 		targets.push({ view: entry.view, presence: "arriving" });
 	}
 	return targets;
+}
+
+/** Synchronously checks whether any `beforePageCommit` hooks or `commitPageFn` would intercept committing `prepared`. */
+export function checkHasPageCommitInterceptors(
+	ctx: ClientCtx,
+	prepared: PreparedPage,
+): boolean {
+	if (Option.isNone(ctx.registry.get(pageStateAtom))) {
+		return false;
+	}
+	if (ctx.options.commitPageFn !== undefined) {
+		return true;
+	}
+	return selectHookTargets(ctx, prepared).length > 0;
 }
 
 /**

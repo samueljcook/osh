@@ -87,11 +87,16 @@ impl Backend {
 		if termination_scope == TerminationScope::ProcessGroup {
 			cmd.process_group(0);
 		}
-		let child = cmd.spawn()?;
+		let mut child = cmd.spawn()?;
 		let raw_id = i32::try_from(child.id())
 			.map_err(|_| io::Error::other("spawned child process ID exceeds i32::MAX"))?;
 		let id = Pid::from_raw(raw_id).expect("a spawned child has a positive process ID");
-		let mut backend = Self {
+		// Take stdio handles before moving `child` into `backend`, then convert them
+		// while `backend` is live so any conversion error still kills and reaps the child.
+		let stdin = child.stdin.take();
+		let stdout = child.stdout.take();
+		let stderr = child.stderr.take();
+		let backend = Self {
 			ownership: ChildOwnership::Owned {
 				child,
 				reaper,
@@ -100,12 +105,9 @@ impl Backend {
 			id,
 			termination_scope,
 		};
-		let ChildOwnership::Owned { child, .. } = &mut backend.ownership else {
-			unreachable!("a spawned child is owned before reaping");
-		};
-		let stdin = child.stdin.take().map(ChildStdin::from_std).transpose()?;
-		let stdout = child.stdout.take().map(ChildStdout::from_std).transpose()?;
-		let stderr = child.stderr.take().map(ChildStderr::from_std).transpose()?;
+		let stdin = stdin.map(ChildStdin::from_std).transpose()?;
+		let stdout = stdout.map(ChildStdout::from_std).transpose()?;
+		let stderr = stderr.map(ChildStderr::from_std).transpose()?;
 		Ok((backend, stdin, stdout, stderr))
 	}
 	pub(super) fn id(&self) -> u32 {

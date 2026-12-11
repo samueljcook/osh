@@ -56,13 +56,8 @@ pub(super) fn normalize_request_origin_header(
 /// `label` names the header or configuration field that the origin came from, and it
 /// appears in the returned error.
 pub(super) fn normalize_exact_origin(origin: &str, label: &'static str) -> Result<String, Error> {
-	validate_origin_size(origin, label, false)?;
-	let authority = origin
-		.split_once("://")
-		.ok_or(Error::OriginContainsNonOriginParts { label })?
-		.1;
-	if authority.is_empty() || authority.ends_with(':') || authority.contains(['/', '?', '#', '@'])
-	{
+	let authority_and_path = validate_origin_prefix(origin, label, false)?;
+	if authority_and_path.ends_with(':') || authority_and_path.contains(['/', '?', '#']) {
 		return Err(Error::OriginContainsNonOriginParts { label });
 	}
 	let parsed = Url::parse(origin).map_err(|source| Error::OriginParse { label, source })?;
@@ -71,17 +66,17 @@ pub(super) fn normalize_exact_origin(origin: &str, label: &'static str) -> Resul
 }
 
 fn normalize_referer_origin(referer: &str, label: &'static str) -> Result<String, Error> {
-	validate_origin_size(referer, label, true)?;
+	validate_origin_prefix(referer, label, true)?;
 	let parsed = Url::parse(referer).map_err(|source| Error::OriginParse { label, source })?;
 	reject_credentials(&parsed, label)?;
 	normalized_scheme_host_port(&parsed, label)
 }
 
-fn validate_origin_size(
-	value: &str,
+fn validate_origin_prefix<'a>(
+	value: &'a str,
 	label: &'static str,
 	allow_query_or_fragment_backslash: bool,
-) -> Result<(), Error> {
+) -> Result<&'a str, Error> {
 	if value.len() > MAX_CSRF_ORIGIN_SIZE {
 		return Err(Error::OriginTooLarge {
 			label,
@@ -110,7 +105,7 @@ fn validate_origin_size(
 	if authority.is_empty() || authority.contains('@') {
 		return Err(Error::OriginContainsNonOriginParts { label });
 	}
-	Ok(())
+	Ok(authority_and_path)
 }
 
 fn normalized_scheme_host_port(parsed: &Url, label: &'static str) -> Result<String, Error> {

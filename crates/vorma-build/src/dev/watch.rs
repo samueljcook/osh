@@ -2,10 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::SystemTime;
 
 use notify::Watcher;
+use primitives_rs::fs::{Dir, RelativePath};
 
 use crate::config::{ResolvedLayout, VormaBuildConfig, resolve_path};
 use crate::contract::IGNORED_WATCH_DIR_NAMES;
@@ -13,32 +15,125 @@ use crate::error::BuildError;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FileStamp {
+	pub(super) canonical_path: PathBuf,
 	pub(super) len: u64,
-	pub(super) modified_nanos: u128,
+	pub(super) modified: Option<SystemTime>,
+	pub(super) content: Result<blake3::Hash, io::ErrorKind>,
 }
 
-fn read_file_stamp(path: &Path) -> Option<FileStamp> {
+fn fingerprint(path: &Path) -> io::Result<blake3::Hash> {
+	let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+	let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+	let name = RelativePath::new(name)
+		.map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+	let file = Dir::open(parent)?.open_file(&name)?;
+	Ok(blake3::Hasher::new().update_reader(file)?.finalize())
+}
+
+fn has_single_link(meta: &fs::Metadata) -> bool {
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::MetadataExt;
+		meta.nlink() == 1
+	}
+	#[cfg(not(unix))]
+	{
+		let _ = meta;
+		false
+	}
+}
+
+fn read_file_stamp(
+	path: &Path,
+	previous: Option<&FileStamp>,
+	changes: &ChangeHints,
+) -> Option<FileStamp> {
 	let meta = fs::metadata(path).ok()?;
 	if !meta.is_file() {
 		return None;
 	}
-	let modified_nanos = meta
-		.modified()
-		.ok()
-		.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-		.map_or(0, |d| d.as_nanos());
+	let canonical_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+	let len = meta.len();
+	let modified = meta.modified().ok();
+	let content = match previous {
+		Some(previous)
+			if previous.canonical_path == canonical_path
+				&& previous.len == len
+				&& matches!(
+					(previous.modified, modified),
+					(Some(prev), Some(curr)) if prev == curr
+				)
+				&& has_single_link(&meta)
+				&& previous.content.is_ok()
+				&& !changes.affects(&canonical_path) =>
+		{
+			previous.content
+		}
+		_ => match fingerprint(&canonical_path) {
+			Ok(hash) => Ok(hash),
+			Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+			Err(error) => Err(error.kind()),
+		},
+	};
 	Some(FileStamp {
-		len: meta.len(),
-		modified_nanos,
+		canonical_path,
+		len,
+		modified,
+		content,
 	})
+}
+
+enum ChangeHints {
+	Paths(BTreeSet<PathBuf>),
+	Rescan,
+}
+
+impl Default for ChangeHints {
+	fn default() -> Self {
+		Self::Paths(BTreeSet::new())
+	}
+}
+
+impl ChangeHints {
+	fn affects(&self, path: &Path) -> bool {
+		match self {
+			Self::Paths(paths) => path.ancestors().any(|ancestor| paths.contains(ancestor)),
+			Self::Rescan => true,
+		}
+	}
+}
+
+#[derive(Default)]
+struct ChangeQueue {
+	hints: ChangeHints,
+	path_limit: usize,
+}
+
+impl ChangeQueue {
+	fn record(&mut self, need_rescan: bool, canonical_paths: Vec<PathBuf>) {
+		if need_rescan || canonical_paths.is_empty() {
+			self.hints = ChangeHints::Rescan;
+		} else if let ChangeHints::Paths(paths) = &mut self.hints {
+			// Bound pending paths by the number of watched entries. A burst beyond that
+			// bound requires one full comparison and no further path storage.
+			for path in canonical_paths {
+				paths.insert(path);
+				if paths.len() > self.path_limit {
+					self.hints = ChangeHints::Rescan;
+					break;
+				}
+			}
+		}
+	}
 }
 
 pub(super) struct DevWatcher {
 	watcher: notify::RecommendedWatcher,
 	dirs: BTreeSet<PathBuf>,
+	files: BTreeMap<PathBuf, FileStamp>,
+	changes: tokio::sync::watch::Receiver<ChangeQueue>,
+	signal: tokio::sync::watch::Sender<ChangeQueue>,
 	initialized: bool,
-	changes: tokio::sync::watch::Receiver<u64>,
-	signal: tokio::sync::watch::Sender<u64>,
 }
 
 pub(super) struct WatchSets<'a> {
@@ -50,7 +145,7 @@ pub(super) struct WatchSets<'a> {
 
 impl DevWatcher {
 	pub(super) fn new() -> Result<Self, BuildError> {
-		let (signal, changes) = tokio::sync::watch::channel(0u64);
+		let (signal, changes) = tokio::sync::watch::channel(ChangeQueue::default());
 		let tx = signal.clone();
 		let watcher =
 			notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
@@ -58,11 +153,21 @@ impl DevWatcher {
 					if event.need_rescan()
 						|| !matches!(event.kind, notify::EventKind::Access(_)) =>
 				{
-					tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+					let need_rescan = event.need_rescan() || event.paths.is_empty();
+					let canonical_paths = if need_rescan {
+						Vec::new()
+					} else {
+						event
+							.paths
+							.into_iter()
+							.map(|path| fs::canonicalize(&path).unwrap_or(path))
+							.collect()
+					};
+					tx.send_modify(|changes| changes.record(need_rescan, canonical_paths));
 				}
 				Err(err) => {
 					eprintln!("[vorma dev] file watcher warning: {err}; reconciling via snapshot");
-					tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+					tx.send_modify(|changes| changes.hints = ChangeHints::Rescan);
 				}
 				_ => {}
 			})
@@ -70,14 +175,16 @@ impl DevWatcher {
 		Ok(Self {
 			watcher,
 			dirs: BTreeSet::new(),
-			initialized: false,
+			files: BTreeMap::new(),
 			changes,
 			signal,
+			initialized: false,
 		})
 	}
 
 	pub(super) fn rescan(&self) {
-		self.signal.send_modify(|seq| *seq = seq.wrapping_add(1));
+		self.signal
+			.send_modify(|changes| changes.hints = ChangeHints::Rescan);
 	}
 
 	pub(super) fn mark_seen(&mut self) {
@@ -99,10 +206,28 @@ impl DevWatcher {
 		layout: &ResolvedLayout,
 		sets: &WatchSets<'_>,
 	) -> Result<BTreeMap<PathBuf, FileStamp>, BuildError> {
-		let mut files = BTreeMap::new();
-		let dirs = collect_watched_entries(config, layout, sets, Some(&mut files))?;
-		self.update_watched_dirs(dirs)?;
-		Ok(files)
+		let mut files = BTreeSet::new();
+		let dirs = collect_watched_entries(config, layout, sets, &mut files)?;
+		let dir_count = dirs.len();
+		let added = self.update_watched_dirs(dirs)?;
+		let mut changes = ChangeHints::default();
+		self.signal.send_if_modified(|pending| {
+			pending.path_limit = files.len().saturating_add(dir_count);
+			changes = std::mem::take(&mut pending.hints);
+			false
+		});
+		if self.initialized && added {
+			self.rescan();
+		}
+		self.initialized = true;
+		self.files = files
+			.into_iter()
+			.filter_map(|path| {
+				let stamp = read_file_stamp(&path, self.files.get(&path), &changes)?;
+				Some((path, stamp))
+			})
+			.collect();
+		Ok(self.files.clone())
 	}
 
 	/// Updates directory watches after a build and seeds newly discovered tracked
@@ -115,39 +240,22 @@ impl DevWatcher {
 		layout: &ResolvedLayout,
 		sets: &WatchSets<'_>,
 	) -> Result<(), BuildError> {
-		for file in sets
-			.server_sources
-			.iter()
-			.chain(sets.client_watched)
-			.chain(sets.critical_css_sources)
-		{
-			if !snapshot.contains_key(file)
-				&& let Some(stamp) = read_file_stamp(file)
+		for (file, stamp) in self.snapshot(config, layout, sets)? {
+			if sets.server_sources.contains(&file)
+				|| sets.client_watched.contains(&file)
+				|| sets.critical_css_sources.contains(&file)
+				|| sets
+					.fallback_server_roots
+					.iter()
+					.any(|root| file.starts_with(root))
 			{
-				snapshot.insert(file.clone(), stamp);
+				snapshot.entry(file).or_insert(stamp);
 			}
 		}
-		let mut fallback_files = BTreeMap::new();
-		let mut fallback_dirs = BTreeSet::new();
-		for root in sets.fallback_server_roots {
-			let mut ancestors = BTreeSet::new();
-			scan(
-				root,
-				layout,
-				&mut ancestors,
-				Some(&mut fallback_files),
-				&mut fallback_dirs,
-			)?;
-		}
-		for (file, stamp) in fallback_files {
-			snapshot.entry(file).or_insert(stamp);
-		}
-		let dirs = collect_watched_entries(config, layout, sets, None)?;
-		self.update_watched_dirs(dirs)?;
 		Ok(())
 	}
 
-	fn update_watched_dirs(&mut self, dirs: BTreeSet<PathBuf>) -> Result<(), BuildError> {
+	fn update_watched_dirs(&mut self, dirs: BTreeSet<PathBuf>) -> Result<bool, BuildError> {
 		// Watch the closest existing canonical parent of each path so that missing
 		// inputs wake on creation and aliased paths (such as `../server` vs `server`)
 		// never register duplicate OS watch descriptors for the same directory.
@@ -177,11 +285,7 @@ impl DevWatcher {
 			}
 		}
 		self.dirs = dirs;
-		if self.initialized && added {
-			self.rescan();
-		}
-		self.initialized = true;
-		Ok(())
+		Ok(added)
 	}
 }
 
@@ -189,7 +293,7 @@ fn collect_watched_entries(
 	config: &VormaBuildConfig,
 	layout: &ResolvedLayout,
 	sets: &WatchSets<'_>,
-	mut files: Option<&mut BTreeMap<PathBuf, FileStamp>>,
+	files: &mut BTreeSet<PathBuf>,
 ) -> Result<BTreeSet<PathBuf>, BuildError> {
 	let mut dirs = BTreeSet::new();
 	for file in sets
@@ -208,11 +312,7 @@ fn collect_watched_entries(
 		{
 			dirs.insert(parent.to_owned());
 		}
-		if let Some(out) = files.as_deref_mut()
-			&& let Some(stamp) = read_file_stamp(file)
-		{
-			out.insert(file.clone(), stamp);
-		}
+		files.insert(file.clone());
 	}
 	let mut roots = vec![
 		layout.static_public_assets_src_dir.clone(),
@@ -247,13 +347,7 @@ fn collect_watched_entries(
 			dirs.insert(parent.to_owned());
 		}
 		let mut ancestors = BTreeSet::new();
-		scan(
-			&root,
-			layout,
-			&mut ancestors,
-			files.as_deref_mut(),
-			&mut dirs,
-		)?;
+		scan(&root, layout, &mut ancestors, files, &mut dirs)?;
 	}
 	Ok(dirs)
 }
@@ -283,7 +377,7 @@ fn scan(
 	path: &Path,
 	layout: &ResolvedLayout,
 	ancestors: &mut BTreeSet<PathBuf>,
-	mut files: Option<&mut BTreeMap<PathBuf, FileStamp>>,
+	files: &mut BTreeSet<PathBuf>,
 	dirs: &mut BTreeSet<PathBuf>,
 ) -> Result<(), BuildError> {
 	if is_ignored_watch_path(path, layout) {
@@ -319,7 +413,7 @@ fn scan(
 		dirs.insert(watch_dir);
 		for entry in fs::read_dir(path).map_err(|err| BuildError::io(path, err))? {
 			let entry = entry.map_err(|err| BuildError::io(path, err))?;
-			scan(&entry.path(), layout, ancestors, files.as_deref_mut(), dirs)?;
+			scan(&entry.path(), layout, ancestors, files, dirs)?;
 		}
 		ancestors.remove(&canonical);
 	} else if target_meta.is_file() {
@@ -328,11 +422,7 @@ fn scan(
 		{
 			dirs.insert(parent.to_owned());
 		}
-		if let Some(out) = files
-			&& let Some(stamp) = read_file_stamp(path)
-		{
-			out.insert(path.to_owned(), stamp);
-		}
+		files.insert(path.to_owned());
 	}
 	Ok(())
 }

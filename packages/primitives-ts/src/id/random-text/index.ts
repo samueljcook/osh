@@ -59,19 +59,11 @@ export function parseRandomTextIdAlphabet(
  * has length * log2(alphabet.length) bits of entropy and contains no timestamp.
  * It is ordinary public text; applications with persistent ID namespaces must
  * handle collisions. Memory exhaustion remains a runtime allocation failure.
- * This function parses the alphabet again, so an invalid alphabet, such as a
- * string that a cast typed as RandomTextIdAlphabet, returns its alphabet error
- * before any sampling.
+ * Callers must pass a validated `RandomTextIdAlphabet` from
+ * `RANDOM_TEXT_ID_ALPHABETS` or `parseRandomTextIdAlphabet`.
  */
 export function generateRandomTextId(
 	options: RandomTextIdOptions,
 ): Result.Result<string, RandomTextIdError> {
-	const alphabet = parseRandomTextIdAlphabet(options.alphabet);
-	if (Result.isFailure(alphabet)) {
-		return alphabet;
-	}
-	return generateRandomTextIdWithSource(
-		{ alphabet: alphabet.success, length: options.length },
-		fillRandomBytes,
-	);
+	return generateRandomTextIdWithSource(options, fillRandomBytes);
 }

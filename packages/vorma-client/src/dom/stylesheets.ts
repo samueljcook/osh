@@ -6,11 +6,7 @@ import {
 	DOCUMENT_PROTOCOL,
 	STYLESHEET_LINK_SYMBOLS,
 } from "../protocol/contract.ts";
-import type {
-	PreparationState,
-	StylesheetEvent,
-	StylesheetHold,
-} from "./stylesheet-state.ts";
+import type { PreparationState, StylesheetEvent } from "./stylesheet-state.ts";
 import { transitionStylesheet } from "./stylesheet-state.ts";
 
 /*
@@ -83,6 +79,11 @@ type StylesheetPreparation = {
 	readonly link: HTMLLinkElement;
 	/** Completes when the stylesheet loads, fails, or loses its last hold. */
 	readonly settled: Deferred.Deferred<void>;
+	/** Promise counterpart for non-Effect callers (lazy stylesheet imports). */
+	readonly settledPromise: Promise<void>;
+	readonly resolveSettledFn: () => void;
+	/** Active holds keeping this prepared stylesheet in the document while loading or loaded. */
+	holdCount: number;
 	state: PreparationState;
 };
 
@@ -104,6 +105,7 @@ type PageStylesheet =
 export type PageStylesheets = ReadonlyArray<PageStylesheet>;
 
 const preparations = new WeakMap<HTMLLinkElement, StylesheetPreparation>();
+const lazyStylesheetLoads = new Map<string, Promise<boolean>>();
 
 /** A commit's bundles that the document cannot apply. */
 export type UnpreparedStylesheetsError = {
@@ -112,26 +114,38 @@ export type UnpreparedStylesheetsError = {
 	readonly bundles: ReadonlyArray<string>;
 };
 
-function findLink(input: {
-	readonly attr: string;
-	readonly value: string;
-}): HTMLLinkElement | null {
+type ManagedLinkIndex = {
+	readonly applied: Map<string, HTMLLinkElement>;
+	readonly preloaded: Map<string, HTMLLinkElement>;
+};
+
+function indexManagedLinks(): ManagedLinkIndex {
+	const applied = new Map<string, HTMLLinkElement>();
+	const preloaded = new Map<string, HTMLLinkElement>();
 	for (const link of document.head.querySelectorAll<HTMLLinkElement>(
 		"link",
 	)) {
-		if (link.getAttribute(input.attr) === input.value) {
+		const bundle = link.getAttribute(BUNDLE_ATTR);
+		if (bundle !== null && !applied.has(bundle)) {
+			applied.set(bundle, link);
+		}
+		const preload = link.getAttribute(PRELOAD_ATTR);
+		if (preload !== null && !preloaded.has(preload)) {
+			preloaded.set(preload, link);
+		}
+	}
+	return { applied, preloaded };
+}
+
+function findAppliedLink(path: string): HTMLLinkElement | null {
+	for (const link of document.head.querySelectorAll<HTMLLinkElement>(
+		"link",
+	)) {
+		if (link.getAttribute(BUNDLE_ATTR) === path) {
 			return link;
 		}
 	}
 	return null;
-}
-
-/** The link that holds a bundle in the document: its applied stylesheet, else its prepared one. */
-function findManagedLink(path: string): HTMLLinkElement | null {
-	return (
-		findLink({ attr: BUNDLE_ATTR, value: path }) ??
-		findLink({ attr: PRELOAD_ATTR, value: path })
-	);
 }
 
 /** Reads the stylesheet bundles that the initial document applied. */
@@ -155,16 +169,28 @@ export function listStylesheetBundles(
 	});
 }
 
+function tryAcquireHold(preparation: StylesheetPreparation): boolean {
+	const { state } = preparation;
+	if (
+		(state.kind !== "loading" && state.kind !== "loaded") ||
+		preparation.holdCount <= 0
+	) {
+		return false;
+	}
+	preparation.holdCount += 1;
+	return true;
+}
+
 function releaseStylesheetHold(preparation: StylesheetPreparation): void {
 	const { state } = preparation;
 	if (state.kind !== "loading" && state.kind !== "loaded") {
 		return;
 	}
-	if (state.hold.count <= 0) {
+	if (preparation.holdCount <= 0) {
 		return;
 	}
-	state.hold.count -= 1;
-	if (state.hold.count === 0) {
+	preparation.holdCount -= 1;
+	if (preparation.holdCount === 0) {
 		updateStylesheet(preparation, "release");
 	}
 }
@@ -176,15 +202,7 @@ function acquireAdditionalHold(
 		const holdState = { acquired: false, released: false };
 		yield* Effect.acquireRelease(
 			Effect.sync(() => {
-				const { state } = preparation;
-				if (
-					(state.kind !== "loading" && state.kind !== "loaded") ||
-					state.hold.count <= 0
-				) {
-					return;
-				}
-				state.hold.count += 1;
-				holdState.acquired = true;
+				holdState.acquired = tryAcquireHold(preparation);
 			}),
 			() => {
 				return Effect.sync(() => {
@@ -218,30 +236,25 @@ export function prepareStylesheets(
 	Scope.Scope
 > {
 	return Effect.gen(function* () {
+		const scope = yield* Effect.scope;
 		const order = [...new Set(bundles)];
-		const scopeState = { closed: false };
-		yield* Effect.addFinalizer(() => {
-			return Effect.sync(() => {
-				scopeState.closed = true;
-			});
-		});
+		const linkIndex = indexManagedLinks();
 		const stylesheets: Array<PageStylesheet> = [];
 		const waits: Array<Effect.Effect<void>> = [];
 		for (const [index, path] of order.entries()) {
-			if (findLink({ attr: BUNDLE_ATTR, value: path }) !== null) {
+			if (linkIndex.applied.has(path)) {
 				stylesheets.push({ kind: "document", path });
 				continue;
 			}
-			if (scopeState.closed) {
+			if (scope.state._tag === "Closed") {
 				stylesheets.push({ kind: "released", path });
 				continue;
 			}
-			const loading = findLink({
-				attr: PRELOAD_ATTR,
-				value: path,
-			});
+			const loading = linkIndex.preloaded.get(path) ?? null;
 			if (loading !== null) {
-				const lazyStylesheet = readLazyStylesheetPromise(loading);
+				const lazyStylesheet =
+					lazyStylesheetLoads.get(path) ??
+					readLazyStylesheetPromise(loading);
 				if (lazyStylesheet !== undefined) {
 					stylesheets.push({
 						kind: "dynamic-import",
@@ -260,11 +273,8 @@ export function prepareStylesheets(
 				order,
 				index,
 				path,
+				linkIndex,
 			});
-			if (preparation === undefined) {
-				stylesheets.push({ kind: "document", path });
-				continue;
-			}
 			stylesheets.push({ kind: "prepared", preparation });
 			waits.push(Deferred.await(preparation.settled));
 		}
@@ -294,15 +304,31 @@ export function prepareStylesheets(
 function findInsertionPoint(input: {
 	readonly order: ReadonlyArray<string>;
 	readonly index: number;
+	readonly linkIndex: ManagedLinkIndex;
 }): { readonly parent: Node; readonly before: Node | null } {
-	for (const earlier of input.order.slice(0, input.index).reverse()) {
-		const link = findManagedLink(earlier);
+	function findIndexedLink(bundle: string): HTMLLinkElement | undefined {
+		const applied = input.linkIndex.applied.get(bundle);
+		if (applied?.parentNode != null) {
+			return applied;
+		}
+		const preloaded = input.linkIndex.preloaded.get(bundle);
+		if (preloaded?.parentNode != null) {
+			return preloaded;
+		}
+		return undefined;
+	}
+	for (let cursor = input.index - 1; cursor >= 0; cursor -= 1) {
+		const link = findIndexedLink(input.order[cursor]!);
 		if (link?.parentNode != null) {
 			return { parent: link.parentNode, before: link.nextSibling };
 		}
 	}
-	for (const later of input.order.slice(input.index + 1)) {
-		const link = findManagedLink(later);
+	for (
+		let cursor = input.index + 1;
+		cursor < input.order.length;
+		cursor += 1
+	) {
+		const link = findIndexedLink(input.order[cursor]!);
 		if (link?.parentNode != null) {
 			return { parent: link.parentNode, before: link };
 		}
@@ -311,8 +337,7 @@ function findInsertionPoint(input: {
 }
 
 /**
- * Acquires a scoped hold on the preparation that loads `path`, or returns
- * `undefined` when the document has already applied the bundle. If the
+ * Acquires a scoped hold on the preparation that loads `path`. If the
  * surrounding `Scope` is already closed, `Effect.acquireRelease` executes the
  * release finalizer immediately and removes the newly inserted links.
  */
@@ -320,15 +345,13 @@ function acquireStylesheet(input: {
 	readonly order: ReadonlyArray<string>;
 	readonly index: number;
 	readonly path: string;
-}): Effect.Effect<StylesheetPreparation | undefined, never, Scope.Scope> {
+	readonly linkIndex: ManagedLinkIndex;
+}): Effect.Effect<StylesheetPreparation, never, Scope.Scope> {
 	return Effect.gen(function* () {
-		const { path } = input;
-		if (findLink({ attr: BUNDLE_ATTR, value: path }) !== null) {
-			return undefined;
-		}
-		const existing = findLink({ attr: PRELOAD_ATTR, value: path });
+		const { path, linkIndex } = input;
+		const existing = linkIndex.preloaded.get(path);
 		const previous =
-			existing === null ? undefined : preparations.get(existing);
+			existing === undefined ? undefined : preparations.get(existing);
 		const previousState = previous?.state;
 		if (
 			previous !== undefined &&
@@ -343,6 +366,7 @@ function acquireStylesheet(input: {
 		return yield* Effect.acquireRelease(
 			Effect.sync(() => {
 				existing?.remove();
+				linkIndex.preloaded.delete(path);
 				const place = findInsertionPoint(input);
 				const priorityPreload = document.createElement("link");
 				priorityPreload.rel = "preload";
@@ -354,7 +378,7 @@ function acquireStylesheet(input: {
 				link.href = path;
 				link.setAttribute(PRELOAD_ATTR, path);
 				const settled = Deferred.makeUnsafe<void>();
-				const hold: StylesheetHold = { count: 1 };
+				const settledResolvers = Promise.withResolvers<void>();
 				function handleLoad(): void {
 					updateStylesheet(preparation, "load");
 				}
@@ -369,42 +393,30 @@ function acquireStylesheet(input: {
 					path,
 					link,
 					settled,
+					settledPromise: settledResolvers.promise,
+					resolveSettledFn: settledResolvers.resolve,
+					holdCount: 1,
 					state: {
 						kind: "loading",
-						hold,
 						priorityPreload,
 						removeListenersFn: removeListeners,
-						settled,
 					},
 				};
-				attachApplyPreparedStylesheet(link, () => {
-					return Effect.runPromise(
-						Effect.scoped(
-							Effect.gen(function* () {
-								const state = preparation.state;
-								if (
-									state.kind !== "loading" &&
-									state.kind !== "loaded"
-								) {
-									return state.kind === "applied";
-								}
-								const held =
-									yield* acquireAdditionalHold(preparation);
-								if (!held) {
-									return false;
-								}
-								const alreadySettled = Deferred.isDoneUnsafe(
-									preparation.settled,
-								);
-								yield* Deferred.await(preparation.settled);
-								if (alreadySettled) {
-									yield* Effect.yieldNow;
-								}
-								updateStylesheet(preparation, "apply");
-								return preparation.state.kind === "applied";
-							}),
-						),
-					);
+				attachApplyPreparedStylesheet(link, async () => {
+					const state = preparation.state;
+					if (state.kind !== "loading" && state.kind !== "loaded") {
+						return state.kind === "applied";
+					}
+					if (!tryAcquireHold(preparation)) {
+						return false;
+					}
+					try {
+						await preparation.settledPromise;
+						updateStylesheet(preparation, "apply");
+						return preparation.state.kind === "applied";
+					} finally {
+						releaseStylesheetHold(preparation);
+					}
 				});
 				preparations.set(link, preparation);
 				link.addEventListener("load", handleLoad);
@@ -412,7 +424,16 @@ function acquireStylesheet(input: {
 				// The preload starts the request before the stylesheet link asks for the
 				// same URL, so the stylesheet link uses the preload's response.
 				place.parent.insertBefore(priorityPreload, place.before);
-				place.parent.insertBefore(link, place.before);
+				const inserted = Result.try(() => {
+					place.parent.insertBefore(link, place.before);
+				});
+				if (Result.isFailure(inserted)) {
+					removeListeners();
+					priorityPreload.remove();
+					preparations.delete(link);
+					throw inserted.failure;
+				}
+				linkIndex.preloaded.set(path, link);
 				return preparation;
 			}),
 			(preparation) => {
@@ -446,7 +467,8 @@ function updateStylesheet(
 		preparation.link.removeAttribute("media");
 	}
 	if (previous.kind === "loading") {
-		Deferred.doneUnsafe(previous.settled, Effect.void);
+		Deferred.doneUnsafe(preparation.settled, Effect.void);
+		preparation.resolveSettledFn();
 	}
 }
 
@@ -462,7 +484,7 @@ function checkSettledStylesheet(stylesheet: PageStylesheet): boolean {
 		);
 	}
 	if (stylesheet.kind === "document") {
-		return findLink({ attr: BUNDLE_ATTR, value: stylesheet.path }) !== null;
+		return findAppliedLink(stylesheet.path) !== null;
 	}
 	const { state } = stylesheet.preparation;
 	return (
@@ -530,4 +552,109 @@ export function applyStylesheets(
 	}
 	applyStylesheetsPlan(planned.success);
 	return Result.succeed(undefined);
+}
+
+/**
+ * Loads a dynamic JavaScript module together with its stylesheet bundles
+ * through the active `NavigationHost` hook (`globalThis[HOST_HOOKS_SYMBOL]`).
+ * Waits for every stylesheet to load or fail before invoking `importModuleFn`,
+ * without failing the module import on a stylesheet error.
+ */
+export function loadStyledModule<Module>(
+	moduleUrl: string,
+	paths: ReadonlyArray<string>,
+	importModuleFn: () => Promise<Module>,
+): Promise<Module> {
+	let preload: HTMLLinkElement | undefined;
+	if (moduleUrl !== "") {
+		preload = document.createElement("link");
+		preload.rel = "modulepreload";
+		preload.href = moduleUrl;
+		document.head.append(preload);
+	}
+
+	const order = [...new Set(paths)];
+	const linkIndex = indexManagedLinks();
+	const ready: Array<Promise<boolean>> = [];
+
+	for (const [index, path] of order.entries()) {
+		if (linkIndex.applied.has(path)) {
+			continue;
+		}
+		const activeLazy = lazyStylesheetLoads.get(path);
+		if (activeLazy !== undefined) {
+			ready.push(activeLazy);
+			continue;
+		}
+		const existingPreloaded = linkIndex.preloaded.get(path);
+		if (existingPreloaded !== undefined) {
+			const fallbackLazy = readLazyStylesheetPromise(existingPreloaded);
+			if (fallbackLazy !== undefined) {
+				ready.push(fallbackLazy);
+				continue;
+			}
+			const existingPrep = preparations.get(existingPreloaded);
+			if (existingPrep !== undefined) {
+				ready.push(
+					(async () => {
+						const state = existingPrep.state;
+						if (
+							state.kind !== "loading" &&
+							state.kind !== "loaded"
+						) {
+							return state.kind === "applied";
+						}
+						if (!tryAcquireHold(existingPrep)) {
+							return false;
+						}
+						try {
+							await existingPrep.settledPromise;
+							updateStylesheet(existingPrep, "apply");
+							return existingPrep.state.kind === "applied";
+						} finally {
+							releaseStylesheetHold(existingPrep);
+						}
+					})(),
+				);
+				continue;
+			}
+		}
+
+		const place = findInsertionPoint({ order, index, linkIndex });
+		const link = document.createElement("link");
+		link.rel = "stylesheet";
+		link.href = path;
+		link.setAttribute(PRELOAD_ATTR, path);
+		const loaded = new Promise<boolean>((resolve) => {
+			link.addEventListener(
+				"load",
+				() => {
+					lazyStylesheetLoads.delete(path);
+					link.removeAttribute(PRELOAD_ATTR);
+					link.setAttribute(BUNDLE_ATTR, path);
+					resolve(true);
+				},
+				{ once: true },
+			);
+			link.addEventListener(
+				"error",
+				() => {
+					lazyStylesheetLoads.delete(path);
+					link.remove();
+					resolve(false);
+				},
+				{ once: true },
+			);
+		});
+		lazyStylesheetLoads.set(path, loaded);
+		place.parent.insertBefore(link, place.before);
+		linkIndex.preloaded.set(path, link);
+		ready.push(loaded);
+	}
+
+	return Promise.allSettled(ready)
+		.then(importModuleFn)
+		.finally(() => {
+			preload?.remove();
+		});
 }

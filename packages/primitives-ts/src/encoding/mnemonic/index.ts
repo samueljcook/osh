@@ -1,15 +1,16 @@
 import { blake3 } from "@noble/hashes/blake3.js";
 import * as Result from "effect/Result";
 import { MNEMONIC_CHECKSUM_DOMAIN } from "../../contract.ts";
-import type { ByteDecodeError } from "../binary-to-text/index.ts";
 import { ENGLISH_WORDS } from "../english-words.ts";
+import { encodeUtf8 } from "../utf8/index.ts";
 
 /** Failures contain no mnemonic words or decoded bytes. */
 export type MnemonicDecodeError =
-	| ByteDecodeError
 	| {
-			/** Format, version, padding, or checksum failure category. */
+			/** Limit, output-size, format, version, padding, or checksum failure category. */
 			readonly kind:
+				| "invalid-limit"
+				| "output-too-small"
 				| "invalid-mnemonic-format"
 				| "unsupported-version"
 				| "nonzero-padding"
@@ -22,8 +23,25 @@ export type MnemonicDecodeError =
 			readonly wordIndex: number;
 	  };
 
-const WORD_INDICES = new Map(ENGLISH_WORDS.map((word, index) => [word, index]));
-const CHECKSUM_DOMAIN = new TextEncoder().encode(MNEMONIC_CHECKSUM_DOMAIN);
+let wordIndices: Map<string, number> | undefined;
+let checksumDomain: Uint8Array | undefined;
+
+function getWordIndices(): Map<string, number> {
+	wordIndices ??= new Map(ENGLISH_WORDS.map((word, index) => [word, index]));
+	return wordIndices;
+}
+
+function getChecksumDomain(): Uint8Array {
+	if (checksumDomain === undefined) {
+		const encoded = encodeUtf8(MNEMONIC_CHECKSUM_DOMAIN, {
+			invalidText: "replace",
+		});
+		checksumDomain = Result.isSuccess(encoded)
+			? encoded.success
+			: new Uint8Array(0);
+	}
+	return checksumDomain;
+}
 
 /**
  * Encodes arbitrary bytes in the Primitives mnemonic byte format. This is not
@@ -120,7 +138,7 @@ function parseMnemonicWords(
 	if (words.length < 3 || words.some((word) => word.length === 0)) {
 		return Result.fail({ kind: "invalid-mnemonic-format" });
 	}
-	const header = WORD_INDICES.get(words[0]!);
+	const header = getWordIndices().get(words[0]!);
 	if (header === undefined) {
 		return Result.fail({ kind: "unknown-word", wordIndex: 0 });
 	}
@@ -140,12 +158,13 @@ function decodeWordsInto(
 	parsed: ParsedMnemonic,
 	output: Uint8Array,
 ): Result.Result<number, MnemonicDecodeError> {
+	const indices = getWordIndices();
 	let accumulator = 0;
 	let bits = 0;
 	let written = 0;
 	let checksum = 0;
 	for (let index = 1; index < parsed.words.length; index++) {
-		const value = WORD_INDICES.get(parsed.words[index]!);
+		const value = indices.get(parsed.words[index]!);
 		if (value === undefined) {
 			return Result.fail({
 				kind: "unknown-word",
@@ -176,7 +195,7 @@ function computeChecksum(bytes: Uint8Array): number {
 	const size = new Uint8Array(8);
 	new DataView(size.buffer).setBigUint64(0, BigInt(bytes.length));
 	const hasher = blake3.create();
-	hasher.update(CHECKSUM_DOMAIN).update(size).update(bytes);
+	hasher.update(getChecksumDomain()).update(size).update(bytes);
 	const digest = hasher.digest();
 	const checksum =
 		((digest[0]! << 16) | (digest[1]! << 8) | digest[2]!) >>> 2;

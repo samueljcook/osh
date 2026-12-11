@@ -1,6 +1,6 @@
 [package]
 name = "vorma"
-version = "0.86.0-pre.13"
+version = "0.86.0-pre.14"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
@@ -22,8 +22,7 @@ futures-util = { version = "0.3", default-features = false, features = [
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
-primitives-rs = { path = "../primitives-rs", version = "0.0.1-pre.14", default-features = false, features = [
-	"byte-encoding",
+primitives-rs = { version = "0.0.1-pre.15", default-features = false, features = [
 	"cookie-headers",
 	"cross-origin-protection",
 	"csp",
@@ -40,8 +39,7 @@ primitives-rs = { path = "../primitives-rs", version = "0.0.1-pre.14", default-f
 	"tsgen",
 ] }
 serde = { version = "1.0.228", features = ["derive", "rc"] }
-serde_json = { version = "1.0.145", features = ["raw_value"] }
-sha2 = "0.11.1"
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 tokio = { version = "1", default-features = false, features = [
 	"fs",
 	"rt",
@@ -50,8 +48,8 @@ tokio = { version = "1", default-features = false, features = [
 tower-layer = "0.3"
 tower-service = "0.3"
 tracing = "0.1"
-vorma-macros = { path = "../vorma-macros", version = "0.86.0-pre.13" }
-vorma-path-wire = { path = "../vorma-path-wire", version = "0.86.0-pre.13" }
+vorma-contract = { path = "../vorma-contract", version = "0.86.0-pre.14" }
+vorma-macros = { path = "../vorma-macros", version = "0.86.0-pre.14" }
 
 [package.metadata.release]
 family = "vorma"

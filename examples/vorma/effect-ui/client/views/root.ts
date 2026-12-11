@@ -29,6 +29,12 @@ const RootView = Html.component({
 					props: { pattern: "/about" },
 					view: (link) => link.anchor(h.a).children("About"),
 				}),
+				" ",
+				Link(h, {
+					key: "workspace",
+					props: { pattern: "/workspace" },
+					view: (link) => link.anchor(h.a).children("Workspace"),
+				}),
 			),
 			RenderCounter(h, { key: "counter" }),
 			h.slots.outlet,

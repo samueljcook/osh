@@ -13,10 +13,13 @@ import type {
 	AnyApiEndpointCall,
 	AnyPatternMatch,
 	ApiEndpointOutputOf,
+	LayerDataState,
 	MutationApiEndpointCall,
 	NavTarget,
+	PageError,
 	PageTarget,
 	RejectUndeclaredOptions,
+	TransitionMode,
 } from "../protocol/generated-types.ts";
 import type { VormaClient } from "./coordinator.ts";
 import type {
@@ -27,6 +30,7 @@ import type {
 	PrefetchError,
 	RevalidationError,
 } from "./errors.ts";
+import type { NavigationHost } from "./host.ts";
 import type { BeforeLeaveFn, CancelPageCommit } from "./views.ts";
 
 /*
@@ -43,70 +47,7 @@ export type ApiEndpointCallId = string & {
 
 // Pages and errors
 
-/**
- * A page's failure at its first failing position. A server failure carries a
- * declared error, a rejection with its client message, or neither. A browser
- * failure carries the status and client message that the thrown value gave
- * (an object with a numeric `status` and a string `clientMsg`), or 500 and
- * "An unexpected error occurred.", and the thrown value as `cause`.
- */
-export type PageError<DeclaredError = unknown> =
-	/** A server loader returned one of its declared domain errors. */
-	| {
-			readonly kind: "declared-error";
-			/** Typed declared error payload returned by the failing server loader. */
-			readonly declaredError: DeclaredError;
-			/** HTTP status code associated with the declared error. */
-			readonly status: number;
-	  }
-	/** Server middleware or a loader rejected the request with a public client message. */
-	| {
-			readonly kind: "rejection";
-			/** Public rejection message sent by the server. */
-			readonly clientMsg: string;
-			/** HTTP status code associated with the rejection. */
-			readonly status: number;
-	  }
-	/** A server loader failed without disclosing a declared error payload. */
-	| {
-			readonly kind: "undeclared-failure";
-			/** HTTP status code returned for the failure. */
-			readonly status: number;
-	  }
-	/** A view's `clientLoader` failed during page preparation. */
-	| {
-			readonly kind: "client-loader-failure";
-			/** Route pattern of the view position where the client loader failed. */
-			readonly pattern: string;
-			/** HTTP-style status code derived from the thrown failure or defaulting to 500. */
-			readonly status: number;
-			/** Public error message derived from the thrown failure or a generic fallback. */
-			readonly clientMsg: string;
-			/** Underlying failure value raised by the client loader. */
-			readonly cause: unknown;
-	  }
-	/** A view component threw while rendering in the browser. */
-	| {
-			readonly kind: "render-failure";
-			/** Route pattern of the failing view position, or `undefined` for an unattributed root render error. */
-			readonly pattern: string | undefined;
-			/** HTTP-style status code derived from the thrown failure or defaulting to 500. */
-			readonly status: number;
-			/** Public error message derived from the thrown failure or a generic fallback. */
-			readonly clientMsg: string;
-			/** Underlying value thrown during rendering. */
-			readonly cause: unknown;
-	  }
-	/** Initial client boot failed before the initial page could mount. */
-	| {
-			readonly kind: "boot-failure";
-			/** HTTP-style status code associated with the boot failure. */
-			readonly status: number;
-			/** Public error message describing the boot failure. */
-			readonly clientMsg: string;
-			/** Underlying cause of the boot failure. */
-			readonly cause: unknown;
-	  };
+export type { LayerDataState, PageError, TransitionMode };
 
 /** Event that caused the committed page state to be produced. */
 export type CommitReason = "boot" | "nav" | "popstate" | "revalidation";
@@ -485,17 +426,19 @@ export type NavOptions = {
 
 /**
  * Options of `invalidateClientData`. Without `destinations`, `patterns`, or
- * `endpoints`, invalidation covers the entire client; with any of them, it
- * covers only the selected caches and active queries.
+ * `endpoints`, invalidation covers the entire client (blocking page cache,
+ * immediate per-layer SWR cache, prefetches, and active `createQueryAtom`
+ * queries); with any filter set, it covers only the selected caches and active
+ * queries.
  */
 export type InvalidateClientDataOptions = {
-	/** Specific destination hrefs for which cached page entries are invalidated. */
+	/** Specific destination hrefs for which cached blocking page entries and immediate layer entries are invalidated. */
 	readonly destinations?: ReadonlyArray<string>;
-	/** Route patterns for which cached page entries are invalidated. */
+	/** Route patterns for which cached blocking page entries and immediate per-layer SWR entries are invalidated. */
 	readonly patterns?: ReadonlyArray<string>;
-	/** Endpoint patterns for which cached query entries and active queries are invalidated. */
+	/** Endpoint patterns for which cached query entries and active `createQueryAtom` queries are invalidated. */
 	readonly endpoints?: ReadonlyArray<string>;
-	/** Clears matching caches without triggering immediate revalidation when true. */
+	/** Clears matching caches without triggering immediate revalidation of the current page when true. */
 	readonly skipRevalidate?: boolean;
 };
 
@@ -529,7 +472,11 @@ export type SyncUrlOptions<E = never, R = never> = {
 };
 
 /** Options accepted by every adapter's `createVormaClient`. */
-export type CoreOptions<Services = never, ServicesError = never> = {
+export type CoreOptions<
+	Services = never,
+	ServicesError = never,
+	MountTarget = unknown,
+> = {
 	/**
 	 * Application-level Effect services provided to loaders, hooks, commands, and
 	 * `clientRuntime`. The layer may require `VormaClient` and `AtomRegistry` at
@@ -565,7 +512,7 @@ export type CoreOptions<Services = never, ServicesError = never> = {
 	 * and `trackWork`.
 	 */
 	readonly workIndicator?: WorkIndicatorOptions;
-	/** Optional configuration for revalidating stale pages when the browser window regains focus. */
+	/** Optional configuration for revalidating stale pages when the host regains focus. */
 	readonly revalidateOnWindowFocus?: RevalidateOnWindowFocusOptions;
 	/** Optional retry schedule applied to failed automatic revalidation attempts. */
 	readonly revalidationRetrySchedule?: Schedule.Schedule<
@@ -573,13 +520,20 @@ export type CoreOptions<Services = never, ServicesError = never> = {
 		RevalidationError,
 		VormaClient | NoInfer<Services>
 	>;
-	/** Optional root mount element; defaults to `#vorma-root`. */
-	readonly rootElement?: HTMLElement;
+	/**
+	 * Platform host backing history, transport, document presentation, and
+	 * lifecycle signals. `@vorma/client/react` and `@vorma/client/effect-ui`
+	 * instantiate `createBrowserHost(...)` automatically when omitted; pass an
+	 * explicit host when running in Node tests (`createMemoryHost()`) or on a
+	 * non-DOM desktop or mobile target (such as Expo, Electron, or GPUI).
+	 */
+	readonly host?: NavigationHost<MountTarget>;
+	/** Optional explicit mount target forwarded to `NavigationHost.resolveMountTarget`. */
+	readonly mountTarget?: MountTarget;
 	/** Optional Effect Clock for deterministic tests. */
 	readonly clock?: Clock.Clock;
 	/**
-	 * Loads a browser module by its URL; defaults to `import(url)`.
-	 * Intended for tests and custom loaders.
+	 * Optional module loader override; defaults to `host.loadModule`.
 	 */
 	readonly loadModuleFn?: (url: string) => Promise<unknown>;
 };

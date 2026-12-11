@@ -46,20 +46,7 @@ pub(super) fn encrypt(
 		.check(&input.profile, input.password.password.len())
 		.map_err(Error::Derivation)?;
 	let parameters = Parameters::generate(input.profile).map_err(Error::Random)?;
-	let root = parameters
-		.derive_key(input.password, input.limits)
-		.map_err(Error::Derivation)?;
-	let keyset =
-		derive_keyset_from_latest_first_keys([root], format.key_purpose).map_err(|error| {
-			match error {
-				KeysetError::AllocationFailed => Error::AllocationFailed,
-				other => {
-					unreachable!(
-						"one root and the fixed protocol purpose satisfy keyset bounds: {other}"
-					)
-				}
-			}
-		})?;
+	let keyset = derive_keyset(&parameters, input.password, input.limits, format)?;
 	let mut header = [0; HEADER_LEN];
 	header[..5].copy_from_slice(format.prefix);
 	header[5] = u8::from(input.password.additional_secret.is_some());
@@ -95,20 +82,7 @@ pub(super) fn decrypt(
 	if (bytes[5] == 1) != input.password.additional_secret.is_some() {
 		return Err(Error::AdditionalSecretMismatch);
 	}
-	let root = parameters(bytes)
-		.derive_key(input.password, input.limits)
-		.map_err(Error::Derivation)?;
-	let keyset =
-		derive_keyset_from_latest_first_keys([root], format.key_purpose).map_err(|error| {
-			match error {
-				KeysetError::AllocationFailed => Error::AllocationFailed,
-				other => {
-					unreachable!(
-						"one root and the fixed protocol purpose satisfy keyset bounds: {other}"
-					)
-				}
-			}
-		})?;
+	let keyset = derive_keyset(&parameters(bytes), input.password, input.limits, format)?;
 	let associated_data = hash_context(
 		ContextHashInput {
 			header: &bytes[..HEADER_LEN],
@@ -126,6 +100,23 @@ pub(super) fn decrypt(
 	.map_err(|error| match error {
 		encryption::DecryptError::AllocationFailed => Error::AllocationFailed,
 		_ => Error::AuthenticationFailed,
+	})
+}
+
+fn derive_keyset(
+	parameters: &Parameters,
+	password: password_derivation::Input<'_>,
+	limits: password_derivation::ResourceLimits,
+	format: RecordFormat,
+) -> Result<super::keysets::Keyset, Error> {
+	let root = parameters
+		.derive_key(password, limits)
+		.map_err(Error::Derivation)?;
+	derive_keyset_from_latest_first_keys([root], format.key_purpose).map_err(|error| match error {
+		KeysetError::AllocationFailed => Error::AllocationFailed,
+		other => {
+			unreachable!("one root and the fixed protocol purpose satisfy keyset bounds: {other}")
+		}
 	})
 }
 

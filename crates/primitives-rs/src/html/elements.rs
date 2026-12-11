@@ -174,7 +174,13 @@ pub enum Child {
 	/// The whole content of a `<script>` data block. The script's `type`
 	/// remains an ordinary attribute.
 	Json(serde_json::Value),
-	/// Complete script source, valid only inside `<script>`.
+	/// Complete script source, valid only inside `<script>`. Inside HTML
+	/// `<script>`, the renderer inserts the source verbatim. Inside foreign
+	/// `<svg>` or `<math>` `<script>` (which HTML5 parses in DATA state), the
+	/// renderer writes it through
+	/// [`escape_text_content`](super::escaping::escape_text_content) so that
+	/// tags cannot break out of foreign content while the HTML parser decodes
+	/// character references back to the exact script text.
 	DangerousRawJs(String),
 	/// Complete stylesheet source, valid only inside `<style>`. Inside HTML
 	/// `<style>`, the renderer writes it through
@@ -718,13 +724,21 @@ enum ContentCtx {
 }
 
 impl ContentCtx {
-	fn of(tag: &str) -> Self {
-		match tag {
-			"script" => Self::Script,
-			"style" => Self::Style,
-			"xmp" | "iframe" | "noembed" | "noframes" => Self::RawText,
-			"title" | "textarea" => Self::EscapableText,
-			_ => Self::Markup,
+	fn of(namespace: ElementNamespace, tag: &str) -> Self {
+		if namespace.uses_html_rules_for_child(tag) {
+			match tag {
+				"script" => Self::Script,
+				"style" => Self::Style,
+				"xmp" | "iframe" | "noembed" | "noframes" => Self::RawText,
+				"title" | "textarea" => Self::EscapableText,
+				_ => Self::Markup,
+			}
+		} else {
+			match tag {
+				"script" => Self::Script,
+				"style" => Self::Style,
+				_ => Self::Markup,
+			}
 		}
 	}
 }
@@ -742,7 +756,7 @@ fn check_and_prepare_el_header(
 			format!("{el_tag:?} is not an element name"),
 		));
 	}
-	if tag == "plaintext" {
+	if context.namespace.uses_html_rules_for_child(&tag) && tag == "plaintext" {
 		return Err(html_error(
 			path.to_owned(),
 			"<plaintext> consumes the rest of the document and has no closing tag; use DangerousRawHtml to author it explicitly",
@@ -827,7 +841,7 @@ fn render_el_into(
 			.map(|(name, value)| (name.as_str(), value.as_str())),
 	);
 	out.push('>');
-	if is_void_el(&tag) {
+	if context.namespace.uses_html_rules_for_child(&tag) && is_void_el(&tag) {
 		if !el.children.is_empty() {
 			return Err(html_error(
 				format!("{path}.children"),
@@ -855,13 +869,14 @@ fn render_children_into(
 	children: Vec<Child>,
 	rendered: &mut String,
 ) -> Result<(), Error> {
-	if !children.is_empty() && is_void_el(tag) {
+	let uses_html_rules = context.namespace.uses_html_rules_for_child(tag);
+	if !children.is_empty() && uses_html_rules && is_void_el(tag) {
 		return Err(html_error(
 			format!("{path}.children"),
 			format!("<{tag}> cannot have children"),
 		));
 	}
-	let ctx = ContentCtx::of(tag);
+	let ctx = ContentCtx::of(context.namespace, tag);
 	let inner_start = rendered.len();
 	let mut stylesheet = String::new();
 	let count = children.len();
@@ -890,7 +905,11 @@ fn render_children_into(
 						format!("DangerousRawJs is valid only in <script>, not <{tag}>"),
 					));
 				}
-				rendered.push_str(&source);
+				if uses_html_rules {
+					rendered.push_str(&source);
+				} else {
+					write_escaped_text(&source, rendered);
+				}
 			}
 			Child::DangerousRawCss(source) => {
 				if ctx != ContentCtx::Style {

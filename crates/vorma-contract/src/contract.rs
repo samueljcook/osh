@@ -53,8 +53,35 @@ pub const DEV_READINESS_PATH: &str = "/.vorma/healthz";
 /// Development critical CSS stylesheet path served by `vorma` for live CSS reloads.
 pub const DEV_CRITICAL_CSS_PATH: &str = "/.vorma/critical.css";
 
+/// Development browser control ES module path served by `vorma`.
+pub const DEV_CLIENT_SCRIPT_PATH: &str = "/.vorma/dev-client.js";
+
+/// Development rebuild overlay stylesheet path served by `vorma`.
+pub const DEV_OVERLAY_CSS_PATH: &str = "/.vorma/dev-overlay.css";
+
 /// Loopback SSE path served by `vorma dev` for browser live updates.
 pub const DEV_EVENTS_PATH: &str = "/.vorma/events";
+
+/// SSE event `kind` sent while `vorma dev` is rebuilding.
+pub const DEV_EVENT_REBUILDING: &str = "rebuilding";
+
+/// SSE event `kind` requesting a full browser reload.
+pub const DEV_EVENT_RELOAD: &str = "reload";
+
+/// SSE event `kind` requesting in-place client loader revalidation.
+pub const DEV_EVENT_REVALIDATE: &str = "revalidate";
+
+/// SSE event `kind` requesting an in-place critical CSS swap.
+pub const DEV_EVENT_CSS: &str = "css";
+
+/// SSE event `kind` requesting in-place stylesheet `<link>` swaps.
+pub const DEV_EVENT_CSS_LINKS: &str = "css-links";
+
+/// SSE event `kind` reporting a development build or server error.
+pub const DEV_EVENT_ERROR: &str = "error";
+
+/// SSE event `kind` reporting that the development server is ready.
+pub const DEV_EVENT_READY: &str = "ready";
 
 /// Query parameter key through which the browser requests a navigation payload and names its build.
 pub const VIEW_PAYLOAD_QUERY_KEY: &str = "vorma-json";
@@ -90,11 +117,9 @@ pub const HEADER_FLAG_VALUE: &str = "1";
 /// navigation payloads, and API endpoints) when the handler does not set one.
 pub const VIEW_CACHE_CONTROL: &str = "private, max-age=0, must-revalidate, no-cache";
 
-/// `Cache-Control` header value for immutable hashed static assets in production.
+/// `Cache-Control` header value for content-hashed static assets in both
+/// development and production.
 pub const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
-
-/// `Cache-Control` header value for static public assets in development.
-pub const DEV_CACHE_CONTROL: &str = "no-cache";
 
 /// `Cache-Control` header value disabling caching for non-cacheable framework responses.
 pub const NO_STORE_CACHE_CONTROL: &str = "no-store";
@@ -111,6 +136,9 @@ pub const TEXT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 /// `Content-Type` header value for UTF-8 CSS stylesheets.
 pub const CSS_CONTENT_TYPE: &str = "text/css; charset=utf-8";
 
+/// `Content-Type` header value for UTF-8 JavaScript modules.
+pub const JAVASCRIPT_CONTENT_TYPE: &str = "text/javascript; charset=utf-8";
+
 /// `Content-Type` header value for files without a registered media type.
 pub const UNKNOWN_CONTENT_TYPE: &str = "application/octet-stream";
 
@@ -125,33 +153,6 @@ pub const BUILD_SKEW_BODY: &str = r#"{"ok":true}"#;
 
 /// Plain-text response body returned by the development readiness probe.
 pub const DEV_READINESS_BODY: &str = "ok";
-
-/// Escape prefix character in Vorma's URL search parameter wire grammar.
-pub const SEARCH_ESCAPE_PREFIX: char = '~';
-
-/// Dotted key-path separator character in Vorma's URL search parameter wire grammar.
-pub const SEARCH_KEY_SEPARATOR: char = '.';
-
-/// Escaped tilde sequence inside a search parameter key segment.
-pub const SEARCH_ESCAPED_TILDE: &str = "~0";
-
-/// Escaped dot sequence inside a search parameter key segment.
-pub const SEARCH_ESCAPED_KEY_SEPARATOR: &str = "~1";
-
-/// Encoded empty search parameter key segment.
-pub const SEARCH_EMPTY_KEY_SEGMENT: &str = "~2";
-
-/// Wire marker spelling JSON `null` in a search parameter value.
-pub const SEARCH_NULL_MARKER: &str = "~n";
-
-/// Wire marker spelling an empty array in a search parameter value.
-pub const SEARCH_EMPTY_ARRAY_MARKER: &str = "~a";
-
-/// Wire marker spelling an empty object in a search parameter value.
-pub const SEARCH_EMPTY_OBJECT_MARKER: &str = "~o";
-
-/// Wire prefix for a scalar value that starts with a tilde, or for the empty string alone.
-pub const SEARCH_ESCAPED_SCALAR_PREFIX: &str = "~s";
 
 /// Tracing span and report handler name for task middleware execution.
 pub const SPAN_TASK_MIDDLEWARE: &str = "vorma.task_middleware";
@@ -177,6 +178,45 @@ pub const CRITICAL_CSS_ELEMENT_ID: &str = "vorma-critical-css";
 /// Element `id` of the development rebuild status overlay element.
 pub const DEV_OVERLAY_ELEMENT_ID: &str = "vorma-rebuilding-overlay";
 
+/// Element `id` of the JSON development configuration `<script>` element.
+pub const DEV_CONFIG_ELEMENT_ID: &str = "vorma-dev-config";
+
+/// Content-Security-Policy source token denying all sources for a directive.
+pub const CSP_SOURCE_NONE: &str = "'none'";
+
+/// Content-Security-Policy source token permitting same-origin sources for a directive.
+pub const CSP_SOURCE_SELF: &str = "'self'";
+
+/// Content-Security-Policy `default-src` directive name.
+pub const CSP_DIRECTIVE_DEFAULT_SRC: &str = "default-src";
+
+/// Content-Security-Policy `script-src` directive name.
+pub const CSP_DIRECTIVE_SCRIPT_SRC: &str = "script-src";
+
+/// Content-Security-Policy `style-src` directive name.
+pub const CSP_DIRECTIVE_STYLE_SRC: &str = "style-src";
+
+/// Content-Security-Policy `connect-src` directive name.
+pub const CSP_DIRECTIVE_CONNECT_SRC: &str = "connect-src";
+
+/// Content-Security-Policy `img-src` directive name.
+pub const CSP_DIRECTIVE_IMG_SRC: &str = "img-src";
+
+/// Content-Security-Policy `font-src` directive name.
+pub const CSP_DIRECTIVE_FONT_SRC: &str = "font-src";
+
+/// Content-Security-Policy `worker-src` directive name.
+pub const CSP_DIRECTIVE_WORKER_SRC: &str = "worker-src";
+
+/// Content-Security-Policy `base-uri` directive name.
+pub const CSP_DIRECTIVE_BASE_URI: &str = "base-uri";
+
+/// Content-Security-Policy `frame-ancestors` directive name.
+pub const CSP_DIRECTIVE_FRAME_ANCESTORS: &str = "frame-ancestors";
+
+/// Content-Security-Policy `form-action` directive name.
+pub const CSP_DIRECTIVE_FORM_ACTION: &str = "form-action";
+
 /// HTML attribute marking an active Vorma-managed stylesheet link element.
 pub const CSS_BUNDLE_ATTR: &str = "data-vorma-css-bundle";
 
@@ -197,6 +237,10 @@ pub const RAW_HTML_MARKER_START: &str = "vorma-raw:";
 
 /// Closing HTML comment prefix that precedes a raw HTML head item key.
 pub const RAW_HTML_MARKER_END: &str = "/vorma-raw:";
+
+/// Global `Symbol.for(...)` registry key on `globalThis` holding registered Vorma host hooks
+/// (`loadStyledModule`, `onDevRevalidate`, `onDevCssLinks`).
+pub const HOST_HOOKS_SYMBOL_KEY: &str = "@vorma/client/hostHooks";
 
 /// Global `Symbol.for(...)` registry key on a `<link>` element holding the pending lazy stylesheet promise.
 pub const LAZY_STYLESHEET_SYMBOL_KEY: &str = "@vorma/client/lazyStylesheet";
@@ -226,6 +270,15 @@ pub const EFFECT_UI_ADAPTER_MODULE_SPECIFIER: &str = "@vorma/client/effect-ui";
 /// Build-time import and CSS `url(...)` specifier prefix for static public assets.
 pub const PUBLIC_ASSET_SPECIFIER_PREFIX: &str = "@public/";
 
+/// Named export exposed by every synthesized immediate transition pack module.
+pub const PACK_VIEWS_EXPORT_NAME: &str = "views";
+
+/// Wire and generated-type value for blocking navigation transitions.
+pub const TRANSITION_MODE_BLOCKING: &str = "blocking";
+
+/// Wire and generated-type value for immediate navigation transitions.
+pub const TRANSITION_MODE_IMMEDIATE: &str = "immediate";
+
 /// Returns whether `file_name` is a valid slash-separated relative published asset path.
 pub fn is_valid_published_file_name(file_name: &str) -> bool {
 	!file_name.is_empty()
@@ -237,35 +290,87 @@ pub fn is_valid_published_file_name(file_name: &str) -> bool {
 		})
 }
 
+/// Returns whether `scope` is a valid non-empty printable visibility-scope identifier.
+pub fn is_valid_visibility_scope(scope: &str) -> bool {
+	!scope.is_empty()
+		&& scope
+			.bytes()
+			.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'))
+}
+
+/// Returns whether `id` is a valid non-empty immediate-pack identifier suitable for
+/// published chunk filenames.
+pub fn is_valid_immediate_pack_id(id: &str) -> bool {
+	!id.is_empty()
+		&& id
+			.bytes()
+			.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
 mod wire_types {
 	use std::collections::{BTreeMap, BTreeSet};
 
-	use serde::de::{Deserializer, IgnoredAny};
-	use serde::{Deserialize, Serialize, Serializer};
+	use primitives_rs::path_matcher::Segment;
+	use serde::{Deserialize, Serialize};
 
-	/// Placeholder for an omitted URL search-shape field in build-only declaration contracts.
-	///
-	/// Deserializing accepts and discards any JSON value so `vorma-build` can load
-	/// JSON contract files into the same typed struct that `vorma::App::export_contract`
-	/// returns in-process.
-	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-	pub struct IgnoredSearchShape;
-
-	impl<'de> Deserialize<'de> for IgnoredSearchShape {
-		fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-			let _ = IgnoredAny::deserialize(deserializer)?;
-			Ok(Self)
-		}
-	}
-
-	impl Serialize for IgnoredSearchShape {
-		fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-			serializer.serialize_unit()
-		}
-	}
+	use crate::search::SearchShape;
 
 	fn is_false(value: &bool) -> bool {
 		!*value
+	}
+
+	fn default_true() -> bool {
+		true
+	}
+
+	/// Navigation transition mode declared for a view route.
+	///
+	/// Choose [`Self::Blocking`] (the default) for document-style routes where
+	/// views should render only after all loader data and managed stylesheets
+	/// are ready, with zero loading boilerplate and zero layout shift.
+	///
+	/// Choose [`Self::Immediate`] for interactive screens that should commit
+	/// synchronously at `t = 0 ms` on revisits and (when bundled into an
+	/// `immediate_pack` on the web or registered as a bundled view on desktop
+	/// or mobile) on unprepared cold first visits.
+	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+	#[serde(rename_all = "lowercase")]
+	pub enum TransitionMode {
+		/// Waits for server loaders, client loaders, view modules, and managed
+		/// stylesheets before committing the next route.
+		///
+		/// In TypeScript, blocking views receive ready `serverOutput` and
+		/// `clientOutput` values directly. To skip the server round trip on a
+		/// cached revisit, every view in the matched route chain must declare
+		/// `staleTimeMillis` (Vorma uses the minimum window across the chain).
+		#[default]
+		Blocking,
+		/// Commits the route synchronously at `t = 0 ms` whenever its view
+		/// module is resident and reconciles server and client loader data
+		/// asynchronously in place.
+		///
+		/// In TypeScript, immediate views receive `LayerDataState<T, E>`
+		/// (`pending`, `ready` with `revalidating`, or `error` with `retryFn`)
+		/// for their `serverOutput` and `clientOutput` props. A client-only
+		/// immediate route commits with zero server requests and works offline.
+		/// On the web, unprepared cold first visits require bundling the route
+		/// into an `immediate_pack` under an enclosing shell layout; without a
+		/// pack, only cached revisits transition at `t = 0 ms`.
+		///
+		/// During background reconciliation, a server redirect replaces the
+		/// optimistic history entry so that navigating Back does not loop, a
+		/// declared error or not-found response transitions into the nearest
+		/// hierarchical error boundary, a build-skew response triggers a full
+		/// document reload, and a superseding navigation interrupts the older
+		/// background work.
+		Immediate,
+	}
+
+	impl TransitionMode {
+		/// Returns whether this mode is [`TransitionMode::Blocking`].
+		pub fn is_blocking(&self) -> bool {
+			*self == Self::Blocking
+		}
 	}
 
 	/// Runtime mode recorded in `metadata.json`.
@@ -328,6 +433,66 @@ mod wire_types {
 		pub events_origin: String,
 	}
 
+	/// Owned compiled nested path matcher pattern stored in build metadata.
+	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+	pub struct CompiledPatternMetadata {
+		/// Present when matcher encoding changed the authored pattern spelling or for
+		/// standalone shadow patterns.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		pub pattern: Option<String>,
+		/// Compiled path matcher segments in route order.
+		pub segments: Vec<Segment>,
+	}
+
+	/// One route entry inside an authorized immediate transition pack in `metadata.json`.
+	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+	#[serde(rename_all = "camelCase")]
+	pub struct ImmediatePackRouteMetadata {
+		/// Declared route pattern.
+		pub pattern: String,
+		/// Compiled path matcher representation for local pack matching.
+		pub compiled_pattern: CompiledPatternMetadata,
+		/// Whether this route runs a Rust server loader.
+		#[serde(default, skip_serializing_if = "is_false")]
+		pub has_server_loader: bool,
+		/// Whether this route's client view defines a `clientLoader`.
+		#[serde(default, skip_serializing_if = "is_false")]
+		pub has_client_loader: bool,
+		/// Server-owned URL search parameter shape when declared.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		pub search_shape: Option<SearchShape>,
+		/// Client-owned URL search parameter shape when declared.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		pub client_only_search_shape: Option<SearchShape>,
+	}
+
+	/// One authorized, layout-scoped immediate transition pack in `metadata.json`.
+	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+	#[serde(rename_all = "camelCase")]
+	pub struct ImmediatePackMetadata {
+		/// Unique pack identifier.
+		pub id: String,
+		/// Shell layout route pattern whose successful commit authorizes this pack.
+		pub shell_pattern: String,
+		/// Published URL path of the co-bundled pack ES module entry chunk.
+		pub import_url: String,
+		/// Published URL paths of static chunk dependencies to preload for this pack.
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		pub dep_urls: Vec<String>,
+		/// Published URL paths of CSS bundles required by this pack in cascade order.
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		pub css_bundle_urls: Vec<String>,
+		/// Sorted, deduplicated visibility scopes shared by the shell and every route in the pack.
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		pub visibility_scopes: Vec<String>,
+		/// Immediate routes bundled into this pack.
+		pub routes: Vec<ImmediatePackRouteMetadata>,
+		/// Registered more-specific sibling patterns outside the pack that can shadow
+		/// a dynamic or splat route inside this pack.
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		pub shadow_patterns: Vec<CompiledPatternMetadata>,
+	}
+
 	/// Serialized representation of `metadata.json` shared by `vorma-build` and `vorma`.
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 	#[serde(rename_all = "camelCase")]
@@ -364,6 +529,9 @@ mod wire_types {
 		/// Optional bundled module metadata for the declared not-found view.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub not_found_view: Option<ClientModuleMetadata>,
+		/// Bundled immediate transition packs keyed by pack identifier.
+		#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+		pub immediate_packs: BTreeMap<String, ImmediatePackMetadata>,
 	}
 
 	/// One TypeScript type expression and the named declarations that it references directly.
@@ -401,11 +569,8 @@ mod wire_types {
 
 	/// One server view loader declaration in the declaration contract.
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-	#[serde(
-		rename_all = "camelCase",
-		bound(deserialize = "Search: Deserialize<'de>")
-	)]
-	pub struct ViewLoaderContract<Search = ()> {
+	#[serde(rename_all = "camelCase")]
+	pub struct ViewLoaderContract {
 		/// Source location string for diagnostics.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub location: Option<String>,
@@ -414,12 +579,21 @@ mod wire_types {
 		/// Optional client view source file path relative to the build root.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub client_view_file: Option<String>,
+		/// Sorted, deduplicated visibility scopes required to access this view.
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		pub visibility_scopes: Vec<String>,
+		/// Navigation transition mode declared for this view.
+		#[serde(default, skip_serializing_if = "TransitionMode::is_blocking")]
+		pub transition_mode: TransitionMode,
+		/// Whether this view executes a Rust server loader (`true` for server view loaders).
+		#[serde(default = "default_true")]
+		pub has_server_loader: bool,
 		/// Optional URL search parameter shape for server-parsed search input.
 		#[serde(default)]
-		pub search_shape: Option<Search>,
+		pub search_shape: Option<SearchShape>,
 		/// Optional URL search parameter shape for browser-only search input.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
-		pub client_only_search_shape: Option<Search>,
+		pub client_only_search_shape: Option<SearchShape>,
 		/// Optional TypeScript type text for browser-only search input.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub client_only_search_type: Option<TypeTextContract>,
@@ -429,11 +603,8 @@ mod wire_types {
 
 	/// One client-only view declaration in the declaration contract.
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-	#[serde(
-		rename_all = "camelCase",
-		bound(deserialize = "Search: Deserialize<'de>")
-	)]
-	pub struct ClientViewContract<Search = ()> {
+	#[serde(rename_all = "camelCase")]
+	pub struct ClientViewContract {
 		/// Source location string for diagnostics.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub location: Option<String>,
@@ -441,9 +612,18 @@ mod wire_types {
 		pub pattern: String,
 		/// Client view source file path relative to the build root.
 		pub client_view_file: String,
+		/// Sorted, deduplicated visibility scopes required to access this view.
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		pub visibility_scopes: Vec<String>,
+		/// Navigation transition mode declared for this view.
+		#[serde(default, skip_serializing_if = "TransitionMode::is_blocking")]
+		pub transition_mode: TransitionMode,
+		/// Whether this view executes a Rust server loader (`false` for client-only views).
+		#[serde(default)]
+		pub has_server_loader: bool,
 		/// Optional URL search parameter shape for browser-only search input.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
-		pub client_only_search_shape: Option<Search>,
+		pub client_only_search_shape: Option<SearchShape>,
 		/// Optional TypeScript type text for browser-only search input.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub client_only_search_type: Option<TypeTextContract>,
@@ -459,18 +639,33 @@ mod wire_types {
 		/// Optional client view source file path relative to the build root.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub client_view_file: Option<String>,
+		/// Sorted, deduplicated visibility scopes required to access this not-found view.
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		pub visibility_scopes: Vec<String>,
 		/// Server loader output and declared error types, absent for a client-only not-found view.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub types: Option<TypesContract>,
 	}
 
+	/// One authorized, layout-scoped immediate transition pack in the declaration contract.
+	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+	#[serde(rename_all = "camelCase")]
+	pub struct ImmediatePackContract {
+		/// Unique pack identifier.
+		pub id: String,
+		/// Shell layout route pattern whose successful commit authorizes this pack.
+		pub shell_pattern: String,
+		/// Sorted, deduplicated immediate route patterns bundled into this pack.
+		pub route_patterns: Vec<String>,
+		/// Sorted, deduplicated visibility scopes shared by the shell and every route in the pack.
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		pub visibility_scopes: Vec<String>,
+	}
+
 	/// One API endpoint declaration in the declaration contract.
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-	#[serde(
-		rename_all = "camelCase",
-		bound(deserialize = "Search: Deserialize<'de>")
-	)]
-	pub struct ApiEndpointContract<Search = ()> {
+	#[serde(rename_all = "camelCase")]
+	pub struct ApiEndpointContract {
 		/// Source location string for diagnostics.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub location: Option<String>,
@@ -484,18 +679,15 @@ mod wire_types {
 		pub api_endpoint_input_kind: ApiEndpointInputKind,
 		/// Optional URL search parameter shape for query endpoints.
 		#[serde(default)]
-		pub search_shape: Option<Search>,
+		pub search_shape: Option<SearchShape>,
 		/// Handler TypeScript input, output, and declared error types.
 		pub types: TypesContract,
 	}
 
 	/// Declaration contract body hashed into `declarations_hash`.
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-	#[serde(
-		rename_all = "camelCase",
-		bound(deserialize = "Search: Deserialize<'de>")
-	)]
-	pub struct DeclarationContractBody<Search = ()> {
+	#[serde(rename_all = "camelCase")]
+	pub struct DeclarationContractBody {
 		/// Declaration contract format version.
 		pub format_version: u32,
 		/// Named TypeScript declarations referenced by handler types, sorted by name.
@@ -503,19 +695,22 @@ mod wire_types {
 		pub type_declarations: Vec<TypeDeclarationContract>,
 		/// Server view loader declarations sorted by pattern.
 		#[serde(default)]
-		pub view_loaders: Vec<ViewLoaderContract<Search>>,
+		pub view_loaders: Vec<ViewLoaderContract>,
 		/// Client-only view declarations sorted by pattern.
 		#[serde(default)]
-		pub client_views: Vec<ClientViewContract<Search>>,
+		pub client_views: Vec<ClientViewContract>,
 		/// Optional dedicated in-layout not-found view declaration.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub not_found_view: Option<Box<NotFoundViewContract>>,
+		/// Authorized immediate transition pack declarations sorted by pack ID.
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		pub immediate_packs: Vec<ImmediatePackContract>,
 		/// API endpoint declarations sorted by method and pattern.
 		#[serde(default)]
-		pub api_endpoints: Vec<ApiEndpointContract<Search>>,
+		pub api_endpoints: Vec<ApiEndpointContract>,
 	}
 
-	impl<Search: Clone> DeclarationContractBody<Search> {
+	impl DeclarationContractBody {
 		/// Returns a copy of this contract body with all source `location`
 		/// diagnostics cleared for canonical hashing.
 		pub fn without_locations(&self) -> Self {
@@ -544,6 +739,7 @@ mod wire_types {
 						..view.clone()
 					})
 				}),
+				immediate_packs: self.immediate_packs.clone(),
 				api_endpoints: self
 					.api_endpoints
 					.iter()
@@ -558,84 +754,23 @@ mod wire_types {
 
 	/// Complete declaration contract JSON document exchanged between `vorma` and `vorma-build`.
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-	#[serde(
-		rename_all = "camelCase",
-		bound(deserialize = "Search: Deserialize<'de>")
-	)]
-	pub struct DeclarationContractFile<Search = ()> {
+	#[serde(rename_all = "camelCase")]
+	pub struct DeclarationContractFile {
 		/// BLAKE3 hash of the canonical contract body without source locations.
 		pub declarations_hash: String,
 		/// Flattened contract body.
 		#[serde(flatten)]
-		pub contract: DeclarationContractBody<Search>,
+		pub contract: DeclarationContractBody,
 	}
 
-	/// Build-ready declaration contract without runtime URL search shapes.
-	pub type DeclarationContract = DeclarationContractFile<IgnoredSearchShape>;
-
-	impl<Search> DeclarationContractFile<Search> {
-		/// Drops runtime URL search shapes to produce a build-ready [`DeclarationContract`]
-		/// without serializing or reparsing JSON.
-		pub fn into_build_contract(self) -> DeclarationContract {
-			DeclarationContractFile {
-				declarations_hash: self.declarations_hash,
-				contract: DeclarationContractBody {
-					format_version: self.contract.format_version,
-					type_declarations: self.contract.type_declarations,
-					view_loaders: self
-						.contract
-						.view_loaders
-						.into_iter()
-						.map(|loader| ViewLoaderContract {
-							location: loader.location,
-							pattern: loader.pattern,
-							client_view_file: loader.client_view_file,
-							search_shape: loader.search_shape.map(|_| IgnoredSearchShape),
-							client_only_search_shape: loader
-								.client_only_search_shape
-								.map(|_| IgnoredSearchShape),
-							client_only_search_type: loader.client_only_search_type,
-							types: loader.types,
-						})
-						.collect(),
-					client_views: self
-						.contract
-						.client_views
-						.into_iter()
-						.map(|view| ClientViewContract {
-							location: view.location,
-							pattern: view.pattern,
-							client_view_file: view.client_view_file,
-							client_only_search_shape: view
-								.client_only_search_shape
-								.map(|_| IgnoredSearchShape),
-							client_only_search_type: view.client_only_search_type,
-						})
-						.collect(),
-					not_found_view: self.contract.not_found_view,
-					api_endpoints: self
-						.contract
-						.api_endpoints
-						.into_iter()
-						.map(|endpoint| ApiEndpointContract {
-							location: endpoint.location,
-							api_endpoint_kind: endpoint.api_endpoint_kind,
-							method: endpoint.method,
-							pattern: endpoint.pattern,
-							api_endpoint_input_kind: endpoint.api_endpoint_input_kind,
-							search_shape: endpoint.search_shape.map(|_| IgnoredSearchShape),
-							types: endpoint.types,
-						})
-						.collect(),
-				},
-			}
-		}
-	}
+	/// Declaration contract exchanged between `vorma` and `vorma-build`.
+	pub type DeclarationContract = DeclarationContractFile;
 }
 
 pub use wire_types::{
 	ApiEndpointContract, ApiEndpointInputKind, ApiEndpointKind, BuildMetadataDocument,
-	ClientModuleMetadata, ClientViewContract, DeclarationContract, DeclarationContractBody,
-	DeclarationContractFile, DevCspMetadata, IgnoredSearchShape, NotFoundViewContract, RuntimeMode,
-	TypeDeclarationContract, TypeTextContract, TypesContract, ViewLoaderContract,
+	ClientModuleMetadata, ClientViewContract, CompiledPatternMetadata, DeclarationContract,
+	DeclarationContractBody, DeclarationContractFile, DevCspMetadata, ImmediatePackContract,
+	ImmediatePackMetadata, ImmediatePackRouteMetadata, NotFoundViewContract, RuntimeMode,
+	TransitionMode, TypeDeclarationContract, TypeTextContract, TypesContract, ViewLoaderContract,
 };

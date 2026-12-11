@@ -23,18 +23,11 @@ pub struct Authenticator(cshake::CShake256);
 impl Authenticator {
 	/// Starts KMAC256 with a key and an application customization string.
 	pub fn new(key: &Key32, customization: &[u8]) -> Self {
-		Self::new_from_bytes(key.expose_secret(), customization)
-	}
-
-	pub(crate) fn new_from_bytes(
-		key: &[u8; crate::crypto::KEY32_LEN],
-		customization: &[u8],
-	) -> Self {
 		let mut state = cshake::CShake256::new_with_function_name(b"KMAC", customization);
 		// bytepad(encode_string(K), 136) for a 32-byte key occupies one rate block.
 		let mut encoded_key = Zeroizing::new([0_u8; RATE]);
 		encoded_key[..5].copy_from_slice(&[1, 136, 2, 1, 0]);
-		encoded_key[5..37].copy_from_slice(key);
+		encoded_key[5..37].copy_from_slice(key.expose_secret());
 		state.update(encoded_key.as_ref());
 		Self(state)
 	}

@@ -16,7 +16,7 @@ use primitives_rs::http::range_requests::{
 	ByteRange, RangeLimits, RangeRepresentation, RangeSelection, select_byte_ranges,
 };
 use tokio::fs::File;
-use vorma_path_wire::contract::UNKNOWN_CONTENT_TYPE;
+use vorma_contract::contract::UNKNOWN_CONTENT_TYPE;
 
 /// The maximum number of bytes in one frame of a streamed file.
 const MAX_FRAME_SIZE: NonZeroUsize = NonZeroUsize::new(64 * 1024).unwrap();
@@ -70,9 +70,12 @@ impl StaticPublicAssetBody {
 
 	/// A body that is already in memory.
 	pub(crate) fn from_bytes(bytes: Bytes) -> Self {
-		Self {
-			state: AssetBodyState::Buffered(bytes),
-		}
+		let state = if bytes.is_empty() {
+			AssetBodyState::Ended
+		} else {
+			AssetBodyState::Buffered(bytes)
+		};
+		Self { state }
 	}
 }
 
@@ -144,9 +147,10 @@ pub(crate) enum StaticPublicAssetAnswer {
 /// file, because RFC 9110 section 14.2 requires an origin server to ignore it.
 /// The layer sends at most one range, so a `Range` header with several
 /// satisfiable ranges gets the whole file, which RFC 9110 section 14.2
-/// permits, and so does a list of byte ranges for an empty file, which no
-/// A `bytes` header that is not a list of byte ranges, and a request with
-/// several `Range` header lines, receive `416`.
+/// permits, and so does a list of byte ranges for an empty file, because no
+/// byte range can overlap an empty file. A `bytes` header that is not a list
+/// of byte ranges, and a request with several `Range` header lines, receive
+/// `416`.
 pub(crate) fn decide_static_public_asset_answer(
 	headers: &HeaderMap,
 	length: u64,

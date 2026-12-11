@@ -160,72 +160,6 @@ pub(crate) fn option_inner_type(ty: &Type) -> Option<&Type> {
 	nth_generic_type(segment, 0)
 }
 
-pub(crate) fn reject_non_string_map_key(ty: &Type) -> syn::Result<()> {
-	match find_non_string_map_key(ty) {
-		Some(key_ty) => Err(syn::Error::new_spanned(
-			key_ty,
-			"non-string map keys are not supported by TsGen derive; use a manual TsGen implementation",
-		)),
-		None => Ok(()),
-	}
-}
-
-fn find_non_string_map_key(ty: &Type) -> Option<&Type> {
-	match ty {
-		Type::Paren(paren) => find_non_string_map_key(&paren.elem),
-		Type::Group(group) => find_non_string_map_key(&group.elem),
-		Type::Array(array) => find_non_string_map_key(&array.elem),
-		Type::Slice(slice) => find_non_string_map_key(&slice.elem),
-		Type::Reference(reference) => find_non_string_map_key(&reference.elem),
-		Type::Tuple(tuple) => tuple.elems.iter().find_map(find_non_string_map_key),
-		Type::Path(path) if path.qself.is_none() => {
-			let segment = path.path.segments.last()?;
-			if path_segments_match(
-				&path.path,
-				&[
-					&["HashMap"],
-					&["std", "collections", "HashMap"],
-					&["std", "collections", "hash_map", "HashMap"],
-					&["BTreeMap"],
-					&["std", "collections", "BTreeMap"],
-					&["std", "collections", "btree_map", "BTreeMap"],
-					&["alloc", "collections", "BTreeMap"],
-					&["alloc", "collections", "btree_map", "BTreeMap"],
-				],
-			) {
-				let key_ty = nth_generic_type(segment, 0)?;
-				if !is_string_type(key_ty) {
-					return Some(key_ty);
-				}
-				return nth_generic_type(segment, 1).and_then(find_non_string_map_key);
-			}
-			if path_segments_match(
-				&path.path,
-				&[
-					&["Option"],
-					&["std", "option", "Option"],
-					&["core", "option", "Option"],
-					&["Vec"],
-					&["std", "vec", "Vec"],
-					&["alloc", "vec", "Vec"],
-					&["Box"],
-					&["std", "boxed", "Box"],
-					&["alloc", "boxed", "Box"],
-					&["Arc"],
-					&["std", "sync", "Arc"],
-					&["alloc", "sync", "Arc"],
-					&["Zeroizing"],
-					&["zeroize", "Zeroizing"],
-				],
-			) {
-				return nth_generic_type(segment, 0).and_then(find_non_string_map_key);
-			}
-			None
-		}
-		_ => None,
-	}
-}
-
 fn strip_parens_and_groups(mut ty: &Type) -> &Type {
 	loop {
 		match ty {
@@ -247,24 +181,4 @@ fn nth_generic_type(segment: &syn::PathSegment, index: usize) -> Option<&Type> {
 			_ => None,
 		})
 		.nth(index)
-}
-
-fn is_string_type(ty: &Type) -> bool {
-	let Type::Path(path) = strip_parens_and_groups(ty) else {
-		return false;
-	};
-	path.qself.is_none()
-		&& path
-			.path
-			.segments
-			.last()
-			.is_some_and(|segment| matches!(segment.arguments, PathArguments::None))
-		&& path_segments_match(
-			&path.path,
-			&[
-				&["String"],
-				&["std", "string", "String"],
-				&["alloc", "string", "String"],
-			],
-		)
 }

@@ -4,6 +4,28 @@
 //! (for example `cargo run --bin vorma -- build`, `gen`, or `dev`), keeping
 //! `vorma-build` out of the production server binary.
 //!
+//! # Build Guarantees
+//!
+//! - **Zero browser execution during builds:** View discovery, `clientLoader`
+//!   detection, and TypeScript generation use static OXC AST analysis.
+//! - **Immediate packs and visibility-scope verification:** Declared
+//!   `immediate_pack` groups emit virtual co-bundled entries with cascade-ordered
+//!   CSS and `shadowPatterns`. When routes declare `.visibility_scope(...)`,
+//!   Rolldown splits shared chunks by visibility scope and a post-bundle
+//!   verifier fails the build if a lower-scope entry can reach a higher-scope
+//!   view file, chunk, or CSS bundle.
+//! - **Conservative CSS Module pruning:** Local CSS Module classes that no
+//!   JavaScript module references are pruned statically; any CSS Module
+//!   accessed dynamically, spread, passed as an object, or wildcard-re-exported
+//!   is treated as opaque and kept intact, and `:global(...)` rules are always
+//!   preserved.
+//! - **Development and production parity:** Development mode serves browser
+//!   live-reload scripts and overlay styles from external same-origin dev
+//!   endpoints so that `script-src` and `style-src` match production CSP.
+//! - **Atomic staged promotion:** Production builds hash staged public files
+//!   with BLAKE3 before running build verifiers and reject promotion if any
+//!   staged metadata or asset bytes changed during verification.
+//!
 //! # Cargo Workspace Isolation
 //!
 //! `vorma-build` depends on `rolldown` and `oxc_resolver`, which unconditionally
@@ -34,8 +56,8 @@ mod tsgen;
 
 pub use build::{BuildSummary, GenSummary, build, build_with_verifier, generate};
 pub use config::{
-	BuildMode, ClientConfig, CommandHook, ContractSource, DEFAULT_ASSET_URL_PREFIX, DevAction,
-	DevConfig, DevOnChangeRule, DevServerConfig, JsxMode, SourcemapMode, StaticPublicAssetsConfig,
+	ClientConfig, CommandHook, ContractSource, DEFAULT_ASSET_URL_PREFIX, DevAction, DevConfig,
+	DevOnChangeRule, DevServerConfig, JsxMode, ProdSourcemapMode, StaticPublicAssetsConfig,
 	VormaBuildConfig,
 };
 pub use contract::{
@@ -44,7 +66,7 @@ pub use contract::{
 };
 pub use dev::dev;
 pub use error::BuildError;
-pub use vorma_path_wire::contract::DeclarationContract;
+pub use vorma_contract::contract::DeclarationContract;
 
 /// Internal protocol and build-pipeline constants shared with workspace tests
 /// and verification harnesses. They are not part of `vorma-build`'s stable

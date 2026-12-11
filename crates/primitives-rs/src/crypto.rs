@@ -422,11 +422,10 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::encoding::binary_to_text::ByteEncoding;
-use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretString};
-use subtle::ConstantTimeEq;
-use zeroize::Zeroize;
-
 use crate::random::secure_bytes::fill_random_bytes;
+use crate::secret_bytes::SecretByteArray;
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
 
 pub use error::{AeadError, Key32Error, OutputLengthError, RandomError, VerificationError};
 /// Size, in bytes, of a `Key32`.
@@ -447,7 +446,7 @@ pub const KEY32_TEXT_LEN: usize = 43;
 /// once it has them. The application must store and transmit them as secrets. The `Debug`
 /// output of a key is redacted, and a key clears its own memory when it is dropped, but a key
 /// cannot clear a copy that the application takes from an exposed value.
-pub struct Key32(SecretBox<[u8; KEY32_LEN]>);
+pub struct Key32(Box<SecretByteArray<KEY32_LEN>>);
 
 impl Key32 {
 	/// Wraps exactly 32 bytes as a key.
@@ -475,9 +474,8 @@ impl Key32 {
 
 	/// Explicitly exposes this key as its canonical unpadded URL-safe Base64
 	/// text.
-	pub fn expose_secret_as_base64url_text(&self) -> SecretString {
-		let mut encoded = ByteEncoding::Base64UrlUnpadded.encode_zeroizing(self.as_bytes());
-		SecretString::from(std::mem::take(&mut *encoded))
+	pub fn expose_secret_as_base64url_text(&self) -> Zeroizing<String> {
+		ByteEncoding::Base64UrlUnpadded.encode_zeroizing(self.as_bytes())
 	}
 
 	/// Returns this key as raw bytes.
@@ -486,7 +484,7 @@ impl Key32 {
 	}
 
 	pub(crate) fn zeroed() -> Self {
-		Self(SecretBox::default())
+		Self(Box::new(SecretByteArray::from_array([0; KEY32_LEN])))
 	}
 
 	pub(crate) fn as_mut_bytes(&mut self) -> &mut [u8; KEY32_LEN] {

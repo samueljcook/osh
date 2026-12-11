@@ -9,11 +9,36 @@ type ValuePair = {
 // Clock replacements can change global Date while structuredClone still creates native dates.
 const datePrototype = Date.prototype;
 
-const regExpStateDescriptors = Object.entries(
-	Object.getOwnPropertyDescriptors(RegExp.prototype),
-).filter(
-	([name, descriptor]) => name !== "flags" && descriptor.get !== undefined,
-);
+const REG_EXP_STATE_GETTER_NAMES = [
+	"source",
+	"dotAll",
+	"global",
+	"hasIndices",
+	"ignoreCase",
+	"multiline",
+	"sticky",
+	"unicode",
+	"unicodeSets",
+] as const;
+
+let regExpStateDescriptors: ReadonlyArray<PropertyDescriptor> | undefined;
+
+function getRegExpStateDescriptors(): ReadonlyArray<PropertyDescriptor> {
+	if (regExpStateDescriptors === undefined) {
+		const descriptors: Array<PropertyDescriptor> = [];
+		for (const name of REG_EXP_STATE_GETTER_NAMES) {
+			const descriptor = Object.getOwnPropertyDescriptor(
+				RegExp.prototype,
+				name,
+			);
+			if (descriptor?.get !== undefined) {
+				descriptors.push(descriptor);
+			}
+		}
+		regExpStateDescriptors = descriptors;
+	}
+	return regExpStateDescriptors;
+}
 
 /**
  * This function uses Object.is for primitives and identity for unrecognized
@@ -160,8 +185,8 @@ function compareBuiltInState({
 		prototype === Headers.prototype ||
 		prototype === FormData.prototype
 	) {
-		const leftEntries = readEntryList(prototype, left);
-		const rightEntries = readEntryList(prototype, right);
+		const leftEntries = readEntryList({ prototype, value: left });
+		const rightEntries = readEntryList({ prototype, value: right });
 		if (leftEntries.length !== rightEntries.length) {
 			return false;
 		}
@@ -180,7 +205,7 @@ function compareBuiltInState({
 		const leftRegExp = left as RegExp;
 		const rightRegExp = right as RegExp;
 		if (
-			!regExpStateDescriptors.every(([, descriptor]) => {
+			!getRegExpStateDescriptors().every((descriptor) => {
 				return Object.is(
 					descriptor.get!.call(leftRegExp),
 					descriptor.get!.call(rightRegExp),
@@ -250,10 +275,11 @@ function compareBuiltInState({
 }
 
 /** The entries of search parameters, headers, or form data, in iteration order, through the built-in method of the value's own prototype. */
-function readEntryList(
-	prototype: object,
-	value: object,
-): Array<readonly [string, unknown]> {
+function readEntryList(input: {
+	readonly prototype: object;
+	readonly value: object;
+}): Array<readonly [string, unknown]> {
+	const { prototype, value } = input;
 	const entries: Array<readonly [string, unknown]> = [];
 	function collect(entryValue: unknown, name: string): void {
 		entries.push([name, entryValue]);

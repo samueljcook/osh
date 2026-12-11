@@ -10,50 +10,70 @@ import * as Component from "effect/ui/Component";
 import * as Html from "effect/ui/html/Html";
 import * as Mount from "effect/ui/Mount";
 import * as UiAtom from "effect/ui/UiAtom";
-import {
-	encodeLinkAtomKey,
-	linkSnapshotAtomFamily,
-	type LinkAtomSnapshot,
-	type NavOptions,
-} from "../adapter/index.ts";
+import { linkSnapshotAtomFamily, makeLinkAtomKey } from "../adapter/index.ts";
+import type { LinkAtomSnapshot } from "../adapter/index.ts";
 import {
 	computeLinkStateAttrsFromSnapshot,
 	createLinkInteraction,
-	type LinkBehavior,
-	type LinkBehaviorProps,
-	type LinkClickFacts,
-	type LinkPointerDownFacts,
+	pickDefinedNavOptions,
 } from "../engine/adapter-shared/link.ts";
-import {
-	toHref,
-	type LinkState,
-	type NavTarget,
+import type {
+	LinkBehavior,
+	LinkBehaviorProps,
+	LinkClickFacts,
+	LinkPointerDownFacts,
+} from "../engine/adapter-shared/link.ts";
+import { toHref } from "../engine/public-client.ts";
+import type {
+	LinkState,
+	LinkStateRules,
+	NavTarget,
 } from "../engine/public-client.ts";
 import type { RawTarget } from "../protocol/generated-types.ts";
 import { EFFECT_UI_CONTRACT } from "./contract.ts";
-import {
-	opaqueSchema,
-	type LinkDefaultHtmlProps,
-	type LinkProps,
-} from "./schemas.ts";
-import {
-	decodeLinkSelection,
-	effectUiAdapterCtxAtom,
-	encodeLinkSelection,
-	VormaAdapterCtxShared,
-	type EffectUiAdapterCtx,
-} from "./services.ts";
+import { opaqueSchema } from "./schemas.ts";
+import type { LinkDefaultHtmlProps, LinkProps } from "./schemas.ts";
+import { effectUiAdapterCtxAtom, VormaAdapterCtxShared } from "./services.ts";
+import type { EffectUiAdapterCtx } from "./services.ts";
 
 type RuntimeLinkProps = LinkBehaviorProps &
 	RawTarget & {
 		readonly "aria-current"?: Html.AriaAttributes["aria-current"];
 	};
 
+type EffectUiLinkAtomKey = {
+	readonly href: string | undefined;
+	readonly invalidMsg: string | undefined;
+	readonly targetPattern: string | undefined;
+	readonly hasPropRules: boolean;
+	readonly skipMatching: boolean;
+	readonly includeSearch: boolean;
+	readonly includeHash: boolean;
+};
+
 type ResolvedEffectUiLink = {
 	readonly href: string | undefined;
 	readonly invalidMsg: string | undefined;
 	readonly snapshot: LinkAtomSnapshot;
 };
+
+function makeEffectUiLinkKey(props: RuntimeLinkProps): EffectUiLinkAtomKey {
+	const resolved = toHref(props as NavTarget);
+	const href = Result.isSuccess(resolved) ? resolved.success : undefined;
+	const invalidMsg = Result.isFailure(resolved)
+		? resolved.failure.msg
+		: undefined;
+	const rules = props.linkStateRules;
+	return {
+		href,
+		invalidMsg,
+		targetPattern: props.pattern,
+		hasPropRules: rules !== undefined,
+		skipMatching: rules?.skipMatching === true,
+		includeSearch: rules?.includeSearch === true,
+		includeHash: rules?.includeHash === true,
+	};
+}
 
 function equalsResolvedEffectUiLink(
 	left: ResolvedEffectUiLink,
@@ -75,46 +95,33 @@ function equalsResolvedEffectUiLink(
 	);
 }
 
-const effectUiLinkAtomFamily = Atom.family((encodedKey: string) => {
-	const decoded = decodeLinkSelection(encodedKey);
+const effectUiLinkAtomFamily = Atom.family((key: EffectUiLinkAtomKey) => {
+	const propRules: LinkStateRules | undefined = key.hasPropRules
+		? {
+				skipMatching: key.skipMatching,
+				includeSearch: key.includeSearch,
+				includeHash: key.includeHash,
+			}
+		: undefined;
 	return Atom.readable((get): ResolvedEffectUiLink => {
-		const adapterCtx = Option.getOrUndefined(get(effectUiAdapterCtxAtom));
-		if (decoded.kind === "invalid") {
-			const snapshot = get(
-				linkSnapshotAtomFamily(
-					encodeLinkAtomKey({
-						href: undefined,
-						targetPattern: undefined,
-						rules: undefined,
-					}),
-				),
-			);
-			return {
-				href: undefined,
-				invalidMsg: decoded.msg,
-				snapshot,
-			};
-		}
-		const { target, targetPattern, rules: propRules } = decoded;
-		const rules = propRules ?? adapterCtx?.defaultLinkProps?.linkStateRules;
-		const resolved =
-			adapterCtx !== undefined
-				? adapterCtx.host.client.toHref(target as NavTarget)
-				: toHref(target as NavTarget);
-		const href = Result.isSuccess(resolved) ? resolved.success : undefined;
-		const invalidMsg = Result.isFailure(resolved)
-			? resolved.failure.msg
-			: undefined;
+		const rules =
+			propRules ??
+			Option.getOrUndefined(get(effectUiAdapterCtxAtom))?.defaultLinkProps
+				?.linkStateRules;
 		const snapshot = get(
 			linkSnapshotAtomFamily(
-				encodeLinkAtomKey({
-					href,
-					targetPattern,
+				makeLinkAtomKey({
+					href: key.href,
+					targetPattern: key.targetPattern,
 					rules,
 				}),
 			),
 		);
-		return { href, invalidMsg, snapshot };
+		return {
+			href: key.href,
+			invalidMsg: key.invalidMsg,
+			snapshot,
+		};
 	}).pipe(Atom.withEquality(equalsResolvedEffectUiLink));
 });
 
@@ -358,36 +365,6 @@ const VormaLinkMount = Mount.make(
 	},
 );
 
-function pickDefinedNavOptions(input: {
-	readonly replace?: boolean | undefined;
-	readonly scrollToTop?: boolean | undefined;
-	readonly scrollToHash?: boolean | undefined;
-	readonly historyState?: unknown;
-	readonly skipWorkIndicator?: boolean | undefined;
-	readonly forceServerPreparation?: boolean | undefined;
-}): NavOptions {
-	const navOptions: Record<string, unknown> = {};
-	if (input.replace !== undefined) {
-		navOptions["replace"] = input.replace;
-	}
-	if (input.scrollToTop !== undefined) {
-		navOptions["scrollToTop"] = input.scrollToTop;
-	}
-	if (input.scrollToHash !== undefined) {
-		navOptions["scrollToHash"] = input.scrollToHash;
-	}
-	if (input.historyState !== undefined) {
-		navOptions["historyState"] = input.historyState;
-	}
-	if (input.skipWorkIndicator !== undefined) {
-		navOptions["skipWorkIndicator"] = input.skipWorkIndicator;
-	}
-	if (input.forceServerPreparation !== undefined) {
-		navOptions["forceServerPreparation"] = input.forceServerPreparation;
-	}
-	return navOptions as NavOptions;
-}
-
 function formatAttrValue(
 	value: string | boolean | number | undefined,
 ): string | undefined {
@@ -478,7 +455,7 @@ export const Link = Html.component({
 		resolved: {
 			provider: VormaLinkResolved,
 			select: (_model, props) =>
-				encodeLinkSelection(props as RuntimeLinkProps),
+				makeEffectUiLinkKey(props as RuntimeLinkProps),
 		},
 	},
 }).make({

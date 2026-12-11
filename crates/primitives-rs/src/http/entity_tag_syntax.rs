@@ -38,8 +38,3 @@ pub(super) fn parse_entity_tag(input: &[u8]) -> Option<(EntityTag<'_>, &[u8])> {
 	}
 	None
 }
-
-/// `input` without the spaces and tabs at its start and end.
-pub(super) fn trim_ows(input: &[u8]) -> &[u8] {
-	crate::http::syntax::trim_ows_bytes(input)
-}

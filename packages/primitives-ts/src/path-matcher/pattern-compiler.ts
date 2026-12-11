@@ -9,8 +9,8 @@ import type {
 Compiles an authored pattern in a given pattern language into a compiled
 pattern, or returns a syntax error. The compiler interprets the language's
 markers here; the matching step in `./index.ts` receives only compiled
-patterns. A consumer that only matches imports only the matching functions, so
-its bundle can exclude the compiler.
+patterns. Because this module has no side effects, bundlers can tree-shake the
+compiler when an application imports only the matching functions.
 */
 
 /**
@@ -48,7 +48,7 @@ type InvalidDynamicParamPrefixError = {
 	readonly dynamicParamPrefix: string;
 };
 
-/** Language configuration failed because `splatSegment` is invalid or collides with `dynamicParamPrefix`. */
+/** Language configuration failed because `splatSegment` is not one non-whitespace, non-slash code point. */
 type InvalidSplatSegmentError = {
 	readonly kind: "invalid-splat-segment";
 	/** Invalid splat marker supplied in the language options. */

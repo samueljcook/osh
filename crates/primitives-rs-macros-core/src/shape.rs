@@ -22,7 +22,6 @@ use crate::contract::ATTR_SERDE;
 use crate::rename::RenameRule;
 use crate::type_analysis::{
 	GenericProjectionFinder, SymbolicTypeRewriter, is_option_type, option_inner_type,
-	reject_non_string_map_key,
 };
 
 /// The `serde` shape of a derived type.
@@ -34,7 +33,7 @@ pub(crate) enum Shape {
 	Tuple(Vec<Type>),
 	/// A newtype struct or a `#[serde(transparent)]` struct, which `serde`
 	/// writes as its one field.
-	Inner(Type),
+	Inner(Box<Type>),
 	/// A unit struct, which `serde` writes as `null`.
 	Unit,
 	Enum {
@@ -126,8 +125,7 @@ impl Shape {
 							"TsGen derive does not support serde attributes on the field of a serde(transparent) struct; use a manual TsGen implementation",
 						));
 					}
-					reject_non_string_map_key(&field.ty)?;
-					return Ok(Self::Inner(field.ty.clone()));
+					return Ok(Self::Inner(Box::new(field.ty.clone())));
 				}
 				match data.fields {
 					syn::Fields::Named(fields) => Ok(Self::Record(NamedFields::parse(
@@ -136,9 +134,9 @@ impl Shape {
 						container.default.is_some(),
 						None,
 					)?)),
-					syn::Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
-						Ok(Self::Inner(parse_unnamed_field(&fields.unnamed[0])?))
-					}
+					syn::Fields::Unnamed(fields) if fields.unnamed.len() == 1 => Ok(Self::Inner(
+						Box::new(parse_unnamed_field(&fields.unnamed[0])?),
+					)),
 					syn::Fields::Unnamed(fields) => Ok(Self::Tuple(
 						fields
 							.unnamed
@@ -508,10 +506,6 @@ impl NamedFields {
 						"TsGen derive does not support serde(rename), serde(skip_serializing_if), or serde(default) on a serde(flatten) field",
 					));
 				}
-				if attrs.skips.retains(Phase::Serialize) || attrs.skips.retains(Phase::Deserialize)
-				{
-					reject_non_string_map_key(&field.ty)?;
-				}
 				let Some(ident) = &field.ident else {
 					return Err(syn::Error::new_spanned(&field, "expected a named field"));
 				};
@@ -653,12 +647,16 @@ impl NamedFields {
 				__ts_gen::FieldDef::new(#name, #type_ref, #presence)#set_docs
 			});
 		}
-		let type_ref = match (object_fields.is_empty(), flattened.is_empty()) {
-			(_, true) => object_tokens(&object_fields),
-			(true, false) => quote! {
+		let type_ref = match (object_fields.is_empty(), flattened.len()) {
+			(_, 0) => object_tokens(&object_fields),
+			(true, 1) => flattened
+				.into_iter()
+				.next()
+				.expect("single flattened field"),
+			(true, _) => quote! {
 				__ts_gen::TypeRef::Intersection(::std::vec![#(#flattened),*])
 			},
-			(false, false) => {
+			(false, _) => {
 				let object = object_tokens(&object_fields);
 				quote! {
 					__ts_gen::TypeRef::Intersection(::std::vec![#object, #(#flattened),*])
@@ -689,6 +687,5 @@ fn parse_unnamed_field(field: &syn::Field) -> syn::Result<Type> {
 			"TsGen derive does not support serde attributes on the fields of tuple structs, newtype structs, or tuple or newtype variants; use a manual TsGen implementation",
 		));
 	}
-	reject_non_string_map_key(&field.ty)?;
 	Ok(field.ty.clone())
 }

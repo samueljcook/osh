@@ -82,6 +82,11 @@ export type ThemeController = {
 	readonly changes: Stream.Stream<ThemeState>;
 };
 
+type ThemeLifecycle =
+	| { readonly kind: "initializing" }
+	| { readonly kind: "active"; readonly state: ThemeState }
+	| { readonly kind: "disposed"; readonly state: ThemeState };
+
 const THEME_CLASSES = [
 	THEME_PREFERENCE_LIGHT,
 	THEME_PREFERENCE_DARK,
@@ -111,6 +116,31 @@ function parseStoredPreference(
 		value === THEME_PREFERENCE_SYSTEM
 		? value
 		: undefined;
+}
+
+function addScopedListener(input: {
+	readonly target: EventTarget;
+	readonly eventName: string;
+	readonly listener: EventListener;
+}): Effect.Effect<void, ThemeBrowserError, Scope.Scope> {
+	return Effect.acquireRelease(
+		Effect.try({
+			try: () => {
+				input.target.addEventListener(input.eventName, input.listener);
+			},
+			catch: (cause) => new ThemeBrowserError({ cause }),
+		}),
+		() => {
+			return Effect.sync(() => {
+				Result.try(() => {
+					input.target.removeEventListener(
+						input.eventName,
+						input.listener,
+					);
+				});
+			});
+		},
+	).pipe(Effect.asVoid);
 }
 
 /**
@@ -160,14 +190,14 @@ export function installTheme(input: {
 			});
 		}
 
-		let disposed = false;
+		let lifecycle: ThemeLifecycle = { kind: "initializing" };
+
 		yield* Effect.acquireRelease(
 			Effect.sync(() => {
 				installedWindows.add(targetWindow);
 			}),
 			() => {
 				return Effect.sync(() => {
-					disposed = true;
 					installedWindows.delete(targetWindow);
 				});
 			},
@@ -204,27 +234,15 @@ export function installTheme(input: {
 			}
 		}
 
-		const initialPreference = readPreference();
-		let current: ThemeState = yield* Effect.try({
-			try: () => {
-				const initial = resolveState(
-					Result.isSuccess(initialPreference)
-						? initialPreference.success
-						: defaultPreference,
-				);
-				applyClasses(initial);
-				PubSub.publishUnsafe(pubsub, initial);
-				return initial;
-			},
-			catch: (cause) => new ThemeBrowserError({ cause }),
-		});
-
 		function publishState(next: ThemeState): void {
+			if (lifecycle.kind !== "active") {
+				return;
+			}
 			if (
-				current.preference !== next.preference ||
-				current.resolvedTheme !== next.resolvedTheme
+				lifecycle.state.preference !== next.preference ||
+				lifecycle.state.resolvedTheme !== next.resolvedTheme
 			) {
-				current = next;
+				lifecycle = { kind: "active", state: next };
 				PubSub.publishUnsafe(pubsub, next);
 			}
 		}
@@ -236,12 +254,12 @@ export function installTheme(input: {
 		}
 
 		function refreshStoredPreference(): void {
-			if (disposed) {
+			if (lifecycle.kind !== "active") {
 				return;
 			}
 			const preference = readPreference();
 			if (Result.isFailure(preference)) {
-				applyPreference(current.preference);
+				applyPreference(lifecycle.state.preference);
 				onStorageErrorFn(preference.failure);
 			} else {
 				applyPreference(preference.success);
@@ -249,13 +267,20 @@ export function installTheme(input: {
 		}
 
 		function handleSystemChange(): void {
-			if (!disposed && current.preference === THEME_PREFERENCE_SYSTEM) {
+			if (
+				lifecycle.kind === "active" &&
+				lifecycle.state.preference === THEME_PREFERENCE_SYSTEM
+			) {
 				applyPreference(THEME_PREFERENCE_SYSTEM);
 			}
 		}
 
-		function handleStorage(event: StorageEvent): void {
-			if (disposed || (event.key !== null && event.key !== storageKey)) {
+		function handleStorage(event: Event): void {
+			if (lifecycle.kind !== "active") {
+				return;
+			}
+			const storageEvent = event as StorageEvent;
+			if (storageEvent.key !== null && storageEvent.key !== storageKey) {
 				return;
 			}
 			const storage = Result.try({
@@ -265,91 +290,74 @@ export function installTheme(input: {
 			});
 			if (Result.isFailure(storage)) {
 				onStorageErrorFn(storage.failure);
-			} else if (event.storageArea === storage.success) {
+			} else if (storageEvent.storageArea === storage.success) {
 				refreshStoredPreference();
 			}
 		}
 
-		yield* Effect.acquireRelease(
-			Effect.try({
-				try: () => {
-					mediaQuery.addEventListener(
-						DOM_EVENT_CHANGE,
-						handleSystemChange,
-					);
-				},
-				catch: (cause) => new ThemeBrowserError({ cause }),
-			}),
-			() => {
-				return Effect.sync(() => {
-					Result.try(() => {
-						mediaQuery.removeEventListener(
-							DOM_EVENT_CHANGE,
-							handleSystemChange,
-						);
-					});
-				});
-			},
-		);
+		yield* addScopedListener({
+			target: mediaQuery,
+			eventName: DOM_EVENT_CHANGE,
+			listener: handleSystemChange,
+		});
+		yield* addScopedListener({
+			target: targetWindow,
+			eventName: DOM_EVENT_STORAGE,
+			listener: handleStorage,
+		});
+		yield* addScopedListener({
+			target: targetWindow,
+			eventName: DOM_EVENT_PAGESHOW,
+			listener: refreshStoredPreference,
+		});
 
-		yield* Effect.acquireRelease(
-			Effect.try({
-				try: () => {
-					targetWindow.addEventListener(
-						DOM_EVENT_STORAGE,
-						handleStorage,
-					);
-				},
-				catch: (cause) => new ThemeBrowserError({ cause }),
-			}),
-			() => {
-				return Effect.sync(() => {
-					Result.try(() => {
-						targetWindow.removeEventListener(
-							DOM_EVENT_STORAGE,
-							handleStorage,
-						);
-					});
-				});
+		const initialPreference = readPreference();
+		const initial = yield* Effect.try({
+			try: () => {
+				const resolved = resolveState(
+					Result.isSuccess(initialPreference)
+						? initialPreference.success
+						: defaultPreference,
+				);
+				applyClasses(resolved);
+				return resolved;
 			},
-		);
+			catch: (cause) => new ThemeBrowserError({ cause }),
+		});
 
-		yield* Effect.acquireRelease(
-			Effect.try({
-				try: () => {
-					targetWindow.addEventListener(
-						DOM_EVENT_PAGESHOW,
-						refreshStoredPreference,
-					);
-				},
-				catch: (cause) => new ThemeBrowserError({ cause }),
-			}),
-			() => {
-				return Effect.sync(() => {
-					Result.try(() => {
-						targetWindow.removeEventListener(
-							DOM_EVENT_PAGESHOW,
-							refreshStoredPreference,
-						);
-					});
-				});
-			},
-		);
+		lifecycle = { kind: "active", state: initial };
+		PubSub.publishUnsafe(pubsub, initial);
+
+		// Register disposal after listeners so LIFO transitions to disposed
+		// before listener teardown runs.
+		yield* Effect.addFinalizer(() => {
+			return Effect.sync(() => {
+				if (lifecycle.kind === "active") {
+					lifecycle = { kind: "disposed", state: lifecycle.state };
+				}
+			});
+		});
 
 		if (Result.isFailure(initialPreference)) {
 			onStorageErrorFn(initialPreference.failure);
 		}
 
+		function getCurrentState(): ThemeState {
+			return lifecycle.kind === "initializing"
+				? initial
+				: lifecycle.state;
+		}
+
 		return {
-			getState: Effect.sync(() => current),
-			getStateSync: () => current,
+			getState: Effect.sync(getCurrentState),
+			getStateSync: getCurrentState,
 			setPreference: (preference) => {
 				return Effect.suspend<
 					void,
 					ThemeStorageError | ThemeDisposedError,
 					never
 				>(() => {
-					if (disposed) {
+					if (lifecycle.kind !== "active") {
 						return Effect.fail(new ThemeDisposedError());
 					}
 					const saved = Result.try({

@@ -25,11 +25,15 @@ use std::io::Write;
 mod buffer;
 mod error;
 mod finite_floats;
+#[cfg(feature = "tsgen")]
+mod object_positions;
 mod safe_integer;
 pub use super::limits::exceeds_max_nesting_depth;
 use super::limits::{DepthScanner, LimitedJsonWriter};
 pub use error::{JsonDecodeFailureSummary, JsonError, JsonFailureCategory};
 pub use finite_floats::FiniteFloats;
+#[cfg(feature = "tsgen")]
+pub use object_positions::JsonObjectPositions;
 pub use safe_integer::{JsSafeI64, JsSafeIntegerError, JsSafeU64};
 
 /// Bounds on one JSON document, including whitespace and delimiters.

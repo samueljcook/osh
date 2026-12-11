@@ -76,7 +76,6 @@ enum ChunkReaderState {
 		bytes_read: u64,
 		bytes_emitted: u64,
 	},
-	InputUnconfirmed,
 	Draining {
 		buffer: Zeroizing<Vec<u8>>,
 		start: usize,
@@ -85,20 +84,6 @@ enum ChunkReaderState {
 	},
 	Finished,
 	Failed,
-}
-
-enum FillOutcome {
-	Reading {
-		buffer: Zeroizing<Vec<u8>>,
-		end: usize,
-		bytes_read: u64,
-		bytes_emitted: u64,
-	},
-	Draining {
-		buffer: Zeroizing<Vec<u8>>,
-		end: usize,
-		bytes_emitted: u64,
-	},
 }
 
 impl<'c, R: io::Read> ChunkReader<'c, R> {
@@ -139,10 +124,7 @@ impl<'c, R: io::Read> ChunkReader<'c, R> {
 	pub fn read_chunk(&mut self) -> Result<Option<Chunk<'_>>, ReadError> {
 		let (offset, chunk_start, chunk_end) = loop {
 			match &mut self.state {
-				ChunkReaderState::InputUnconfirmed | ChunkReaderState::Failed => {
-					self.state = ChunkReaderState::Failed;
-					return Err(ReadError::AlreadyFailed);
-				}
+				ChunkReaderState::Failed => return Err(ReadError::AlreadyFailed),
 				ChunkReaderState::Finished => return Ok(None),
 				ChunkReaderState::Draining {
 					buffer,
@@ -185,18 +167,19 @@ impl<'c, R: io::Read> ChunkReader<'c, R> {
 				}
 			}
 			// Caller-owned Read code can unwind after consuming unknown input.
-			// Moving the active buffer out guarantees immediate zeroization on unwind or error.
+			// Moving the active buffer out while leaving `Failed` in place guarantees
+			// immediate zeroization and permanent failure on unwind or error.
 			let ChunkReaderState::Reading {
 				buffer,
 				start,
 				end,
 				bytes_read,
 				bytes_emitted,
-			} = std::mem::replace(&mut self.state, ChunkReaderState::InputUnconfirmed)
+			} = std::mem::replace(&mut self.state, ChunkReaderState::Failed)
 			else {
 				unreachable!("non-Reading states return before filling the buffer");
 			};
-			match fill_buffer(
+			self.state = fill_buffer(
 				&mut self.reader,
 				self.options,
 				buffer,
@@ -204,45 +187,12 @@ impl<'c, R: io::Read> ChunkReader<'c, R> {
 				end,
 				bytes_read,
 				bytes_emitted,
-			) {
-				Ok(FillOutcome::Reading {
-					buffer,
-					end,
-					bytes_read,
-					bytes_emitted,
-				}) => {
-					self.state = ChunkReaderState::Reading {
-						buffer,
-						start: 0,
-						end,
-						bytes_read,
-						bytes_emitted,
-					};
-				}
-				Ok(FillOutcome::Draining {
-					buffer,
-					end,
-					bytes_emitted,
-				}) => {
-					self.state = ChunkReaderState::Draining {
-						buffer,
-						start: 0,
-						end,
-						bytes_emitted,
-					};
-				}
-				Err(error) => {
-					self.state = ChunkReaderState::Failed;
-					return Err(error);
-				}
-			}
+			)?;
 		};
 		let buffer = match &self.state {
 			ChunkReaderState::Reading { buffer, .. }
 			| ChunkReaderState::Draining { buffer, .. } => buffer.as_slice(),
-			ChunkReaderState::InputUnconfirmed
-			| ChunkReaderState::Finished
-			| ChunkReaderState::Failed => {
+			ChunkReaderState::Finished | ChunkReaderState::Failed => {
 				unreachable!("break occurs only when Reading or Draining holds the active buffer");
 			}
 		};
@@ -270,7 +220,7 @@ fn fill_buffer<R: io::Read>(
 	mut end: usize,
 	mut bytes_read: u64,
 	bytes_emitted: u64,
-) -> Result<FillOutcome, ReadError> {
+) -> Result<ChunkReaderState, ReadError> {
 	if start != 0 {
 		buffer.copy_within(start..end, 0);
 		end -= start;
@@ -281,8 +231,9 @@ fn fill_buffer<R: io::Read>(
 			let mut probe = Zeroizing::new([0]);
 			match reader.read(probe.as_mut()) {
 				Ok(0) => {
-					return Ok(FillOutcome::Draining {
+					return Ok(ChunkReaderState::Draining {
 						buffer,
+						start: 0,
 						end,
 						bytes_emitted,
 					});
@@ -297,8 +248,9 @@ fn fill_buffer<R: io::Read>(
 			}
 		}
 		if end == buffer.len() {
-			return Ok(FillOutcome::Reading {
+			return Ok(ChunkReaderState::Reading {
 				buffer,
+				start: 0,
 				end,
 				bytes_read,
 				bytes_emitted,
@@ -308,8 +260,9 @@ fn fill_buffer<R: io::Read>(
 		let capacity = remaining.min(capacity as u64) as usize;
 		match reader.read(&mut buffer[end..end + capacity]) {
 			Ok(0) => {
-				return Ok(FillOutcome::Draining {
+				return Ok(ChunkReaderState::Draining {
 					buffer,
+					start: 0,
 					end,
 					bytes_emitted,
 				});

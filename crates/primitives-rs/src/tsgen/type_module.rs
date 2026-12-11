@@ -152,8 +152,12 @@ impl TypeModule {
 		};
 		for def in module.originals.values() {
 			let mut parameters = BTreeSet::new();
-			let references =
-				rename_references(def.type_ref(), &module.names, &module.keys).referenced_names();
+			let mut references = BTreeSet::new();
+			def.type_ref().visit(&mut |reference| {
+				if let TypeRef::Named { key, name, .. } = reference {
+					references.insert(module.names.get(key).unwrap_or(name).clone());
+				}
+			});
 			for param in def.type_params() {
 				if !is_valid_type_name(param)
 					|| !parameters.insert(param.clone())

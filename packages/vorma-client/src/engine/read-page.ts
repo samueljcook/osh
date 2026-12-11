@@ -122,7 +122,7 @@ export function readPage(
 			const built = Result.try(() => {
 				return new Request(requestUrl, {
 					headers: {
-						accept: HTTP_PROTOCOL.mediaTypes.json,
+						[REQUEST_HEADERS.accept]: HTTP_PROTOCOL.mediaTypes.json,
 						[REQUEST_HEADERS.clientAcceptsRedirect]:
 							HTTP_PROTOCOL.headerFlagValue,
 					},
@@ -200,7 +200,8 @@ export function readPage(
 					},
 				};
 			}
-			const contentType = response.headers.get("content-type") ?? "";
+			const contentType =
+				response.headers.get(RESPONSE_HEADERS.contentType) ?? "";
 			const isJson =
 				contentType.split(";", 1)[0]?.trim().toLowerCase() ===
 				HTTP_PROTOCOL.mediaTypes.json;

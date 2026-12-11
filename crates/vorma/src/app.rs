@@ -11,18 +11,21 @@ use primitives_rs::http::cross_origin_protection::{
 };
 
 use crate::build_output::{
-	BuildOutput, BuildSnapshot, ClientBuildId, ClientModule, DeclarationsHash, RuntimeMode,
-	StaticPublicAssets, TestBuild,
+	BuildOutput, BuildSnapshot, ClientBuildId, ClientModule, CspSources, DeclarationsHash,
+	RuntimeMode, StaticPublicAssets, TestBuild,
 };
-use crate::declarations::{ApiEndpoint, NotFoundView, TaskMiddleware, ViewLoader};
+use crate::csp::{CspPolicy, DefaultCsp};
+use crate::declarations::{
+	ApiEndpoint, ImmediatePackDeclaration, NotFoundView, TaskMiddleware, ViewLoader,
+};
 use crate::declarations_export::{
 	ContractError, DeclarationDescription, describe, write_contract_file,
 };
 use crate::document::{HeadDedupeRule, HeadRules};
-use crate::href::{CurrentPlanTargetResolver, PageHrefs};
+use crate::href::PageHrefs;
 use crate::plan::{CurrentPlan, Declarations, Plan, PlanError, UnavailableBuildError};
 use crate::service::{AppService, AppServiceInner, NotFoundPageService, StaticPublicAssetsLayer};
-use vorma_path_wire::contract::{DEV_BUILD_DIR_NAME, DEV_DIST_DIR_ENV_VAR, PROD_BUILD_DIR_NAME};
+use vorma_contract::contract::{DEV_BUILD_DIR_NAME, DEV_DIST_DIR_ENV_VAR, PROD_BUILD_DIR_NAME};
 
 /// Whether `vorma dev` started this process.
 pub fn is_dev() -> bool {
@@ -52,6 +55,8 @@ pub struct App<State> {
 	/// Dedicated in-layout not-found view rendered by [`NotFoundPageService`]
 	/// when mounted explicitly by the host server.
 	pub not_found_view: Option<NotFoundView<State>>,
+	/// Authorized, layout-scoped immediate transition packs.
+	pub immediate_packs: Vec<ImmediatePackDeclaration>,
 	/// API endpoints.
 	pub api_endpoints: Vec<ApiEndpoint<State>>,
 	/// Application head identities evaluated before the built-in identities.
@@ -94,12 +99,19 @@ pub struct App<State> {
 	/// which requires `https://` for every non-loopback host while allowing
 	/// `http://` on loopback hosts for local development and local previews.
 	pub cross_origin_scheme_policy: OriginSchemePolicy,
+	/// Default `Content-Security-Policy` header configuration emitted on HTML
+	/// document responses when no task middleware or view loader explicitly sets
+	/// a `Content-Security-Policy` header.
+	///
+	/// [`App::builder`] defaults to [`DefaultCsp::Strict`].
+	pub default_csp: DefaultCsp,
 }
 
 /// Default maximum request body size (1 MiB) for [`AppBuilder`].
 const DEFAULT_MAX_REQUEST_BODY_SIZE: usize = 1024 * 1024;
 
-/// Builds an [`App`] with a 1 MiB body limit and empty registrations.
+/// Builds an [`App`] with a 1 MiB body limit, strict default CSP, and empty
+/// registrations.
 #[must_use]
 pub struct AppBuilder<State> {
 	app: App<State>,
@@ -114,11 +126,13 @@ impl<State> App<State> {
 				task_middlewares: Vec::new(),
 				view_loaders: Vec::new(),
 				not_found_view: None,
+				immediate_packs: Vec::new(),
 				api_endpoints: Vec::new(),
 				head_dedupe_rules: Vec::new(),
 				max_request_body_size: DEFAULT_MAX_REQUEST_BODY_SIZE,
 				trusted_origins: Vec::new(),
 				cross_origin_scheme_policy: OriginSchemePolicy::HttpsOrLoopbackHttp,
+				default_csp: DefaultCsp::Strict,
 			},
 		}
 	}
@@ -141,6 +155,39 @@ impl<State> AppBuilder<State> {
 	/// [`AppService::not_found_service`] and [`LoadedApp::not_found_service`].
 	pub fn not_found_view(mut self, view: NotFoundView<State>) -> Self {
 		self.app.not_found_view = Some(view);
+		self
+	}
+
+	/// Declares a layout-scoped immediate transition pack so that browser
+	/// navigations inside `shell_pattern` can transition to routes in
+	/// `route_patterns` at `t = 0 ms` even on unprepared cold first visits.
+	///
+	/// Use immediate packs for bounded sets of interactive screens that belong
+	/// to one workspace shell and share one access tier (balancing initial pack
+	/// size against cold-visit latency). The server attaches this pack's
+	/// metadata and modulepreload hints only to responses where `shell_pattern`
+	/// matches, succeeds, and commits. Non-pack sibling routes that overlap a
+	/// dynamic or splat route in this pack are recorded as `shadowPatterns` so
+	/// that they continue to fall back to blocking server resolution.
+	///
+	/// Every route in `route_patterns` must be registered equal to or below
+	/// `shell_pattern`, opt into [`crate::TransitionMode::Immediate`], and
+	/// match the exact resolved `.visibility_scope(...)` set of `shell_pattern`
+	/// (including every intermediate view between `shell_pattern` and that
+	/// route). If you want Vorma to reject accidentally packing a stricter-tier
+	/// route under a broader shell, attach `.visibility_scope(...)` to the
+	/// stricter tier's middleware or layout loader.
+	pub fn immediate_pack(
+		mut self,
+		id: impl Into<String>,
+		shell_pattern: impl Into<String>,
+		route_patterns: impl IntoIterator<Item = impl Into<String>>,
+	) -> Self {
+		self.app.immediate_packs.push(ImmediatePackDeclaration {
+			id: id.into(),
+			shell_pattern: shell_pattern.into(),
+			route_patterns: route_patterns.into_iter().map(Into::into).collect(),
+		});
 		self
 	}
 
@@ -204,6 +251,40 @@ impl<State> AppBuilder<State> {
 	/// Sets [`App::cross_origin_scheme_policy`].
 	pub fn cross_origin_scheme_policy(mut self, policy: OriginSchemePolicy) -> Self {
 		self.app.cross_origin_scheme_policy = policy;
+		self
+	}
+
+	/// Sets [`App::default_csp`].
+	///
+	/// Prefer [`Self::csp_policy`] when extending [`CspPolicy::strict_defaults`]
+	/// with extra application origins.
+	pub fn default_csp(mut self, default_csp: DefaultCsp) -> Self {
+		self.app.default_csp = default_csp;
+		self
+	}
+
+	/// Customizes the default `Content-Security-Policy` header emitted on HTML
+	/// document responses when no task middleware or view loader sets
+	/// `Content-Security-Policy`.
+	///
+	/// `policy_fn` receives each HTML document response's [`CspSources`], which
+	/// combines build-derived sources with SHA-512 hashes of surviving
+	/// framework-managed structured `<style>` head elements (`HeadEl`). Start
+	/// from `sources.strict_policy()` and extend only the directives that your
+	/// application requires (for example `img-src` for external avatars or
+	/// `connect-src` for third-party APIs).
+	pub fn csp_policy(
+		mut self,
+		policy_fn: impl Fn(&CspSources) -> CspPolicy + Send + Sync + 'static,
+	) -> Self {
+		self.app.default_csp = DefaultCsp::custom(policy_fn);
+		self
+	}
+
+	/// Disables Vorma's default `Content-Security-Policy` header on HTML
+	/// document responses.
+	pub fn dangerous_disable_default_csp(mut self) -> Self {
+		self.app.default_csp = DefaultCsp::DangerousDisabled;
 		self
 	}
 
@@ -312,6 +393,7 @@ impl<State: Send + Sync + 'static> App<State> {
 			view_loaders: std::mem::take(&mut self.view_loaders),
 			not_found_view: self.not_found_view.take(),
 			api_endpoints: std::mem::take(&mut self.api_endpoints),
+			immediate_packs: std::mem::take(&mut self.immediate_packs),
 		}
 	}
 
@@ -321,9 +403,11 @@ impl<State: Send + Sync + 'static> App<State> {
 	/// and [`App::load`] verifies that the build directory matches this hash.
 	pub fn declarations_hash(&self) -> Result<String, StartupError> {
 		describe(
+			&self.task_middlewares,
 			&self.view_loaders,
 			self.not_found_view.as_ref(),
 			&self.api_endpoints,
+			&self.immediate_packs,
 		)
 		.map(DeclarationDescription::into_declarations_hash)
 		.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
@@ -337,9 +421,11 @@ impl<State: Send + Sync + 'static> App<State> {
 	/// `vorma_build::ContractSource::Inline`.
 	pub fn export_contract(&self) -> Result<crate::DeclarationContract, StartupError> {
 		describe(
+			&self.task_middlewares,
 			&self.view_loaders,
 			self.not_found_view.as_ref(),
 			&self.api_endpoints,
+			&self.immediate_packs,
 		)
 		.map(DeclarationDescription::into_build_contract)
 		.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
@@ -352,9 +438,11 @@ impl<State: Send + Sync + 'static> App<State> {
 	/// that declarations transfer directly without a JSON round-trip.
 	pub fn export_contract_json(&self) -> Result<String, StartupError> {
 		describe(
+			&self.task_middlewares,
 			&self.view_loaders,
 			self.not_found_view.as_ref(),
 			&self.api_endpoints,
+			&self.immediate_packs,
 		)
 		.map(|description| description.to_json_string())
 		.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
@@ -373,9 +461,11 @@ impl<State: Send + Sync + 'static> App<State> {
 	pub async fn verify_build_dir(mut self, build_dir: &Path) -> Result<(), StartupError> {
 		let declarations = self.take_declarations();
 		let description = describe(
+			&declarations.task_middlewares,
 			&declarations.view_loaders,
 			declarations.not_found_view.as_ref(),
 			&declarations.api_endpoints,
+			&declarations.immediate_packs,
 		);
 		self.load_from_explicit_build_dir(build_dir, declarations, description, None)
 			.await?;
@@ -410,10 +500,11 @@ impl<State: Send + Sync + 'static> App<State> {
 	}
 
 	/// Reads the build directory and returns the [`LoadedApp`] that makes the
-	/// service and the static public assets layer. In production, the build
-	/// never changes; in development, Vorma reads the build's metadata again
-	/// for each request, and a request uses the build that it read from
-	/// start to finish. It checks the declarations against each other, against
+	/// service and the static public assets layer. A production app reads build
+	/// metadata once and opens public assets from disk as requests arrive. Keep
+	/// that build directory intact while the app serves it. In development,
+	/// each request reads the latest build metadata and uses it until the request
+	/// ends. Vorma checks the declarations against each other, against
 	/// the client views of the build directory's build, and against the
 	/// declarations that the build directory was built for, and it reports
 	/// every problem.
@@ -424,9 +515,11 @@ impl<State: Send + Sync + 'static> App<State> {
 	pub async fn load(mut self) -> Result<LoadedApp<State>, StartupError> {
 		let declarations = self.take_declarations();
 		let description = describe(
+			&declarations.task_middlewares,
 			&declarations.view_loaders,
 			declarations.not_found_view.as_ref(),
 			&declarations.api_endpoints,
+			&declarations.immediate_packs,
 		);
 		let (build_dir, mode) = match self.build_dir_to_read() {
 			Ok(dir) => dir,
@@ -550,9 +643,11 @@ impl<State: Send + Sync + 'static> App<State> {
 			.and_then(NotFoundView::client_view_file)
 			.is_some();
 		let description = match describe(
+			&declarations.task_middlewares,
 			&declarations.view_loaders,
 			declarations.not_found_view.as_ref(),
 			&declarations.api_endpoints,
+			&declarations.immediate_packs,
 		) {
 			Ok(description) => description,
 			Err(error) => {
@@ -566,6 +661,7 @@ impl<State: Send + Sync + 'static> App<State> {
 				));
 			}
 		};
+		let immediate_packs = TestBuild::immediate_packs(&description.contract_file.contract);
 		let declarations_hash = DeclarationsHash::parse(description.into_declarations_hash())
 			.map_err(|problem| {
 				StartupError::from_message(
@@ -578,6 +674,7 @@ impl<State: Send + Sync + 'static> App<State> {
 			declarations_hash,
 			client_view_patterns(),
 			has_not_found_client_view,
+			immediate_packs,
 		)));
 		let build = BuildOutput::from_snapshot(Arc::clone(&snapshot));
 		self.finish_load(declarations, build, snapshot)
@@ -592,6 +689,10 @@ impl<State: Send + Sync + 'static> App<State> {
 	) -> Result<LoadedApp<State>, StartupError> {
 		let contract_version = snapshot.metadata.declarations_hash.as_str().to_owned();
 		let has_not_found_view = declarations.not_found_view.is_some();
+		if let DefaultCsp::Custom(policy_fn) = &self.default_csp {
+			http::HeaderValue::try_from(policy_fn(&snapshot.page_csp_sources))
+				.map_err(|error| StartupError::from_error(StartupErrorKind::Config, error))?;
+		}
 		let plan = Plan::compile(&declarations, snapshot)
 			.map_err(|error| StartupError::from_error(StartupErrorKind::Plan, error))?;
 		let cross_origin_protection =
@@ -605,6 +706,7 @@ impl<State: Send + Sync + 'static> App<State> {
 			plan: Arc::new(CurrentPlan::new(Arc::new(plan), declarations)),
 			max_request_body_size: self.max_request_body_size,
 			cross_origin_protection: Arc::new(cross_origin_protection),
+			default_csp: self.default_csp,
 		})
 	}
 }
@@ -655,6 +757,7 @@ pub struct LoadedApp<State> {
 	plan: Arc<CurrentPlan<State>>,
 	max_request_body_size: usize,
 	cross_origin_protection: Arc<CrossOriginProtection>,
+	default_csp: DefaultCsp,
 }
 
 impl<State: Send + Sync + 'static> LoadedApp<State> {
@@ -673,6 +776,7 @@ impl<State: Send + Sync + 'static> LoadedApp<State> {
 			max_request_body_size: self.max_request_body_size,
 			tasks: task_runtime,
 			cross_origin_protection: Arc::clone(&self.cross_origin_protection),
+			default_csp: self.default_csp.clone(),
 		}
 	}
 
@@ -713,9 +817,7 @@ impl<State: Send + Sync + 'static> LoadedApp<State> {
 	/// While Vorma rejects the latest development build, every target returns
 	/// an [`HrefError`](crate::HrefError).
 	pub fn page_hrefs(&self) -> PageHrefs {
-		PageHrefs::new(Arc::new(CurrentPlanTargetResolver {
-			plan: Arc::clone(&self.plan),
-		}))
+		PageHrefs::new(self.plan.clone())
 	}
 
 	/// Returns the asset URL map for the loaded build without returning a

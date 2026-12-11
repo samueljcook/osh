@@ -1,17 +1,11 @@
 import * as Result from "effect/Result";
 import { resolveRedirectUrl } from "primitives-ts/http/redirects";
-import type { RawTarget } from "../protocol/generated-types.ts";
+import type { NavTarget, RawTarget } from "../protocol/generated-types.ts";
 import { buildHref } from "../protocol/href.ts";
+import { InvalidTargetError } from "./errors.ts";
 
-/** Fallback base URL used when resolving relative targets outside a browser document (for example, in Node unit tests). */
+/** Default base URL used when validating relative hrefs outside an active host. */
 export const DEFAULT_BASE_HREF = "http://localhost/";
-
-/** Returns the active document URL in a browser, or `DEFAULT_BASE_HREF` when `window` is unavailable. */
-export function readDocumentBaseHref(): string {
-	return typeof window !== "undefined"
-		? window.location.href
-		: DEFAULT_BASE_HREF;
-}
 
 /** Whether a link target URL uses an allowed scheme (`http:`, `https:`, `mailto:`, or `tel:`). */
 export function checkAllowedLinkProtocol(url: URL): boolean {
@@ -35,11 +29,10 @@ export function checkAllowedNavProtocol(url: URL): boolean {
  */
 export function resolveTargetHref(
 	target: RawTarget,
+	baseHref: string = DEFAULT_BASE_HREF,
 ): Result.Result<string, string> {
 	if (target.href !== undefined) {
-		const url = Result.try(
-			() => new URL(target.href, readDocumentBaseHref()),
-		);
+		const url = Result.try(() => new URL(target.href, baseHref));
 		if (Result.isFailure(url)) {
 			return Result.fail("a target href must be a valid URL");
 		}
@@ -66,22 +59,37 @@ export function resolveTargetHref(
 		: Result.fail(built.failure.msg);
 }
 
-/** Whether `navigate` handles the URL in this document: HTTP or HTTPS on the document's origin. */
-export function checkNavigableOrigin(url: URL): boolean {
-	const origin = new URL(readDocumentBaseHref()).origin;
+/** Resolves a `NavTarget` to a validated href string, or fails with `InvalidTargetError`. */
+export function toTargetHref(
+	target: NavTarget,
+): Result.Result<string, InvalidTargetError> {
+	const href = resolveTargetHref(target as RawTarget);
+	return Result.isSuccess(href)
+		? Result.succeed(href.success)
+		: Result.fail(new InvalidTargetError({ msg: href.failure }));
+}
+
+/** Whether `navigate` handles `url` within `baseHref`'s origin: HTTP or HTTPS on the same origin. */
+export function checkNavigableOrigin(
+	url: URL,
+	baseHref: string = DEFAULT_BASE_HREF,
+): boolean {
+	const origin = new URL(baseHref).origin;
 	return (
 		(url.protocol === "http:" || url.protocol === "https:") &&
 		url.origin === origin
 	);
 }
 
-/** Whether the client, not the browser, navigates to the href: it parses, and it is navigable. */
-export function checkNavigableHref(href: string | undefined): boolean {
-	const base = readDocumentBaseHref();
+/** Whether the client, not an external load, navigates to `href` relative to `baseHref`. */
+export function checkNavigableHref(
+	href: string | undefined,
+	baseHref: string = DEFAULT_BASE_HREF,
+): boolean {
 	return (
 		href !== undefined &&
-		URL.canParse(href, base) &&
-		checkNavigableOrigin(new URL(href, base))
+		URL.canParse(href, baseHref) &&
+		checkNavigableOrigin(new URL(href, baseHref), baseHref)
 	);
 }
 

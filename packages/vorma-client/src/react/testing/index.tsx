@@ -8,35 +8,43 @@
  */
 
 import { RegistryContext } from "@effect/atom-react/RegistryContext";
-import {
-	useEffect,
-	useMemo,
-	type ComponentType,
-	type ReactElement,
-	type ReactNode,
-} from "react";
+import { useEffect, useMemo } from "react";
+import type { ComponentType, ReactElement, ReactNode } from "react";
 import type {
 	PageError,
 	ViewDeclaredErrorOf,
 	ViewPattern,
 } from "../../engine/public-client.ts";
 import {
+	buildMemoryPageResponse,
+	createMemoryHost,
 	createVormaTestClient,
-	type VormaTestCalls,
-	type VormaTestClient,
-	type VormaTestClientHandlers,
-	type VormaTestClientOptions,
-	type VormaTestNavCall,
-	type VormaTestPageMatch,
-	type VormaTestPrefetchCall,
-	type VormaTestRenderFailure,
-	type VormaTestStateSeed,
 } from "../../testing/index.ts";
-import {
-	AdapterContext,
-	type DefaultLinkProps,
-	type ReactAdapterCtx,
-	type ReactErrorComponent,
+import type {
+	MemoryEndpointHandler,
+	MemoryEndpointReply,
+	MemoryHost,
+	MemoryHostOptions,
+	MemoryRouteHandler,
+	MemoryRoutePayload,
+	MemoryScrollAndFocusCall,
+	MemoryStylesheetMode,
+	MemoryWireRoute,
+	VormaTestCalls,
+	VormaTestClient,
+	VormaTestClientHandlers,
+	VormaTestClientOptions,
+	VormaTestNavCall,
+	VormaTestPageMatch,
+	VormaTestPrefetchCall,
+	VormaTestRenderFailure,
+	VormaTestStateSeed,
+} from "../../testing/index.ts";
+import { AdapterContext } from "../runtime.tsx";
+import type {
+	DefaultLinkProps,
+	ReactAdapterCtx,
+	ReactErrorComponent,
 } from "../runtime.tsx";
 
 function defaultTestErrorComponent(): ReactElement | null {
@@ -132,7 +140,18 @@ export function VormaTestProvider(props: VormaTestProviderProps): ReactElement {
 }
 
 export {
+	buildMemoryPageResponse,
+	createMemoryHost,
 	createVormaTestClient,
+	type MemoryEndpointHandler,
+	type MemoryEndpointReply,
+	type MemoryHost,
+	type MemoryHostOptions,
+	type MemoryRouteHandler,
+	type MemoryRoutePayload,
+	type MemoryScrollAndFocusCall,
+	type MemoryStylesheetMode,
+	type MemoryWireRoute,
 	type VormaTestCalls,
 	type VormaTestClient,
 	type VormaTestClientHandlers,

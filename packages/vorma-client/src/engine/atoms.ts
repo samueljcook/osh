@@ -9,18 +9,18 @@ import type {
 	RawTarget,
 	ViewPattern,
 } from "../protocol/generated-types.ts";
-import {
-	INITIAL_CORE_STATE,
-	type CommittedFrame,
-	type CoreState,
-	type Frame,
-} from "./core-state.ts";
+import { INITIAL_CORE_STATE } from "./core-state.ts";
+import type { CommittedFrame, CoreState, Frame } from "./core-state.ts";
 import { InvalidTargetError } from "./errors.ts";
 import {
 	computeLinkStateWithCurrentPage,
-	selectLinkStateFacts,
-	type LinkState,
-	type LinkStateRules,
+	NO_LINK_MATCH,
+	parseLinkMatchFacts,
+} from "./link-state.ts";
+import type {
+	LinkState,
+	LinkStateRules,
+	ParsedLinkMatchFacts,
 } from "./link-state.ts";
 import { resolveTargetHref } from "./targets.ts";
 import type {
@@ -68,25 +68,16 @@ export const endpointRefreshEpochFamily = Atom.family((_pattern: string) => {
 
 const pageByFrame = new WeakMap<Frame, PageState>();
 
-function derivePage(frame: Frame, previous: PageState | undefined): PageState {
+function derivePage(frame: Frame): PageState {
 	const cached = pageByFrame.get(frame);
 	if (cached !== undefined) {
 		return cached;
 	}
-	const matches: ReadonlyArray<AnyPatternMatch> = frame.entries.map(
-		(entry) => entry.match,
-	);
-	const reused =
-		previous !== undefined &&
-		previous.matches.length === matches.length &&
-		previous.matches.every((match, index) => match === matches[index])
-			? previous.matches
-			: matches;
 	const page: PageState = {
 		href: frame.href,
 		historyEntryKey: frame.entryKey,
 		historyState: frame.historyState,
-		matches: reused,
+		matches: frame.entries.map((entry) => entry.match),
 		error: frame.error?.error,
 		commitReason: frame.commitReason,
 	};
@@ -94,8 +85,8 @@ function derivePage(frame: Frame, previous: PageState | undefined): PageState {
 	return page;
 }
 
-/** Committed frame atom consumed by renderer adapters (`React` and `Effect UI`). */
-export const committedFrameAtom: Atom.Atom<CommittedFrame | undefined> =
+/** Internal committed core frame atom; projected once by `adapter-api.ts` for renderer adapters. */
+export const coreCommittedFrameAtom: Atom.Atom<CommittedFrame | undefined> =
 	Atom.readable((get) => get(coreStateAtom).frame);
 
 function equalsOptionRef<A>(
@@ -115,7 +106,7 @@ export const pageStateAtom: Atom.Atom<Option.Option<PageState>> =
 			if (frame === undefined) {
 				return Option.none();
 			}
-			return Option.some(derivePage(frame, undefined));
+			return Option.some(derivePage(frame));
 		}),
 		equalsOptionRef,
 	);
@@ -182,7 +173,7 @@ export const clientStateAtom: Atom.Atom<Option.Option<ClientState>> =
 			if (core.frame === undefined) {
 				return Option.none();
 			}
-			const page = derivePage(core.frame, undefined);
+			const page = derivePage(core.frame);
 			return Option.some<ClientState>({
 				page,
 				nav: core.nav,
@@ -246,11 +237,6 @@ export function getPatternMatchAtom<Pattern extends ViewPattern>(
 	>;
 }
 
-const NO_LINK_MATCH: LinkState = {
-	active: { exact: false, ancestor: false },
-	pending: { exact: false, ancestor: false },
-};
-
 /** Per-link snapshot consumed by React `<Link>` and Effect UI `Link` via `Atom.family`. */
 export type LinkAtomSnapshot = {
 	/** Active and pending match flags computed for the link target. */
@@ -266,6 +252,94 @@ const EMPTY_LINK_SNAPSHOT: LinkAtomSnapshot = {
 	isCurrentPage: false,
 	bootFailed: false,
 };
+
+const BOOT_FAILED_LINK_SNAPSHOT: LinkAtomSnapshot = {
+	state: NO_LINK_MATCH,
+	isCurrentPage: false,
+	bootFailed: true,
+};
+
+type LinkRawInputs =
+	| { readonly kind: "unbooted" }
+	| { readonly kind: "boot-failed" }
+	| {
+			readonly kind: "ready";
+			readonly committedHref: string;
+			readonly committedPatterns: ReadonlyArray<string>;
+			readonly pendingHref: string | undefined;
+	  };
+
+const LINK_RAW_UNBOOTED: LinkRawInputs = { kind: "unbooted" };
+const LINK_RAW_BOOT_FAILED: LinkRawInputs = { kind: "boot-failed" };
+
+function equalsLinkRawInputs(
+	left: LinkRawInputs,
+	right: LinkRawInputs,
+): boolean {
+	if (left.kind !== right.kind) {
+		return false;
+	}
+	if (left.kind !== "ready" || right.kind !== "ready") {
+		return true;
+	}
+	return (
+		left.committedHref === right.committedHref &&
+		left.pendingHref === right.pendingHref &&
+		left.committedPatterns.length === right.committedPatterns.length &&
+		left.committedPatterns.every(
+			(pattern, index) => pattern === right.committedPatterns[index],
+		)
+	);
+}
+
+/*
+Isolates the exact URL and route-pattern inputs that links depend on so that
+unrelated state updates (API endpoint calls, prefetches, work indicator
+visibility, revalidation, build skew, lastNavResult) never trigger URL parsing
+or wake any link atom.
+*/
+const linkRawInputsAtom: Atom.Atom<LinkRawInputs> = Atom.withEquality(
+	Atom.readable((get): LinkRawInputs => {
+		const core = get(coreStateAtom);
+		if (core.frame === undefined) {
+			return LINK_RAW_UNBOOTED;
+		}
+		if (core.frame.error?.error.kind === "boot-failure") {
+			return LINK_RAW_BOOT_FAILED;
+		}
+		return {
+			kind: "ready",
+			committedHref: core.frame.href,
+			committedPatterns: core.frame.entries.map(
+				(entry) => entry.match.pattern,
+			),
+			pendingHref: core.nav?.href,
+		};
+	}),
+	equalsLinkRawInputs,
+);
+
+type LinkMatchBase =
+	| { readonly kind: "unbooted" }
+	| { readonly kind: "boot-failed" }
+	| {
+			readonly kind: "ready";
+			readonly facts: ParsedLinkMatchFacts | undefined;
+	  };
+
+/** Pre-parsed navigation facts shared across all link atoms for a single navigation state. */
+const linkMatchBaseAtom: Atom.Atom<LinkMatchBase> = Atom.readable(
+	(get): LinkMatchBase => {
+		const raw = get(linkRawInputsAtom);
+		if (raw.kind !== "ready") {
+			return raw;
+		}
+		return {
+			kind: "ready",
+			facts: parseLinkMatchFacts(raw),
+		};
+	},
+);
 
 function equalsLinkState(left: LinkState, right: LinkState): boolean {
 	return (
@@ -287,76 +361,61 @@ function equalsLinkAtomSnapshot(
 	);
 }
 
+/** Normalized structural key accepted by `linkSnapshotAtomFamily` and `linkStateAtomFamily`. */
 export type LinkAtomKey = {
+	/** Resolved link href, or `undefined` when the target is invalid. */
 	readonly href: string | undefined;
+	/** Authored target route pattern used for ancestor matching, or `undefined` for raw href targets. */
 	readonly targetPattern: string | undefined;
+	/** Whether matching is disabled for this link. */
 	readonly skipMatching: boolean;
+	/** Whether exact matching compares URL query strings. */
 	readonly includeSearch: boolean;
+	/** Whether exact matching compares URL hash fragments. */
 	readonly includeHash: boolean;
 };
 
-/** Encodes link-matching parameters into a stable string key for `Atom.family`. */
-export function encodeLinkAtomKey(input: {
+/** Builds a normalized structural `LinkAtomKey` directly usable in `Atom.family` without JSON encoding. */
+export function makeLinkAtomKey(input: {
 	readonly href: string | undefined;
 	readonly targetPattern: string | undefined;
 	readonly rules: LinkStateRules | undefined;
-}): string {
-	return JSON.stringify([
-		input.href ?? null,
-		input.targetPattern ?? null,
-		input.rules?.skipMatching === true,
-		input.rules?.includeSearch === true,
-		input.rules?.includeHash === true,
-	]);
-}
-
-function decodeLinkAtomKey(encoded: string): LinkAtomKey {
-	const [href, targetPattern, skipMatching, includeSearch, includeHash] =
-		JSON.parse(encoded) as [
-			string | null,
-			string | null,
-			boolean,
-			boolean,
-			boolean,
-		];
+}): LinkAtomKey {
 	return {
-		href: href ?? undefined,
-		targetPattern: targetPattern ?? undefined,
-		skipMatching,
-		includeSearch,
-		includeHash,
+		href: input.href,
+		targetPattern: input.targetPattern,
+		skipMatching: input.rules?.skipMatching === true,
+		includeSearch: input.rules?.includeSearch === true,
+		includeHash: input.rules?.includeHash === true,
 	};
 }
 
 /**
- * Per-link reactive snapshot family. Because equality compares only the link's
- * own booleans, unrelated links do not notify or re-render on navigation.
+ * Per-link reactive snapshot family keyed structurally by `LinkAtomKey`.
+ * Because equality compares only the link's own booleans, unrelated links do
+ * not notify or re-render on navigation.
  */
-export const linkSnapshotAtomFamily = Atom.family((encodedKey: string) => {
-	const key = decodeLinkAtomKey(encodedKey);
+export const linkSnapshotAtomFamily = Atom.family((key: LinkAtomKey) => {
 	const rules: LinkStateRules = {
 		skipMatching: key.skipMatching,
 		includeSearch: key.includeSearch,
 		includeHash: key.includeHash,
 	};
 	return Atom.readable((get): LinkAtomSnapshot => {
-		const clientState = get(clientStateAtom);
-		if (Option.isNone(clientState)) {
+		const base = get(linkMatchBaseAtom);
+		if (base.kind === "unbooted") {
 			return EMPTY_LINK_SNAPSHOT;
 		}
-		const bootFailed =
-			clientState.value.page.error?.kind === "boot-failure";
-		if (bootFailed || key.href === undefined) {
-			return {
-				state: NO_LINK_MATCH,
-				isCurrentPage: false,
-				bootFailed,
-			};
+		if (base.kind === "boot-failed") {
+			return BOOT_FAILED_LINK_SNAPSHOT;
+		}
+		if (key.href === undefined) {
+			return EMPTY_LINK_SNAPSHOT;
 		}
 		const computed = computeLinkStateWithCurrentPage({
 			href: key.href,
 			targetPattern: key.targetPattern,
-			facts: selectLinkStateFacts(clientState.value),
+			facts: base.facts,
 			rules,
 		});
 		return {
@@ -367,9 +426,9 @@ export const linkSnapshotAtomFamily = Atom.family((encodedKey: string) => {
 	}).pipe(Atom.withEquality(equalsLinkAtomSnapshot));
 });
 
-/** Per-link public `LinkState` family keyed by `encodeLinkAtomKey`. */
-export const linkStateAtomFamily = Atom.family((encodedKey: string) => {
-	const snapshotAtom = linkSnapshotAtomFamily(encodedKey);
+/** Per-link public `LinkState` family keyed structurally by `LinkAtomKey`. */
+export const linkStateAtomFamily = Atom.family((key: LinkAtomKey) => {
+	const snapshotAtom = linkSnapshotAtomFamily(key);
 	return Atom.readable((get) => get(snapshotAtom).state).pipe(
 		Atom.withEquality(equalsLinkState),
 	);
@@ -388,7 +447,7 @@ export function getLinkStateAtom(
 	if (Result.isFailure(resolved)) {
 		return Result.fail(new InvalidTargetError({ msg: resolved.failure }));
 	}
-	const key = encodeLinkAtomKey({
+	const key = makeLinkAtomKey({
 		href: resolved.success,
 		targetPattern: runtimeTarget.pattern,
 		rules,

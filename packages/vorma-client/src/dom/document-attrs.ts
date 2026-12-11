@@ -72,15 +72,3 @@ export function applyDocumentAttrsPlan(
 		}
 	});
 }
-
-/** Applies the destination's attributes; `previous` holds the attributes that Vorma set for the committed page. */
-export function applyDocumentAttrs(input: {
-	readonly previous: DocumentAttrs;
-	readonly next: DocumentAttrs;
-}): Result.Result<void, unknown> {
-	const planned = planDocumentAttrs(input);
-	if (Result.isFailure(planned)) {
-		return Result.fail(planned.failure);
-	}
-	return applyDocumentAttrsPlan(planned.success);
-}

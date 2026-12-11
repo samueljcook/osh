@@ -10,14 +10,18 @@ use oxc_parser::Parser;
 use oxc_span::SourceType;
 use primitives_rs::fs::WriteMode;
 use primitives_rs::path_matcher::NestedPattern;
-use vorma_path_wire::{compile_view_pattern, view_ancestor_chains};
+use vorma_contract::search::{
+	ChainSearchOwner, SearchOwnerKind, SearchShape, find_chain_search_collisions,
+};
+use vorma_contract::{compile_view_pattern, view_ancestor_chains};
 
 use crate::contract::{
 	AMBIENT_TYPES_FILE_SUFFIX, ApiEndpointInputKind, CLIENT_DEFINITION_SERVICES_PROP_NAME,
 	CLIENT_DEFINITION_TYPE_NAME, CLIENT_FACTORY_EXPORT_NAME, CSS_FILE_SUFFIX,
 	CSS_MODULE_FILE_SUFFIX, DEFAULT_EXPORT_NAME, DEFAULT_TS_GEN_FILE_NAME, GENERATED_SOURCE_HEADER,
 	GENERATED_TYPES_INTERFACE_NAME, GENERATED_TYPES_MODULE_SPECIFIER, NOT_FOUND_VIEW_PATTERN,
-	PUBLIC_ASSET_SPECIFIER_PREFIX, VIEW_CLIENT_LOADER_PROP_NAME, VIEW_PATTERN_PROP_NAME,
+	PUBLIC_ASSET_SPECIFIER_PREFIX, TRANSITION_MODE_BLOCKING, TRANSITION_MODE_IMMEDIATE,
+	TransitionMode, VIEW_CLIENT_LOADER_PROP_NAME, VIEW_PATTERN_PROP_NAME,
 };
 use crate::declaration_contract::{
 	ClientViewContract, DeclarationContractFile, TypeDeclaration, TypeText, ViewLoaderContract,
@@ -102,6 +106,9 @@ pub(crate) fn render_generated_types(
 		pattern: String,
 		compiled: NestedPattern,
 		loader: Option<&'a ViewLoaderContract>,
+		transition_mode: TransitionMode,
+		has_server_loader: bool,
+		client_only_search_shape: Option<&'a SearchShape>,
 		client_only_search_type: Option<&'a TypeText>,
 		client_view_file: Option<&'a Path>,
 	}
@@ -112,11 +119,22 @@ pub(crate) fn render_generated_types(
 			.map_err(|err| BuildError::TsGen(format!("invalid view pattern {pattern:?}: {err}")))?;
 		let loader = loaders_by_pattern.get(&pattern).copied();
 		let client_view = client_views_by_pattern.get(&pattern).copied();
+		let transition_mode = loader
+			.map(|l| l.transition_mode)
+			.or_else(|| client_view.map(|v| v.transition_mode))
+			.unwrap_or(TransitionMode::Blocking);
+		let has_server_loader = loader.is_some_and(|l| l.has_server_loader);
+		let client_only_search_shape = loader
+			.and_then(|l| l.client_only_search_shape.as_ref())
+			.or_else(|| client_view.and_then(|v| v.client_only_search_shape.as_ref()));
 		let client_only_search_type = loader
 			.and_then(|l| l.client_only_search_type.as_ref())
 			.or_else(|| client_view.and_then(|v| v.client_only_search_type.as_ref()));
 		views.push(LinkedView {
 			loader,
+			transition_mode,
+			has_server_loader,
+			client_only_search_shape,
 			client_only_search_type,
 			client_view_file: view_files_by_pattern.get(&pattern).map(PathBuf::as_path),
 			pattern,
@@ -125,6 +143,42 @@ pub(crate) fn render_generated_types(
 	}
 
 	let chains = view_ancestor_chains(views.iter().map(|view| &view.compiled));
+	let chain_owners = views.iter().zip(&chains).map(|(view, chain)| {
+		let mut owners = Vec::new();
+		for &index in chain {
+			let ancestor = &views[index];
+			if let Some(loader) = ancestor.loader
+				&& let Some(shape) = loader.search_shape.as_ref()
+			{
+				owners.push(ChainSearchOwner {
+					pattern: loader.pattern.as_str(),
+					location: loader.location.as_deref(),
+					kind: SearchOwnerKind::Server,
+					shape,
+				});
+			}
+			if let Some(shape) = ancestor.client_only_search_shape {
+				owners.push(ChainSearchOwner {
+					pattern: ancestor.pattern.as_str(),
+					location: None,
+					kind: SearchOwnerKind::ClientOnly,
+					shape,
+				});
+			}
+		}
+		(view.pattern.as_str(), owners)
+	});
+	let collisions = find_chain_search_collisions(chain_owners);
+	if !collisions.is_empty() {
+		let details = collisions
+			.into_iter()
+			.map(|collision| collision.to_string())
+			.collect::<Vec<_>>()
+			.join("\n- ");
+		return Err(BuildError::TsGen(format!(
+			"search parameter key collision across route chain:\n- {details}"
+		)));
+	}
 	let mut child_patterns = vec![Vec::new(); views.len()];
 	for (index, chain) in chains.iter().enumerate() {
 		if let [.., parent, _] = chain.as_slice() {
@@ -210,7 +264,9 @@ pub(crate) fn render_generated_types(
 	}
 	if !module_ids.is_empty() {
 		lines.push(format!(
-			"import type {{ Effect as {GEN_EFFECT} }} from \"effect/Effect\";"
+			"import type {{ Effect as {GEN_EFFECT} }} from {};",
+			serde_json::to_string(crate::contract::EFFECT_MODULE_SPECIFIER)
+				.expect("specifier serializes")
 		));
 	}
 	if let Some(entry_path) = client_entry_file {
@@ -331,8 +387,10 @@ pub(crate) fn render_generated_types(
 			Some(path) => {
 				let ident = &module_ids[path];
 				let pat_lit = serde_json::to_string(&view.pattern).expect("pattern serializes");
+				let default_lit =
+					serde_json::to_string(DEFAULT_EXPORT_NAME).expect("default literal serializes");
 				format!(
-					"{{ readonly success: {GEN_CLIENT_LOADER_SUCCESS}<{GEN_SELECT_VIEW}<(typeof {ident})[\"default\"], {pat_lit}>> }}"
+					"{{ readonly success: {GEN_CLIENT_LOADER_SUCCESS}<{GEN_SELECT_VIEW}<(typeof {ident})[{default_lit}], {pat_lit}>> }}"
 				)
 			}
 			None => "{ readonly success: undefined }".to_owned(),
@@ -348,6 +406,19 @@ pub(crate) fn render_generated_types(
 				.join(" | ")
 		};
 
+		let transition_mode_lit = match view.transition_mode {
+			TransitionMode::Blocking => {
+				serde_json::to_string(TRANSITION_MODE_BLOCKING).expect("transition mode serializes")
+			}
+			TransitionMode::Immediate => serde_json::to_string(TRANSITION_MODE_IMMEDIATE)
+				.expect("transition mode serializes"),
+		};
+		let has_server_loader_lit = if view.has_server_loader {
+			"true"
+		} else {
+			"false"
+		};
+
 		let key = serde_json::to_string(&view.pattern).expect("pattern serializes");
 		lines.push(format!("\treadonly {key}: {{"));
 		lines.push(format!("\t\treadonly input: {input_type};"));
@@ -359,6 +430,12 @@ pub(crate) fn render_generated_types(
 		lines.push(format!("\t\treadonly error: {error_type};"));
 		lines.push(format!(
 			"\t\treadonly childPatterns: {child_patterns_type};"
+		));
+		lines.push(format!(
+			"\t\treadonly transitionMode: {transition_mode_lit};"
+		));
+		lines.push(format!(
+			"\t\treadonly hasServerLoader: {has_server_loader_lit};"
 		));
 		lines.push("\t};".to_owned());
 	}
@@ -378,8 +455,10 @@ pub(crate) fn render_generated_types(
 				let ident = &module_ids[path];
 				let pat_lit =
 					serde_json::to_string(NOT_FOUND_VIEW_PATTERN).expect("pattern serializes");
+				let default_lit =
+					serde_json::to_string(DEFAULT_EXPORT_NAME).expect("default literal serializes");
 				format!(
-					"{{ readonly success: {GEN_CLIENT_LOADER_SUCCESS}<{GEN_SELECT_VIEW}<(typeof {ident})[\"default\"], {pat_lit}>> }}"
+					"{{ readonly success: {GEN_CLIENT_LOADER_SUCCESS}<{GEN_SELECT_VIEW}<(typeof {ident})[{default_lit}], {pat_lit}>> }}"
 				)
 			}
 			None => "{ readonly success: undefined }".to_owned(),
@@ -610,8 +689,8 @@ fn select_reachable_type_declarations<'a>(
 
 fn relative_module_specifier(from_file: &Path, to_file: &Path) -> String {
 	let from_dir = from_file.parent().unwrap_or_else(|| Path::new("."));
-	let from_norm = normalize_lexical(from_dir);
-	let to_norm = normalize_lexical(to_file);
+	let from_norm = crate::config::normalize_lexical_path(from_dir);
+	let to_norm = crate::config::normalize_lexical_path(to_file);
 
 	let from_parts: Vec<Component<'_>> = from_norm.components().collect();
 	let to_parts: Vec<Component<'_>> = to_norm.components().collect();
@@ -635,20 +714,6 @@ fn relative_module_specifier(from_file: &Path, to_file: &Path) -> String {
 	} else {
 		format!("./{joined}")
 	}
-}
-
-fn normalize_lexical(path: &Path) -> PathBuf {
-	let mut out = PathBuf::new();
-	for comp in path.components() {
-		match comp {
-			Component::CurDir => {}
-			Component::ParentDir => {
-				out.pop();
-			}
-			other => out.push(other),
-		}
-	}
-	out
 }
 
 fn validate_client_entry_default_export(entry_path: &Path) -> Result<(), BuildError> {

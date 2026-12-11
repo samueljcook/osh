@@ -3,30 +3,33 @@ import {
 	RegistryContext,
 	scheduleTask,
 } from "@effect/atom-react/RegistryContext";
+import type * as Scope from "effect/Scope";
 import {
 	Component,
 	createContext,
 	useContext,
 	useLayoutEffect,
 	useMemo,
-	type ComponentProps,
-	type ComponentType,
-	type ReactNode,
 } from "react";
+import type { ComponentProps, ComponentType, ReactNode } from "react";
 import {
 	committedFrameAtom,
 	createClientDefinitionWithAdapter,
-	projectAdapterFrame,
 	selectErrorComponents,
 	toBrowserPageError,
-	type CoreOptions,
-	type Frame,
-	type FrameError,
-	type PageError,
-	type RouteEntry,
-	type VormaAdapterHost,
-	type VormaClientDefinition,
 } from "../adapter/index.ts";
+import type {
+	CoreOptions,
+	Frame,
+	FrameError,
+	MountRootTeardown,
+	PageError,
+	RetainResourceFn,
+	RouteEntry,
+	VormaAdapterHost,
+	VormaClientDefinition,
+} from "../adapter/index.ts";
+import { createBrowserHost } from "../browser/index.ts";
 import type { LinkBehaviorProps } from "../engine/adapter-shared/link.ts";
 import type {
 	ViewDeclaredErrorOf,
@@ -46,7 +49,9 @@ export type ReactErrorComponent = ComponentType<{
 export type VormaClientOptions<
 	Services = never,
 	ServicesError = never,
-> = CoreOptions<Services, ServicesError> & {
+> = CoreOptions<Services, ServicesError, HTMLElement> & {
+	/** Optional explicit mount root element; defaults to `#vorma-root` when using the browser host. */
+	readonly rootElement?: HTMLElement;
 	/**
 	 * Vorma calls this once after the first page commits to mount `RootOutlet`
 	 * into `rootElement` and returns the unmount function called on disposal.
@@ -54,7 +59,7 @@ export type VormaClientOptions<
 	readonly renderFn: (args: {
 		readonly RootOutlet: ComponentType;
 		readonly rootElement: HTMLElement;
-	}) => () => void;
+	}) => MountRootTeardown;
 	/** Renders a failure when the parent view has no `childErrorComponent`, and renders a failed boot. */
 	readonly defaultErrorComponent: ComponentType<{
 		readonly error: PageError<ViewDeclaredErrorOf<ViewPattern>>;
@@ -82,8 +87,7 @@ export function useAdapterCtx(): ReactAdapterCtx {
 }
 
 function useCommittedFrame(): Frame | undefined {
-	const coreFrame = useAtomValue(committedFrameAtom);
-	return projectAdapterFrame(coreFrame);
+	return useAtomValue(committedFrameAtom);
 }
 
 type BoundaryCaughtState =
@@ -224,6 +228,8 @@ type RuntimeViewComponent = ComponentType<{
 	readonly input: unknown;
 	readonly serverOutput: unknown;
 	readonly clientOutput: unknown;
+	readonly scope: Scope.Scope;
+	readonly retainResource: RetainResourceFn;
 	readonly Outlet: ComponentType;
 }>;
 
@@ -249,6 +255,8 @@ function MatchedView(props: {
 				input={entry.input}
 				serverOutput={entry.serverOutput}
 				clientOutput={entry.clientOutput}
+				scope={entry.scope}
+				retainResource={entry.retainResource}
 				Outlet={Outlet}
 			/>
 		);
@@ -288,7 +296,7 @@ export function ViewOutlet(props: {
 	const revision = frame?.revision;
 	useLayoutEffect(() => {
 		if (props.positionIndex === 0 && revision !== undefined) {
-			host.markFrameCommitted(revision);
+			host.confirmFrameCommit(revision);
 		}
 	}, [host, props.positionIndex, revision]);
 	if (frame === undefined) {
@@ -328,13 +336,31 @@ export function createVormaClient<Services = never, ServicesError = never>(
 		renderFn,
 		defaultErrorComponent,
 		defaultLinkProps,
+		rootElement,
+		host: providedHost,
+		mountTarget,
 		...coreOptions
 	} = options;
+	const navigationHost =
+		providedHost ??
+		createBrowserHost({
+			...(rootElement === undefined ? {} : { rootElement }),
+			...(coreOptions.loadModuleFn === undefined
+				? {}
+				: { loadModuleFn: coreOptions.loadModuleFn }),
+		});
+	const resolvedMountTarget = mountTarget ?? rootElement;
 	return createClientDefinitionWithAdapter({
-		options: coreOptions,
+		options: {
+			...coreOptions,
+			host: navigationHost,
+			...(resolvedMountTarget === undefined
+				? {}
+				: { mountTarget: resolvedMountTarget }),
+		},
 		scheduleTask,
 		adapter: {
-			mountRoot: ({ rootElement, host }) => {
+			mountRoot: ({ target, host }) => {
 				const adapterCtx: ReactAdapterCtx = {
 					host,
 					defaultErrorComponent:
@@ -350,9 +376,10 @@ export function createVormaClient<Services = never, ServicesError = never>(
 						</RegistryContext.Provider>
 					);
 				}
-				return renderFn({ RootOutlet, rootElement });
+				return renderFn({ RootOutlet, rootElement: target });
 			},
-			commitNotification: "async",
+			awaitCommit: ({ frame, host }) =>
+				host.awaitFrameCommit(frame.revision),
 		},
 	});
 }

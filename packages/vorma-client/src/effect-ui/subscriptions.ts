@@ -1,6 +1,5 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import * as Result from "effect/Result";
@@ -11,15 +10,14 @@ import {
 	reportUnhandledNavError,
 	resolveTargetHref,
 } from "../adapter/index.ts";
-import {
-	clientStateAtom,
-	VormaClient,
-	type ClientEvent,
-	type ClientState,
-	type NavError,
-	type PageTarget,
-	type SyncUrlOptions,
-	type ViewPattern,
+import { clientStateAtom, VormaClient } from "../engine/public-client.ts";
+import type {
+	ClientEvent,
+	ClientState,
+	NavError,
+	PageTarget,
+	SyncUrlOptions,
+	ViewPattern,
 } from "../engine/public-client.ts";
 import type { RawTarget } from "../protocol/generated-types.ts";
 import { EFFECT_UI_CONTRACT } from "./contract.ts";
@@ -137,7 +135,7 @@ export function clientEventsSubscription<Msg>(options: {
 				}),
 			);
 			return () => {
-				Effect.runFork(Fiber.interrupt(fiber));
+				fiber.interruptUnsafe();
 			};
 		},
 	);
@@ -176,6 +174,10 @@ export function urlSyncSubscription<
 	const targetIdentity = Result.isSuccess(resolved)
 		? `href\0${resolved.success}`
 		: `invalid\0${resolved.failure}`;
+	// Keep only `key`, `enabled`, and `targetIdentity` in `deps` so changing sync
+	// options (such as `replace`) never restarts the subscription or overrides an
+	// independent navigation; the next target change starts a fresh subscription
+	// with the updated options.
 	const deps: ReadonlyArray<Subscription.Dep> = [
 		...normalizeDeps(key),
 		enabled,
@@ -220,7 +222,7 @@ export function urlSyncSubscription<
 				),
 			);
 			return () => {
-				Effect.runFork(Fiber.interrupt(fiber));
+				fiber.interruptUnsafe();
 			};
 		},
 	);

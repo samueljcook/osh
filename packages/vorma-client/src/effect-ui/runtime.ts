@@ -18,29 +18,35 @@ import type * as View from "effect/ui/View";
 import {
 	createClientDefinitionWithAdapter,
 	toBrowserPageError,
-	type CoreOptions,
-	type PageError,
-	type RouteEntry,
-	type VormaAdapterHost,
-	type VormaClientDefinition,
 } from "../adapter/index.ts";
-import { VormaClient } from "../engine/public-client.ts";
-import { VormaCommandsLayer, type VormaCommandServices } from "./commands.ts";
+import type {
+	CoreOptions,
+	MountRootTeardown,
+	PageError,
+	RetainResourceFn,
+	RouteEntry,
+	VormaAdapterHost,
+	VormaClientDefinition,
+} from "../adapter/index.ts";
+import { createBrowserHost } from "../browser/index.ts";
+import type { VormaClient } from "../engine/public-client.ts";
+import { VormaCommandsLayer } from "./commands.ts";
+import type { VormaCommandServices } from "./commands.ts";
 import { EFFECT_UI_CONTRACT } from "./contract.ts";
-import {
-	opaqueSchema,
-	type DefaultErrorProps,
-	type DefaultLinkProps,
-	type EffectUiErrorComponent,
-	type EffectUiRuntimeComponent,
+import { opaqueSchema } from "./schemas.ts";
+import type {
+	DefaultErrorProps,
+	DefaultLinkProps,
+	EffectUiErrorComponent,
+	EffectUiRuntimeComponent,
 } from "./schemas.ts";
 import {
 	effectUiAdapterCtxAtom,
 	VormaAdapterCtxShared,
 	VormaCommittedFrameRevision,
 	VormaPositionSlot,
-	type EffectUiAdapterCtx,
 } from "./services.ts";
+import type { EffectUiAdapterCtx } from "./services.ts";
 
 /** Services automatically supplied by `@vorma/client/effect-ui` to every mounted component tree. */
 export type VormaProvidedServices =
@@ -53,7 +59,9 @@ export type VormaProvidedServices =
 export type VormaClientOptions<
 	Services = never,
 	ServicesError = never,
-> = CoreOptions<Services, ServicesError> & {
+> = CoreOptions<Services, ServicesError, HTMLElement> & {
+	/** Optional explicit mount root element; defaults to `#vorma-root` when using the browser host. */
+	readonly rootElement?: HTMLElement;
 	/** Renders a failure when the parent view has no `childErrorComponent`, and renders a failed boot. */
 	readonly defaultErrorComponent: EffectUiErrorComponent<
 		DefaultErrorProps,
@@ -72,6 +80,8 @@ type RuntimeViewProps = {
 	readonly input: unknown;
 	readonly serverOutput: unknown;
 	readonly clientOutput: unknown;
+	readonly scope: Scope.Scope;
+	readonly retainResource: RetainResourceFn;
 };
 
 type PositionRecoveryState =
@@ -111,6 +121,8 @@ function projectViewProps(entry: RouteEntry): RuntimeViewProps {
 		input: entry.input,
 		serverOutput: entry.serverOutput,
 		clientOutput: entry.clientOutput,
+		scope: entry.scope,
+		retainResource: entry.retainResource,
 	};
 	viewPropsByEntry.set(entry, projected);
 	return projected;
@@ -197,7 +209,7 @@ const CommitRevisionMount = Mount.make(
 					const adapterCtx = Option.getOrUndefined(
 						registry.get(effectUiAdapterCtxAtom),
 					);
-					adapterCtx?.host.markFrameCommitted(revision);
+					adapterCtx?.host.confirmFrameCommit(revision);
 				});
 			});
 			return Component.noop;
@@ -337,7 +349,12 @@ const VormaPositionOutlet = Html.component({
 		adapterCtx: VormaAdapterCtxShared,
 		slot: {
 			provider: VormaPositionSlot,
-			select: (_model, props) => props.positionIndex,
+			select: (model, props) => {
+				return {
+					positionIndex: props.positionIndex,
+					trackRevision: model.kind !== "healthy",
+				};
+			},
 			onChange: () => PositionOutletMessage.SlotChanged(),
 		},
 	},
@@ -359,8 +376,14 @@ const VormaPositionOutlet = Html.component({
 				return $.model;
 			},
 			ChildRenderFailed: ({ revision, pattern, cause }) => {
-				if (adapterCtx === undefined || liveRevision !== revision) {
+				if (adapterCtx === undefined) {
 					return $.model;
+				}
+				if (liveRevision !== revision) {
+					return {
+						kind: "healthy",
+						epoch: $.model.epoch + 1,
+					} satisfies PositionRecoveryState;
 				}
 				const nextModel: PositionRecoveryState =
 					$.model.kind === "view-render-failed" &&
@@ -381,8 +404,14 @@ const VormaPositionOutlet = Html.component({
 				);
 			},
 			ErrorComponentFailed: ({ revision, pattern, cause }) => {
-				if (adapterCtx === undefined || liveRevision !== revision) {
+				if (adapterCtx === undefined) {
 					return $.model;
+				}
+				if (liveRevision !== revision) {
+					return {
+						kind: "healthy",
+						epoch: $.model.epoch + 1,
+					} satisfies PositionRecoveryState;
 				}
 				const nextModel: PositionRecoveryState =
 					$.model.kind !== "healthy" &&
@@ -526,10 +555,10 @@ function createEffectUiMountRoot(input: {
 	readonly defaultLinkProps: DefaultLinkProps | undefined;
 	readonly key: string | undefined;
 }): (args: {
-	readonly rootElement: HTMLElement;
+	readonly target: HTMLElement;
 	readonly host: VormaAdapterHost;
-}) => () => void {
-	return ({ rootElement, host }) => {
+}) => MountRootTeardown {
+	return ({ target, host }) => {
 		const initialFrame = host.getFrame();
 		if (initialFrame === undefined) {
 			throw new Error(
@@ -544,38 +573,47 @@ function createEffectUiMountRoot(input: {
 		host.registry.set(effectUiAdapterCtxAtom, Option.some(adapterCtx));
 
 		const mountScope = Scope.makeUnsafe("sequential");
-		const baseServices = Context.add(
-			Context.add(
-				Context.add(host.getServices(), Scope.Scope, mountScope),
-				VormaClient,
-				host.client,
-			),
-			AtomRegistry.AtomRegistry,
-			host.registry,
-		);
-		const commandServices = Effect.runSyncWith(baseServices)(
-			Layer.buildWithScope(
-				Layer.mergeAll(
-					VormaCommandsLayer,
-					ReportRenderFailureCommand.layer,
+		function cleanupMount(): Effect.Effect<void> {
+			return Scope.close(mountScope, Exit.void).pipe(
+				Effect.ensuring(
+					Effect.sync(() => {
+						host.registry.set(
+							effectUiAdapterCtxAtom,
+							Option.none(),
+						);
+					}),
 				),
-				mountScope,
-			),
+			);
+		}
+
+		// `host.getServices()` already includes `VormaClient` and `AtomRegistry`.
+		const baseServices = Context.add(
+			host.getServices(),
+			Scope.Scope,
+			mountScope,
 		);
-		const fullServices = Context.merge(baseServices, commandServices);
-		Effect.runSyncWith(fullServices)(
-			BrowserHost.mountEffect(VormaFrameOutlet, {}, rootElement, {
-				head: false,
-				...(input.key === undefined ? {} : { key: input.key }),
-			}),
-		);
-		return () => {
-			host.registry.set(effectUiAdapterCtxAtom, Option.none());
-			const closing = Scope.closeUnsafe(mountScope, Exit.void);
-			if (closing !== undefined) {
-				Effect.runFork(closing);
-			}
-		};
+		try {
+			const commandServices = Effect.runSyncWith(baseServices)(
+				Layer.buildWithScope(
+					Layer.mergeAll(
+						VormaCommandsLayer,
+						ReportRenderFailureCommand.layer,
+					),
+					mountScope,
+				),
+			);
+			const fullServices = Context.merge(baseServices, commandServices);
+			Effect.runSyncWith(fullServices)(
+				BrowserHost.mountEffect(VormaFrameOutlet, {}, target, {
+					head: false,
+					...(input.key === undefined ? {} : { key: input.key }),
+				}),
+			);
+		} catch (error) {
+			Effect.runCallback(cleanupMount());
+			throw error;
+		}
+		return cleanupMount;
 	};
 }
 
@@ -583,10 +621,32 @@ function createEffectUiMountRoot(input: {
 export function createVormaClient<Services = never, ServicesError = never>(
 	options: VormaClientOptions<Services, ServicesError>,
 ): VormaClientDefinition<Services, ServicesError> {
-	const { defaultErrorComponent, defaultLinkProps, key, ...coreOptions } =
-		options;
+	const {
+		defaultErrorComponent,
+		defaultLinkProps,
+		key,
+		rootElement,
+		host: providedHost,
+		mountTarget,
+		...coreOptions
+	} = options;
+	const navigationHost =
+		providedHost ??
+		createBrowserHost({
+			...(rootElement === undefined ? {} : { rootElement }),
+			...(coreOptions.loadModuleFn === undefined
+				? {}
+				: { loadModuleFn: coreOptions.loadModuleFn }),
+		});
+	const resolvedMountTarget = mountTarget ?? rootElement;
 	return createClientDefinitionWithAdapter({
-		options: coreOptions,
+		options: {
+			...coreOptions,
+			host: navigationHost,
+			...(resolvedMountTarget === undefined
+				? {}
+				: { mountTarget: resolvedMountTarget }),
+		},
 		adapter: {
 			mountRoot: createEffectUiMountRoot({
 				defaultErrorComponent:
@@ -594,7 +654,8 @@ export function createVormaClient<Services = never, ServicesError = never>(
 				defaultLinkProps,
 				key,
 			}),
-			commitNotification: "async",
+			awaitCommit: ({ frame, host }) =>
+				host.awaitFrameCommit(frame.revision),
 		},
 	});
 }

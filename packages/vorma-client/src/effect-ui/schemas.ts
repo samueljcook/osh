@@ -41,7 +41,13 @@ export function opaqueSchema<Value>(): Schema.Codec<Value, unknown> {
 export type ViewProps<
 	Pattern extends ViewPattern = ViewPattern,
 	ClientOutput = undefined,
-> = Omit<GenericViewProps<Pattern, ClientOutput, never>, "Outlet">;
+	HasClientLoader extends boolean = [ClientOutput] extends [undefined]
+		? false
+		: true,
+> = Omit<
+	GenericViewProps<Pattern, ClientOutput, never, HasClientLoader>,
+	"Outlet"
+>;
 
 /** Props received by an Effect UI dedicated not-found view component. */
 export type NotFoundViewProps<ClientOutput = undefined> = Omit<
@@ -74,15 +80,10 @@ export type EffectUiViewComponent<Props, R = unknown> = {
 };
 
 /** Effect UI component accepted as a `childErrorComponent` or `defaultErrorComponent`. */
-export type EffectUiErrorComponent<Props, R = unknown> = {
-	readonly [Component.TypeId]: {
-		readonly _R: (_: never) => R;
-	};
-	/** Underlying Effect UI component definition metadata. */
-	readonly definition: Component.Definition.Any;
-	/** Component initialization function receiving the error props. */
-	readonly init: (props: Props) => unknown;
-};
+export type EffectUiErrorComponent<Props, R = unknown> = EffectUiViewComponent<
+	Props,
+	R
+>;
 
 /** Runtime-erased Effect UI component stored inside a `ViewDef` or adapter context. */
 export type EffectUiRuntimeComponent = Component.Mountable<
@@ -94,19 +95,41 @@ export type EffectUiRuntimeComponent = Component.Mountable<
 
 /**
  * Typed `props` schema helper for an Effect UI route view component.
+ *
  * Pass the route pattern to infer `params`, `input`, and `serverOutput` from
- * `vorma.gen.ts`. When the view defines a `clientLoader`, pass it as the second
- * argument to infer `clientOutput` automatically, or specify `ClientOutput` as
- * an explicit type parameter.
+ * `vorma.gen.ts` (ready output on `"blocking"` routes, `LayerDataState` on
+ * `"immediate"` routes with a server loader, or `undefined` on client-only
+ * routes). When the view defines a `clientLoader`, pass that function as the
+ * second argument to infer `clientOutput` automatically (also wrapped in
+ * `LayerDataState` on `"immediate"` routes), or specify `ClientOutput` as an
+ * explicit type parameter. Every route props object also includes `scope` and
+ * `retainResource`.
  */
+export function viewPropsSchema<
+	const Pattern extends ViewPattern,
+	ClientOutput,
+>(
+	_pattern: Pattern,
+	_clientLoaderFn: ClientLoaderFn<NoInfer<Pattern>, ClientOutput>,
+): Schema.Codec<ViewProps<Pattern, ClientOutput, true>, unknown>;
 export function viewPropsSchema<
 	const Pattern extends ViewPattern,
 	ClientOutput = undefined,
 >(
 	_pattern: Pattern,
-	_clientLoaderFn?: ClientLoaderFn<NoInfer<Pattern>, ClientOutput>,
-): Schema.Codec<ViewProps<Pattern, ClientOutput>, unknown> {
-	return opaqueSchema<ViewProps<Pattern, ClientOutput>>();
+): Schema.Codec<
+	ViewProps<
+		Pattern,
+		ClientOutput,
+		[ClientOutput] extends [undefined] ? false : true
+	>,
+	unknown
+>;
+export function viewPropsSchema(
+	_pattern: ViewPattern,
+	_clientLoaderFn?: ClientLoaderFn<any, any>,
+): Schema.Codec<ViewProps<any, any, any>, unknown> {
+	return opaqueSchema<ViewProps<any, any, any>>();
 }
 
 /** Typed `props` schema helper for an Effect UI dedicated not-found view component. */
@@ -153,12 +176,19 @@ export type ViewOptions<Pattern extends ViewPattern = ViewPattern> = {
 	/** Optional hook invoked before committing a prepared destination page while this view is mounted. */
 	readonly beforePageCommit?: BeforePageCommitFn;
 	/**
-	 * Opts this view position into destination page output retention for up to
-	 * this many milliseconds. Every position in the matched route chain must
-	 * declare `staleTimeMillis` for the page to be retained, using the minimum
-	 * declared duration across the chain.
+	 * Opts this view position into fresh layer retention for up to this many
+	 * milliseconds. Blocking full-destination fast-paths retain a route chain
+	 * when every position declares `staleTimeMillis` (using the minimum across
+	 * the chain); individual layers are retained independently regardless of
+	 * ancestor opt-in.
 	 */
 	readonly staleTimeMillis?: number;
+	/**
+	 * Keeps stale outputs for this view position in the unified route cache for
+	 * up to this many milliseconds after `staleTimeMillis` expires so immediate
+	 * revisits can render stale-while-revalidate data synchronously at `t = 0 ms`.
+	 */
+	readonly retainTimeMillis?: number;
 };
 
 /**

@@ -1,34 +1,31 @@
 import { useAtomValue } from "@effect/atom-react/Hooks";
 import * as Result from "effect/Result";
-import {
-	useEffect,
-	useLayoutEffect,
-	useMemo,
-	useRef,
-	type ComponentProps,
-	type DragEvent,
-	type FocusEvent,
-	type KeyboardEvent,
-	type MouseEvent,
-	type PointerEvent,
-	type ReactElement,
-	type ReactNode,
-	type TouchEvent,
+import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
+import type {
+	ComponentProps,
+	DragEvent,
+	FocusEvent,
+	KeyboardEvent,
+	MouseEvent,
+	PointerEvent,
+	ReactElement,
+	ReactNode,
+	TouchEvent,
 } from "react";
-import {
-	encodeLinkAtomKey,
-	linkSnapshotAtomFamily,
-	type NavOptions,
-} from "../adapter/index.ts";
+import { linkSnapshotAtomFamily, makeLinkAtomKey } from "../adapter/index.ts";
 import {
 	computeLinkStateAttrsFromSnapshot,
 	createLinkInteraction,
-	type LinkBehavior,
-	type LinkBehaviorProps,
-	type LinkClickFacts,
-	type LinkPointerDownFacts,
+	pickDefinedNavOptions,
+} from "../engine/adapter-shared/link.ts";
+import type {
+	LinkBehavior,
+	LinkBehaviorProps,
+	LinkClickFacts,
+	LinkPointerDownFacts,
 } from "../engine/adapter-shared/link.ts";
 import type { NavTarget } from "../engine/public-client.ts";
+import { DOCUMENT_PROTOCOL } from "../protocol/contract.ts";
 import type { RawTarget } from "../protocol/generated-types.ts";
 import { useAdapterCtx } from "./runtime.tsx";
 
@@ -42,36 +39,6 @@ type AnchorProps = LinkBehaviorProps &
 export type LinkProps = NavTarget & AnchorProps;
 
 type RuntimeLinkProps = RawTarget & AnchorProps;
-
-function pickDefinedNavOptions(input: {
-	readonly replace?: boolean | undefined;
-	readonly scrollToTop?: boolean | undefined;
-	readonly scrollToHash?: boolean | undefined;
-	readonly historyState?: unknown;
-	readonly skipWorkIndicator?: boolean | undefined;
-	readonly forceServerPreparation?: boolean | undefined;
-}): NavOptions {
-	const navOptions: Record<string, unknown> = {};
-	if (input.replace !== undefined) {
-		navOptions["replace"] = input.replace;
-	}
-	if (input.scrollToTop !== undefined) {
-		navOptions["scrollToTop"] = input.scrollToTop;
-	}
-	if (input.scrollToHash !== undefined) {
-		navOptions["scrollToHash"] = input.scrollToHash;
-	}
-	if (input.historyState !== undefined) {
-		navOptions["historyState"] = input.historyState;
-	}
-	if (input.skipWorkIndicator !== undefined) {
-		navOptions["skipWorkIndicator"] = input.skipWorkIndicator;
-	}
-	if (input.forceServerPreparation !== undefined) {
-		navOptions["forceServerPreparation"] = input.forceServerPreparation;
-	}
-	return navOptions as NavOptions;
-}
 
 /**
  * React navigation link backed by Vorma's client router and per-link
@@ -109,7 +76,7 @@ export function Link(props: LinkProps): ReactElement {
 		onTouchStart,
 		onPointerCancel,
 		onTouchCancel,
-		"aria-current": ariaCurrent,
+		[DOCUMENT_PROTOCOL.attrs.ariaCurrent]: ariaCurrent,
 		...restAnchorProps
 	} = { ...defaultLinkProps, ...props } as RuntimeLinkProps;
 
@@ -126,7 +93,7 @@ export function Link(props: LinkProps): ReactElement {
 		? resolved.failure.msg
 		: undefined;
 
-	const linkKey = encodeLinkAtomKey({
+	const linkKey = makeLinkAtomKey({
 		href,
 		targetPattern: pattern,
 		rules: linkStateRules,

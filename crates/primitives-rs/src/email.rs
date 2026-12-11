@@ -3,7 +3,8 @@
 //!
 //! [`normalize_email`] trims surrounding whitespace, parses one mailbox (with an optional
 //! display name), lowercases its ASCII local part, and converts its domain to lowercase IDNA
-//! ASCII. The returned mailbox preserves the trimmed input for delivery and display.
+//! ASCII. The mail transport must accept the trimmed mailbox as entered. It limits the entered
+//! domain to 254 UTF-8 bytes. The returned mailbox preserves that spelling for delivery and display.
 //! Only a domain-separated hedged 128-byte `SHA-512 || SHA3-512` digest of the
 //! normalized address is exposed as its identity.
 //! Display names do not contribute to the normalized identity. Local parts must contain
@@ -301,16 +302,9 @@ pub fn normalize_email_with_identity<I>(
 		return Err(InvalidEmail);
 	}
 	let domain_owned = idna::domain_to_ascii_strict(original_domain).map_err(|_| InvalidEmail)?;
-	let last_label_numeric = domain_owned.rsplit('.').next().is_some_and(|label| {
-		!label.is_empty()
-			&& (label.bytes().all(|byte| byte.is_ascii_digit())
-				|| label
-					.strip_prefix("0x")
-					.is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit())))
-	});
 	if !domain_owned.contains('.')
 		|| domain_owned.ends_with('.')
-		|| last_label_numeric
+		|| crate::has_numeric_final_label(&domain_owned)
 		|| original_local.len() + 1 + domain_owned.len() > 254
 	{
 		return Err(InvalidEmail);

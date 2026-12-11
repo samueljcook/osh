@@ -10,7 +10,8 @@ export default createView({
 				<h1>{props.serverOutput.title}</h1>
 				<nav>
 					<Link pattern="/">Home</Link>{" "}
-					<Link pattern="/about">About</Link>
+					<Link pattern="/about">About</Link>{" "}
+					<Link pattern="/workspace">Workspace</Link>
 				</nav>
 				<RenderCounter />
 				<props.Outlet />

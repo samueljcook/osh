@@ -37,7 +37,6 @@ impl std::error::Error for SignatureError {
 	}
 }
 
-#[cfg(feature = "signatures")]
 pub(crate) fn check_context(input: SignatureMsg<'_>) -> Result<(), SignatureError> {
 	if input.context.len() > 255 {
 		Err(SignatureError::InvalidInput)
@@ -49,9 +48,7 @@ pub(crate) fn check_context(input: SignatureMsg<'_>) -> Result<(), SignatureErro
 // The supported backend RNG constructors consume exactly the supplied seed or
 // randomizer bytes. Exhaustion indicates a backend-contract violation. This
 // adapter performs no expansion and retains no copy of the secret material.
-#[cfg(feature = "signatures")]
 pub(crate) struct FixedRandomness<'a>(pub &'a [u8]);
-#[cfg(feature = "signatures")]
 impl rand_core::TryRng for FixedRandomness<'_> {
 	type Error = std::convert::Infallible;
 	fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
@@ -71,5 +68,4 @@ impl rand_core::TryRng for FixedRandomness<'_> {
 		Ok(())
 	}
 }
-#[cfg(feature = "signatures")]
 impl rand_core::TryCryptoRng for FixedRandomness<'_> {}

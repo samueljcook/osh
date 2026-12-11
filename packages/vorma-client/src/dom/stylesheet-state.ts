@@ -1,26 +1,13 @@
-import type * as Deferred from "effect/Deferred";
-
-export type StylesheetHold = {
-	count: number;
-};
-
 export type PreparationState =
 	| {
 			readonly kind: "loading";
-			/** Active scope holds keeping this prepared stylesheet in the document. */
-			readonly hold: StylesheetHold;
 			/** The style preload that gives the stylesheet's request its priority. */
 			readonly priorityPreload: HTMLLinkElement;
 			/** Removes the stylesheet link's `load` and `error` listeners. */
 			readonly removeListenersFn: () => void;
-			/** Completes when the stylesheet loads, fails, or loses its last hold. */
-			readonly settled: Deferred.Deferred<void>;
 	  }
 	/** The stylesheet loaded, and it does not apply. */
-	| {
-			readonly kind: "loaded";
-			readonly hold: StylesheetHold;
-	  }
+	| { readonly kind: "loaded" }
 	/** The stylesheet failed to load, and its link left the document. */
 	| { readonly kind: "failed" }
 	| { readonly kind: "applied" }
@@ -35,9 +22,7 @@ export function transitionStylesheet(
 ): PreparationState {
 	switch (event) {
 		case "load":
-			return state.kind === "loading"
-				? { kind: "loaded", hold: state.hold }
-				: state;
+			return state.kind === "loading" ? { kind: "loaded" } : state;
 		case "error":
 			return state.kind === "loading" ? { kind: "failed" } : state;
 		case "release":

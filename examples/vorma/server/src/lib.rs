@@ -1,17 +1,18 @@
 //! Route and endpoint declarations shared by the React and Effect UI
 //! Vorma examples and linked directly into `vorma-renderer-example-build`.
 
-use http::header;
 use serde::{Deserialize, Serialize};
 use vorma::{
-	ApiEndpoint, ApiEndpointCtx, ApiEndpointResult, App, Continue, HeadEl, NoDeclaredError,
-	PageRequestMode, Render, RequestMatch, RequestRejected, Respond, TaskMiddleware,
-	TaskMiddlewareCtx, TerminalOutcome, TsGen, ViewLoader, ViewLoaderCtx,
+	ApiEndpoint, ApiEndpointCtx, ApiEndpointResult, App, HeadEl, NoDeclaredError, Render, Respond,
+	TerminalOutcome, TsGen, ViewLoader, ViewLoaderCtx,
 };
 
 vorma::view_pattern!(pub struct RootParams = "/");
 vorma::view_pattern!(pub struct HomeParams = "/_index");
 vorma::view_pattern!(pub struct AboutParams = "/about");
+vorma::view_pattern!(pub struct WorkspaceParams = "/workspace");
+vorma::view_pattern!(pub struct WorkspaceSectionParams = "/workspace/:section");
+vorma::view_pattern!(pub struct WorkspaceNotesParams = "/workspace/notes");
 vorma::api_pattern!(pub struct PingParams = "/api/ping");
 vorma::api_pattern!(pub struct NoteParams = "/api/note");
 
@@ -19,6 +20,19 @@ vorma::api_pattern!(pub struct NoteParams = "/api/note");
 #[derive(Serialize, TsGen)]
 pub struct RootOutput {
 	pub title: String,
+}
+
+/// Server output for the blocking workspace shell layout (`/workspace`).
+#[derive(Serialize, TsGen)]
+pub struct WorkspaceShellOutput {
+	pub workspace_name: String,
+}
+
+/// Server output for an immediate workspace section route (`/workspace/:section`).
+#[derive(Serialize, TsGen)]
+pub struct WorkspaceSectionOutput {
+	pub section: String,
+	pub summary: String,
 }
 
 /// Server output for `GET /api/ping`.
@@ -37,24 +51,6 @@ pub struct NoteInput {
 #[derive(Serialize, TsGen)]
 pub struct NoteOutput {
 	pub saved: String,
-}
-
-async fn apply_page_csp(
-	ctx: TaskMiddlewareCtx<()>,
-) -> Result<Continue, TerminalOutcome<RequestRejected>> {
-	if matches!(
-		ctx.request_match,
-		RequestMatch::Page {
-			mode: PageRequestMode::Document,
-			..
-		}
-	) {
-		return Ok(Continue::new().set_header(
-			header::CONTENT_SECURITY_POLICY,
-			ctx.csp_sources.strict_policy(),
-		));
-	}
-	Ok(Continue::new())
 }
 
 async fn load_root(
@@ -84,6 +80,29 @@ async fn load_home(
 	))
 }
 
+async fn load_workspace(
+	_ctx: ViewLoaderCtx<(), WorkspaceParams, ()>,
+) -> Result<Render<WorkspaceShellOutput>, TerminalOutcome<NoDeclaredError>> {
+	Ok(Render::new(WorkspaceShellOutput {
+		workspace_name: "Workspace".to_owned(),
+	})
+	.add_head_el(HeadEl::title("Workspace — Vorma renderer example")))
+}
+
+async fn load_workspace_section(
+	ctx: ViewLoaderCtx<(), WorkspaceSectionParams, ()>,
+) -> Result<Render<WorkspaceSectionOutput>, TerminalOutcome<NoDeclaredError>> {
+	let section = ctx.params.section;
+	let summary = format!("Live server summary for section {section}.");
+	Ok(Render::new(WorkspaceSectionOutput {
+		section: section.clone(),
+		summary,
+	})
+	.add_head_el(HeadEl::title(format!(
+		"{section} — Workspace — Vorma renderer example"
+	))))
+}
+
 async fn handle_ping(
 	_ctx: ApiEndpointCtx<(), PingParams, ()>,
 ) -> Result<ApiEndpointResult<PingOutput>, TerminalOutcome<NoDeclaredError>> {
@@ -106,13 +125,23 @@ async fn handle_note(
 pub fn declare_app() -> App<()> {
 	App::builder("dist")
 		.max_request_body_size(64 * 1024)
-		.middleware(TaskMiddleware::new(apply_page_csp))
 		.endpoint(ApiEndpoint::get_query(handle_ping))
 		.endpoint(ApiEndpoint::post_mutation(handle_note))
 		.views([
 			ViewLoader::new(load_root).set_client_view("client/views/root.tsx"),
 			ViewLoader::new(load_home).set_client_view("client/views/home.tsx"),
 			ViewLoader::client_only::<AboutParams>("client/views/about.tsx"),
+			ViewLoader::new(load_workspace).set_client_view("client/views/workspace.tsx"),
+			ViewLoader::new(load_workspace_section)
+				.immediate()
+				.set_client_view("client/views/workspace-section.tsx"),
+			ViewLoader::client_only::<WorkspaceNotesParams>("client/views/workspace-notes.tsx")
+				.immediate(),
 		])
+		.immediate_pack(
+			"workspace",
+			"/workspace",
+			["/workspace/:section", "/workspace/notes"],
+		)
 		.build()
 }

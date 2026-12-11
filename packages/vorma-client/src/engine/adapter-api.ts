@@ -9,32 +9,33 @@ import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import type * as Scope from "effect/Scope";
 import {
 	applicationContextsAtom,
-	committedFrameAtom,
-	encodeLinkAtomKey,
+	coreCommittedFrameAtom,
 	linkSnapshotAtomFamily,
-	type LinkAtomSnapshot,
+	makeLinkAtomKey,
 } from "./atoms.ts";
+import type { LinkAtomKey, LinkAtomSnapshot } from "./atoms.ts";
 import { createClientCtx, createManagedClientFromCtx } from "./client.ts";
-import { markFrameCommitted as commitRenderedFrame } from "./commit.ts";
+import {
+	awaitFrameCommit as awaitRenderedFrameCommit,
+	confirmFrameCommit as confirmRenderedFrameCommit,
+} from "./commit.ts";
 import { VormaClient, VormaInternalCtx } from "./coordinator.ts";
 import type {
 	Frame as CoreFrame,
 	FrameError,
 	RouteEntry as CoreRouteEntry,
 } from "./core-state.ts";
-import type { ClientCtx, RendererBinding } from "./ctx.ts";
-import type { ClientBootError } from "./errors.ts";
+import type {
+	ClientCtx,
+	FrameCommitAck,
+	MountRootTeardown,
+	RendererBinding,
+} from "./ctx.ts";
+import { ClientBootError } from "./errors.ts";
 import { reportFailure, reportUnhandledNavError } from "./events.ts";
-import {
-	createLinkIntent as createInternalLinkIntent,
-	type LinkIntent,
-} from "./link-intent.ts";
-import {
-	computeLinkState,
-	computeLinkStateWithCurrentPage,
-	selectLinkStateFacts,
-	type LinkStateFacts,
-} from "./link-state.ts";
+import type { NavigationHost } from "./host.ts";
+import { createLinkIntent as createInternalLinkIntent } from "./link-intent.ts";
+import type { LinkIntent } from "./link-intent.ts";
 import { toBrowserPageError } from "./page-error.ts";
 import { getCoreState, updateState } from "./state.ts";
 import { checkNavigableHref, resolveTargetHref } from "./targets.ts";
@@ -43,20 +44,21 @@ import type {
 	VormaClientDefinition,
 	VormaClientService,
 } from "./types.ts";
-import {
-	brandRendererNeutralView,
-	checkRendererNeutralView,
-	type RendererNeutralViewDef,
-} from "./views.ts";
+import { brandRendererNeutralView } from "./views.ts";
+import type { RendererNeutralViewDef, RetainResourceFn } from "./views.ts";
 
-export type { RendererBinding } from "./ctx.ts";
+export type {
+	FrameCommitAck,
+	MountRootTeardown,
+	RendererBinding,
+} from "./ctx.ts";
 export type { FrameError };
 export { reportUnhandledNavError, toBrowserPageError };
 export type { LinkIntent };
 export {
-	committedFrameAtom,
-	encodeLinkAtomKey,
 	linkSnapshotAtomFamily,
+	makeLinkAtomKey,
+	type LinkAtomKey,
 	type LinkAtomSnapshot,
 };
 
@@ -76,6 +78,10 @@ export type RouteEntry = {
 	readonly serverOutput: unknown;
 	/** Undefined when the view has no client loader or its loader failed or did not run. */
 	readonly clientOutput: unknown;
+	/** Route-scoped Effect `Scope` owned by this mounted layer; closes after unmount. */
+	readonly scope: Scope.Scope;
+	/** Ref-counted keyed resource helper shared between `clientLoader` and this mounted layer. */
+	readonly retainResource: RetainResourceFn;
 };
 
 /** Committed page snapshot projected for renderer adapters. */
@@ -98,20 +104,22 @@ function projectAdapterEntry(entry: CoreRouteEntry): RouteEntry {
 	if (cached !== undefined) {
 		return cached;
 	}
+	const { match } = entry;
 	const projected: RouteEntry = {
-		pattern: entry.pattern,
-		params: entry.params,
-		splatValues: entry.splatValues,
-		input: entry.input,
+		pattern: match.pattern,
+		params: match.params,
+		splatValues: match.splatValues,
+		input: match.input,
 		view: entry.view,
-		serverOutput: entry.serverOutput,
-		clientOutput: entry.clientOutput,
+		serverOutput: match.serverOutput,
+		clientOutput: match.clientOutput,
+		scope: entry.layerResources.scope,
+		retainResource: entry.layerResources.retainResource,
 	};
 	projectedEntries.set(entry, projected);
 	return projected;
 }
 
-/** Projects a core frame into the stable adapter-facing `Frame` snapshot, returning `undefined` before first commit. */
 export function projectAdapterFrame(
 	frame: CoreFrame | undefined,
 ): Frame | undefined {
@@ -131,6 +139,11 @@ export function projectAdapterFrame(
 	projectedFrames.set(frame, projected);
 	return projected;
 }
+
+/** Committed frame atom already projected to the public renderer-adapter `Frame` snapshot. */
+export const committedFrameAtom: Atom.Atom<Frame | undefined> = Atom.readable(
+	(get) => projectAdapterFrame(get(coreCommittedFrameAtom)),
+);
 
 /**
  * A position's error components: the component that renders a failure at the
@@ -162,14 +175,8 @@ export function selectErrorComponents<ErrorComponent>(input: {
 			};
 }
 
-export {
-	computeLinkState,
-	computeLinkStateWithCurrentPage,
-	selectLinkStateFacts,
-	type LinkStateFacts,
-};
 export { checkNavigableHref, resolveTargetHref };
-export { brandRendererNeutralView, checkRendererNeutralView };
+export { brandRendererNeutralView };
 
 /** Bridge passed by `@vorma/client` to a renderer adapter. */
 export type VormaAdapterHost = {
@@ -178,7 +185,11 @@ export type VormaAdapterHost = {
 	/** The scoped `AtomRegistry` owned by this adapter host. */
 	readonly registry: AtomRegistry.AtomRegistry;
 	/** Assembled Effect services for this mounted client (`VormaClient | AtomRegistry | Services`). */
-	readonly getServices: () => Context.Context<never>;
+	readonly getServices: () => Context.Context<
+		VormaClient | AtomRegistry.AtomRegistry
+	>;
+	/** Returns the active host base URL used to resolve relative link hrefs. */
+	readonly getBaseHref: () => string;
 	/** Returns the latest projected committed `Frame`, or `undefined` before first commit. */
 	readonly getFrame: () => Frame | undefined;
 	/** Subscribes to projected committed `Frame` updates and returns an unsubscribe function. */
@@ -187,10 +198,17 @@ export type VormaAdapterHost = {
 	) => () => void;
 	/**
 	 * Signals that the renderer has committed `revision` to the screen and
-	 * unmounted departing views. Releases outgoing client output resources and
-	 * applies scroll and focus for `revision`.
+	 * unmounted departing views. Settles pending commit acknowledgments up to
+	 * `revision` (releasing departing output scopes) and applies scroll and
+	 * focus for `revision`.
 	 */
-	readonly markFrameCommitted: (revision: number) => void;
+	readonly confirmFrameCommit: (revision: number) => void;
+	/**
+	 * Returns an Effect that completes once `confirmFrameCommit` has been
+	 * called for `revision` (or a newer revision). Asynchronous adapters return
+	 * this from `RendererAdapter.awaitCommit`.
+	 */
+	readonly awaitFrameCommit: (revision: number) => Effect.Effect<void>;
 	/** Reports an uncaught render failure at `positionIndex` for `revision` into client error state. */
 	readonly reportRenderFailure: (input: {
 		readonly revision: number;
@@ -206,25 +224,28 @@ export type VormaAdapterHost = {
 	}) => LinkIntent;
 };
 
-/** Public browser adapter contract for React, Effect UI, and custom renderers. */
-export type RendererAdapter = {
-	/** Mounts the adapter's root view into `rootElement` using `host` and returns the unmount function. */
+/** Platform-neutral renderer adapter contract for React, Effect UI, native, and custom renderers. */
+export type RendererAdapter<MountTarget = unknown> = {
+	/**
+	 * Mounts the adapter's root view onto `target` using `host` and returns a
+	 * teardown function that may complete synchronously or asynchronously
+	 * (`void | Promise<void> | Effect.Effect<void>`).
+	 */
 	readonly mountRoot: (input: {
-		readonly rootElement: HTMLElement;
+		readonly target: MountTarget;
 		readonly host: VormaAdapterHost;
-	}) => () => void;
+	}) => MountRootTeardown;
 	/**
-	 * Optional synchronous or asynchronous frame presentation bridge.
-	 * Asynchronous renderers (such as React or Effect UI) omit `presentFrame`
-	 * and call `host.markFrameCommitted(revision)` after presenting.
+	 * Optional commit confirmation hook called right after `committedFrameAtom`
+	 * updates to `frame`. Return `void` (or omit) for synchronous confirmation,
+	 * or return a `Promise<void>` / `Effect.Effect<void>` (for example,
+	 * `host.awaitFrameCommit(frame.revision)`) to hold departing output scopes
+	 * open until departing views finish unmounting.
 	 */
-	readonly presentFrame?: (apply: () => void) => void;
-	/**
-	 * Declares whether the renderer calls `host.markFrameCommitted(revision)`
-	 * asynchronously after `presentFrame` returns so departing output resources
-	 * remain held until departing views unmount.
-	 */
-	readonly commitNotification?: "sync" | "async";
+	readonly awaitCommit?: (input: {
+		readonly frame: Frame;
+		readonly host: VormaAdapterHost;
+	}) => FrameCommitAck;
 };
 
 function reportRenderFailureOnCtx(
@@ -269,19 +290,20 @@ function reportRenderFailureOnCtx(
 export function createAdapterHost(
 	ctx: ClientCtx,
 	client: VormaClientService,
-	getServices: () => Context.Context<never>,
+	getServices: () => Context.Context<VormaClient | AtomRegistry.AtomRegistry>,
 ): VormaAdapterHost {
 	return {
 		client,
 		registry: ctx.registry,
 		getServices,
-		getFrame: () => projectAdapterFrame(getCoreState(ctx).frame),
+		getBaseHref: () => ctx.host.getCurrentHref(),
+		getFrame: () => ctx.registry.get(committedFrameAtom),
 		subscribeToFrame: (listener) => {
-			return ctx.registry.subscribe(committedFrameAtom, (frame) => {
-				listener(projectAdapterFrame(frame));
-			});
+			return ctx.registry.subscribe(committedFrameAtom, listener);
 		},
-		markFrameCommitted: (revision) => commitRenderedFrame(ctx, revision),
+		confirmFrameCommit: (revision) =>
+			confirmRenderedFrameCommit(ctx, revision),
+		awaitFrameCommit: (revision) => awaitRenderedFrameCommit(ctx, revision),
 		reportRenderFailure: (input) => reportRenderFailureOnCtx(ctx, input),
 		reportLinkFailure: (cause) => reportFailure(ctx, "link", cause),
 		createLinkIntent: ({ getHref }) =>
@@ -289,46 +311,53 @@ export function createAdapterHost(
 	};
 }
 
-/** Options passed to `createAdapterClientDefinition` by a renderer adapter. */
+/** Options passed to `createClientDefinitionWithAdapter` by a renderer adapter. */
 export type AdapterDefinitionOptions<
 	Services = never,
 	ServicesError = never,
+	MountTarget = unknown,
 > = {
-	/** Core client options supplied by the application. */
-	readonly options: CoreOptions<Services, ServicesError>;
+	/** Core client options supplied by the application (including `host`). */
+	readonly options: CoreOptions<Services, ServicesError, MountTarget> & {
+		readonly host: NavigationHost<MountTarget>;
+	};
 	/** Renderer adapter implementation bound to this client definition. */
-	readonly adapter: RendererAdapter;
+	readonly adapter: RendererAdapter<MountTarget>;
 	/** Optional task scheduler for `AtomRegistry.make` (e.g., `@effect/atom-react`'s `scheduleTask`). */
 	readonly scheduleTask?: ((f: () => void) => () => void) | undefined;
-	/**
-	 * Optional hook that extends the assembled Effect `Context` with
-	 * adapter-specific services before boot begins.
-	 */
-	readonly extendServices?: (input: {
-		readonly client: VormaClientService;
-		readonly registry: AtomRegistry.AtomRegistry;
-		readonly services: Context.Context<never>;
-	}) => Context.Context<never>;
 };
 
 /**
  * Creates an inert `VormaClientDefinition` (`{ layer, boot }`) bound to a
- * renderer adapter. Acquiring `layer` or `boot` inside an Effect `Scope` builds
- * `options.services` sharing `Atom.runtime.memoMap`, boots the client, mounts
- * the renderer, forks `options.browserProgram`, and tears everything down in
- * strict reverse order when the `Scope` closes.
+ * renderer adapter and `NavigationHost`. Acquiring `layer` or `boot` inside an
+ * Effect `Scope` builds `options.services` sharing `Atom.runtime.memoMap`,
+ * boots the client, mounts the renderer, forks `options.browserProgram`, and
+ * tears everything down in strict reverse order (awaiting async unmount
+ * teardown) when the `Scope` closes.
  */
 export function createClientDefinitionWithAdapter<
 	Services = never,
 	ServicesError = never,
+	MountTarget = unknown,
 >(
-	input: AdapterDefinitionOptions<Services, ServicesError>,
+	input: AdapterDefinitionOptions<Services, ServicesError, MountTarget>,
 ): VormaClientDefinition<Services, ServicesError> {
 	const acquireContext: Effect.Effect<
 		Context.Context<VormaClient | AtomRegistry.AtomRegistry | Services>,
 		ClientBootError | ServicesError,
 		Scope.Scope
 	> = Effect.gen(function* () {
+		const navigationHost = input.options.host;
+		if (navigationHost === undefined) {
+			return yield* Effect.fail(
+				new ClientBootError({
+					msg: "A NavigationHost is required to boot a Vorma client.",
+					cause: new Error(
+						"Missing NavigationHost in CoreOptions.host.",
+					),
+				}),
+			);
+		}
 		const outerScope = yield* Effect.scope;
 		const ambientContext = yield* Effect.context<never>();
 		const clock =
@@ -339,13 +368,18 @@ export function createClientDefinitionWithAdapter<
 				: { scheduleTask: input.scheduleTask },
 		);
 
-		let bootStatus: "booting" | "ready" | "failed" = "booting";
+		let ctx: ClientCtx | undefined;
 
 		// Registered first so LIFO finalization disposes the AtomRegistry LAST,
 		// after the renderer unmounts, output scopes close, and app services finish.
+		// Only a rendered `boot-failed` screen retains the registry so the error
+		// boundary remains mounted; interruptions, defects, and normal closes dispose it.
 		yield* Effect.addFinalizer(() => {
 			return Effect.sync(() => {
-				if (bootStatus === "failed") {
+				if (
+					ctx !== undefined &&
+					getCoreState(ctx).lifecycle === "boot-failed"
+				) {
 					return;
 				}
 				registry.set(applicationContextsAtom, Option.none());
@@ -356,38 +390,48 @@ export function createClientDefinitionWithAdapter<
 		let host: VormaAdapterHost | undefined;
 		let effectiveServices: Context.Context<never> = ambientContext;
 
-		const renderer: RendererBinding = {
-			mountRoot: (rootElement) => {
+		const awaitCommitFn = input.adapter.awaitCommit;
+		const renderer: RendererBinding<MountTarget> = {
+			mountRoot: (target) => {
 				if (host === undefined) {
 					throw new Error(
 						"Adapter host was not initialized before mount.",
 					);
 				}
-				return input.adapter.mountRoot({ rootElement, host });
+				return input.adapter.mountRoot({ target, host });
 			},
-			...(input.adapter.presentFrame === undefined
+			...(awaitCommitFn === undefined
 				? {}
-				: { presentFrame: input.adapter.presentFrame }),
-			...(input.adapter.commitNotification === undefined
-				? {}
-				: { commitNotification: input.adapter.commitNotification }),
+				: {
+						awaitCommit: (coreFrame) => {
+							if (host === undefined) {
+								throw new Error(
+									"Adapter host was not initialized before commit.",
+								);
+							}
+							const projected = projectAdapterFrame(coreFrame)!;
+							return awaitCommitFn({ frame: projected, host });
+						},
+					}),
 		};
 
-		const ctx = createClientCtx({
+		ctx = createClientCtx({
+			host: navigationHost,
 			registry,
 			getServices: () => effectiveServices,
 			options: input.options,
 			renderer,
 			clock,
 		});
-		const managed = createManagedClientFromCtx(ctx);
+		const activeCtx = ctx;
+		const managed = createManagedClientFromCtx(activeCtx);
 
 		const coreServices = Context.add(
 			Context.add(
 				Context.add(
 					Context.add(ambientContext, VormaClient, managed.client),
 					VormaInternalCtx,
-					ctx,
+					activeCtx,
 				),
 				AtomRegistry.AtomRegistry,
 				registry,
@@ -408,9 +452,7 @@ export function createClientDefinitionWithAdapter<
 						Effect.provide(coreServices),
 						Effect.onExit((exit) => {
 							return exit._tag === "Failure"
-								? Effect.sync(() => {
-										managed.dispose();
-									})
+								? managed.disposeEffect()
 								: Effect.void;
 						}),
 					);
@@ -427,7 +469,7 @@ export function createClientDefinitionWithAdapter<
 		effectiveServices = Context.add(
 			effectiveServices,
 			VormaInternalCtx,
-			ctx,
+			activeCtx,
 		);
 		effectiveServices = Context.add(
 			effectiveServices,
@@ -435,41 +477,29 @@ export function createClientDefinitionWithAdapter<
 			registry,
 		);
 		effectiveServices = Context.add(effectiveServices, Clock.Clock, clock);
-		if (input.extendServices !== undefined) {
-			effectiveServices = input.extendServices({
-				client: managed.client,
-				registry,
-				services: effectiveServices,
-			});
-		}
 
-		host = createAdapterHost(ctx, managed.client, () => effectiveServices);
+		host = createAdapterHost(activeCtx, managed.client, () => {
+			return effectiveServices as Context.Context<
+				VormaClient | AtomRegistry.AtomRegistry
+			>;
+		});
 		registry.set(applicationContextsAtom, Option.some(effectiveServices));
 
 		// Registered after `options.services` so LIFO finalization unmounts the
-		// renderer and closes clientLoader output scopes BEFORE app services close.
+		// renderer (awaiting async unmount teardown) and closes clientLoader
+		// output scopes BEFORE app services close.
 		yield* Effect.addFinalizer(() => {
-			return Effect.sync(() => {
-				if (bootStatus === "failed") {
+			return Effect.suspend(() => {
+				if (getCoreState(activeCtx).lifecycle === "boot-failed") {
 					// Preserve the rendered boot failure screen; `bootClient` already
 					// closed client resources with `{ unmount: false }`.
-					return;
+					return Effect.void;
 				}
-				managed.dispose();
+				return managed.disposeEffect();
 			});
 		});
 
-		yield* managed.boot().pipe(
-			Effect.onExit((exit) => {
-				return Effect.sync(() => {
-					if (exit._tag === "Success") {
-						bootStatus = "ready";
-					} else if (bootStatus === "booting") {
-						bootStatus = "failed";
-					}
-				});
-			}),
-		);
+		yield* managed.boot();
 
 		const assembledContext = effectiveServices as Context.Context<
 			VormaClient | AtomRegistry.AtomRegistry | Services
@@ -485,7 +515,7 @@ export function createClientDefinitionWithAdapter<
 							? Effect.void
 							: Effect.sync(() => {
 									reportFailure(
-										ctx,
+										activeCtx,
 										"listener",
 										Cause.squash(cause),
 									);

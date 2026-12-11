@@ -2,23 +2,35 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::anyhow;
+use cssparser::{ParseErrorKind, Parser as CssParser, ParserInput, Token as CssParserToken};
 use lightningcss::bundler::{Bundler as CssBundler, FileProvider};
 use lightningcss::css_modules;
 use lightningcss::properties::custom::{Function as CssFunction, Token as CssToken, TokenOrValue};
-use lightningcss::stylesheet::{MinifyOptions, ParserOptions, PrinterOptions};
+use lightningcss::rules::{CssRule, CssRuleList};
+use lightningcss::selector::{
+	Component as CssSelectorComponent, Selector as CssSelector, SelectorList as CssSelectorList,
+};
+use lightningcss::stylesheet::{MinifyOptions, ParserOptions, PrinterOptions, StyleSheet};
 use lightningcss::values::image::Image as CssImage;
+use lightningcss::values::syntax::ParsedComponent;
 use lightningcss::values::url::Url as CssUrl;
 use lightningcss::visit_types;
 use lightningcss::visitor::{Visit, VisitTypes, Visitor};
+use oxc_ast::ast::{
+	BindingPattern, ChainElement, Expression, ImportDeclarationSpecifier, PropertyKey, Statement,
+	UnaryOperator,
+};
 use oxc_ast_visit::Visit as VisitJs;
 use rolldown_common::{ModuleType, side_effects::HookSideEffects};
 use rolldown_plugin::{
-	HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput,
-	HookResolveIdReturn, HookUsage, Plugin, PluginContext, SharedLoadPluginContext,
+	HookLoadArgs, HookLoadOutput, HookLoadReturn, HookNoopReturn, HookResolveIdArgs,
+	HookResolveIdOutput, HookResolveIdReturn, HookTransformAstArgs, HookTransformAstReturn,
+	HookUsage, Plugin, PluginContext, PluginHookMeta, PluginOrder, SharedLoadPluginContext,
 };
 
 use crate::contract::{
@@ -36,7 +48,36 @@ mod lazy;
 struct BundledCss {
 	code: String,
 	exports: BTreeMap<String, String>,
+	css_module_exports: Option<css_modules::CssModuleExports>,
 	sources: BTreeSet<PathBuf>,
+}
+
+/// Stored pre-pruning CSS Module compilation result for post-parse pruning.
+#[derive(Clone, Debug)]
+struct CompiledCssModule {
+	source_path: PathBuf,
+	code: String,
+	exports: css_modules::CssModuleExports,
+	minify: bool,
+}
+
+/// Statically observed usage of one imported CSS Module specifier inside a JS/TS module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CssModuleSpecifierUsage {
+	/// Every reference accessed only statically known export names.
+	Static(BTreeSet<String>),
+	/// At least one reference escaped or used dynamic property access; keep all classes.
+	Opaque,
+}
+
+impl CssModuleSpecifierUsage {
+	fn merge(&mut self, other: Self) {
+		match (&mut *self, other) {
+			(Self::Opaque, _) => {}
+			(_, Self::Opaque) => *self = Self::Opaque,
+			(Self::Static(existing), Self::Static(extra)) => existing.extend(extra),
+		}
+	}
 }
 
 /// One emitted CSS file recorded by [`VormaCssPlugin`].
@@ -53,8 +94,18 @@ pub(crate) struct CompiledCssArtifact {
 pub(crate) struct CssBuildTracker {
 	/// Static imports in source order for each parsed module.
 	pub(crate) imports: BTreeMap<String, Vec<String>>,
+	/// Dynamic imports in source order for each parsed module.
+	pub(crate) dynamic_imports: BTreeMap<String, Vec<String>>,
 	/// Canonical CSS path -> compiled output CSS artifact.
 	pub(crate) compiled: BTreeMap<String, CompiledCssArtifact>,
+	/// Canonical CSS Module path -> pre-pruning compiled module details.
+	compiled_modules: BTreeMap<String, CompiledCssModule>,
+	/// `(importer_module_id, raw_specifier)` -> canonical CSS Module path.
+	resolved_css_module_imports: BTreeMap<(String, String), String>,
+	/// Module IDs analyzed by [`VormaCssPlugin::transform_ast`].
+	analyzed_modules: BTreeSet<String>,
+	/// `(importer_module_id, raw_specifier)` -> observed static vs opaque usage.
+	specifier_usage: BTreeMap<(String, String), CssModuleSpecifierUsage>,
 	/// Watched CSS source files encountered during bundling.
 	pub(crate) watched_files: BTreeSet<PathBuf>,
 	/// Importing chunk names and the shared stylesheet loader, when multiple chunks use dynamic imports.
@@ -126,10 +177,10 @@ impl PublicUrlRewriter<'_> {
 	fn rewrite_public_ref(&mut self, raw: &str) -> Result<Option<String>, String> {
 		if let Some(rest) = raw.strip_prefix(PUBLIC_ASSET_SPECIFIER_PREFIX) {
 			let (encoded_key, suffix) = split_url_suffix(rest);
-			let decoded_key = vorma_path_wire::decode_percent_str(encoded_key).map_err(|err| {
+			let decoded_key = vorma_contract::decode_percent_str(encoded_key).map_err(|err| {
 				format!("invalid percent-encoding in @public URL {encoded_key:?}: {err}")
 			})?;
-			let published = self.urls_by_key.get(&decoded_key).ok_or_else(|| {
+			let published = self.urls_by_key.get(decoded_key.as_ref()).ok_or_else(|| {
 				format!("unknown @public asset referenced in CSS: {decoded_key:?}")
 			})?;
 			let rewritten = if suffix.is_empty() {
@@ -140,12 +191,27 @@ impl PublicUrlRewriter<'_> {
 			return Ok(Some(rewritten));
 		}
 		if raw.contains(PUBLIC_ASSET_SPECIFIER_PREFIX) {
-			return Err(format!(
-				"unreplaced static public asset reference {raw:?} in CSS; write {}<key> as the entire URL of url() or as an image in image-set()",
-				PUBLIC_ASSET_SPECIFIER_PREFIX,
-			));
+			return Err(unreplaced_public_ref_error(raw));
 		}
 		Ok(None)
+	}
+
+	fn visit_parsed_component<'i>(
+		&mut self,
+		component: &mut ParsedComponent<'i>,
+	) -> Result<(), String> {
+		match component {
+			ParsedComponent::Url(url) => self.visit_url(url),
+			ParsedComponent::Image(image) => self.visit_image(image),
+			ParsedComponent::TokenList(tokens) => tokens.visit(self),
+			ParsedComponent::Repeated { components, .. } => {
+				for item in components {
+					self.visit_parsed_component(item)?;
+				}
+				Ok(())
+			}
+			_ => Ok(()),
+		}
 	}
 }
 
@@ -153,7 +219,16 @@ impl<'i> Visitor<'i> for PublicUrlRewriter<'_> {
 	type Error = String;
 
 	fn visit_types(&self) -> VisitTypes {
-		visit_types!(URLS | IMAGES | FUNCTIONS)
+		visit_types!(URLS | IMAGES | FUNCTIONS | RULES)
+	}
+
+	fn visit_rule(&mut self, rule: &mut CssRule<'i>) -> Result<(), Self::Error> {
+		if let CssRule::Property(property) = rule
+			&& let Some(initial_value) = &mut property.initial_value
+		{
+			self.visit_parsed_component(initial_value)?;
+		}
+		rule.visit_children(self)
 	}
 
 	fn visit_url(&mut self, url: &mut CssUrl<'i>) -> Result<(), Self::Error> {
@@ -180,9 +255,7 @@ impl<'i> Visitor<'i> for PublicUrlRewriter<'_> {
 	}
 
 	fn visit_function(&mut self, function: &mut CssFunction<'i>) -> Result<(), Self::Error> {
-		if function.name.0.eq_ignore_ascii_case("image-set")
-			|| function.name.0.eq_ignore_ascii_case("-webkit-image-set")
-		{
+		if is_url_or_image_set_fn(&function.name.0) {
 			for token in &mut function.arguments.0 {
 				if let TokenOrValue::Token(CssToken::String(value)) = token
 					&& let Some(rewritten) = self.rewrite_public_ref(value.as_ref())?
@@ -195,10 +268,17 @@ impl<'i> Visitor<'i> for PublicUrlRewriter<'_> {
 	}
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CssParenKind {
-	UrlOrImageSet,
-	Other,
+fn is_url_or_image_set_fn(name: &str) -> bool {
+	name.eq_ignore_ascii_case("url")
+		|| name.eq_ignore_ascii_case("image-set")
+		|| name.eq_ignore_ascii_case("-webkit-image-set")
+}
+
+fn unreplaced_public_ref_error(raw: &str) -> String {
+	format!(
+		"unreplaced static public asset reference {raw:?} in CSS; write {}<key> as the entire URL of url() or as an image in image-set()",
+		PUBLIC_ASSET_SPECIFIER_PREFIX,
+	)
 }
 
 /// Checks that no `@public/` reference survived CSS rewriting inside `url()`,
@@ -206,174 +286,108 @@ enum CssParenKind {
 /// permitting ordinary CSS string literals (such as `content: "@public/note"`)
 /// and CSS comments.
 fn check_no_unreplaced_public_references(css: &str) -> Result<(), String> {
-	let bytes = css.as_bytes();
-	let mut index = 0usize;
-	let mut parens: Vec<CssParenKind> = Vec::new();
-	let mut unquoted = String::new();
+	let mut input = ParserInput::new(css);
+	let mut parser = CssParser::new(&mut input);
+	let mut unquoted = String::with_capacity(css.len());
+	scan_css_tokens(&mut parser, false, &mut unquoted)?;
 
-	while index < bytes.len() {
-		// Skip CSS block comments `/* ... */`.
-		if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
-			index += 2;
-			while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/') {
-				index += 1;
-			}
-			index = (index + 2).min(bytes.len());
-			unquoted.push(' ');
-			continue;
-		}
-
-		// Parse quoted CSS string literals (`"..."` or `'...'`).
-		if bytes[index] == b'"' || bytes[index] == b'\'' {
-			let quote = bytes[index];
-			let start = index + 1;
-			index += 1;
-			while index < bytes.len() {
-				if bytes[index] == b'\\' {
-					index = (index + 2).min(bytes.len());
-					continue;
-				}
-				if bytes[index] == quote {
-					break;
-				}
-				index += 1;
-			}
-			let content = &css[start..index.min(bytes.len())];
-			if index < bytes.len() {
-				index += 1;
-			}
-			if parens.last() == Some(&CssParenKind::UrlOrImageSet) {
-				let decoded = decode_css_escapes(content);
-				if decoded.contains(PUBLIC_ASSET_SPECIFIER_PREFIX) {
-					return Err(format!(
-						"unreplaced static public asset reference {decoded:?} in CSS; write {}<key> as the entire URL of url() or as an image in image-set()",
-						PUBLIC_ASSET_SPECIFIER_PREFIX,
-					));
-				}
-			}
-			unquoted.push(' ');
-			continue;
-		}
-
-		if bytes[index] == b'(' {
-			let kind = if ends_with_url_or_image_set_fn(&css[..index]) {
-				CssParenKind::UrlOrImageSet
-			} else {
-				CssParenKind::Other
-			};
-			parens.push(kind);
-			unquoted.push('(');
-			index += 1;
-			continue;
-		}
-
-		if bytes[index] == b')' {
-			parens.pop();
-			unquoted.push(')');
-			index += 1;
-			continue;
-		}
-
-		let ch = css[index..].chars().next().expect("valid UTF-8");
-		unquoted.push(ch);
-		index += ch.len_utf8();
-	}
-
-	let decoded_unquoted = decode_css_escapes(&unquoted);
-	if let Some(pos) = decoded_unquoted.find(PUBLIC_ASSET_SPECIFIER_PREFIX) {
-		let token_start = decoded_unquoted[..pos]
+	if let Some(pos) = unquoted.find(PUBLIC_ASSET_SPECIFIER_PREFIX) {
+		let token_start = unquoted[..pos]
 			.rfind(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '{' | '}' | ',' | '(' | ')'))
 			.map_or(0, |idx| idx + 1);
-		let token_end = decoded_unquoted[pos..]
+		let token_end = unquoted[pos..]
 			.find(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '{' | '}' | ',' | '(' | ')'))
-			.map_or(decoded_unquoted.len(), |offset| pos + offset);
-		let token = &decoded_unquoted[token_start..token_end];
-		return Err(format!(
-			"unreplaced static public asset reference {token:?} in CSS; write {}<key> as the entire URL of url() or as an image in image-set()",
-			PUBLIC_ASSET_SPECIFIER_PREFIX,
-		));
+			.map_or(unquoted.len(), |offset| pos + offset);
+		let token = &unquoted[token_start..token_end];
+		return Err(unreplaced_public_ref_error(token));
 	}
 	Ok(())
 }
 
-fn ends_with_url_or_image_set_fn(before_paren: &str) -> bool {
-	const NAMES: &[&str] = &["url", "image-set", "-webkit-image-set"];
-	for name in NAMES {
-		if before_paren.len() >= name.len() {
-			let start = before_paren.len() - name.len();
-			if before_paren.is_char_boundary(start)
-				&& before_paren[start..].eq_ignore_ascii_case(name)
-			{
-				let preceded_by_ident = before_paren[..start]
-					.chars()
-					.next_back()
-					.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
-				if !preceded_by_ident {
-					return true;
+fn scan_css_tokens(
+	parser: &mut CssParser<'_, '_>,
+	in_url_fn: bool,
+	unquoted: &mut String,
+) -> Result<(), String> {
+	while let Ok(token) = parser.next_including_whitespace() {
+		match token {
+			CssParserToken::QuotedString(value) | CssParserToken::BadString(value) => {
+				if in_url_fn && value.contains(PUBLIC_ASSET_SPECIFIER_PREFIX) {
+					return Err(unreplaced_public_ref_error(value.as_ref()));
 				}
+				unquoted.push(' ');
 			}
+			CssParserToken::UnquotedUrl(value) | CssParserToken::BadUrl(value) => {
+				if value.contains(PUBLIC_ASSET_SPECIFIER_PREFIX) {
+					return Err(unreplaced_public_ref_error(value.as_ref()));
+				}
+				unquoted.push(' ');
+			}
+			CssParserToken::Function(name) => {
+				let child_is_url_fn = is_url_or_image_set_fn(name.as_ref());
+				unquoted.push_str(name.as_ref());
+				unquoted.push('(');
+				parser
+					.parse_nested_block(|nested| {
+						scan_css_tokens(nested, child_is_url_fn, unquoted)
+							.map_err(|msg| nested.new_custom_error::<_, String>(msg))
+					})
+					.map_err(|err| match err.kind {
+						ParseErrorKind::Custom(msg) => msg,
+						other => format!("CSS token scan failed: {other:?}"),
+					})?;
+				unquoted.push(')');
+			}
+			CssParserToken::ParenthesisBlock
+			| CssParserToken::SquareBracketBlock
+			| CssParserToken::CurlyBracketBlock => {
+				let (open, close) = match token {
+					CssParserToken::ParenthesisBlock => ('(', ')'),
+					CssParserToken::SquareBracketBlock => ('[', ']'),
+					_ => ('{', '}'),
+				};
+				unquoted.push(open);
+				parser
+					.parse_nested_block(|nested| {
+						scan_css_tokens(nested, false, unquoted)
+							.map_err(|msg| nested.new_custom_error::<_, String>(msg))
+					})
+					.map_err(|err| match err.kind {
+						ParseErrorKind::Custom(msg) => msg,
+						other => format!("CSS token scan failed: {other:?}"),
+					})?;
+				unquoted.push(close);
+			}
+			CssParserToken::AtKeyword(name) => {
+				unquoted.push('@');
+				unquoted.push_str(name.as_ref());
+			}
+			CssParserToken::Ident(name) => unquoted.push_str(name.as_ref()),
+			CssParserToken::Hash(name) | CssParserToken::IDHash(name) => {
+				unquoted.push('#');
+				unquoted.push_str(name.as_ref());
+			}
+			CssParserToken::Delim(ch) => unquoted.push(*ch),
+			CssParserToken::Dimension { unit, .. } => unquoted.push_str(unit.as_ref()),
+			CssParserToken::WhiteSpace(_) | CssParserToken::Comment(_) => unquoted.push(' '),
+			CssParserToken::Colon => unquoted.push(':'),
+			CssParserToken::Semicolon => unquoted.push(';'),
+			CssParserToken::Comma => unquoted.push(','),
+			CssParserToken::Number { .. }
+			| CssParserToken::Percentage { .. }
+			| CssParserToken::IncludeMatch
+			| CssParserToken::DashMatch
+			| CssParserToken::PrefixMatch
+			| CssParserToken::SuffixMatch
+			| CssParserToken::SubstringMatch
+			| CssParserToken::CDO
+			| CssParserToken::CDC
+			| CssParserToken::CloseParenthesis
+			| CssParserToken::CloseSquareBracket
+			| CssParserToken::CloseCurlyBracket => unquoted.push(' '),
 		}
 	}
-	false
-}
-
-/// Decodes CSS backslash escape sequences (hex escapes, escaped newlines, and
-/// escaped punctuation) inside a CSS token or string.
-fn decode_css_escapes(value: &str) -> String {
-	let mut out = String::with_capacity(value.len());
-	let mut chars = value.chars().peekable();
-	while let Some(ch) = chars.next() {
-		if ch != '\\' {
-			out.push(ch);
-			continue;
-		}
-		match chars.peek().copied() {
-			None => out.push('\\'),
-			Some('\n' | '\x0C') => {
-				chars.next();
-			}
-			Some('\r') => {
-				chars.next();
-				if chars.peek() == Some(&'\n') {
-					chars.next();
-				}
-			}
-			Some(first) if first.is_ascii_hexdigit() => {
-				let mut hex = String::with_capacity(6);
-				while hex.len() < 6
-					&& let Some(&digit) = chars.peek()
-					&& digit.is_ascii_hexdigit()
-				{
-					hex.push(digit);
-					chars.next();
-				}
-				// CSS consumes one optional trailing whitespace after a hex escape.
-				match chars.peek().copied() {
-					Some('\r') => {
-						chars.next();
-						if chars.peek() == Some(&'\n') {
-							chars.next();
-						}
-					}
-					Some(' ' | '\t' | '\n' | '\x0C') => {
-						chars.next();
-					}
-					_ => {}
-				}
-				let decoded = u32::from_str_radix(&hex, 16)
-					.ok()
-					.filter(|&cp| cp != 0 && cp <= 0x10_FFFF && !(0xD800..=0xDFFF).contains(&cp))
-					.and_then(char::from_u32)
-					.unwrap_or('\u{FFFD}');
-				out.push(decoded);
-			}
-			Some(escaped) => {
-				chars.next();
-				out.push(escaped);
-			}
-		}
-	}
-	out
+	Ok(())
 }
 
 /// Splits any trailing `?query` or `#fragment` from an `@public/...` CSS URL.
@@ -437,13 +451,13 @@ fn bundle_css_file(
 	})?;
 
 	let mut exports = BTreeMap::new();
-	if let Some(css_exports) = printed.exports {
+	if let Some(css_exports) = &printed.exports {
 		for (local, export) in css_exports {
-			let mut names = vec![export.name];
-			for reference in export.composes {
+			let mut names = vec![export.name.clone()];
+			for reference in &export.composes {
 				match reference {
 					css_modules::CssModuleReference::Local { name }
-					| css_modules::CssModuleReference::Global { name } => names.push(name),
+					| css_modules::CssModuleReference::Global { name } => names.push(name.clone()),
 					css_modules::CssModuleReference::Dependency { specifier, name } => {
 						return Err(BuildError::Css {
 							path: entry.to_owned(),
@@ -454,14 +468,22 @@ fn bundle_css_file(
 					}
 				}
 			}
-			exports.insert(local, names.join(" "));
+			exports.insert(local.clone(), names.join(" "));
 		}
 	}
 
 	Ok(BundledCss {
 		code: printed.code,
-		sources: stylesheet.sources.iter().map(PathBuf::from).collect(),
+		sources: stylesheet
+			.sources
+			.iter()
+			.map(|source| {
+				let path = PathBuf::from(source);
+				fs::canonicalize(&path).unwrap_or(path)
+			})
+			.collect(),
 		exports,
+		css_module_exports: printed.exports,
 	})
 }
 
@@ -511,7 +533,42 @@ impl Plugin for VormaCssPlugin {
 	}
 
 	fn register_hook_usage(&self) -> HookUsage {
-		HookUsage::ResolveId | HookUsage::Load | HookUsage::ModuleParsed | HookUsage::RenderChunk
+		HookUsage::ResolveId
+			| HookUsage::Load
+			| HookUsage::TransformAst
+			| HookUsage::ModuleParsed
+			| HookUsage::RenderStart
+			| HookUsage::RenderChunk
+	}
+
+	fn transform_ast_meta(&self) -> Option<PluginHookMeta> {
+		Some(PluginHookMeta {
+			order: Some(PluginOrder::Post),
+		})
+	}
+
+	async fn transform_ast(
+		&self,
+		_ctx: &PluginContext,
+		args: HookTransformAstArgs<'_>,
+	) -> HookTransformAstReturn {
+		if !args.id.starts_with(VIRTUAL_CSS_PREFIX) && !args.id.starts_with(VIRTUAL_CSS_MOD_PREFIX)
+		{
+			let usage = analyze_module_specifier_usage(args.ast.program());
+			let mut tracker = self
+				.tracker
+				.lock()
+				.expect("CSS tracker lock is not poisoned");
+			tracker.analyzed_modules.insert(args.id.to_owned());
+			for (specifier, spec_usage) in usage {
+				tracker
+					.specifier_usage
+					.entry((args.id.to_owned(), specifier))
+					.and_modify(|existing| existing.merge(spec_usage.clone()))
+					.or_insert(spec_usage);
+			}
+		}
+		Ok(args.ast)
 	}
 
 	async fn module_parsed(
@@ -519,7 +576,7 @@ impl Plugin for VormaCssPlugin {
 		_ctx: &PluginContext,
 		info: Arc<rolldown_common::ModuleInfo>,
 		_module: &rolldown_common::NormalModule,
-	) -> rolldown_plugin::HookNoopReturn {
+	) -> HookNoopReturn {
 		let mut tracker = self
 			.tracker
 			.lock()
@@ -528,10 +585,36 @@ impl Plugin for VormaCssPlugin {
 			info.id.to_string(),
 			info.imported_ids.iter().map(ToString::to_string).collect(),
 		);
+		if !info.dynamically_imported_ids.is_empty() {
+			tracker.dynamic_imports.insert(
+				info.id.to_string(),
+				info.dynamically_imported_ids
+					.iter()
+					.map(ToString::to_string)
+					.collect(),
+			);
+		}
 		let path = Path::new(info.id.as_str());
 		if path.is_absolute() && path.is_file() {
-			tracker.watched_files.insert(path.to_owned());
+			tracker
+				.watched_files
+				.insert(fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()));
 		}
+		Ok(())
+	}
+
+	async fn render_start(
+		&self,
+		_ctx: &PluginContext,
+		_args: &rolldown_plugin::HookRenderStartArgs<'_>,
+	) -> HookNoopReturn {
+		let mut tracker = self
+			.tracker
+			.lock()
+			.expect("CSS tracker lock is not poisoned");
+		tracker
+			.prune_unused_css_modules(&self.serve_url_path_prefix)
+			.map_err(|err| anyhow!("{err}"))?;
 		Ok(())
 	}
 
@@ -714,6 +797,14 @@ impl Plugin for VormaCssPlugin {
 
 		let is_module = canonical_str.ends_with(CSS_MODULE_FILE_SUFFIX);
 		let (id, side_effects) = if is_module {
+			let mut tracker = self
+				.tracker
+				.lock()
+				.expect("CSS tracker lock is not poisoned");
+			tracker.resolved_css_module_imports.insert(
+				(importer.to_owned(), args.specifier.to_owned()),
+				canonical_str.to_owned(),
+			);
 			(
 				format!("{VIRTUAL_CSS_MOD_PREFIX}{canonical_str}"),
 				HookSideEffects::False,
@@ -770,10 +861,7 @@ impl Plugin for VormaCssPlugin {
 			)
 			.map_err(|err| anyhow!("{err}"))?;
 			if is_module {
-				js_code = format!(
-					"export default {};\n",
-					serde_json::to_string(&bundled.exports)?
-				);
+				js_code = render_css_module_js(&bundled.exports)?;
 			}
 			let mut tracker = self
 				.tracker
@@ -782,9 +870,20 @@ impl Plugin for VormaCssPlugin {
 			tracker
 				.watched_files
 				.extend(bundled.sources.iter().cloned());
+			if is_module && let Some(css_module_exports) = bundled.css_module_exports.clone() {
+				tracker.compiled_modules.insert(
+					canonical_str.to_owned(),
+					CompiledCssModule {
+						source_path: path.to_owned(),
+						code: bundled.code.clone(),
+						exports: css_module_exports,
+						minify: self.minify,
+					},
+				);
+			}
 			tracker.compiled.insert(
 				canonical_str.to_owned(),
-				css_artifact(path, is_module, bundled, &self.serve_url_path_prefix),
+				css_artifact(path, is_module, bundled.code, &self.serve_url_path_prefix),
 			);
 		}
 
@@ -806,10 +905,10 @@ impl Plugin for VormaCssPlugin {
 fn css_artifact(
 	source_path: &Path,
 	is_module: bool,
-	bundled: BundledCss,
+	code: String,
 	serve_url_path_prefix: &str,
 ) -> CompiledCssArtifact {
-	let hash = blake3::hash(bundled.code.as_bytes());
+	let hash = blake3::hash(code.as_bytes());
 	let hash_hex = hash.to_hex().to_string();
 	let suffix = &hash_hex[..12];
 	let raw_stem = source_path
@@ -837,6 +936,776 @@ fn css_artifact(
 		file_name,
 		url,
 		hash_hex,
-		code: bundled.code,
+		code,
 	}
+}
+
+/// Renders a side-effect-free ESM facade for a compiled CSS Module exporting
+/// both named exports and a `default` mapping of local names to compiled class lists.
+fn render_css_module_js(exports: &BTreeMap<String, String>) -> anyhow::Result<String> {
+	let mut js = String::new();
+	let mut alias_index = 0usize;
+	for (local, compiled) in exports {
+		let value_json = serde_json::to_string(compiled)?;
+		if is_valid_js_named_export_ident(local) {
+			js.push_str(&format!("export const {local} = {value_json};\n"));
+		} else if local != "default" {
+			let alias = format!("__vormaCssExport{alias_index}");
+			alias_index += 1;
+			let key_json = serde_json::to_string(local)?;
+			js.push_str(&format!(
+				"const {alias} = {value_json};\nexport {{ {alias} as {key_json} }};\n"
+			));
+		}
+	}
+	js.push_str(&format!(
+		"export default {};\n",
+		serde_json::to_string(exports)?
+	));
+	Ok(js)
+}
+
+fn is_valid_js_named_export_ident(name: &str) -> bool {
+	let mut chars = name.chars();
+	let Some(first) = chars.next() else {
+		return false;
+	};
+	if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
+		return false;
+	}
+	if !chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$') {
+		return false;
+	}
+	!matches!(
+		name,
+		"await"
+			| "break"
+			| "case"
+			| "catch"
+			| "class"
+			| "const"
+			| "continue"
+			| "debugger"
+			| "default"
+			| "delete"
+			| "do"
+			| "else"
+			| "enum"
+			| "export"
+			| "extends"
+			| "false"
+			| "finally"
+			| "for"
+			| "function"
+			| "if"
+			| "implements"
+			| "import"
+			| "in"
+			| "instanceof"
+			| "interface"
+			| "let"
+			| "new"
+			| "null"
+			| "package"
+			| "private"
+			| "protected"
+			| "public"
+			| "return"
+			| "static"
+			| "super"
+			| "switch"
+			| "this"
+			| "throw"
+			| "true"
+			| "try"
+			| "typeof"
+			| "var"
+			| "void"
+			| "while"
+			| "with"
+			| "yield"
+	)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObjectBindingKind {
+	Default,
+	Namespace,
+}
+
+/// Statically analyzes every import and export declaration in one JS/TS module
+/// to determine which export names are accessed for each module specifier.
+///
+/// Any dynamic property access, rest destructuring, aliasing, mutation, method
+/// invocation, value escape, or wildcard re-export marks the specifier as
+/// [`CssModuleSpecifierUsage::Opaque`] so no CSS rule can ever be pruned unsafely.
+pub(crate) fn analyze_module_specifier_usage(
+	program: &oxc_ast::ast::Program<'_>,
+) -> BTreeMap<String, CssModuleSpecifierUsage> {
+	let mut usage: BTreeMap<String, CssModuleSpecifierUsage> = BTreeMap::new();
+	let mut object_bindings: BTreeMap<String, (String, ObjectBindingKind)> = BTreeMap::new();
+
+	for stmt in &program.body {
+		match stmt {
+			Statement::ImportDeclaration(import) => {
+				if import.import_kind.is_type() {
+					continue;
+				}
+				let Some(specifier) = import.source.value.as_str() else {
+					continue;
+				};
+				let entry = usage
+					.entry(specifier.to_owned())
+					.or_insert_with(|| CssModuleSpecifierUsage::Static(BTreeSet::new()));
+				let Some(specifiers) = &import.specifiers else {
+					continue;
+				};
+				for spec in specifiers {
+					match spec {
+						ImportDeclarationSpecifier::ImportSpecifier(named) => {
+							if named.import_kind.is_type() {
+								continue;
+							}
+							let imported_name = named.imported.name().as_str();
+							if imported_name == "default" {
+								object_bindings.insert(
+									named.local.name.as_str().to_owned(),
+									(specifier.to_owned(), ObjectBindingKind::Default),
+								);
+							} else if let CssModuleSpecifierUsage::Static(names) = entry {
+								names.insert(imported_name.to_owned());
+							}
+						}
+						ImportDeclarationSpecifier::ImportDefaultSpecifier(default_spec) => {
+							object_bindings.insert(
+								default_spec.local.name.as_str().to_owned(),
+								(specifier.to_owned(), ObjectBindingKind::Default),
+							);
+						}
+						ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns_spec) => {
+							object_bindings.insert(
+								ns_spec.local.name.as_str().to_owned(),
+								(specifier.to_owned(), ObjectBindingKind::Namespace),
+							);
+						}
+					}
+				}
+			}
+			Statement::ExportAllDeclaration(export_all) => {
+				if export_all.export_kind.is_type() {
+					continue;
+				}
+				if let Some(specifier) = export_all.source.value.as_str() {
+					usage.insert(specifier.to_owned(), CssModuleSpecifierUsage::Opaque);
+				}
+			}
+			Statement::ExportFromDeclaration(export_from) => {
+				if export_from.export_kind.is_type() {
+					continue;
+				}
+				if let Some(specifier) = export_from.source.value.as_str() {
+					let entry = usage
+						.entry(specifier.to_owned())
+						.or_insert_with(|| CssModuleSpecifierUsage::Static(BTreeSet::new()));
+					for spec in &export_from.specifiers {
+						if spec.export_kind.is_type() {
+							continue;
+						}
+						let local_name = spec.local.name().as_str();
+						if local_name == "default" {
+							*entry = CssModuleSpecifierUsage::Opaque;
+						} else if let CssModuleSpecifierUsage::Static(names) = entry {
+							names.insert(local_name.to_owned());
+						}
+					}
+				}
+			}
+			Statement::ExportNamedDeclaration(export_named) => {
+				if export_named.export_kind.is_type() {
+					continue;
+				}
+				for spec in &export_named.specifiers {
+					if spec.export_kind.is_type() {
+						continue;
+					}
+					if let Some((specifier, _)) = object_bindings.get(spec.local.name().as_str()) {
+						usage.insert(specifier.clone(), CssModuleSpecifierUsage::Opaque);
+					}
+				}
+			}
+			_ => {}
+		}
+	}
+
+	let mut visitor = SpecifierUsageVisitor {
+		object_bindings: &object_bindings,
+		usage: &mut usage,
+	};
+	visitor.visit_program(program);
+	usage
+}
+
+struct SpecifierUsageVisitor<'a> {
+	object_bindings: &'a BTreeMap<String, (String, ObjectBindingKind)>,
+	usage: &'a mut BTreeMap<String, CssModuleSpecifierUsage>,
+}
+
+impl SpecifierUsageVisitor<'_> {
+	fn mark_opaque(&mut self, specifier: &str) {
+		self.usage
+			.insert(specifier.to_owned(), CssModuleSpecifierUsage::Opaque);
+	}
+
+	fn record_static_access(&mut self, specifier: &str, kind: ObjectBindingKind, property: &str) {
+		if kind == ObjectBindingKind::Namespace && property == "default" {
+			self.mark_opaque(specifier);
+			return;
+		}
+		match self
+			.usage
+			.entry(specifier.to_owned())
+			.or_insert_with(|| CssModuleSpecifierUsage::Static(BTreeSet::new()))
+		{
+			CssModuleSpecifierUsage::Static(names) => {
+				names.insert(property.to_owned());
+			}
+			CssModuleSpecifierUsage::Opaque => {}
+		}
+	}
+
+	fn tracked_binding<'b>(
+		&'b self,
+		expr: &Expression<'_>,
+	) -> Option<(&'b str, ObjectBindingKind)> {
+		let mut current = expr;
+		loop {
+			match current {
+				Expression::ParenthesizedExpression(inner) => current = &inner.expression,
+				Expression::TSNonNullExpression(inner) => current = &inner.expression,
+				Expression::Identifier(ident) => {
+					let (specifier, kind) = self.object_bindings.get(ident.name.as_str())?;
+					return Some((specifier.as_str(), *kind));
+				}
+				_ => return None,
+			}
+		}
+	}
+
+	fn member_callee_binding<'b>(&'b self, callee: &Expression<'_>) -> Option<&'b str> {
+		let mut current = callee;
+		loop {
+			match current {
+				Expression::ParenthesizedExpression(inner) => current = &inner.expression,
+				Expression::TSNonNullExpression(inner) => current = &inner.expression,
+				Expression::StaticMemberExpression(member) => {
+					return self.tracked_binding(&member.object).map(|(spec, _)| spec);
+				}
+				Expression::ComputedMemberExpression(member) => {
+					return self.tracked_binding(&member.object).map(|(spec, _)| spec);
+				}
+				Expression::ChainExpression(chain) => match &chain.expression {
+					ChainElement::StaticMemberExpression(member) => {
+						return self.tracked_binding(&member.object).map(|(spec, _)| spec);
+					}
+					ChainElement::ComputedMemberExpression(member) => {
+						return self.tracked_binding(&member.object).map(|(spec, _)| spec);
+					}
+					_ => return None,
+				},
+				_ => return None,
+			}
+		}
+	}
+}
+
+fn static_string_expr<'a>(expr: &'a Expression<'a>) -> Option<&'a str> {
+	let mut current = expr;
+	loop {
+		match current {
+			Expression::ParenthesizedExpression(inner) => current = &inner.expression,
+			Expression::StringLiteral(lit) => return lit.value.as_str(),
+			Expression::TemplateLiteral(template)
+				if template.expressions.is_empty() && template.quasis.len() == 1 =>
+			{
+				return template.quasis[0]
+					.value
+					.cooked
+					.as_ref()
+					.and_then(|s| s.as_str());
+			}
+			_ => return None,
+		}
+	}
+}
+
+fn static_binding_property_name<'a>(key: &'a PropertyKey<'a>, computed: bool) -> Option<&'a str> {
+	if computed {
+		return match key {
+			PropertyKey::StringLiteral(lit) => lit.value.as_str(),
+			PropertyKey::TemplateLiteral(template)
+				if template.expressions.is_empty() && template.quasis.len() == 1 =>
+			{
+				template.quasis[0]
+					.value
+					.cooked
+					.as_ref()
+					.and_then(|s| s.as_str())
+			}
+			_ => None,
+		};
+	}
+	match key {
+		PropertyKey::StaticIdentifier(ident) => Some(ident.name.as_str()),
+		PropertyKey::StringLiteral(lit) => lit.value.as_str(),
+		_ => None,
+	}
+}
+
+impl<'a> VisitJs<'a> for SpecifierUsageVisitor<'_> {
+	fn visit_import_expression(&mut self, expr: &oxc_ast::ast::ImportExpression<'a>) {
+		if let Some(specifier) = static_string_expr(&expr.source) {
+			self.mark_opaque(specifier);
+		}
+		oxc_ast_visit::walk::walk_import_expression(self, expr);
+	}
+
+	fn visit_variable_declarator(&mut self, decl: &oxc_ast::ast::VariableDeclarator<'a>) {
+		if let Some(init) = &decl.init
+			&& let Some((specifier, kind)) = self.tracked_binding(init)
+			&& let BindingPattern::ObjectPattern(obj_pat) = &decl.id
+		{
+			let specifier = specifier.to_owned();
+			if obj_pat.rest.is_some() {
+				self.mark_opaque(&specifier);
+				oxc_ast_visit::walk::walk_object_pattern(self, obj_pat);
+				return;
+			}
+			let mut all_static = true;
+			let mut keys = Vec::with_capacity(obj_pat.properties.len());
+			for prop in &obj_pat.properties {
+				if let Some(name) = static_binding_property_name(&prop.key, prop.computed) {
+					keys.push(name);
+				} else {
+					all_static = false;
+					break;
+				}
+			}
+			if all_static {
+				for key in keys {
+					self.record_static_access(&specifier, kind, key);
+				}
+				// Walk the pattern itself so any default initializer expression
+				// referencing the tracked binding is still observed.
+				oxc_ast_visit::walk::walk_object_pattern(self, obj_pat);
+				return;
+			}
+			self.mark_opaque(&specifier);
+			oxc_ast_visit::walk::walk_object_pattern(self, obj_pat);
+			return;
+		}
+		oxc_ast_visit::walk::walk_variable_declarator(self, decl);
+	}
+
+	fn visit_unary_expression(&mut self, expr: &oxc_ast::ast::UnaryExpression<'a>) {
+		if expr.operator == UnaryOperator::Delete
+			&& let Some(specifier) = self.member_callee_binding(&expr.argument)
+		{
+			let specifier = specifier.to_owned();
+			self.mark_opaque(&specifier);
+		}
+		oxc_ast_visit::walk::walk_unary_expression(self, expr);
+	}
+
+	fn visit_expression(&mut self, expr: &Expression<'a>) {
+		match expr {
+			Expression::StaticMemberExpression(member) => {
+				if let Some((specifier, kind)) = self.tracked_binding(&member.object) {
+					let specifier = specifier.to_owned();
+					self.record_static_access(&specifier, kind, member.property.name.as_str());
+					return;
+				}
+			}
+			Expression::ComputedMemberExpression(member) => {
+				if let Some((specifier, kind)) = self.tracked_binding(&member.object)
+					&& let Some(key) = static_string_expr(&member.expression)
+				{
+					let specifier = specifier.to_owned();
+					self.record_static_access(&specifier, kind, key);
+					return;
+				}
+			}
+			Expression::CallExpression(call) => {
+				if let Some(specifier) = self.member_callee_binding(&call.callee) {
+					let specifier = specifier.to_owned();
+					self.mark_opaque(&specifier);
+				}
+			}
+			_ => {}
+		}
+		oxc_ast_visit::walk::walk_expression(self, expr);
+	}
+
+	fn visit_chain_element(&mut self, elem: &ChainElement<'a>) {
+		match elem {
+			ChainElement::StaticMemberExpression(member) => {
+				if let Some((specifier, kind)) = self.tracked_binding(&member.object) {
+					let specifier = specifier.to_owned();
+					self.record_static_access(&specifier, kind, member.property.name.as_str());
+					return;
+				}
+			}
+			ChainElement::ComputedMemberExpression(member) => {
+				if let Some((specifier, kind)) = self.tracked_binding(&member.object)
+					&& let Some(key) = static_string_expr(&member.expression)
+				{
+					let specifier = specifier.to_owned();
+					self.record_static_access(&specifier, kind, key);
+					return;
+				}
+			}
+			ChainElement::CallExpression(call) => {
+				if let Some(specifier) = self.member_callee_binding(&call.callee) {
+					let specifier = specifier.to_owned();
+					self.mark_opaque(&specifier);
+				}
+			}
+			_ => {}
+		}
+		oxc_ast_visit::walk::walk_chain_element(self, elem);
+	}
+
+	fn visit_identifier_reference(&mut self, ident: &oxc_ast::ast::IdentifierReference<'a>) {
+		if let Some((specifier, _)) = self.object_bindings.get(ident.name.as_str()) {
+			let specifier = specifier.clone();
+			self.mark_opaque(&specifier);
+		}
+	}
+}
+
+impl CssBuildTracker {
+	/// Prunes provably unreferenced local class and ID rules from compiled
+	/// `*.module.css` files whose importers only access statically known export
+	/// names.
+	pub(crate) fn prune_unused_css_modules(
+		&mut self,
+		serve_url_path_prefix: &str,
+	) -> Result<(), BuildError> {
+		let compiled_modules: Vec<(String, CompiledCssModule)> = self
+			.compiled_modules
+			.iter()
+			.map(|(path, module)| (path.clone(), module.clone()))
+			.collect();
+
+		for (canonical_path, compiled_module) in compiled_modules {
+			let virtual_id = format!("{VIRTUAL_CSS_MOD_PREFIX}{canonical_path}");
+
+			// Any dynamic import of a CSS Module keeps all classes conservatively.
+			let dynamically_imported = self
+				.dynamic_imports
+				.values()
+				.any(|targets| targets.iter().any(|target| target == &virtual_id));
+			if dynamically_imported {
+				continue;
+			}
+
+			let mut importers: BTreeSet<&str> = self
+				.imports
+				.iter()
+				.filter(|(_, targets)| targets.iter().any(|target| target == &virtual_id))
+				.map(|(importer, _)| importer.as_str())
+				.collect();
+			for ((importer, _), resolved_path) in &self.resolved_css_module_imports {
+				if resolved_path == &canonical_path {
+					importers.insert(importer.as_str());
+				}
+			}
+			if importers.is_empty() {
+				continue;
+			}
+
+			let mut used_locals: BTreeSet<String> = BTreeSet::new();
+			let mut is_opaque = false;
+			for importer in importers {
+				if !self.analyzed_modules.contains(importer) {
+					is_opaque = true;
+					break;
+				}
+				let mut matched_any_specifier = false;
+				for ((imp, raw_spec), resolved_path) in &self.resolved_css_module_imports {
+					if imp != importer || resolved_path != &canonical_path {
+						continue;
+					}
+					matched_any_specifier = true;
+					match self
+						.specifier_usage
+						.get(&(importer.to_owned(), raw_spec.clone()))
+					{
+						Some(CssModuleSpecifierUsage::Static(names)) => {
+							used_locals.extend(names.iter().cloned());
+						}
+						Some(CssModuleSpecifierUsage::Opaque) | None => {
+							is_opaque = true;
+							break;
+						}
+					}
+				}
+				if is_opaque || !matched_any_specifier {
+					is_opaque = true;
+					break;
+				}
+			}
+			if is_opaque {
+				continue;
+			}
+
+			let unused_hashed =
+				compute_unused_hashed_symbols(&compiled_module.exports, &used_locals);
+			if unused_hashed.is_empty() {
+				continue;
+			}
+
+			let pruned_code = prune_unused_css_module_rules(
+				&compiled_module.code,
+				&unused_hashed,
+				compiled_module.minify,
+			)
+			.map_err(|message| BuildError::Css {
+				path: compiled_module.source_path.clone(),
+				message,
+			})?;
+
+			self.compiled.insert(
+				canonical_path,
+				css_artifact(
+					&compiled_module.source_path,
+					true,
+					pruned_code,
+					serve_url_path_prefix,
+				),
+			);
+		}
+		Ok(())
+	}
+}
+
+fn compute_unused_hashed_symbols(
+	exports: &css_modules::CssModuleExports,
+	used_locals: &BTreeSet<String>,
+) -> BTreeSet<String> {
+	let by_hashed: BTreeMap<&str, &css_modules::CssModuleExport> = exports
+		.values()
+		.map(|export| (export.name.as_str(), export))
+		.collect();
+
+	let mut used_hashed: BTreeSet<String> = BTreeSet::new();
+	let mut queue: VecDeque<String> = VecDeque::new();
+	for (local, export) in exports {
+		if (used_locals.contains(local) || export.is_referenced)
+			&& used_hashed.insert(export.name.clone())
+		{
+			queue.push_back(export.name.clone());
+		}
+	}
+	while let Some(hashed) = queue.pop_front() {
+		if let Some(export) = by_hashed.get(hashed.as_str()) {
+			for reference in &export.composes {
+				if let css_modules::CssModuleReference::Local { name } = reference
+					&& used_hashed.insert(name.clone())
+				{
+					queue.push_back(name.clone());
+				}
+			}
+		}
+	}
+
+	exports
+		.values()
+		.filter(|export| !used_hashed.contains(&export.name))
+		.map(|export| export.name.clone())
+		.collect()
+}
+
+/// Removes style rules whose selectors all require an unused hashed CSS Module
+/// local class or ID, while preserving `:global(...)`, `@keyframes`,
+/// `@font-face`, `@layer` (including empty `@layer` blocks), `@property`,
+/// `:root`, custom properties, `:not(...)`, and any selector list containing
+/// at least one used selector.
+pub(crate) fn prune_unused_css_module_rules(
+	code: &str,
+	unused_hashed_symbols: &BTreeSet<String>,
+	minify: bool,
+) -> Result<String, String> {
+	if unused_hashed_symbols.is_empty() {
+		return Ok(code.to_owned());
+	}
+	let mut stylesheet = StyleSheet::parse(code, ParserOptions::default())
+		.map_err(|err| format!("failed to parse compiled CSS module for pruning: {err}"))?;
+	prune_rule_list(&mut stylesheet.rules, unused_hashed_symbols, false);
+	let printed = stylesheet
+		.to_css(PrinterOptions {
+			minify,
+			..PrinterOptions::default()
+		})
+		.map_err(|err| format!("failed to print pruned CSS module: {err}"))?;
+	Ok(printed.code)
+}
+
+fn prune_rule_list(
+	rules: &mut CssRuleList<'_>,
+	unused_hashed_symbols: &BTreeSet<String>,
+	parent_is_unused: bool,
+) {
+	rules.0.retain_mut(|rule| match rule {
+		CssRule::Style(style) => prune_style_rule(style, unused_hashed_symbols, parent_is_unused),
+		CssRule::Nesting(nesting) => {
+			prune_style_rule(&mut nesting.style, unused_hashed_symbols, parent_is_unused)
+		}
+		CssRule::NestedDeclarations(_) => !parent_is_unused,
+		CssRule::Media(media) => {
+			prune_rule_list(&mut media.rules, unused_hashed_symbols, parent_is_unused);
+			!media.rules.0.is_empty()
+		}
+		CssRule::Supports(supports) => {
+			prune_rule_list(&mut supports.rules, unused_hashed_symbols, parent_is_unused);
+			!supports.rules.0.is_empty()
+		}
+		CssRule::Container(container) => {
+			prune_rule_list(
+				&mut container.rules,
+				unused_hashed_symbols,
+				parent_is_unused,
+			);
+			!container.rules.0.is_empty()
+		}
+		CssRule::StartingStyle(starting) => {
+			prune_rule_list(&mut starting.rules, unused_hashed_symbols, parent_is_unused);
+			!starting.rules.0.is_empty()
+		}
+		CssRule::MozDocument(doc) => {
+			prune_rule_list(&mut doc.rules, unused_hashed_symbols, parent_is_unused);
+			!doc.rules.0.is_empty()
+		}
+		CssRule::Scope(scope) => {
+			if scope.scope_start.as_ref().is_some_and(|list| {
+				selector_list_is_unused(list, unused_hashed_symbols, parent_is_unused)
+			}) {
+				return false;
+			}
+			prune_rule_list(&mut scope.rules, unused_hashed_symbols, parent_is_unused);
+			!scope.rules.0.is_empty()
+		}
+		CssRule::LayerBlock(layer) => {
+			prune_rule_list(&mut layer.rules, unused_hashed_symbols, parent_is_unused);
+			true
+		}
+		_ => true,
+	});
+}
+
+fn prune_style_rule(
+	style: &mut lightningcss::rules::style::StyleRule<'_>,
+	unused_hashed_symbols: &BTreeSet<String>,
+	parent_is_unused: bool,
+) -> bool {
+	let self_is_unused =
+		selector_list_is_unused(&style.selectors, unused_hashed_symbols, parent_is_unused);
+	prune_rule_list(&mut style.rules, unused_hashed_symbols, self_is_unused);
+	if self_is_unused {
+		if style.rules.0.is_empty() {
+			return false;
+		}
+		style.declarations.declarations.clear();
+		style.declarations.important_declarations.clear();
+	}
+	true
+}
+
+fn selector_list_is_unused(
+	selectors: &CssSelectorList<'_>,
+	unused_hashed_symbols: &BTreeSet<String>,
+	parent_is_unused: bool,
+) -> bool {
+	!selectors.0.is_empty()
+		&& selectors
+			.0
+			.iter()
+			.all(|selector| selector_is_unused(selector, unused_hashed_symbols, parent_is_unused))
+}
+
+fn selector_contains_nesting(selector: &CssSelector<'_>) -> bool {
+	selector
+		.iter_raw_match_order()
+		.any(|component| match component {
+			CssSelectorComponent::Nesting => true,
+			CssSelectorComponent::Is(list)
+			| CssSelectorComponent::Where(list)
+			| CssSelectorComponent::Any(_, list)
+			| CssSelectorComponent::Has(list)
+			| CssSelectorComponent::Negation(list) => list.iter().any(selector_contains_nesting),
+			CssSelectorComponent::Slotted(inner) => selector_contains_nesting(inner),
+			CssSelectorComponent::Host(Some(inner)) => selector_contains_nesting(inner),
+			CssSelectorComponent::NthOf(nth) => {
+				nth.selectors().iter().any(selector_contains_nesting)
+			}
+			_ => false,
+		})
+}
+
+fn selector_is_unused(
+	selector: &CssSelector<'_>,
+	unused_hashed_symbols: &BTreeSet<String>,
+	parent_is_unused: bool,
+) -> bool {
+	if parent_is_unused && !selector_contains_nesting(selector) {
+		return true;
+	}
+	for component in selector.iter_raw_match_order() {
+		match component {
+			CssSelectorComponent::Class(name) | CssSelectorComponent::ID(name) => {
+				if unused_hashed_symbols.contains(name.0.as_ref()) {
+					return true;
+				}
+			}
+			CssSelectorComponent::Is(list)
+			| CssSelectorComponent::Where(list)
+			| CssSelectorComponent::Any(_, list)
+			| CssSelectorComponent::Has(list) => {
+				if !list.is_empty()
+					&& list
+						.iter()
+						.all(|s| selector_is_unused(s, unused_hashed_symbols, parent_is_unused))
+				{
+					return true;
+				}
+			}
+			CssSelectorComponent::Slotted(inner) => {
+				if selector_is_unused(inner, unused_hashed_symbols, parent_is_unused) {
+					return true;
+				}
+			}
+			CssSelectorComponent::Host(Some(inner)) => {
+				if selector_is_unused(inner, unused_hashed_symbols, parent_is_unused) {
+					return true;
+				}
+			}
+			CssSelectorComponent::NthOf(nth) => {
+				if !nth.selectors().is_empty()
+					&& nth
+						.selectors()
+						.iter()
+						.all(|s| selector_is_unused(s, unused_hashed_symbols, parent_is_unused))
+				{
+					return true;
+				}
+			}
+			CssSelectorComponent::Nesting => {
+				if parent_is_unused {
+					return true;
+				}
+			}
+			CssSelectorComponent::Negation(_) => {}
+			_ => {}
+		}
+	}
+	false
 }

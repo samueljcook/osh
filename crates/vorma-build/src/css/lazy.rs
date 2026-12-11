@@ -5,13 +5,14 @@ use std::sync::LazyLock;
 use serde::Serialize;
 
 use crate::contract::{
-	APPLY_PREPARED_STYLESHEET_SYMBOL_KEY, CSS_BUNDLE_ATTR, CSS_PRELOAD_ATTR,
+	APPLY_PREPARED_STYLESHEET_SYMBOL_KEY, CSS_BUNDLE_ATTR, CSS_PRELOAD_ATTR, HOST_HOOKS_SYMBOL_KEY,
 	LAZY_STYLESHEET_SYMBOL_KEY,
 };
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LazyStyleConfig {
+	host_hooks_key: &'static str,
 	lazy_prop_key: &'static str,
 	apply_prop_key: &'static str,
 	preload_attr: &'static str,
@@ -20,6 +21,10 @@ struct LazyStyleConfig {
 
 const FUNCTION_BODY_TEMPLATE: &str = r##"(moduleUrl, paths, importModule) {
 	const CFG = __VORMA_LAZY_STYLE_CONFIG__;
+	const hooks = globalThis[Symbol.for(CFG.hostHooksKey)];
+	if (hooks && typeof hooks.loadStyledModule === "function") {
+		return hooks.loadStyledModule(moduleUrl, paths, importModule);
+	}
 	const LAZY_PROP = Symbol.for(CFG.lazyPropKey);
 	const APPLY_PROP = Symbol.for(CFG.applyPropKey);
 	const preload = document.createElement("link");
@@ -85,6 +90,7 @@ const FUNCTION_BODY_TEMPLATE: &str = r##"(moduleUrl, paths, importModule) {
 fn rendered_body() -> &'static str {
 	static BODY: LazyLock<String> = LazyLock::new(|| {
 		let config = LazyStyleConfig {
+			host_hooks_key: HOST_HOOKS_SYMBOL_KEY,
 			lazy_prop_key: LAZY_STYLESHEET_SYMBOL_KEY,
 			apply_prop_key: APPLY_PREPARED_STYLESHEET_SYMBOL_KEY,
 			preload_attr: CSS_PRELOAD_ATTR,

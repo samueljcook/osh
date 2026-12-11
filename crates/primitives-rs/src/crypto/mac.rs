@@ -6,7 +6,7 @@
 //! one MAC when the other MAC and the shared derivation retain their guarantees.
 
 use crate::crypto::{
-	KEY32_LEN, Key32, VerificationError,
+	Key32, VerificationError,
 	algorithms::{hmac_sha512, kmac256},
 	key_derivation,
 	keysets::Keyset,
@@ -167,27 +167,20 @@ struct CombinedMacState {
 impl CombinedMacState {
 	fn new(key: &Key32, domain: &[u8]) -> Self {
 		let derive = |purpose| {
-			let mut derived = Zeroizing::new([0_u8; KEY32_LEN]);
-			key_derivation::derive_into(
+			key_derivation::derive_key(
 				key,
 				key_derivation::Context {
 					salt: b"",
 					purpose,
 					fields: &[],
 				},
-				derived.as_mut(),
 			)
-			.expect("32 bytes fit the derivation limit");
-			derived
 		};
 		let hmac_key = derive(crate::contract::CRYPTO_MAC_V1_HMAC_SHA512_PURPOSE);
 		let kmac_key = derive(crate::contract::CRYPTO_MAC_V1_KMAC256_PURPOSE);
 		let mut state = Self {
-			hmac: hmac_sha512::Authenticator::new(hmac_key.as_ref()),
-			kmac: kmac256::Authenticator::new_from_bytes(
-				&kmac_key,
-				crate::contract::CRYPTO_MAC_V1_DOMAIN,
-			),
+			hmac: hmac_sha512::Authenticator::new(hmac_key.expose_secret()),
+			kmac: kmac256::Authenticator::new(&kmac_key, crate::contract::CRYPTO_MAC_V1_DOMAIN),
 		};
 		crate::crypto::framing::update_fields(&mut |bytes| state.update(bytes), domain, &[]);
 		state

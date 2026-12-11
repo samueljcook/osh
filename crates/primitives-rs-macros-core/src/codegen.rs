@@ -180,12 +180,12 @@ fn expand_ts_gen_input(
 	let base_key_expr = if container.concrete {
 		quote! { ::std::any::type_name::<Self>() }
 	} else if const_params.is_empty() {
-		quote! { ::core::concat!(::core::module_path!(), "::", ::core::stringify!(#ident)) }
+		quote! { ::core::concat!(::core::module_path!(), "::", #type_name_lit) }
 	} else {
 		quote! {
 			::std::format!(
 				"{}<{}>",
-				::core::concat!(::core::module_path!(), "::", ::core::stringify!(#ident)),
+				::core::concat!(::core::module_path!(), "::", #type_name_lit),
 				#const_values
 			)
 		}

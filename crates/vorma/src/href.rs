@@ -13,13 +13,13 @@ use std::sync::Arc;
 use http::Method;
 use primitives_rs::path_matcher::{Pattern, Segment};
 use serde_json::{Map, Value};
-use vorma_path_wire::contract::VIEW_PAYLOAD_QUERY_KEY;
-use vorma_path_wire::encode_path_segment;
+use vorma_contract::contract::VIEW_PAYLOAD_QUERY_KEY;
+use vorma_contract::encode_path_segment;
 
 use crate::outcome::{RedirectingApiEndpoint, ResolveTarget};
 use crate::plan::{ApiEndpointNode, ClassifiedRequest, CurrentPlan, Plan, ViewNode};
 use crate::result::{ApiEndpointTarget, PageTarget, RedirectStatus};
-use crate::search::{PermittedStrings, QueryIndex, SearchShape, serialize_search_params};
+use crate::search::{QueryIndex, SearchShape, serialize_search_params, value_matches_field_shape};
 
 /// Turns page targets into hrefs. Every handler context has one as
 /// `page_hrefs`, and [`LoadedApp::page_hrefs`](crate::LoadedApp::page_hrefs)
@@ -31,11 +31,11 @@ use crate::search::{PermittedStrings, QueryIndex, SearchShape, serialize_search_
 /// [`PageHrefs::to_href`] resolve the target by the same rules.
 #[derive(Clone)]
 pub struct PageHrefs {
-	resolver: Arc<dyn ResolveTarget>,
+	resolver: Arc<dyn ResolvePageTarget>,
 }
 
 impl PageHrefs {
-	pub(crate) fn new(resolver: Arc<dyn ResolveTarget>) -> Self {
+	pub(crate) fn new(resolver: Arc<dyn ResolvePageTarget>) -> Self {
 		Self { resolver }
 	}
 
@@ -46,7 +46,7 @@ impl PageHrefs {
 	pub fn from_resolver(
 		resolve_page_target_fn: impl Fn(&PageTarget) -> Result<String, String> + Send + Sync + 'static,
 	) -> Self {
-		Self::new(Arc::new(FunctionResolver(resolve_page_target_fn)))
+		Self::new(Arc::new(resolve_page_target_fn))
 	}
 
 	/// Returns the page's path, search, and hash as a relative href.
@@ -92,23 +92,15 @@ impl PageHrefs {
 	}
 }
 
-/// A page-target resolver from a function. It resolves no endpoint target.
-struct FunctionResolver<Resolve>(Resolve);
+pub(crate) trait ResolvePageTarget: Send + Sync {
+	fn resolve_page_target(&self, target: &PageTarget) -> Result<String, String>;
+}
 
-impl<Resolve: Fn(&PageTarget) -> Result<String, String> + Send + Sync> ResolveTarget
-	for FunctionResolver<Resolve>
+impl<Resolve: Fn(&PageTarget) -> Result<String, String> + Send + Sync> ResolvePageTarget
+	for Resolve
 {
 	fn resolve_page_target(&self, target: &PageTarget) -> Result<String, String> {
-		(self.0)(target)
-	}
-
-	fn resolve_api_endpoint_target(
-		&self,
-		_redirecting: &RedirectingApiEndpoint,
-		_target: &ApiEndpointTarget,
-		_status: RedirectStatus,
-	) -> Result<String, String> {
-		Err("a PageHrefs made from a function resolves page targets only".to_owned())
+		self(target)
 	}
 }
 
@@ -137,55 +129,15 @@ impl fmt::Display for HrefError {
 
 impl std::error::Error for HrefError {}
 
-/// Resolves targets outside a request with the plan of the latest build that
-/// a request read.
-pub(crate) struct CurrentPlanTargetResolver<State> {
-	pub(crate) plan: Arc<CurrentPlan<State>>,
-}
-
-impl<State: Send + Sync + 'static> ResolveTarget for CurrentPlanTargetResolver<State> {
+impl<State: Send + Sync + 'static> ResolvePageTarget for CurrentPlan<State> {
 	fn resolve_page_target(&self, target: &PageTarget) -> Result<String, String> {
-		self.plan
-			.read_serving_plan()
+		self.read_serving_plan()
 			.map_err(|error| error.to_string())?
 			.resolve_page_target(target)
 	}
-
-	fn resolve_api_endpoint_target(
-		&self,
-		redirecting: &RedirectingApiEndpoint,
-		target: &ApiEndpointTarget,
-		status: RedirectStatus,
-	) -> Result<String, String> {
-		self.plan
-			.read_serving_plan()
-			.map_err(|error| error.to_string())?
-			.resolve_api_endpoint_target(redirecting, target, status)
-	}
 }
 
-/// Resolves the targets of one request with the plan that the request uses.
-pub(crate) struct PlanTargetResolver<State> {
-	pub(crate) plan: Arc<Plan<State>>,
-}
-
-impl<State: Send + Sync + 'static> ResolveTarget for PlanTargetResolver<State> {
-	fn resolve_page_target(&self, target: &PageTarget) -> Result<String, String> {
-		self.plan.resolve_page_target(target)
-	}
-
-	fn resolve_api_endpoint_target(
-		&self,
-		redirecting: &RedirectingApiEndpoint,
-		target: &ApiEndpointTarget,
-		status: RedirectStatus,
-	) -> Result<String, String> {
-		self.plan
-			.resolve_api_endpoint_target(redirecting, target, status)
-	}
-}
-
-impl<State> Plan<State> {
+impl<State: Send + Sync + 'static> ResolvePageTarget for Plan<State> {
 	/// The href of a page target.
 	fn resolve_page_target(&self, target: &PageTarget) -> Result<String, String> {
 		let node = self
@@ -206,7 +158,9 @@ impl<State> Plan<State> {
 		append_search_and_hash(&mut href, parts);
 		Ok(href)
 	}
+}
 
+impl<State: Send + Sync + 'static> ResolveTarget for Plan<State> {
 	/// The href of an endpoint target.
 	fn resolve_api_endpoint_target(
 		&self,
@@ -391,6 +345,16 @@ fn resolve_target_search(
 		search.extend(project_search(owner.shape, object));
 	}
 	let entries = spell_search(&Value::Object(search))?;
+	for owner in owners {
+		let projected = project_search(owner.shape, object);
+		if !input_matches_search_shape(owner.shape, &projected)
+			|| !(owner.validate_fn)(Value::Object(fill_absent_required_arrays(
+				owner.shape,
+				projected,
+			))) {
+			return Err(owner.invalid_message.clone());
+		}
+	}
 	let query = QueryIndex::new(&entries);
 	let mut received = Vec::with_capacity(owners.len());
 	for owner in owners {
@@ -443,9 +407,9 @@ fn count_entries(entries: &[(String, String)]) -> HashMap<&(String, String), usi
 }
 
 /// The query entries that a search value spells. An empty object spells no
-/// entry because an href with an empty search has no query. A value that the
-/// grammar cannot spell, an array or an object inside an array, is an error
-/// that names the array's key.
+/// entry because an href with an empty search has no query. A top-level array
+/// that mixes scalars with `null`, arrays, or objects is an error that names
+/// the array's key.
 fn spell_search(search: &Value) -> Result<Vec<(String, String)>, String> {
 	match search {
 		Value::Object(fields) if fields.is_empty() => Ok(Vec::new()),
@@ -458,9 +422,7 @@ fn spell_search(search: &Value) -> Result<Vec<(String, String)>, String> {
 /// that an href spells, and names every such entry. `received` holds the
 /// entries that each owner's parsed input spells, so an owner receives an
 /// entry when its input spells the entry at least as many times as the query
-/// does. An owner can parse a query without receiving every entry: a string
-/// field reads only the first of a key's values, and a scalar field reads
-/// no keys below its own key.
+/// does.
 fn check_entries_received(
 	entries: &[(String, String)],
 	received: &[Vec<(String, String)>],
@@ -497,34 +459,62 @@ fn check_entries_received(
 	))
 }
 
+/// Fills absent non-optional array fields with `[]` to match query decoding
+/// before validating a projected target input against the owner's Rust type.
+fn fill_absent_required_arrays(
+	shape: &SearchShape,
+	mut projected: Map<String, Value>,
+) -> Map<String, Value> {
+	if let SearchShape::Object { fields } = shape {
+		for (name, field) in fields {
+			if !field.optional
+				&& matches!(
+					field.shape,
+					crate::search::SearchFieldShape::ScalarArray { .. }
+						| crate::search::SearchFieldShape::Json {
+							value: crate::search::SearchJsonKind::Array
+						}
+				)
+				&& !projected.contains_key(name)
+			{
+				projected.insert(name.clone(), Value::Array(Vec::new()));
+			}
+		}
+	}
+	projected
+}
+
+/// Verifies that every present entry in `projected` matches the value-disjoint
+/// encoding form declared by `shape`.
+fn input_matches_search_shape(shape: &SearchShape, projected: &Map<String, Value>) -> bool {
+	match shape {
+		SearchShape::Object { fields } => projected.iter().all(|(name, value)| {
+			fields
+				.get(name)
+				.is_some_and(|field| value_matches_field_shape(&field.shape, field.optional, value))
+		}),
+		SearchShape::Record { value, .. } => projected
+			.values()
+			.all(|entry| value_matches_field_shape(value, false, entry)),
+	}
+}
+
 /// The part of a search input that a search shape reads: the fields of an
 /// object shape, and every key for a record shape, which reads every key
 /// of the query.
 fn project_search(shape: &SearchShape, object: &Map<String, Value>) -> Map<String, Value> {
 	match shape {
-		SearchShape::Object { fields, .. } => fields
-			.iter()
-			.filter_map(|field| {
-				object
-					.get(&field.name)
-					.map(|value| (field.name.clone(), value.clone()))
-			})
+		SearchShape::Object { fields } => fields
+			.keys()
+			.filter_map(|name| object.get(name).map(|value| (name.clone(), value.clone())))
 			.collect(),
 		SearchShape::Record { .. } => object.clone(),
-		SearchShape::Scalar(_) | SearchShape::Array { .. } => Map::new(),
 	}
 }
 
 /// Whether a search shape reads the top-level key `key`.
 fn accepts_search_key(shape: &SearchShape, key: &str) -> bool {
-	match shape {
-		SearchShape::Object { fields, .. } => fields.iter().any(|field| field.name == key),
-		SearchShape::Record { permitted_keys, .. } => match permitted_keys {
-			PermittedStrings::AnyString => true,
-			PermittedStrings::OneOf(keys) => keys.iter().any(|permitted| permitted == key),
-		},
-		SearchShape::Scalar(_) | SearchShape::Array { .. } => false,
-	}
+	shape.owns_query_key(key)
 }
 
 /// What a target's search input can use as its top-level keys.

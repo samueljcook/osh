@@ -28,6 +28,7 @@ import type {
 	RevalidationExit,
 	SharedQueryFetch,
 } from "./ctx.ts";
+import type { BuiltRequest } from "./endpoints.ts";
 import {
 	buildEndpointRequest,
 	callApiEndpointEffect,
@@ -135,32 +136,14 @@ function normalizeQueryCacheIdentity(
 	call: RawApiEndpointCall,
 ): {
 	readonly cacheKey: string | undefined;
-	readonly requestOptions: object;
+	readonly builtRequest: Result.Result<BuiltRequest, string> | undefined;
 } {
 	if (getCoreState(ctx).lifecycle !== "ready") {
-		return {
-			cacheKey: undefined,
-			requestOptions: call.requestOptions ?? {},
-		};
+		return { cacheKey: undefined, builtRequest: undefined };
 	}
 	const built = buildEndpointRequest(ctx, call);
-	const requestOptions = {
-		...call.requestOptions,
-		headers: Result.isSuccess(built)
-			? Object.fromEntries(
-					Array.from(
-						built.success.request.headers,
-						([name, value]): readonly [string, string] => {
-							return [name.toLowerCase(), value];
-						},
-					).sort(([left], [right]) =>
-						left < right ? -1 : left > right ? 1 : 0,
-					),
-				)
-			: {},
-	};
 	if (Result.isFailure(built)) {
-		return { cacheKey: undefined, requestOptions };
+		return { cacheKey: undefined, builtRequest: built };
 	}
 	const { request, href, bodyKey } = built.success;
 	if (
@@ -169,11 +152,24 @@ function normalizeQueryCacheIdentity(
 			request.method !== "HEAD" &&
 			(call.formInput !== undefined || bodyKey === undefined))
 	) {
-		return { cacheKey: undefined, requestOptions };
+		return { cacheKey: undefined, builtRequest: built };
 	}
+	const requestOptions = {
+		...call.requestOptions,
+		headers: Object.fromEntries(
+			Array.from(
+				request.headers,
+				([name, value]): readonly [string, string] => {
+					return [name.toLowerCase(), value];
+				},
+			).sort(([left], [right]) =>
+				left < right ? -1 : left > right ? 1 : 0,
+			),
+		),
+	};
 	const normalizedOptions = canonicalizeForKey(requestOptions, new WeakSet());
 	if (Result.isFailure(normalizedOptions)) {
-		return { cacheKey: undefined, requestOptions };
+		return { cacheKey: undefined, builtRequest: built };
 	}
 	const serialized = Result.try(() => {
 		return JSON.stringify([
@@ -185,11 +181,11 @@ function normalizeQueryCacheIdentity(
 		]);
 	});
 	if (Result.isFailure(serialized)) {
-		return { cacheKey: undefined, requestOptions };
+		return { cacheKey: undefined, builtRequest: built };
 	}
 	return {
 		cacheKey: serialized.success,
-		requestOptions,
+		builtRequest: built,
 	};
 }
 
@@ -200,8 +196,6 @@ function getEndpointCacheEpoch(ctx: ClientCtx, pattern: string): number {
 function readFreshCachedExit(input: {
 	readonly ctx: ClientCtx;
 	readonly cacheKey: string;
-	readonly requestOptions: object;
-	readonly pattern: string;
 	readonly staleTimeMillis: number;
 	readonly minEpoch: number;
 	readonly cacheEpoch: number;
@@ -213,16 +207,12 @@ function readFreshCachedExit(input: {
 	if (cached === undefined) {
 		return undefined;
 	}
-	const now = input.ctx.runtime.currentTimeMillis();
+	const now = input.ctx.runtime.monotonicTimeMillis();
 	if (
 		cached.generation !== input.ctx.generation ||
 		cached.epoch < input.minEpoch ||
 		cached.cacheEpoch < input.cacheEpoch ||
-		now - cached.settledAt >= input.staleTimeMillis ||
-		!compareValuesForStructuralEquality({
-			left: cached.requestOptions,
-			right: input.requestOptions,
-		})
+		now - cached.settledAt >= input.staleTimeMillis
 	) {
 		return undefined;
 	}
@@ -232,7 +222,6 @@ function readFreshCachedExit(input: {
 function writeCachedExit(input: {
 	readonly ctx: ClientCtx;
 	readonly cacheKey: string;
-	readonly requestOptions: object;
 	readonly pattern: string;
 	readonly exit: Exit.Exit<QueryEndpointSuccess, QueryEndpointError>;
 	readonly generation: number;
@@ -249,15 +238,14 @@ function writeCachedExit(input: {
 		return;
 	}
 	const entry: CachedQueryAnswer = {
-		requestOptions: input.requestOptions,
 		pattern: input.pattern,
 		exit: input.exit,
-		settledAt: input.ctx.runtime.currentTimeMillis(),
+		settledAt: input.ctx.runtime.monotonicTimeMillis(),
 		generation: input.generation,
 		epoch: input.epoch,
 		cacheEpoch: input.cacheEpoch,
 	};
-	input.ctx.queryCache.put(input.cacheKey, Effect.succeed(entry));
+	input.ctx.queryCache.put(input.cacheKey, entry);
 }
 
 /** Evicts cached query entries matching any endpoint pattern in `endpoints`. */
@@ -289,7 +277,7 @@ export function bumpQueryRefreshEpochs(
 	ctx: ClientCtx,
 	endpoints?: ReadonlySet<string>,
 ): number {
-	if (ctx.disposed) {
+	if (getCoreState(ctx).lifecycle === "disposed") {
 		return 0;
 	}
 	if (endpoints === undefined || endpoints.size === 0) {
@@ -352,6 +340,18 @@ function equalsQueryCallOption(
 	});
 }
 
+type SharedFetchState =
+	| {
+			readonly kind: "starting";
+			readonly showWorkIndicator: boolean;
+	  }
+	| {
+			readonly kind: "running";
+			readonly callId: ApiEndpointCallId;
+			readonly showWorkIndicator: boolean;
+	  }
+	| { readonly kind: "settled" };
+
 /**
  * Creates a read-only `Atom<AsyncResult<QueryEndpointSuccess<Call>, QueryEndpointError<Call> | ClientUnavailableError>>`
  * for a declared query endpoint.
@@ -397,12 +397,12 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 		| { readonly kind: "static-uncached" };
 	const lastIdentityByCtx = new WeakMap<ClientCtx, PreviousQueryIdentity>();
 
-	const queryAtom: Atom.Atom<
-		AsyncResult.AsyncResult<
-			QueryEndpointSuccess<Call>,
-			QueryEndpointError<Call> | ClientUnavailableError
-		>
-	> = Atom.make((get) => {
+	type QueryAtomResult = AsyncResult.AsyncResult<
+		QueryEndpointSuccess<Call>,
+		QueryEndpointError<Call> | ClientUnavailableError
+	>;
+
+	const queryAtom: Atom.Atom<QueryAtomResult> = Atom.make((get) => {
 		if (Result.isFailure(validatedStaleTime)) {
 			return AsyncResult.fail<
 				QueryEndpointError<Call> | ClientUnavailableError,
@@ -446,14 +446,8 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 		);
 		const cacheEpoch = getEndpointCacheEpoch(ctx, call.pattern);
 
-		const previous =
-			get.self<
-				AsyncResult.AsyncResult<
-					QueryEndpointSuccess<Call>,
-					QueryEndpointError<Call> | ClientUnavailableError
-				>
-			>();
-		const { cacheKey, requestOptions } = normalizeQueryCacheIdentity(
+		const previous = get.self<QueryAtomResult>();
+		const { cacheKey, builtRequest } = normalizeQueryCacheIdentity(
 			ctx,
 			call,
 		);
@@ -483,14 +477,22 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 				: readFreshCachedExit({
 						ctx,
 						cacheKey,
-						requestOptions,
-						pattern: call.pattern,
 						staleTimeMillis,
 						minEpoch,
 						cacheEpoch,
 					});
 
-		let active = true;
+		type RunState =
+			| {
+					readonly kind: "initializing";
+					syncResult: QueryAtomResult | undefined;
+			  }
+			| { readonly kind: "active" }
+			| { readonly kind: "stopped" };
+		let runState: RunState =
+			cached !== undefined
+				? { kind: "active" }
+				: { kind: "initializing", syncResult: undefined };
 		const runOutcome = Deferred.makeUnsafe<RevalidationExit>();
 
 		function resolveWaiters(outcome: RevalidationExit): void {
@@ -503,7 +505,7 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 
 		function awaitThisRun(): Effect.Effect<RevalidationExit> {
 			return Effect.suspend(() => {
-				if (!active) {
+				if (runState.kind === "stopped") {
 					return Effect.succeed(
 						Exit.succeed<RevalidationResult>({
 							kind: "revalidated",
@@ -517,9 +519,10 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 		latestWaiters.set(ctx, awaitThisRun);
 
 		const handle: ActiveQueryHandle = {
-			getPattern: () => (active ? call.pattern : undefined),
+			getPattern: () =>
+				runState.kind === "stopped" ? undefined : call.pattern,
 			refresh: () => {
-				if (ctx.disposed) {
+				if (getCoreState(ctx).lifecycle === "disposed") {
 					return Effect.succeed(
 						Exit.succeed<RevalidationResult>({
 							kind: "revalidated",
@@ -539,7 +542,7 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 					: nextWaiter();
 			},
 			stop: () => {
-				active = false;
+				runState = { kind: "stopped" };
 				resolveWaiters(Exit.succeed({ kind: "revalidated" }));
 			},
 		};
@@ -547,27 +550,17 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 
 		if (cached !== undefined) {
 			get.addFinalizer(() => {
-				active = false;
+				runState = { kind: "stopped" };
 				ctx.activeQueries.delete(handle);
 				if (latestWaiters.get(ctx) === awaitThisRun) {
 					latestWaiters.delete(ctx);
 				}
 				resolveWaiters(Exit.succeed({ kind: "revalidated" }));
 			});
-			return AsyncResult.fromExit(cached) as AsyncResult.AsyncResult<
-				QueryEndpointSuccess<Call>,
-				QueryEndpointError<Call> | ClientUnavailableError
-			>;
+			return AsyncResult.fromExit(cached) as QueryAtomResult;
 		}
 
 		const generation = ctx.generation;
-		let initializing = true;
-		let syncResult:
-			| AsyncResult.AsyncResult<
-					QueryEndpointSuccess<Call>,
-					QueryEndpointError<Call> | ClientUnavailableError
-			  >
-			| undefined;
 		function onQueryExit(
 			exit: Exit.Exit<QueryEndpointSuccess, QueryEndpointError>,
 		): void {
@@ -579,7 +572,6 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 				writeCachedExit({
 					ctx,
 					cacheKey,
-					requestOptions,
 					pattern: call.pattern,
 					exit: typedExit,
 					generation,
@@ -589,30 +581,25 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 				});
 			}
 			resolveWaiters(exitToRevalidationOutcome(exit));
-			if (!active) {
+			if (runState.kind === "stopped") {
 				return;
 			}
 			const nextResult = retainPrevious
 				? AsyncResult.fromExitWithPrevious(
 						typedExit,
-						initializing
+						runState.kind === "initializing"
 							? previous
-							: get.self<
-									AsyncResult.AsyncResult<
-										QueryEndpointSuccess<Call>,
-										| QueryEndpointError<Call>
-										| ClientUnavailableError
-									>
-								>(),
+							: get.self<QueryAtomResult>(),
 					)
 				: AsyncResult.fromExit(typedExit);
-			if (initializing) {
-				syncResult = nextResult;
+			if (runState.kind === "initializing") {
+				runState.syncResult = nextResult;
 			} else {
 				get.setSelf(nextResult);
 			}
 		}
 
+		const builtOption = builtRequest === undefined ? {} : { builtRequest };
 		let detach: () => void;
 		const shareKey =
 			cacheKey === undefined
@@ -621,9 +608,13 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 		if (shareKey !== undefined) {
 			let shared = ctx.sharedQueryFetches.get(shareKey);
 			if (shared === undefined) {
-				let activeCallId: ApiEndpointCallId | undefined;
-				let promotedToVisible = call.skipWorkIndicator !== true;
-				let runSettled = false;
+				let sharedState: SharedFetchState = {
+					kind: "starting",
+					showWorkIndicator: call.skipWorkIndicator !== true,
+				};
+				function checkSharedSettled(): boolean {
+					return sharedState.kind === "settled";
+				}
 				const listeners = new Set<
 					(
 						exit: Exit.Exit<
@@ -634,24 +625,54 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 				>([onQueryExit]);
 				const effect = callApiEndpointEffect(ctx, call, {
 					endsWithGeneration: true,
+					...builtOption,
 					onStart: (callId) => {
-						activeCallId = callId;
-						if (promotedToVisible && call.skipWorkIndicator) {
+						if (sharedState.kind !== "starting") {
+							return;
+						}
+						const showWorkIndicator = sharedState.showWorkIndicator;
+						sharedState = {
+							kind: "running",
+							callId,
+							showWorkIndicator,
+						};
+						if (showWorkIndicator && call.skipWorkIndicator) {
 							setCallState(ctx, callId, {
 								skipWorkIndicator: false,
 							});
 						}
 					},
 				});
-				let activeShared: SharedQueryFetch | undefined;
+				const record: SharedQueryFetch = {
+					pattern: call.pattern,
+					listeners,
+					includeWork: () => {
+						if (sharedState.kind === "starting") {
+							sharedState = {
+								kind: "starting",
+								showWorkIndicator: true,
+							};
+						} else if (
+							sharedState.kind === "running" &&
+							!sharedState.showWorkIndicator
+						) {
+							sharedState = {
+								...sharedState,
+								showWorkIndicator: true,
+							};
+							setCallState(ctx, sharedState.callId, {
+								skipWorkIndicator: false,
+							});
+						}
+					},
+					cancel: () => {
+						cancelRun();
+					},
+				};
 				const cancelRun = ctx.runtime.runCallback(effect, {
 					onExit: (exit) => {
-						runSettled = true;
-						if (
-							activeShared !== undefined &&
-							ctx.sharedQueryFetches.get(shareKey) ===
-								activeShared
-						) {
+						sharedState = { kind: "settled" };
+						if (ctx.sharedQueryFetches.get(shareKey) === record) {
 							ctx.sharedQueryFetches.delete(shareKey);
 						}
 						const typedExit = exit as Exit.Exit<
@@ -665,22 +686,9 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 						}
 					},
 				});
-				shared = {
-					pattern: call.pattern,
-					listeners,
-					includeWork: () => {
-						promotedToVisible = true;
-						if (activeCallId !== undefined) {
-							setCallState(ctx, activeCallId, {
-								skipWorkIndicator: false,
-							});
-						}
-					},
-					cancel: cancelRun,
-				};
-				activeShared = shared;
-				if (!runSettled) {
-					ctx.sharedQueryFetches.set(shareKey, shared);
+				shared = record;
+				if (!checkSharedSettled()) {
+					ctx.sharedQueryFetches.set(shareKey, record);
 				}
 			} else {
 				if (call.skipWorkIndicator !== true) {
@@ -701,6 +709,7 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 		} else {
 			const effect = callApiEndpointEffect(ctx, call, {
 				endsWithGeneration: true,
+				...builtOption,
 			});
 			detach = ctx.runtime.runCallback(effect, {
 				onExit: (exit) => {
@@ -714,10 +723,14 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 			});
 		}
 
-		initializing = false;
+		const syncResult =
+			runState.kind === "initializing" ? runState.syncResult : undefined;
+		if (runState.kind === "initializing") {
+			runState = { kind: "active" };
+		}
 
 		get.addFinalizer(() => {
-			active = false;
+			runState = { kind: "stopped" };
 			ctx.activeQueries.delete(handle);
 			if (latestWaiters.get(ctx) === awaitThisRun) {
 				latestWaiters.delete(ctx);

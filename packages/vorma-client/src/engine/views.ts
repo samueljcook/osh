@@ -1,6 +1,7 @@
 import type * as Effect from "effect/Effect";
 import type * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
+import { CLIENT_SYMBOL_KEYS } from "../protocol/contract.ts";
 import type {
 	ClientServices,
 	NotFoundViewPattern,
@@ -9,10 +10,12 @@ import type {
 	PatternMatch,
 	ViewChildDeclaredErrorOf,
 	ViewClientOutputOf,
+	ViewClientOutputPropOf,
 	ViewInputOf,
 	ViewPattern,
 	ViewServerLoaderPattern,
 	ViewServerOutputOf,
+	ViewServerOutputPropOf,
 } from "../protocol/generated-types.ts";
 import type { VormaClient } from "./coordinator.ts";
 import type {
@@ -28,18 +31,40 @@ import type {
  * the operation succeeds with `{ kind: "cancelled" }`.
  */
 export const CancelPageCommit: unique symbol = Symbol(
-	"@vorma/client/CancelPageCommit",
+	CLIENT_SYMBOL_KEYS.cancelPageCommit,
 );
 
 /** Type of the `CancelPageCommit` sentinel symbol. */
 export type CancelPageCommit = typeof CancelPageCommit;
 
 /**
- * Context passed to a view's `clientLoader`. A client loader runs inside an
- * Effect `Scope` owned by its output lifetime (kept alive while any committed
- * frame or `staleTimeMillis` cache entry retains the output, and closed strictly
- * after departing views unmount). Fiber interruption cancels preparation work
- * if the navigation is superseded or fails before committing.
+ * Acquires or reuses a keyed long-lived Effect resource (such as a layout-level
+ * workspace subscription). While any committed frame or retained cache entry
+ * holds `key`, subsequent acquisitions receive the existing value without
+ * re-running `acquire`. When the final hold releases, Vorma closes the
+ * resource's `Scope` after departing views unmount.
+ */
+export type RetainResourceFn = <Value, E = never, R = never>(input: {
+	readonly key: string;
+	readonly acquire: Effect.Effect<Value, E, Scope.Scope | R>;
+}) => Effect.Effect<Value, E, R>;
+
+/**
+ * Context passed to a view's `clientLoader`.
+ *
+ * A `clientLoader` runs concurrently with the server loader wave so views can
+ * load external APIs, presigned URLs, local databases, client decryption, or
+ * `ClientServices` without waiting for the Rust server first. Inside a resident
+ * `immediate_pack` or bundled desktop/mobile host, `clientLoader` starts at
+ * `t = 0 ms` even on unprepared cold first visits; on non-pack blocking web
+ * routes, Vorma pre-starts `clientLoader` on provably unshadowed static
+ * prefixes and previously confirmed dynamic paths.
+ *
+ * The loader runs inside the route layer's Effect `Scope` (kept alive while any
+ * committed frame or route-cache entry retains the layer, and closed strictly
+ * after departing views unmount in reverse child-before-parent order). Fiber
+ * interruption cancels preparation work automatically if a navigation is
+ * superseded or fails before committing.
  */
 export type ClientLoaderCtx<Pattern extends ViewPattern = ViewPattern> = {
 	/** Destination URL being prepared. */
@@ -66,17 +91,8 @@ export type ClientLoaderCtx<Pattern extends ViewPattern = ViewPattern> = {
 	readonly getServerOutput: <Target extends ViewServerLoaderPattern>(
 		pattern: Target,
 	) => Effect.Effect<Option.Option<ViewServerOutputOf<Target>>>;
-	/**
-	 * Acquires or reuses a keyed long-lived resource (such as a layout-level
-	 * workspace subscription). While any committed frame or retained cache entry
-	 * holds `key`, subsequent loader runs receive the existing value without
-	 * re-running `acquire`. When the final hold releases, Vorma closes the
-	 * resource's `Scope` after departing views unmount.
-	 */
-	readonly retainResource: <Value, E = never, R = never>(input: {
-		readonly key: string;
-		readonly acquire: Effect.Effect<Value, E, Scope.Scope | R>;
-	}) => Effect.Effect<Value, E, R>;
+	/** Ref-counted keyed resource helper shared between this layer's `clientLoader` and mounted view. */
+	readonly retainResource: RetainResourceFn;
 };
 
 /** Effect-returning client loader function for a view position. */
@@ -129,7 +145,7 @@ export type BeforePageCommitFn<R = VormaClient | ClientServices> = (
 	ctx: BeforePageCommitCtx,
 ) => Effect.Effect<void | CancelPageCommit, unknown, R>;
 
-const VIEW_MARKER: unique symbol = Symbol("@vorma/client/View");
+const VIEW_MARKER: unique symbol = Symbol(CLIENT_SYMBOL_KEYS.view);
 
 /**
  * Single generic view definition shared by first-party and custom renderer
@@ -157,12 +173,38 @@ export type ViewDef<
 	/** Optional hook run before committing a page transition involving this view. */
 	readonly beforePageCommit?: BeforePageCommitFn<any>;
 	/**
-	 * Opts this view position into destination page output retention for up to
-	 * this many milliseconds. A page is retained only when every position in its
-	 * matched route chain declares `staleTimeMillis`, using the minimum duration
-	 * across all positions in the chain.
+	 * Opts this view position into fresh layer retention for up to this many
+	 * milliseconds (keyed per layer by pattern, params, splat, and search).
+	 *
+	 * - **On `"blocking"` routes:** Skipping the server round trip on a revisit
+	 *   requires every view position in the matched route chain to declare
+	 *   `staleTimeMillis` (Vorma uses the minimum window across the chain).
+	 * - **On `"immediate"` routes:** Applied independently per layer without
+	 *   requiring ancestor layouts to opt in. Revisiting while fresh commits at
+	 *   `t = 0 ms` with `{ kind: "ready", data, revalidating: false }` and skips
+	 *   the background request.
+	 *
+	 * Revisiting a fresh cached entry does not extend its original expiration
+	 * time. Explicit `invalidateClientData(...)`, `revalidate()`, or a build or
+	 * generation change bypasses or evicts retained entries, and Vorma closes a
+	 * cached layer's Effect `Scope` promptly when its retention window expires.
 	 */
 	readonly staleTimeMillis?: number;
+	/**
+	 * Optional stale-while-revalidate retention window in milliseconds for
+	 * `"immediate"` routes (must exceed `staleTimeMillis` to create a stale
+	 * window; if `staleTimeMillis` is omitted or `0`, cached revisits revalidate
+	 * immediately).
+	 *
+	 * After `staleTimeMillis` elapses and while `retainTimeMillis` remains open,
+	 * revisiting the route commits at `t = 0 ms` with
+	 * `{ kind: "ready", data, revalidating: true }` while refreshing in the
+	 * background. Applied independently per layer without requiring ancestor
+	 * layouts to opt in. When `Math.max(staleTimeMillis, retainTimeMillis)`
+	 * expires (or the entry is evicted), Vorma closes that cached layer's Effect
+	 * `Scope` promptly so retained subscriptions and resources clean up.
+	 */
+	readonly retainTimeMillis?: number;
 };
 
 /** Options accepted by a renderer adapter's `createView`. */
@@ -179,21 +221,53 @@ export type ViewOptions<
 	/** Optional hook run before committing a page transition involving this view. */
 	readonly beforePageCommit?: BeforePageCommitFn;
 	/**
-	 * Opts this view position into destination page output retention for up to
-	 * this many milliseconds. Every position in the matched route chain must
-	 * declare `staleTimeMillis` for the page to be retained, using the minimum
-	 * declared duration across the chain.
+	 * Opts this view position into fresh layer retention for up to this many
+	 * milliseconds (keyed per layer by pattern, params, splat, and search).
+	 *
+	 * - **On `"blocking"` routes:** Skipping the server round trip on a revisit
+	 *   requires every view position in the matched route chain to declare
+	 *   `staleTimeMillis` (Vorma uses the minimum window across the chain).
+	 * - **On `"immediate"` routes:** Applied independently per layer without
+	 *   requiring ancestor layouts to opt in; a fresh revisit commits at
+	 *   `t = 0 ms` with `revalidating: false` and skips the background fetch.
+	 *
+	 * Revisiting a fresh cached entry does not extend its original expiration
+	 * time, and Vorma closes the cached layer's Effect `Scope` promptly when
+	 * retention expires.
 	 */
 	readonly staleTimeMillis?: number;
+	/**
+	 * Optional stale-while-revalidate retention window in milliseconds for
+	 * `"immediate"` routes.
+	 *
+	 * After `staleTimeMillis` elapses and while `retainTimeMillis` remains open,
+	 * revisiting the route commits at `t = 0 ms` with cached data and
+	 * `revalidating: true` while refreshing in the background. Applied
+	 * independently per layer without requiring ancestor layouts to opt in;
+	 * when retention expires, Vorma promptly closes the cached layer's Effect
+	 * `Scope`.
+	 */
+	readonly retainTimeMillis?: number;
 };
 
 /** What a view's component receives for `Pattern` and its own `ClientOutput`. */
-export type ViewProps<Pattern extends ViewPattern, ClientOutput, Outlet> = Omit<
-	RendererNeutralViewProps<Pattern, Outlet>,
-	"clientOutput"
-> & {
-	/** Value returned by this view's `clientLoader`, or `undefined` when the view defines none. */
-	readonly clientOutput: ClientOutput;
+export type ViewProps<
+	Pattern extends ViewPattern,
+	ClientOutput,
+	Outlet,
+	HasClientLoader extends boolean = [ClientOutput] extends [undefined]
+		? false
+		: true,
+> = Omit<RendererNeutralViewProps<Pattern, Outlet>, "clientOutput"> & {
+	/**
+	 * Value returned by this view's `clientLoader`, wrapped in `LayerDataState`
+	 * for `"immediate"` routes, or `undefined` when the view defines none.
+	 */
+	readonly clientOutput: ViewClientOutputPropOf<
+		Pattern,
+		ClientOutput,
+		HasClientLoader
+	>;
 };
 
 /** Helper type for an error component receiving a view's child declared errors. */
@@ -222,8 +296,10 @@ export type RendererNeutralViewDef<Component = unknown> = {
 	readonly beforeLeave?: BeforeLeaveFn<any>;
 	/** Optional hook run before committing a page transition involving this view. */
 	readonly beforePageCommit?: BeforePageCommitFn<any>;
-	/** Optional duration in milliseconds to retain a successful leaf navigation result for reuse. */
+	/** Optional duration in milliseconds to retain fresh layer/page outputs for reuse. */
 	readonly staleTimeMillis?: number;
+	/** Optional duration in milliseconds to retain stale layer outputs for SWR on `"immediate"` routes. */
+	readonly retainTimeMillis?: number;
 };
 
 /** Marks a view definition so that a module's default export can be recognized as a view. */
@@ -270,10 +346,7 @@ export type NotFoundClientLoaderCtx = {
 		pattern: Target,
 	) => Effect.Effect<Option.Option<ViewServerOutputOf<Target>>>;
 	/** Acquires or reuses a keyed long-lived resource. */
-	readonly retainResource: <Value, E = never, R = never>(input: {
-		readonly key: string;
-		readonly acquire: Effect.Effect<Value, E, Scope.Scope | R>;
-	}) => Effect.Effect<Value, E, R>;
+	readonly retainResource: RetainResourceFn;
 };
 
 /** Effect-returning client loader function for the dedicated not-found view. */
@@ -325,6 +398,10 @@ export type NotFoundViewProps<ClientOutput, Outlet> = {
 	readonly serverOutput: NotFoundViewServerOutput;
 	/** Value returned by the not-found view's `clientLoader`, or `undefined` when absent. */
 	readonly clientOutput: ClientOutput;
+	/** Route-scoped Effect `Scope` owned by this mounted layer; closes strictly after unmount. */
+	readonly scope: Scope.Scope;
+	/** Ref-counted keyed resource helper shared between this layer's `clientLoader` and mounted view. */
+	readonly retainResource: RetainResourceFn;
 	/** Renderer-specific outlet element or component. */
 	readonly Outlet: Outlet;
 };
@@ -339,10 +416,34 @@ export type RendererNeutralViewProps<Pattern extends ViewPattern, Outlet> = {
 	readonly splatValues: ReadonlyArray<string>;
 	/** Decoded search and route input for this view position. */
 	readonly input: ViewInputOf<Pattern>;
-	/** Output returned by this view position's server loader. */
-	readonly serverOutput: ViewServerOutputOf<Pattern>;
-	/** Output returned by this view position's client loader, or `undefined` when absent. */
+	/**
+	 * Output returned by this view position's server loader: a ready value on
+	 * `"blocking"` routes, a `LayerDataState` on `"immediate"` routes that have
+	 * a server loader, or `undefined` on client-only routes.
+	 */
+	readonly serverOutput: ViewServerOutputPropOf<Pattern>;
+	/**
+	 * Output returned by this view position's `clientLoader`: a ready value on
+	 * `"blocking"` routes, a `LayerDataState` on `"immediate"` routes, or
+	 * `undefined` when the view defines no `clientLoader`.
+	 */
 	readonly clientOutput: OrUndefined<ViewClientOutputOf<Pattern>>;
+	/**
+	 * Route-scoped Effect `Scope` owned by this mounted layer, provided to every
+	 * mounted view regardless of whether it defines a `clientLoader`. Stays open
+	 * while the layer remains mounted or retained in the route cache, and closes
+	 * in reverse hierarchical order (child before parent) strictly after
+	 * departing views unmount.
+	 */
+	readonly scope: Scope.Scope;
+	/**
+	 * Ref-counted keyed resource helper shared between this layer's
+	 * `clientLoader` and mounted view (provided even when the view has no
+	 * `clientLoader`). Keyed resources survive across navigations while any
+	 * committed frame or route-cache entry holds the key, and close after the
+	 * final holder unmounts or expires.
+	 */
+	readonly retainResource: RetainResourceFn;
 	/** Renderer-specific outlet element or component that renders the matched child view. */
 	readonly Outlet: Outlet;
 };

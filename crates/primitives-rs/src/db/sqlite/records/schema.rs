@@ -102,10 +102,9 @@ pub(super) fn open(
 			Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?, instance_id))
 		},
 	)?;
-	if metadata.len() != 1 {
+	let Ok([(valid_marker, version, instance_id)]) = <[_; 1]>::try_from(metadata) else {
 		return Err(RecordError::InvalidMetadata);
-	}
-	let (valid_marker, version, instance_id) = metadata.into_iter().next().unwrap();
+	};
 	if !valid_marker || version <= 0 {
 		return Err(RecordError::InvalidMetadata);
 	}

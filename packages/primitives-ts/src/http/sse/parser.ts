@@ -6,7 +6,7 @@ import {
 	SSE_FIELD_ID,
 	SSE_FIELD_RETRY,
 } from "../../contract.ts";
-import { encodeUtf8 } from "../../encoding/utf8/index.ts";
+import { decodeUtf8, encodeUtf8 } from "../../encoding/utf8/index.ts";
 
 /** An SSE data event. */
 export type SseEvent = {
@@ -21,8 +21,6 @@ export type SseEvent = {
 	 */
 	readonly id: string;
 };
-
-const UTF8_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
 
 type LinePosition = "initial" | "subsequent" | "after-cr";
 type FrameBuffer = {
@@ -42,8 +40,8 @@ type FrameBuffer = {
 
 /** A complete frame; comments and cursor-only frames contain no event. */
 export type SseFrame = {
-	/** Parsed data event for the frame, or `null` for comment-only and cursor-only frames. */
-	readonly event: SseEvent | null;
+	/** Parsed data event for the frame, or `undefined` for comment-only and cursor-only frames. */
+	readonly event: SseEvent | undefined;
 };
 /** A frame overflow permanently stops this parser. An invalid offset does not consume input. */
 export type SseParseError = {
@@ -57,13 +55,13 @@ export type SseParser = {
 		readonly chunk: Uint8Array;
 		readonly offset: number;
 	}): Result.Result<
-		{ readonly offset: number; readonly frame: SseFrame | null },
+		{ readonly offset: number; readonly frame: SseFrame | undefined },
 		SseParseError
 	>;
 	/** Returns the latest committed event ID cursor, or an empty string when no cursor has been set. */
 	getLastEventId(): string;
-	/** The most recent retry value, or null; overflowing u64 values are ignored. */
-	getRetryMillis(): bigint | null;
+	/** The most recent retry value, or `undefined`; overflowing u64 values are ignored. */
+	getRetryMillis(): bigint | undefined;
 };
 
 /** Creates a WHATWG SSE parser with an explicit frame bound in input bytes.
@@ -119,12 +117,13 @@ export function createSseParser(input: {
 		},
 	};
 	let lastEventId = initialEventId;
-	let retryMillis: bigint | null = null;
-	function finishLine(buffer: FrameBuffer): SseFrame | null {
+	let retryMillis: bigint | undefined;
+	function finishLine(buffer: FrameBuffer): SseFrame | undefined {
 		const lineSizeWithBreak = buffer.lineSize + 1;
-		let value = UTF8_DECODER.decode(
-			buffer.line.subarray(0, buffer.lineSize),
-		);
+		const decoded = decodeUtf8(buffer.line.subarray(0, buffer.lineSize), {
+			invalidBytes: "replace",
+		});
+		let value = Result.isSuccess(decoded) ? decoded.success : "";
 		buffer.lineSize = 0;
 		if (buffer.linePosition === "initial" && value.startsWith("\uFEFF")) {
 			value = value.slice(1);
@@ -137,7 +136,7 @@ export function createSseParser(input: {
 			lastEventId = buffer.idBuffer;
 			const event =
 				buffer.data === ""
-					? null
+					? undefined
 					: {
 							eventType:
 								buffer.eventType || SSE_DEFAULT_EVENT_TYPE,
@@ -149,7 +148,7 @@ export function createSseParser(input: {
 			return { event };
 		}
 		if (value.startsWith(":")) {
-			return null;
+			return undefined;
 		}
 		const colon = value.indexOf(":");
 		const field = colon < 0 ? value : value.slice(0, colon);
@@ -186,7 +185,7 @@ export function createSseParser(input: {
 				}
 				break;
 		}
-		return null;
+		return undefined;
 	}
 	return Result.succeed({
 		getLastEventId: () => lastEventId,
@@ -226,7 +225,7 @@ export function createSseParser(input: {
 					const frame = finishLine(buffer);
 					buffer.linePosition =
 						byte === 13 ? "after-cr" : "subsequent";
-					if (frame !== null) {
+					if (frame !== undefined) {
 						return Result.succeed({ offset, frame });
 					}
 				} else {
@@ -241,7 +240,7 @@ export function createSseParser(input: {
 					buffer.lineSize += 1;
 				}
 			}
-			return Result.succeed({ offset, frame: null });
+			return Result.succeed({ offset, frame: undefined });
 		},
 	});
 }

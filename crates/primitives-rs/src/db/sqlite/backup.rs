@@ -269,19 +269,6 @@ impl StagingDir {
 	}
 }
 
-pub(super) fn split_resolved_file_path<'a>(
-	path: &'a Path,
-	msg: &'static str,
-) -> io::Result<(&'a Path, &'a OsStr)> {
-	let parent = path
-		.parent()
-		.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
-	let file_name = path
-		.file_name()
-		.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
-	Ok((parent, file_name))
-}
-
 pub(super) fn prepare_destination(
 	destination_input: &Path,
 	source_dir: &Dir,
@@ -289,10 +276,8 @@ pub(super) fn prepare_destination(
 	operation_label: &str,
 ) -> io::Result<PreparedDestination> {
 	let destination = super::resolve_database_path(destination_input)?;
-	let (parent_path, destination_file_name) =
-		split_resolved_file_path(&destination, "SQLite destination must name a file")?;
-	let name = RelativePath::new(destination_file_name).map_err(io::Error::other)?;
-	let dir = Dir::open(parent_path)?;
+	let name = RelativePath::new(&destination.file_name).map_err(io::Error::other)?;
+	let dir = Dir::open(&destination.parent)?;
 	let source_dir_meta = source_dir.inner.dir_metadata()?;
 	let destination_dir_meta = dir.inner.dir_metadata()?;
 	if source_dir_meta.dev() == destination_dir_meta.dev()
@@ -300,7 +285,7 @@ pub(super) fn prepare_destination(
 		&& database_file_names(source_file_name)
 			.iter()
 			.any(|database_file_name| {
-				file_names_match_ignoring_case(database_file_name, destination_file_name)
+				file_names_match_ignoring_case(database_file_name, &destination.file_name)
 			}) {
 		return Err(io::Error::new(
 			io::ErrorKind::InvalidInput,
@@ -320,7 +305,7 @@ pub(super) fn prepare_destination(
 		Err(error) => return Err(error),
 	}
 	Ok(PreparedDestination {
-		parent_path: parent_path.to_path_buf(),
+		parent_path: destination.parent,
 		dir,
 		name,
 	})

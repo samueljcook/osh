@@ -13,10 +13,6 @@ import { HTTP_PROTOCOL } from "../protocol/contract.ts";
 import type { RawApiEndpointCall } from "../protocol/generated-types.ts";
 import type { HrefSearch } from "../protocol/href.ts";
 import { buildHref } from "../protocol/href.ts";
-import {
-	encodeSearchKeySegment,
-	escapeSearchScalarText,
-} from "../protocol/search.ts";
 import { readEndpointFailureEnvelope } from "../protocol/wire.ts";
 import { createRandomId } from "../random-id.ts";
 import {
@@ -52,8 +48,8 @@ import {
 	readResponseText,
 	sendPreparedRequest,
 } from "./http-transport.ts";
-import { retirePreparationsAndOutputs } from "./prefetch.ts";
 import { registerRevalidationDemand } from "./revalidation.ts";
+import { retireAllRouteCache } from "./route-cache.ts";
 import { awaitExitDeferred, checkScopeClosed, closeScope } from "./runtime.ts";
 import { getCoreState, reportBuildSkew, updateState } from "./state.ts";
 import {
@@ -89,12 +85,8 @@ type EndpointExit = Exit.Exit<ApiEndpointSuccess, ApiEndpointError>;
 type RevalidationEffect = Effect.Effect<RevalidationResult, RevalidationError>;
 
 /**
- * Writes a form's entries as the query of a GET or HEAD call. Each name is
- * spelled as one key segment of the search grammar (`protocol/search.ts`), and
- * each nonempty value as a string scalar. An empty value stays empty, which
- * the grammar reads as a field that nothing was entered into, as a browser
- * submits an empty input. A file entry is an error because a query cannot
- * carry it.
+ * Writes a form's string entries directly as query pairs for a `GET` or `HEAD`
+ * call. A file entry is an error because a URL query cannot carry binary files.
  */
 function writeFormQuery(input: {
 	readonly form: FormData;
@@ -107,10 +99,7 @@ function writeFormQuery(input: {
 				`The form field ${JSON.stringify(name)} holds a file, which a ${input.method} request cannot carry.`,
 			);
 		}
-		params.append(
-			encodeSearchKeySegment(name),
-			escapeSearchScalarText(value),
-		);
+		params.append(name, value);
 	}
 	return Result.succeed(params.toString());
 }
@@ -184,7 +173,7 @@ export function buildEndpointRequest(
 	if (Result.isFailure(href)) {
 		return Result.fail(href.failure.msg);
 	}
-	const url = new URL(href.success, window.location.href);
+	const url = new URL(href.success, ctx.host.getCurrentHref());
 	const { headers: headerInit, ...rest } = call.requestOptions ?? {};
 	const parsedHeaders = Result.try(() => new Headers(headerInit));
 	if (Result.isFailure(parsedHeaders)) {
@@ -194,19 +183,19 @@ export function buildEndpointRequest(
 		);
 	}
 	const headers = parsedHeaders.success;
-	if (body instanceof FormData && headers.has("content-type")) {
+	if (body instanceof FormData && headers.has(REQUEST_HEADERS.contentType)) {
 		return Result.fail(
 			"A call with form input must not set the content-type header because the browser writes that header with the boundary of the form's parts.",
 		);
 	}
-	headers.set("accept", HTTP_PROTOCOL.mediaTypes.json);
+	headers.set(REQUEST_HEADERS.accept, HTTP_PROTOCOL.mediaTypes.json);
 	headers.set(REQUEST_HEADERS.clientBuildId, metadata.clientBuildId);
 	headers.set(
 		REQUEST_HEADERS.clientAcceptsRedirect,
 		HTTP_PROTOCOL.headerFlagValue,
 	);
-	if (jsonBody && !headers.has("content-type")) {
-		headers.set("content-type", HTTP_PROTOCOL.mediaTypes.json);
+	if (jsonBody && !headers.has(REQUEST_HEADERS.contentType)) {
+		headers.set(REQUEST_HEADERS.contentType, HTTP_PROTOCOL.mediaTypes.json);
 	}
 	const built = Result.try(() => {
 		return new Request(url, {
@@ -287,6 +276,12 @@ export function callApiEndpointEffect(
 					readonly kind: "interrupted";
 					readonly cause: EndpointInterruption;
 					readonly dispatched: boolean;
+					readonly settlement:
+						| { readonly kind: "immediate" }
+						| {
+								readonly kind: "deferred";
+								pendingExit: EndpointExit | undefined;
+						  };
 			  }
 			| {
 					readonly kind: "settled";
@@ -313,13 +308,18 @@ export function callApiEndpointEffect(
 			}
 		}
 
-		let deferSettle = false;
-		let deferredExit: EndpointExit | undefined;
-
 		function flushDeferredSettle(): void {
-			deferSettle = false;
-			const pending = deferredExit;
-			deferredExit = undefined;
+			if (
+				callState.kind !== "interrupted" ||
+				callState.settlement.kind !== "deferred"
+			) {
+				return;
+			}
+			const pending = callState.settlement.pendingExit;
+			callState = {
+				...callState,
+				settlement: { kind: "immediate" },
+			};
 			if (pending !== undefined) {
 				settle(pending);
 			}
@@ -335,18 +335,17 @@ export function callApiEndpointEffect(
 			) {
 				return undefined;
 			}
+			const defer = interruptOptions?.deferSettle === true;
 			callState = {
 				kind: "interrupted",
 				cause,
 				dispatched: callState.kind === "dispatched",
+				settlement: defer
+					? { kind: "deferred", pendingExit: undefined }
+					: { kind: "immediate" },
 			};
-			if (interruptOptions?.deferSettle === true) {
-				deferSettle = true;
-				closeScope(scope);
-				return flushDeferredSettle;
-			}
 			closeScope(scope);
-			return undefined;
+			return defer ? flushDeferredSettle : undefined;
 		}
 
 		const run: EndpointRun = {
@@ -438,7 +437,10 @@ export function callApiEndpointEffect(
 			) {
 				const isLeavingApplication =
 					exit.value.kind === "redirect" &&
-					!checkNavigableOrigin(new URL(exit.value.href));
+					!checkNavigableOrigin(
+						new URL(exit.value.href),
+						ctx.host.getCurrentHref(),
+					);
 				const revalidationEffect = isLeavingApplication
 					? Effect.succeed<RevalidationResult>({ kind: "cancelled" })
 					: registerCallRevalidationDemand();
@@ -533,8 +535,11 @@ export function callApiEndpointEffect(
 		);
 
 		function settleOrDefer(exit: EndpointExit): void {
-			if (deferSettle) {
-				deferredExit ??= exit;
+			if (
+				callState.kind === "interrupted" &&
+				callState.settlement.kind === "deferred"
+			) {
+				callState.settlement.pendingExit ??= exit;
 				return;
 			}
 			settle(exit);
@@ -630,9 +635,9 @@ function classifyResponse(
 		if (
 			response.redirected &&
 			(serverBuildId === null ||
-				(response.headers.get("content-type") ?? "").includes(
-					HTTP_PROTOCOL.mediaTypes.html,
-				))
+				(
+					response.headers.get(RESPONSE_HEADERS.contentType) ?? ""
+				).includes(HTTP_PROTOCOL.mediaTypes.html))
 		) {
 			return startRedirect(ctx, {
 				callId,
@@ -821,14 +826,14 @@ function startRedirect(
 	const sequenceBeforeRead = ctx.lastSequence;
 	const owesRevalidation =
 		input.registerCallRevalidationDemandFn !== undefined &&
-		checkNavigableOrigin(new URL(input.href));
+		checkNavigableOrigin(new URL(input.href), ctx.host.getCurrentHref());
 	const redirectInput = {
 		href: input.href,
 		skipWorkIndicator: input.call.skipWorkIndicator === true,
 		read: owesRevalidation ? ("own" as const) : ("shared" as const),
 	};
 	if (owesRevalidation) {
-		retirePreparationsAndOutputs(ctx);
+		retireAllRouteCache(ctx);
 	}
 	const lifecycle = getCoreState(ctx).lifecycle;
 	let nav: Effect.Effect<NavResult, NavError>;

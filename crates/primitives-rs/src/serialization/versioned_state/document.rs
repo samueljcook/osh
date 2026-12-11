@@ -32,10 +32,6 @@ impl EncodedStateDocument {
 		Self::parse_raw(encoded)
 	}
 
-	fn from_raw_after_outer_parse(encoded: Box<RawValue>) -> Result<Self, StateDocumentError> {
-		Self::parse_raw(encoded)
-	}
-
 	fn parse_raw(encoded: Box<RawValue>) -> Result<Self, StateDocumentError> {
 		let mut deserializer = serde_json::Deserializer::from_str(encoded.get());
 		deserializer.disable_recursion_limit();
@@ -72,7 +68,7 @@ impl EncodedStateDocument {
 		deserializer.disable_recursion_limit();
 		let raw = Box::<RawValue>::deserialize(&mut deserializer).map_err(json_error)?;
 		deserializer.end().map_err(json_error)?;
-		Self::from_raw_after_outer_parse(raw)
+		Self::parse_raw(raw)
 	}
 
 	/// Returns the nonempty schema identifier.
@@ -110,7 +106,7 @@ impl Serialize for EncodedStateDocument {
 
 impl<'de> Deserialize<'de> for EncodedStateDocument {
 	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-		Self::from_raw_after_outer_parse(Box::<RawValue>::deserialize(deserializer)?)
+		Self::parse_raw(Box::<RawValue>::deserialize(deserializer)?)
 			.map_err(serde::de::Error::custom)
 	}
 }

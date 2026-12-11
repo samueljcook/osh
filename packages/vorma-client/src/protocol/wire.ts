@@ -4,7 +4,8 @@ import type {
 	PatternSegment,
 } from "primitives-ts/path-matcher";
 import type { RedirectStatus } from "./contract.ts";
-import { HTTP_PROTOCOL } from "./contract.ts";
+import { HTTP_PROTOCOL, TRANSITION_MODE_PROTOCOL } from "./contract.ts";
+import type { TransitionMode } from "./generated-types.ts";
 import type { SearchObjectShape, SearchShape } from "./search.ts";
 import { readClientOnlySearchShape, readSearchShape } from "./search.ts";
 
@@ -40,9 +41,13 @@ export function checkHexKey32(text: string): boolean {
 	return /^[0-9a-f]{32}$/.test(text);
 }
 
-/** Whether the text is a 128-character lowercase hexadecimal key. */
-export function checkHexKey128(text: string): boolean {
-	return /^[0-9a-f]{128}$/.test(text);
+/** Whether the text is a canonical destination (absolute path and optional non-empty query without a fragment). */
+function checkCanonicalDestination(text: string): boolean {
+	if (!text.startsWith("/") || text.includes("#")) {
+		return false;
+	}
+	const queryIndex = text.indexOf("?");
+	return queryIndex === -1 || queryIndex < text.length - 1;
 }
 
 export type HeadItem = HeadEl | HeadRawHtml;
@@ -90,13 +95,37 @@ export type RouteRecord = {
 	readonly clientOnlySearchShape: SearchObjectShape | undefined;
 	/** The view module; null for a view without a client definition. */
 	readonly moduleUrl: string | null;
+	/** Navigation transition mode declared for this route position; defaults to `"blocking"`. */
+	readonly transitionMode: TransitionMode;
+	/** Whether this route position executes a Rust server loader. */
+	readonly hasServerLoader: boolean;
 	/** The loader output; absent for a position without one, and present as `null` for a JSON null output. */
 	readonly loaderOutput: RouteRecordField;
+};
+
+export type ImmediatePackRoute = {
+	readonly pattern: string;
+	readonly compiledPattern: CompiledNestedPattern;
+	readonly hasServerLoader: boolean;
+	readonly hasClientLoader: boolean;
+	readonly searchShape: SearchShape | undefined;
+	readonly clientOnlySearchShape: SearchObjectShape | undefined;
+};
+
+export type ImmediatePack = {
+	readonly id: string;
+	readonly shellPattern: string;
+	readonly importUrl: string;
+	readonly depUrls: ReadonlyArray<string>;
+	readonly cssBundleUrls: ReadonlyArray<string>;
+	readonly routes: ReadonlyArray<ImmediatePackRoute>;
+	readonly shadowPatterns: ReadonlyArray<CompiledNestedPattern>;
 };
 
 export type PagePayload = {
 	readonly routes: ReadonlyArray<RouteRecord>;
 	readonly failure: PageServerFailure | undefined;
+	readonly immediatePacks: ReadonlyArray<ImmediatePack>;
 };
 
 export type NavPayload = PagePayload & {
@@ -109,7 +138,7 @@ export type NavPayload = PagePayload & {
 export type BootstrapPayload = PagePayload & {
 	readonly clientBuildId: string;
 	readonly contractVersion: string | undefined;
-	readonly destinationKey: string | undefined;
+	readonly destination: string | undefined;
 	readonly documentAttrs: DocumentAttrs;
 	readonly devMode: boolean;
 };
@@ -173,10 +202,11 @@ function readStringArray(
 function readOptionalStringArray(
 	record: JsonRecord,
 	name: string,
+	basePath = "$",
 ): Result.Result<ReadonlyArray<string>, PayloadReadError> {
 	return record[name] === undefined
 		? Result.succeed([])
-		: readStringArray(record[name], `$.${name}`);
+		: readStringArray(record[name], `${basePath}.${name}`);
 }
 
 const REDIRECT_STATUSES: ReadonlyMap<string, RedirectStatus> = new Map(
@@ -351,6 +381,35 @@ function readRouteRecord(
 		}
 		clientOnlySearchShape = shape.success;
 	}
+	let transitionMode: TransitionMode = TRANSITION_MODE_PROTOCOL.blocking;
+	if (fields["transitionMode"] !== undefined) {
+		const rawMode = fields["transitionMode"];
+		if (
+			rawMode !== TRANSITION_MODE_PROTOCOL.blocking &&
+			rawMode !== TRANSITION_MODE_PROTOCOL.immediate
+		) {
+			return failRead({
+				path: `${path}.transitionMode`,
+				expected: `"${TRANSITION_MODE_PROTOCOL.blocking}" or "${TRANSITION_MODE_PROTOCOL.immediate}"`,
+			});
+		}
+		transitionMode = rawMode;
+	}
+	const rawHasServerLoader = fields["hasServerLoader"];
+	if (
+		rawHasServerLoader !== undefined &&
+		typeof rawHasServerLoader !== "boolean"
+	) {
+		return failRead({
+			path: `${path}.hasServerLoader`,
+			expected: "a boolean",
+		});
+	}
+	const loaderOutput = readRouteRecordField(fields, "loaderOutput");
+	const hasServerLoader =
+		rawHasServerLoader !== undefined
+			? rawHasServerLoader
+			: loaderOutput.kind === "present";
 	return Result.succeed({
 		pattern,
 		params: params.success,
@@ -360,7 +419,9 @@ function readRouteRecord(
 		searchInput: readRouteRecordField(fields, "searchInput"),
 		clientOnlySearchShape,
 		moduleUrl,
-		loaderOutput: readRouteRecordField(fields, "loaderOutput"),
+		transitionMode,
+		hasServerLoader,
+		loaderOutput,
 	});
 }
 
@@ -419,6 +480,229 @@ function readFailureFields(
 	return Result.succeed({ kind: "undeclared-failure", status });
 }
 
+function readCompiledPattern(
+	value: unknown,
+	path: string,
+	fallbackPattern: string | undefined,
+): Result.Result<CompiledNestedPattern, PayloadReadError> {
+	const compiled = readRecord(value, path);
+	if (Result.isFailure(compiled)) {
+		return Result.fail(compiled.failure);
+	}
+	const compiledPatternText = compiled.success["pattern"];
+	if (
+		compiledPatternText !== undefined &&
+		typeof compiledPatternText !== "string"
+	) {
+		return failRead({
+			path: `${path}.pattern`,
+			expected: "a string",
+		});
+	}
+	const resolvedPattern = compiledPatternText ?? fallbackPattern;
+	if (resolvedPattern === undefined || resolvedPattern === "") {
+		return failRead({
+			path: `${path}.pattern`,
+			expected: "a nonempty string",
+		});
+	}
+	const segments = readSegments(
+		compiled.success["segments"],
+		`${path}.segments`,
+	);
+	if (Result.isFailure(segments)) {
+		return Result.fail(segments.failure);
+	}
+	return Result.succeed({
+		kind: "nested",
+		pattern: resolvedPattern,
+		segments: segments.success,
+	});
+}
+
+function readImmediatePackRoute(
+	value: unknown,
+	path: string,
+): Result.Result<ImmediatePackRoute, PayloadReadError> {
+	const record = readRecord(value, path);
+	if (Result.isFailure(record)) {
+		return Result.fail(record.failure);
+	}
+	const fields = record.success;
+	const pattern = fields["pattern"];
+	if (typeof pattern !== "string" || pattern === "") {
+		return failRead({
+			path: `${path}.pattern`,
+			expected: "a nonempty string",
+		});
+	}
+	const compiledPattern = readCompiledPattern(
+		fields["compiledPattern"],
+		`${path}.compiledPattern`,
+		pattern,
+	);
+	if (Result.isFailure(compiledPattern)) {
+		return Result.fail(compiledPattern.failure);
+	}
+	const hasServerLoader = fields["hasServerLoader"];
+	if (hasServerLoader !== undefined && typeof hasServerLoader !== "boolean") {
+		return failRead({
+			path: `${path}.hasServerLoader`,
+			expected: "a boolean",
+		});
+	}
+	const hasClientLoader = fields["hasClientLoader"];
+	if (hasClientLoader !== undefined && typeof hasClientLoader !== "boolean") {
+		return failRead({
+			path: `${path}.hasClientLoader`,
+			expected: "a boolean",
+		});
+	}
+	let searchShape: SearchShape | undefined;
+	if (fields["searchShape"] !== undefined) {
+		const shape = readSearchShape(
+			fields["searchShape"],
+			`${path}.searchShape`,
+		);
+		if (Result.isFailure(shape)) {
+			return failRead({
+				path: `${path}.searchShape`,
+				expected: shape.failure,
+			});
+		}
+		searchShape = shape.success;
+	}
+	let clientOnlySearchShape: SearchObjectShape | undefined;
+	if (fields["clientOnlySearchShape"] !== undefined) {
+		const shape = readClientOnlySearchShape(
+			fields["clientOnlySearchShape"],
+			`${path}.clientOnlySearchShape`,
+		);
+		if (Result.isFailure(shape)) {
+			return failRead({
+				path: `${path}.clientOnlySearchShape`,
+				expected: shape.failure,
+			});
+		}
+		clientOnlySearchShape = shape.success;
+	}
+	return Result.succeed({
+		pattern,
+		compiledPattern: compiledPattern.success,
+		hasServerLoader: hasServerLoader === true,
+		hasClientLoader: hasClientLoader === true,
+		searchShape,
+		clientOnlySearchShape,
+	});
+}
+
+function readImmediatePack(
+	value: unknown,
+	path: string,
+): Result.Result<ImmediatePack, PayloadReadError> {
+	const record = readRecord(value, path);
+	if (Result.isFailure(record)) {
+		return Result.fail(record.failure);
+	}
+	const fields = record.success;
+	const id = fields["id"];
+	if (typeof id !== "string" || id === "") {
+		return failRead({ path: `${path}.id`, expected: "a nonempty string" });
+	}
+	const shellPattern = fields["shellPattern"];
+	if (typeof shellPattern !== "string" || shellPattern === "") {
+		return failRead({
+			path: `${path}.shellPattern`,
+			expected: "a nonempty string",
+		});
+	}
+	const importUrl = fields["importUrl"];
+	if (typeof importUrl !== "string" || importUrl === "") {
+		return failRead({
+			path: `${path}.importUrl`,
+			expected: "a nonempty string",
+		});
+	}
+	const depUrls = readOptionalStringArray(fields, "depUrls", path);
+	if (Result.isFailure(depUrls)) {
+		return Result.fail(depUrls.failure);
+	}
+	const cssBundleUrls = readOptionalStringArray(
+		fields,
+		"cssBundleUrls",
+		path,
+	);
+	if (Result.isFailure(cssBundleUrls)) {
+		return Result.fail(cssBundleUrls.failure);
+	}
+	const rawRoutes = fields["routes"];
+	if (!Array.isArray(rawRoutes)) {
+		return failRead({ path: `${path}.routes`, expected: "an array" });
+	}
+	const routes: Array<ImmediatePackRoute> = [];
+	for (const [index, rawRoute] of rawRoutes.entries()) {
+		const route = readImmediatePackRoute(
+			rawRoute,
+			`${path}.routes[${index}]`,
+		);
+		if (Result.isFailure(route)) {
+			return Result.fail(route.failure);
+		}
+		routes.push(route.success);
+	}
+	const shadowPatterns: Array<CompiledNestedPattern> = [];
+	if (fields["shadowPatterns"] !== undefined) {
+		const rawShadows = fields["shadowPatterns"];
+		if (!Array.isArray(rawShadows)) {
+			return failRead({
+				path: `${path}.shadowPatterns`,
+				expected: "an array",
+			});
+		}
+		for (const [index, rawShadow] of rawShadows.entries()) {
+			const shadow = readCompiledPattern(
+				rawShadow,
+				`${path}.shadowPatterns[${index}]`,
+				undefined,
+			);
+			if (Result.isFailure(shadow)) {
+				return Result.fail(shadow.failure);
+			}
+			shadowPatterns.push(shadow.success);
+		}
+	}
+	return Result.succeed({
+		id,
+		shellPattern,
+		importUrl,
+		depUrls: depUrls.success,
+		cssBundleUrls: cssBundleUrls.success,
+		routes,
+		shadowPatterns,
+	});
+}
+
+function readImmediatePacks(
+	fields: JsonRecord,
+): Result.Result<ReadonlyArray<ImmediatePack>, PayloadReadError> {
+	const rawPacks = fields["immediatePacks"];
+	if (rawPacks === undefined) {
+		return Result.succeed([]);
+	}
+	if (!Array.isArray(rawPacks)) {
+		return failRead({ path: "$.immediatePacks", expected: "an array" });
+	}
+	const packs: Array<ImmediatePack> = [];
+	for (const [index, rawPack] of rawPacks.entries()) {
+		const pack = readImmediatePack(rawPack, `$.immediatePacks[${index}]`);
+		if (Result.isFailure(pack)) {
+			return Result.fail(pack.failure);
+		}
+		packs.push(pack.success);
+	}
+	return Result.succeed(packs);
+}
+
 function readPagePayload(
 	fields: JsonRecord,
 ): Result.Result<PagePayload, PayloadReadError> {
@@ -460,7 +744,15 @@ function readPagePayload(
 		}
 		failure = { ...read.success, positionIndex: index };
 	}
-	return Result.succeed({ routes, failure });
+	const immediatePacks = readImmediatePacks(fields);
+	if (Result.isFailure(immediatePacks)) {
+		return Result.fail(immediatePacks.failure);
+	}
+	return Result.succeed({
+		routes,
+		failure,
+		immediatePacks: immediatePacks.success,
+	});
 }
 
 function readElement(
@@ -627,14 +919,16 @@ export function readBootstrapPayload(
 	if (contractVersion !== undefined && typeof contractVersion !== "string") {
 		return failRead({ path: "$.contractVersion", expected: "a string" });
 	}
-	const destinationKey = record.success["destinationKey"];
+	const destination = record.success["destination"];
 	if (
-		destinationKey !== undefined &&
-		(typeof destinationKey !== "string" || !checkHexKey128(destinationKey))
+		destination !== undefined &&
+		(typeof destination !== "string" ||
+			!checkCanonicalDestination(destination))
 	) {
 		return failRead({
-			path: "$.destinationKey",
-			expected: "a 128-character lowercase hexadecimal string",
+			path: "$.destination",
+			expected:
+				"an absolute canonical destination starting with '/' without a fragment or lone trailing '?'",
 		});
 	}
 	const documentAttrs = readDocumentAttrs(record.success["documentAttrs"]);
@@ -650,7 +944,7 @@ export function readBootstrapPayload(
 		...routePayload.success,
 		clientBuildId,
 		contractVersion,
-		destinationKey,
+		destination,
 		documentAttrs: documentAttrs.success,
 		devMode: isDev === true,
 	});

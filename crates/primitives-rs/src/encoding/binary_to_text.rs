@@ -126,7 +126,7 @@ static BASE32_NOPAD: Encoding = data_encoding::BASE32_NOPAD;
 static BASE32_LOWER: LazyLock<Encoding> =
 	LazyLock::new(|| make_encoding(crate::contract::BASE32_LOWER_ALPHABET));
 static CROCKFORD_BASE32: LazyLock<Encoding> =
-	LazyLock::new(|| make_encoding("0123456789ABCDEFGHJKMNPQRSTVWXYZ"));
+	LazyLock::new(|| make_encoding(crate::contract::CROCKFORD_BASE32_ALPHABET));
 
 fn make_encoding(symbols: &str) -> Encoding {
 	let mut spec = Specification::new();

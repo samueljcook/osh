@@ -5,7 +5,7 @@
 //! its own patterns.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -14,17 +14,21 @@ use primitives_rs::path_matcher::{
 	FlatMatcher, FlatPattern, NestedMatcher, NestedPattern, Pattern, PatternComparison, Segment,
 	compare_matching_patterns, patterns_can_match_one_path,
 };
-use vorma_path_wire::contract::{INDEX_SEGMENT, SPLAT_SEGMENT};
-use vorma_path_wire::{
+use vorma_contract::contract::{
+	INDEX_SEGMENT, ImmediatePackContract, ImmediatePackMetadata, SPLAT_SEGMENT, TransitionMode,
+	is_valid_immediate_pack_id, is_valid_visibility_scope,
+};
+use vorma_contract::search::{ChainSearchOwner, SearchOwnerKind, find_chain_search_collisions};
+use vorma_contract::{
 	PathWireError, compile_api_pattern, compile_view_pattern, decode_path_segment,
 	view_ancestor_chains,
 };
 
 use crate::build_output::{BuildOutputError, BuildSnapshot, ClientModule, RuntimeMode};
 use crate::declarations::{
-	ApiEndpoint, ApiEndpointInputKind, ApiEndpointKind, FormInputLimits, MiddlewarePatternFilter,
-	NotFoundView, NotFoundViewKind, ServerNotFoundLoader, ServerViewLoader, TaskMiddleware,
-	ViewLoader, ViewLoaderKind,
+	ApiEndpoint, ApiEndpointInputKind, ApiEndpointKind, FormInputLimits, ImmediatePackDeclaration,
+	MiddlewarePatternFilter, NotFoundView, NotFoundViewKind, ServerNotFoundLoader,
+	ServerViewLoader, TaskMiddleware, ViewLoader, ViewLoaderKind,
 };
 use crate::pattern::DecodedMatch;
 use crate::search::SearchShape;
@@ -35,6 +39,7 @@ pub(crate) struct Declarations<State> {
 	pub(crate) view_loaders: Vec<ViewLoader<State>>,
 	pub(crate) not_found_view: Option<NotFoundView<State>>,
 	pub(crate) api_endpoints: Vec<ApiEndpoint<State>>,
+	pub(crate) immediate_packs: Vec<ImmediatePackDeclaration>,
 }
 
 /// Compiled dedicated in-layout not-found view node.
@@ -104,6 +109,14 @@ pub(crate) struct ViewNode<State> {
 	pub(crate) client_only_search: Option<Arc<ClientOnlySearchNode>>,
 	/// The client-only search contracts at and above this position, outermost first.
 	pub(crate) client_only_search_owners: Vec<Arc<ClientOnlySearchNode>>,
+	/// Whether requests matching this view (or its descendants) reject unknown
+	/// query parameter keys with HTTP 400.
+	pub(crate) reject_unknown_search_params: bool,
+	/// Navigation transition mode declared for this view.
+	pub(crate) transition_mode: TransitionMode,
+	/// Sorted, deduplicated visibility scopes resolved for this view.
+	#[allow(dead_code)]
+	pub(crate) visibility_scopes: Vec<String>,
 }
 
 /// What defines a view position.
@@ -465,6 +478,12 @@ fn compile_endpoints<State>(
 				describe_declaration()
 			));
 		}
+		if declaration.reject_unknown_search_params && declaration.method != Method::GET {
+			problems.push(format!(
+				"{}: reject_unknown_search_params applies only to GET endpoints",
+				describe_declaration()
+			));
+		}
 		let input_kind = match (declaration.determine_input_kind_fn)(&declaration.method) {
 			Ok(input_kind) => input_kind,
 			Err(problem) => {
@@ -553,10 +572,13 @@ fn compile_middlewares<'a, State>(
 								));
 								continue;
 							}
-							let normalized = if prefix.len() > 1 && prefix.ends_with('/') {
-								prefix.trim_end_matches('/')
-							} else {
-								prefix.as_str()
+							let normalized = match prefix.strip_suffix('/') {
+								Some(stripped)
+									if !stripped.is_empty() && !stripped.ends_with('/') =>
+								{
+									stripped
+								}
+								_ => prefix.as_str(),
 							};
 							let descendant = if normalized == "/" {
 								splat_suffix.clone()
@@ -767,6 +789,7 @@ impl<State> Plan<State> {
 			declarations,
 			&snapshot.metadata.client_views,
 			snapshot.metadata.not_found_view.as_ref(),
+			Some(&snapshot.metadata.immediate_packs),
 		)?;
 		Ok(Self {
 			snapshot,
@@ -788,13 +811,14 @@ impl<State> Plan<State> {
 		client_views: &std::collections::BTreeMap<String, ClientModule>,
 		not_found_view_module: Option<&ClientModule>,
 	) -> Result<(), PlanError> {
-		Self::compile_parts(declarations, client_views, not_found_view_module).map(|_| ())
+		Self::compile_parts(declarations, client_views, not_found_view_module, None).map(|_| ())
 	}
 
 	fn compile_parts(
 		declarations: &Declarations<State>,
 		client_views: &std::collections::BTreeMap<String, ClientModule>,
 		not_found_view_module: Option<&ClientModule>,
+		immediate_packs_metadata: Option<&BTreeMap<String, ImmediatePackMetadata>>,
 	) -> Result<CompiledPlanParts<State>, PlanError> {
 		let mut problems = Vec::new();
 		let mut view_nodes =
@@ -810,8 +834,21 @@ impl<State> Plan<State> {
 
 		let chains = view_ancestor_chains(view_nodes.iter().map(|node| &node.compiled_pattern));
 		link_search_owners(&mut view_nodes, &chains);
-		check_map_search_owners(&view_nodes, &mut problems);
-		check_client_only_search(&view_nodes, &mut problems);
+		check_chain_search_collisions(&view_nodes, &chains, &mut problems);
+		let resolved_visibility = resolve_visibility_and_validate_packs(
+			&declarations.task_middlewares,
+			&declarations.view_loaders,
+			declarations.not_found_view.is_some(),
+			&declarations.immediate_packs,
+			Some(client_views),
+			immediate_packs_metadata,
+			&mut problems,
+		);
+		for node in &mut view_nodes {
+			if let Some(scopes) = resolved_visibility.view_scopes_by_pattern.get(node.pattern) {
+				node.visibility_scopes = scopes.clone();
+			}
+		}
 		let view_registrations: Vec<_> = view_nodes
 			.iter()
 			.map(|node| (node.pattern, node.compiled_pattern.as_pattern()))
@@ -1170,6 +1207,9 @@ fn build_view_nodes<State>(
 			search_owners: Vec::new(),
 			client_only_search,
 			client_only_search_owners: Vec::new(),
+			reject_unknown_search_params: declaration.reject_unknown_search_params,
+			transition_mode: declaration.transition_mode,
+			visibility_scopes: Vec::new(),
 		});
 	}
 	for pattern in modules.keys() {
@@ -1216,98 +1256,46 @@ fn build_not_found_view_node<State>(
 	Some(NotFoundViewNode { kind })
 }
 
-/// Validates declared client-only search contracts across every route chain.
-/// Client-only search fields must not collide with any server loader search
-/// field (or wildcard map search owner) or with another client-only search
-/// field on the same route chain.
-fn check_client_only_search<State>(nodes: &[ViewNode<State>], problems: &mut Vec<String>) {
-	let mut reported_server = HashSet::new();
-	let mut reported_client = HashSet::new();
-	for node in nodes {
-		for (owner_index, client_owner) in node.client_only_search_owners.iter().enumerate() {
-			let SearchShape::Object { fields, .. } = &client_owner.shape else {
-				continue;
-			};
-			for field in fields {
-				for search_owner in &node.search_owners {
-					let collides = match &search_owner.search {
-						Some(SearchShape::Record { .. }) => true,
-						Some(SearchShape::Object {
-							fields: server_fields,
-							..
-						}) => server_fields.iter().any(|sf| sf.name == field.name),
-						Some(SearchShape::Scalar(_) | SearchShape::Array { .. }) | None => false,
-					};
-					if collides
-						&& reported_server.insert((
-							client_owner.pattern.to_owned(),
-							field.name.clone(),
-							search_owner.pattern.to_owned(),
-						)) {
-						problems.push(format!(
-							"view {:?}: client-only search field {:?} collides with the server search input of view loader {:?} on page {:?}",
-							client_owner.pattern, field.name, search_owner.pattern, node.pattern
-						));
-					}
-				}
-				for other_owner in &node.client_only_search_owners[owner_index + 1..] {
-					let SearchShape::Object {
-						fields: other_fields,
-						..
-					} = &other_owner.shape
-					else {
-						continue;
-					};
-					if other_fields.iter().any(|of| of.name == field.name)
-						&& reported_client.insert((
-							client_owner.pattern.to_owned(),
-							field.name.clone(),
-							other_owner.pattern.to_owned(),
-						)) {
-						problems.push(format!(
-							"view {:?}: client-only search field {:?} collides with the client-only search input of view {:?} on page {:?}",
-							other_owner.pattern, field.name, client_owner.pattern, node.pattern
-						));
-					}
-				}
+/// Validates top-level search key ownership across every route chain.
+///
+/// Rejects server-vs-server field collisions, server-vs-client-only collisions,
+/// client-only-vs-client-only collisions, and root map/record owners sharing a
+/// route chain with any other active search owner.
+fn check_chain_search_collisions<State>(
+	nodes: &[ViewNode<State>],
+	chains: &[Vec<usize>],
+	problems: &mut Vec<String>,
+) {
+	let loader_locations: Vec<Option<String>> = nodes
+		.iter()
+		.map(|node| node.kind.loader().map(|loader| loader.location.to_string()))
+		.collect();
+	let chain_owners = nodes.iter().zip(chains).map(|(node, chain)| {
+		let mut owners = Vec::new();
+		for &index in chain {
+			if let Some(loader) = nodes[index].kind.loader()
+				&& let Some(shape) = loader.search.as_ref()
+			{
+				owners.push(ChainSearchOwner {
+					pattern: loader.pattern,
+					location: loader_locations[index].as_deref(),
+					kind: SearchOwnerKind::Server,
+					shape,
+				});
+			}
+			if let Some(client_only) = nodes[index].client_only_search.as_ref() {
+				owners.push(ChainSearchOwner {
+					pattern: client_only.pattern,
+					location: None,
+					kind: SearchOwnerKind::ClientOnly,
+					shape: &client_only.shape,
+				});
 			}
 		}
-	}
-}
-
-/// Reports each view loader with a map as its search input that shares a page
-/// with another view loader that reads search keys. A map reads every key of a
-/// query, so it would read the other loader's keys too, and no TypeScript type
-/// describes the search inputs that both loaders accept. A map in a named
-/// field of a struct reads only the keys below its own name.
-fn check_map_search_owners<State>(nodes: &[ViewNode<State>], problems: &mut Vec<String>) {
-	let mut reported = std::collections::HashSet::new();
-	for node in nodes {
-		for (index, map_owner) in node.search_owners.iter().enumerate() {
-			if !matches!(map_owner.search, Some(SearchShape::Record { .. })) {
-				continue;
-			}
-			for (other_index, other) in node.search_owners.iter().enumerate() {
-				let reads_search_keys = match &other.search {
-					// The earlier map of two maps reports the pair.
-					Some(SearchShape::Record { .. }) => other_index > index,
-					Some(SearchShape::Object { fields, .. }) => !fields.is_empty(),
-					Some(SearchShape::Scalar(_) | SearchShape::Array { .. }) | None => false,
-				};
-				if other_index == index
-					|| !reads_search_keys
-					|| !reported.insert((Arc::as_ptr(map_owner), Arc::as_ptr(other)))
-				{
-					continue;
-				}
-				problems.push(format!(
-					"{} view_loaders {:?}: its search input is a map, which reads every key of a query, and the view loader {:?} reads search input for the same page {:?}; make the map a named field of a struct, so that each loader reads only its own keys",
-					map_owner.location, map_owner.pattern,
-					other.pattern,
-					node.pattern
-				));
-			}
-		}
+		(node.pattern, owners)
+	});
+	for collision in find_chain_search_collisions(chain_owners) {
+		problems.push(collision.to_string());
 	}
 }
 
@@ -1378,4 +1366,461 @@ fn find_param_conflicts(registrations: &[(&str, &Pattern)]) -> Vec<String> {
 		}
 	}
 	conflicts
+}
+
+/// Resolved per-view visibility scopes and validated immediate-pack contracts.
+pub(crate) struct ResolvedVisibilityAndPacks {
+	pub(crate) view_scopes_by_pattern: HashMap<&'static str, Vec<String>>,
+	pub(crate) not_found_scopes: Vec<String>,
+	pub(crate) pack_contracts: Vec<ImmediatePackContract>,
+}
+
+struct ViewPathForm<'a> {
+	prefix: &'a [Segment],
+	open: bool,
+}
+
+fn view_path_forms(pattern: &NestedPattern) -> Vec<ViewPathForm<'_>> {
+	let segments = pattern.as_pattern().segments();
+	match segments.split_last() {
+		Some((Segment::Splat, prefix)) => {
+			let mut forms = vec![ViewPathForm { prefix, open: true }];
+			if prefix.is_empty() {
+				forms.push(ViewPathForm {
+					prefix,
+					open: false,
+				});
+			}
+			forms
+		}
+		Some((Segment::Index, prefix)) => vec![ViewPathForm {
+			prefix,
+			open: false,
+		}],
+		_ => vec![ViewPathForm {
+			prefix: segments,
+			open: false,
+		}],
+	}
+}
+
+fn segment_covers(filter_seg: &Segment, view_seg: &Segment) -> bool {
+	match (filter_seg, view_seg) {
+		(Segment::Dynamic { .. }, Segment::Static { .. } | Segment::Dynamic { .. }) => true,
+		(Segment::Static { value: left }, Segment::Static { value: right }) => left == right,
+		_ => false,
+	}
+}
+
+fn flat_pattern_covers_form(filter: &FlatPattern, form: &ViewPathForm<'_>) -> bool {
+	let pattern = filter.as_pattern();
+	if pattern.has_trailing_slash() {
+		return false;
+	}
+	let (filter_prefix, filter_splat) = match pattern.segments().split_last() {
+		Some((Segment::Splat, prefix)) => (prefix, true),
+		_ => (pattern.segments(), false),
+	};
+	if form.open {
+		if !filter_splat || filter_prefix.len() > form.prefix.len() {
+			return false;
+		}
+		filter_prefix
+			.iter()
+			.zip(&form.prefix[..filter_prefix.len()])
+			.all(|(filter_seg, view_seg)| segment_covers(filter_seg, view_seg))
+	} else if filter_splat {
+		if filter_prefix.is_empty() {
+			true
+		} else {
+			form.prefix.len() > filter_prefix.len()
+				&& filter_prefix
+					.iter()
+					.zip(&form.prefix[..filter_prefix.len()])
+					.all(|(filter_seg, view_seg)| segment_covers(filter_seg, view_seg))
+		}
+	} else {
+		filter_prefix.len() == form.prefix.len()
+			&& filter_prefix
+				.iter()
+				.zip(form.prefix)
+				.all(|(filter_seg, view_seg)| segment_covers(filter_seg, view_seg))
+	}
+}
+
+fn flat_filters_cover_nested_pattern(filters: &[FlatPattern], view: &NestedPattern) -> bool {
+	view_path_forms(view).iter().all(|form| {
+		filters
+			.iter()
+			.any(|filter| flat_pattern_covers_form(filter, form))
+	})
+}
+
+fn flat_filters_cover_all_paths(filters: &[FlatPattern]) -> bool {
+	let root = ViewPathForm {
+		prefix: &[],
+		open: false,
+	};
+	let non_root = ViewPathForm {
+		prefix: &[],
+		open: true,
+	};
+	filters
+		.iter()
+		.any(|filter| flat_pattern_covers_form(filter, &root))
+		&& filters
+			.iter()
+			.any(|filter| flat_pattern_covers_form(filter, &non_root))
+}
+
+enum MiddlewareCoverage {
+	Every,
+	Filters(Vec<FlatPattern>),
+}
+
+impl MiddlewareCoverage {
+	fn covers_view(&self, view: &NestedPattern) -> bool {
+		match self {
+			Self::Every => true,
+			Self::Filters(filters) => flat_filters_cover_nested_pattern(filters, view),
+		}
+	}
+
+	fn covers_all_paths(&self) -> bool {
+		match self {
+			Self::Every => true,
+			Self::Filters(filters) => flat_filters_cover_all_paths(filters),
+		}
+	}
+}
+
+fn compile_middleware_coverage<State>(declaration: &TaskMiddleware<State>) -> MiddlewareCoverage {
+	let Some(filters) = &declaration.patterns else {
+		return MiddlewareCoverage::Every;
+	};
+	let splat_suffix = format!("/{SPLAT_SEGMENT}");
+	let mut compiled = Vec::new();
+	for filter in filters {
+		match filter {
+			MiddlewarePatternFilter::Exact(pattern) => {
+				if let Ok(pat) = compile_api_pattern(pattern) {
+					compiled.push(pat);
+				}
+			}
+			MiddlewarePatternFilter::Subtree(prefix) => {
+				if prefix.ends_with(&splat_suffix) {
+					continue;
+				}
+				let normalized = match prefix.strip_suffix('/') {
+					Some(stripped) if !stripped.is_empty() && !stripped.ends_with('/') => stripped,
+					_ => prefix.as_str(),
+				};
+				let descendant = if normalized == "/" {
+					splat_suffix.clone()
+				} else {
+					format!("{normalized}{splat_suffix}")
+				};
+				if let (Ok(root_pat), Ok(desc_pat)) = (
+					compile_api_pattern(normalized),
+					compile_api_pattern(&descendant),
+				) {
+					compiled.push(root_pat);
+					compiled.push(desc_pat);
+				}
+			}
+		}
+	}
+	MiddlewareCoverage::Filters(compiled)
+}
+
+/// Validates declared visibility scopes and immediate packs and computes each
+/// view's resolved visibility scopes.
+pub(crate) fn resolve_visibility_and_validate_packs<State>(
+	task_middlewares: &[TaskMiddleware<State>],
+	view_loaders: &[ViewLoader<State>],
+	has_not_found_view: bool,
+	immediate_packs: &[ImmediatePackDeclaration],
+	client_views: Option<&BTreeMap<String, ClientModule>>,
+	immediate_packs_metadata: Option<&BTreeMap<String, ImmediatePackMetadata>>,
+	problems: &mut Vec<String>,
+) -> ResolvedVisibilityAndPacks {
+	let mut scoped_middlewares: Vec<(MiddlewareCoverage, Vec<&str>)> = Vec::new();
+	for middleware in task_middlewares {
+		let mut valid_scopes = Vec::new();
+		for scope in &middleware.visibility_scopes {
+			if is_valid_visibility_scope(scope) {
+				valid_scopes.push(scope.as_str());
+			} else {
+				problems.push(format!(
+					"{}: visibility scope {scope:?} must be a non-empty identifier containing only ASCII letters, digits, '_', '-', '.', or ':'",
+					middleware.describe()
+				));
+			}
+		}
+		if !valid_scopes.is_empty() && middleware.selects_method(&Method::GET) {
+			scoped_middlewares.push((compile_middleware_coverage(middleware), valid_scopes));
+		}
+	}
+
+	struct CompiledViewEntry<'a, State> {
+		declaration: &'a ViewLoader<State>,
+		compiled: NestedPattern,
+		valid_direct_scopes: Vec<&'a str>,
+	}
+
+	let mut compiled_views: Vec<CompiledViewEntry<'_, State>> =
+		Vec::with_capacity(view_loaders.len());
+	let mut seen_canonical = HashSet::new();
+	for view in view_loaders {
+		let mut valid_direct_scopes = Vec::new();
+		for scope in &view.visibility_scopes {
+			if is_valid_visibility_scope(scope) {
+				valid_direct_scopes.push(scope.as_str());
+			} else {
+				problems.push(format!(
+					"{}: visibility scope {scope:?} must be a non-empty identifier containing only ASCII letters, digits, '_', '-', '.', or ':'",
+					view.describe()
+				));
+			}
+		}
+		let Ok(compiled) = compile_view_pattern(view.pattern) else {
+			continue;
+		};
+		if !seen_canonical.insert(compiled.as_pattern().as_str().to_owned()) {
+			continue;
+		}
+		compiled_views.push(CompiledViewEntry {
+			declaration: view,
+			compiled,
+			valid_direct_scopes,
+		});
+	}
+
+	let chains = view_ancestor_chains(compiled_views.iter().map(|entry| &entry.compiled));
+	let mut direct_mw_scopes: Vec<BTreeSet<String>> = vec![BTreeSet::new(); compiled_views.len()];
+	let mut all_paths_mw_scopes: BTreeSet<String> = BTreeSet::new();
+	for (coverage, scopes) in &scoped_middlewares {
+		if coverage.covers_all_paths() {
+			for &scope in scopes {
+				all_paths_mw_scopes.insert(scope.to_owned());
+			}
+		}
+		for (index, entry) in compiled_views.iter().enumerate() {
+			if coverage.covers_view(&entry.compiled) {
+				for &scope in scopes {
+					direct_mw_scopes[index].insert(scope.to_owned());
+				}
+			}
+		}
+	}
+
+	let mut resolved_scopes: Vec<Vec<String>> = Vec::with_capacity(compiled_views.len());
+	let mut index_by_pattern: HashMap<&'static str, usize> =
+		HashMap::with_capacity(compiled_views.len());
+	for (index, entry) in compiled_views.iter().enumerate() {
+		index_by_pattern.insert(entry.declaration.pattern, index);
+		let mut effective_mw = direct_mw_scopes[index].clone();
+		for (desc_index, chain) in chains.iter().enumerate() {
+			if desc_index != index && chain.contains(&index) {
+				effective_mw.retain(|scope| direct_mw_scopes[desc_index].contains(scope));
+			}
+		}
+		if has_not_found_view && entry.declaration.pattern == "/" {
+			effective_mw.retain(|scope| all_paths_mw_scopes.contains(scope));
+		}
+		let mut combined = effective_mw;
+		for &ancestor_index in &chains[index] {
+			for &scope in &compiled_views[ancestor_index].valid_direct_scopes {
+				combined.insert(scope.to_owned());
+			}
+		}
+		resolved_scopes.push(combined.into_iter().collect());
+	}
+
+	let mut not_found_scope_set = all_paths_mw_scopes;
+	if let Some(&root_index) = index_by_pattern.get("/") {
+		for &scope in &compiled_views[root_index].valid_direct_scopes {
+			not_found_scope_set.insert(scope.to_owned());
+		}
+	}
+	let not_found_scopes: Vec<String> = not_found_scope_set.into_iter().collect();
+
+	let mut seen_pack_ids = HashSet::new();
+	let mut seen_shell_routes: HashSet<(&str, &str)> = HashSet::new();
+	let mut pack_contracts: Vec<ImmediatePackContract> = Vec::new();
+	for pack in immediate_packs {
+		let mut pack_valid = true;
+		if !is_valid_immediate_pack_id(&pack.id) {
+			problems.push(format!(
+				"immediate_pack {:?}: pack ID must be a non-empty identifier containing only ASCII letters, digits, '_', or '-'",
+				pack.id
+			));
+			pack_valid = false;
+		} else if !seen_pack_ids.insert(pack.id.as_str()) {
+			problems.push(format!("immediate_pack {:?}: duplicate pack ID", pack.id));
+			pack_valid = false;
+		}
+		if pack.route_patterns.is_empty() {
+			problems.push(format!(
+				"immediate_pack {:?}: pack must list at least one route pattern",
+				pack.id
+			));
+			pack_valid = false;
+		}
+		let Some(&shell_index) = index_by_pattern.get(pack.shell_pattern.as_str()) else {
+			problems.push(format!(
+				"immediate_pack {:?}: shell_pattern {:?} is not a registered view pattern",
+				pack.id, pack.shell_pattern
+			));
+			continue;
+		};
+		let shell_scopes = &resolved_scopes[shell_index];
+
+		let mut seen_in_pack = HashSet::new();
+		let mut valid_route_indices: Vec<usize> = Vec::new();
+		for route_pattern in &pack.route_patterns {
+			if !seen_in_pack.insert(route_pattern.as_str()) {
+				problems.push(format!(
+					"immediate_pack {:?}: duplicate route pattern {:?}",
+					pack.id, route_pattern
+				));
+				pack_valid = false;
+				continue;
+			}
+			let Some(&route_index) = index_by_pattern.get(route_pattern.as_str()) else {
+				problems.push(format!(
+					"immediate_pack {:?}: route pattern {:?} is not a registered view pattern",
+					pack.id, route_pattern
+				));
+				pack_valid = false;
+				continue;
+			};
+			if !seen_shell_routes.insert((pack.shell_pattern.as_str(), route_pattern.as_str())) {
+				problems.push(format!(
+					"immediate_pack {:?}: route pattern {:?} is already included in another immediate pack under shell {:?}",
+					pack.id, route_pattern, pack.shell_pattern
+				));
+				pack_valid = false;
+			}
+			let chain = &chains[route_index];
+			let Some(shell_pos) = chain.iter().position(|&idx| idx == shell_index) else {
+				problems.push(format!(
+					"immediate_pack {:?}: route pattern {:?} is not equal to or a descendant of shell_pattern {:?}",
+					pack.id, route_pattern, pack.shell_pattern
+				));
+				pack_valid = false;
+				continue;
+			};
+			if compiled_views[route_index].declaration.transition_mode != TransitionMode::Immediate
+			{
+				problems.push(format!(
+					"immediate_pack {:?}: route pattern {:?} must opt into TransitionMode::Immediate",
+					pack.id, route_pattern
+				));
+				pack_valid = false;
+			}
+			for &mid_index in &chain[shell_pos..] {
+				let mid_pattern = compiled_views[mid_index].declaration.pattern;
+				let mid_scopes = &resolved_scopes[mid_index];
+				if mid_scopes != shell_scopes {
+					problems.push(format!(
+						"immediate_pack {:?}: view {:?} has visibility scopes {mid_scopes:?}, which differs from shell {:?} visibility scopes {shell_scopes:?}; immediate packs cannot cross visibility-scope boundaries",
+						pack.id, mid_pattern, pack.shell_pattern
+					));
+					pack_valid = false;
+				}
+			}
+			valid_route_indices.push(route_index);
+		}
+
+		for &route_index in &valid_route_indices {
+			let is_pass_through_parent = valid_route_indices
+				.iter()
+				.any(|&other| other != route_index && chains[other].contains(&route_index));
+			if !is_pass_through_parent
+				&& let Some(client_views) = client_views
+				&& !client_views.contains_key(compiled_views[route_index].declaration.pattern)
+			{
+				problems.push(format!(
+					"immediate_pack {:?}: immediate leaf route {:?} has no built client view module",
+					pack.id, compiled_views[route_index].declaration.pattern
+				));
+				pack_valid = false;
+			}
+		}
+
+		if pack_valid {
+			let mut route_patterns: Vec<String> = valid_route_indices
+				.iter()
+				.map(|&idx| compiled_views[idx].declaration.pattern.to_owned())
+				.collect();
+			route_patterns.sort();
+			pack_contracts.push(ImmediatePackContract {
+				id: pack.id.clone(),
+				shell_pattern: pack.shell_pattern.clone(),
+				route_patterns,
+				visibility_scopes: shell_scopes.clone(),
+			});
+		}
+	}
+	pack_contracts.sort_by(|left, right| left.id.cmp(&right.id));
+
+	if let Some(meta_packs) = immediate_packs_metadata {
+		let declared_ids: HashSet<&str> =
+			pack_contracts.iter().map(|pack| pack.id.as_str()).collect();
+		for contract in &pack_contracts {
+			let Some(meta) = meta_packs.get(&contract.id) else {
+				problems.push(format!(
+					"immediate_pack {:?}: the build has no bundled metadata for this immediate pack",
+					contract.id
+				));
+				continue;
+			};
+			if meta.shell_pattern != contract.shell_pattern {
+				problems.push(format!(
+					"immediate_pack {:?}: the build metadata shell_pattern {:?} does not match declared shell_pattern {:?}",
+					contract.id, meta.shell_pattern, contract.shell_pattern
+				));
+			}
+			if meta.visibility_scopes != contract.visibility_scopes {
+				problems.push(format!(
+					"immediate_pack {:?}: the build metadata visibility_scopes {:?} do not match declared visibility_scopes {:?}",
+					contract.id, meta.visibility_scopes, contract.visibility_scopes
+				));
+			}
+			let mut meta_routes: Vec<&str> = meta
+				.routes
+				.iter()
+				.map(|route| route.pattern.as_str())
+				.collect();
+			meta_routes.sort_unstable();
+			let declared_routes: Vec<&str> =
+				contract.route_patterns.iter().map(String::as_str).collect();
+			if meta_routes != declared_routes {
+				problems.push(format!(
+					"immediate_pack {:?}: the build metadata routes {meta_routes:?} do not match declared routes {declared_routes:?}",
+					contract.id
+				));
+			}
+		}
+		for extra_id in meta_packs.keys() {
+			if !declared_ids.contains(extra_id.as_str()) {
+				problems.push(format!(
+					"the build's immediate pack {extra_id:?} has no matching Rust immediate_pack declaration"
+				));
+			}
+		}
+	}
+
+	let view_scopes_by_pattern = compiled_views
+		.into_iter()
+		.zip(resolved_scopes)
+		.map(|(entry, scopes)| (entry.declaration.pattern, scopes))
+		.collect();
+
+	ResolvedVisibilityAndPacks {
+		view_scopes_by_pattern,
+		not_found_scopes,
+		pack_contracts,
+	}
 }

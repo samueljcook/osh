@@ -19,5 +19,6 @@ export {
 	type SseClientError,
 	type SseClientOptions,
 	type SseConnectionState,
+	type SseReconnectExhaustedReason,
 	type SseReconnectPolicy,
 } from "./client.ts";

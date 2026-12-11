@@ -228,24 +228,36 @@ fn write_type_ref(
 			if members.is_empty() {
 				source.push_str("never");
 			}
+			let multi = members.len() > 1;
 			for (index, member) in members.iter().enumerate() {
 				if index > 0 {
 					source.push_str(" | ");
 				}
-				write_operand(member, matches!(member, TypeRef::Raw(_)), depth, source)?;
+				write_operand(
+					member,
+					multi && matches!(member, TypeRef::Raw(_)),
+					depth,
+					source,
+				)?;
 			}
 		}
 		TypeRef::Intersection(members) => {
 			if members.is_empty() {
 				source.push_str("unknown");
 			}
+			let multi = members.len() > 1;
 			for (index, member) in members.iter().enumerate() {
 				if index > 0 {
 					source.push_str(" & ");
 				}
 				// `&` binds more tightly than `|`, and raw text can contain
 				// either operator.
-				write_operand(member, needs_intersection_parens(member), depth, source)?;
+				write_operand(
+					member,
+					multi && needs_intersection_parens(member),
+					depth,
+					source,
+				)?;
 			}
 		}
 		TypeRef::Object(fields) => write_object(fields, depth, source)?,

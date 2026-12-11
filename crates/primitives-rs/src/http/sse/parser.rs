@@ -77,6 +77,10 @@ enum LinePosition {
 impl Parser {
 	/// Creates a parser with an explicit frame bound and no cursor.
 	pub fn new(max_frame_size: NonZeroUsize) -> Self {
+		Self::with_cursor(max_frame_size, "")
+	}
+
+	fn with_cursor(max_frame_size: NonZeroUsize, initial_event_id: &str) -> Self {
 		Self {
 			max_size: max_frame_size.get(),
 			state: ParserState::Reading(FrameBuffer {
@@ -86,10 +90,10 @@ impl Parser {
 				line: Vec::new(),
 				data: String::new(),
 				event_type: String::new(),
-				id_buffer: String::new(),
+				id_buffer: initial_event_id.to_owned(),
 				line_position: LinePosition::InitialLine,
 			}),
-			last_event_id: String::new(),
+			last_event_id: initial_event_id.to_owned(),
 			retry_millis: None,
 		}
 	}
@@ -106,13 +110,7 @@ impl Parser {
 		{
 			return Err(InitialEventIdError);
 		}
-		let mut parser = Self::new(max_frame_size);
-		let ParserState::Reading(frame) = &mut parser.state else {
-			unreachable!("a new parser is reading");
-		};
-		frame.id_buffer.push_str(initial_event_id);
-		parser.last_event_id.push_str(initial_event_id);
-		Ok(parser)
+		Ok(Self::with_cursor(max_frame_size, initial_event_id))
 	}
 	/// Returns the last cursor committed by a blank line, including an empty reset.
 	pub fn last_event_id(&self) -> &str {
@@ -183,13 +181,15 @@ impl FrameBuffer {
 		last_event_id: &mut String,
 		retry_millis: &mut Option<u64>,
 	) -> Option<Frame> {
-		let bytes = std::mem::take(&mut self.line);
-		let line_size = bytes.len() + 1;
-		let mut line = String::from_utf8_lossy(&bytes);
-		if initial_line && line.starts_with('\u{feff}') {
-			line = std::borrow::Cow::Owned(line['\u{feff}'.len_utf8()..].to_owned());
-		}
+		let line_size = self.line.len() + 1;
+		let decoded = String::from_utf8_lossy(&self.line);
+		let line = if initial_line {
+			decoded.strip_prefix('\u{feff}').unwrap_or(&decoded)
+		} else {
+			&decoded
+		};
 		if line.is_empty() {
+			self.line.clear();
 			self.data_size = 0;
 			self.event_type_size = 0;
 			self.id_size = 0;
@@ -212,11 +212,9 @@ impl FrameBuffer {
 			return Some(Frame { event });
 		}
 		if !line.starts_with(':') {
-			let (field, value) = line
-				.split_once(':')
-				.map_or((line.as_ref(), ""), |(field, value)| {
-					(field, value.strip_prefix(' ').unwrap_or(value))
-				});
+			let (field, value) = line.split_once(':').map_or((line, ""), |(field, value)| {
+				(field, value.strip_prefix(' ').unwrap_or(value))
+			});
 			match field {
 				SSE_FIELD_DATA => {
 					self.data.push_str(value);
@@ -243,6 +241,7 @@ impl FrameBuffer {
 				_ => {}
 			}
 		}
+		self.line.clear();
 		None
 	}
 	/// The input bytes that count toward the frame limit: the retained lines

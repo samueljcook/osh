@@ -161,6 +161,10 @@ pub const SSE_KEEPALIVE_FRAME: &[u8] = b":\n\n";
 #[cfg(any(feature = "byte-encoding", feature = "id"))]
 pub const BASE32_LOWER_ALPHABET: &str = "abcdefghijklmnopqrstuvwxyz234567";
 
+/// Canonical uppercase Crockford Base32 alphabet.
+#[cfg(feature = "byte-encoding")]
+pub const CROCKFORD_BASE32_ALPHABET: &str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
 /// Stable identity for the FastCDC 2020 boundary algorithm.
 #[cfg(feature = "fastcdc")]
 pub const FASTCDC_ALGORITHM_ID: &str = "primitives-rs/fastcdc2020/v1";
@@ -212,6 +216,58 @@ pub const SQLITE_MAIN_SCHEMA: &str = "main";
 /// SQLite integrity-check result value for an intact database.
 #[cfg(feature = "sqlite-transactions")]
 pub const SQLITE_CHECK_OK: &str = "ok";
+
+/// SQLite pragma name controlling macOS fullfsync durability.
+#[cfg(all(feature = "sqlite-transactions", target_vendor = "apple"))]
+pub const SQLITE_PRAGMA_FULLFSYNC: &str = "fullfsync";
+
+/// SQLite pragma name controlling synchronous durability mode.
+#[cfg(feature = "sqlite-transactions")]
+pub const SQLITE_PRAGMA_SYNCHRONOUS: &str = "synchronous";
+
+/// SQLite synchronous setting value selecting EXTRA durability.
+#[cfg(feature = "sqlite-backup")]
+pub const SQLITE_SYNCHRONOUS_EXTRA: &str = "EXTRA";
+
+/// SQLite pragma name controlling auto-vacuum mode.
+#[cfg(feature = "sqlite-transactions")]
+pub const SQLITE_PRAGMA_AUTO_VACUUM: &str = "auto_vacuum";
+
+/// SQLite pragma name controlling journal mode.
+#[cfg(feature = "sqlite-transactions")]
+pub const SQLITE_PRAGMA_JOURNAL_MODE: &str = "journal_mode";
+
+/// SQLite pragma name controlling foreign-key enforcement.
+#[cfg(feature = "sqlite-transactions")]
+pub const SQLITE_PRAGMA_FOREIGN_KEYS: &str = "foreign_keys";
+
+/// SQLite pragma name toggling read-only query mode.
+#[cfg(feature = "sqlite-transactions")]
+pub const SQLITE_PRAGMA_QUERY_ONLY: &str = "query_only";
+
+/// SQLite pragma name reporting total database pages.
+#[cfg(feature = "sqlite-transactions")]
+pub const SQLITE_PRAGMA_PAGE_COUNT: &str = "page_count";
+
+/// SQLite pragma name reporting free database pages.
+#[cfg(feature = "sqlite-transactions")]
+pub const SQLITE_PRAGMA_FREELIST_COUNT: &str = "freelist_count";
+
+/// SQLite pragma name reporting database page size.
+#[cfg(feature = "sqlite-transactions")]
+pub const SQLITE_PRAGMA_PAGE_SIZE: &str = "page_size";
+
+/// SQLite pragma name reading or writing the user schema version.
+#[cfg(feature = "sqlite-backup")]
+pub const SQLITE_PRAGMA_USER_VERSION: &str = "user_version";
+
+/// SQLite pragma name running a full database integrity check.
+#[cfg(feature = "sqlite-backup")]
+pub const SQLITE_PRAGMA_INTEGRITY_CHECK: &str = "integrity_check";
+
+/// SQLite pragma name running SQLite's read-only quick check.
+#[cfg(feature = "sqlite-transactions")]
+pub const SQLITE_PRAGMA_QUICK_CHECK: &str = "quick_check";
 
 /// SQLite statement that starts an immediate write transaction.
 #[cfg(feature = "sqlite-transactions")]

@@ -1,21 +1,10 @@
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 import { DOCUMENT_PROTOCOL } from "../../protocol/contract.ts";
-import {
-	checkNavigableHref,
-	computeLinkStateWithCurrentPage,
-	reportUnhandledNavError,
-	selectLinkStateFacts,
-	type LinkAtomSnapshot,
-	type LinkStateFacts,
-	type VormaAdapterHost,
-} from "../adapter-api.ts";
+import { checkNavigableHref, reportUnhandledNavError } from "../adapter-api.ts";
+import type { LinkAtomSnapshot, VormaAdapterHost } from "../adapter-api.ts";
 import { validatePrefetchDelayMillis } from "../link-intent.ts";
-import type {
-	ClientState,
-	LinkStateRules,
-	NavOptions,
-} from "../public-client.ts";
+import type { LinkStateRules, NavOptions } from "../public-client.ts";
 
 /*
 The renderer-neutral part of every adapter's `Link`: single-pass link state
@@ -47,24 +36,28 @@ export type LinkBehaviorProps = {
 	readonly forceServerPreparation?: boolean;
 };
 
-export type LinkSelection = {
-	readonly linkStateFacts: LinkStateFacts;
-	readonly bootFailed: boolean;
-};
-
-const linkSelectionByState = new WeakMap<ClientState, LinkSelection>();
-
-export function selectLinkSelection(state: ClientState): LinkSelection {
-	const known = linkSelectionByState.get(state);
-	if (known !== undefined) {
-		return known;
-	}
-	const selection: LinkSelection = {
-		linkStateFacts: selectLinkStateFacts(state),
-		bootFailed: state.page.error?.kind === "boot-failure",
+/** Copies navigation overrides from link props and omits absent overrides. */
+export function pickDefinedNavOptions(input: {
+	[Key in keyof NavOptions]?: NavOptions[Key] | undefined;
+}): NavOptions {
+	return {
+		...(input.replace === undefined ? {} : { replace: input.replace }),
+		...(input.scrollToTop === undefined
+			? {}
+			: { scrollToTop: input.scrollToTop }),
+		...(input.scrollToHash === undefined
+			? {}
+			: { scrollToHash: input.scrollToHash }),
+		...(input.historyState === undefined
+			? {}
+			: { historyState: input.historyState }),
+		...(input.skipWorkIndicator === undefined
+			? {}
+			: { skipWorkIndicator: input.skipWorkIndicator }),
+		...(input.forceServerPreparation === undefined
+			? {}
+			: { forceServerPreparation: input.forceServerPreparation }),
 	};
-	linkSelectionByState.set(state, selection);
-	return selection;
 }
 
 /**
@@ -74,7 +67,15 @@ export function selectLinkSelection(state: ClientState): LinkSelection {
 export function computeLinkStateAttrsFromSnapshot<AriaCurrent>(input: {
 	readonly snapshot: LinkAtomSnapshot;
 	readonly ariaCurrent: AriaCurrent | undefined;
-}): Readonly<Record<string, AriaCurrent | "" | "page" | undefined>> {
+}): Readonly<
+	Record<
+		string,
+		| AriaCurrent
+		| ""
+		| typeof DOCUMENT_PROTOCOL.ariaCurrentValues.page
+		| undefined
+	>
+> {
 	const names = DOCUMENT_PROTOCOL.attrs;
 	if (input.snapshot.bootFailed) {
 		return {
@@ -82,7 +83,7 @@ export function computeLinkStateAttrsFromSnapshot<AriaCurrent>(input: {
 			[names.linkActiveAncestor]: undefined,
 			[names.linkPendingExact]: undefined,
 			[names.linkPendingAncestor]: undefined,
-			"aria-current": input.ariaCurrent,
+			[names.ariaCurrent]: input.ariaCurrent,
 		};
 	}
 	const { state, isCurrentPage } = input.snapshot;
@@ -91,52 +92,27 @@ export function computeLinkStateAttrsFromSnapshot<AriaCurrent>(input: {
 		[names.linkActiveAncestor]: state.active.ancestor ? "" : undefined,
 		[names.linkPendingExact]: state.pending.exact ? "" : undefined,
 		[names.linkPendingAncestor]: state.pending.ancestor ? "" : undefined,
-		"aria-current":
-			input.ariaCurrent ?? (isCurrentPage ? "page" : undefined),
+		[names.ariaCurrent]:
+			input.ariaCurrent ??
+			(isCurrentPage
+				? DOCUMENT_PROTOCOL.ariaCurrentValues.page
+				: undefined),
 	};
 }
 
-/**
- * Computes active, pending, and `aria-current` attributes in one URL-parsing
- * pass per render.
- */
-export function computeLinkStateAttrs<AriaCurrent>(input: {
-	readonly href: string | undefined;
-	readonly targetPattern: string | undefined;
-	readonly selection: LinkSelection;
-	readonly rules: LinkStateRules | undefined;
-	readonly ariaCurrent: AriaCurrent | undefined;
-}): Readonly<Record<string, AriaCurrent | "" | "page" | undefined>> {
-	const names = DOCUMENT_PROTOCOL.attrs;
-	const { href, targetPattern, rules } = input;
-	const facts = input.selection.linkStateFacts;
-	if (href === undefined || input.selection.bootFailed) {
-		return {
-			[names.linkActiveExact]: undefined,
-			[names.linkActiveAncestor]: undefined,
-			[names.linkPendingExact]: undefined,
-			[names.linkPendingAncestor]: undefined,
-			"aria-current": input.ariaCurrent,
-		};
-	}
-	const { state, isCurrentPage } = computeLinkStateWithCurrentPage({
-		href,
-		targetPattern,
-		facts,
-		rules,
-	});
-	return {
-		[names.linkActiveExact]: state.active.exact ? "" : undefined,
-		[names.linkActiveAncestor]: state.active.ancestor ? "" : undefined,
-		[names.linkPendingExact]: state.pending.exact ? "" : undefined,
-		[names.linkPendingAncestor]: state.pending.ancestor ? "" : undefined,
-		"aria-current":
-			input.ariaCurrent ?? (isCurrentPage ? "page" : undefined),
-	};
-}
+/** Structural anchor shape satisfied by browser `HTMLAnchorElement` without coupling core engine code to DOM types. */
+export type LinkAnchorLike = {
+	readonly getAttribute: (name: string) => string | null;
+	readonly ownerDocument?: {
+		readonly URL?: string;
+		readonly querySelector?: (
+			selector: string,
+		) => { readonly getAttribute: (name: string) => string | null } | null;
+	} | null;
+};
 
 export type LinkClickFacts = {
-	readonly currentTarget: HTMLAnchorElement;
+	readonly currentTarget: LinkAnchorLike;
 	readonly defaultPrevented: boolean;
 	readonly metaKey: boolean;
 	readonly altKey: boolean;
@@ -155,22 +131,31 @@ function toAsciiLowercase(text: string): string {
 	return text.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
 }
 
-function readAnchorTarget(anchor: HTMLAnchorElement): string {
+function readAnchorTarget(anchor: LinkAnchorLike): string {
 	const own = anchor.getAttribute("target");
 	if (own !== null) {
 		return own;
 	}
 	return (
 		anchor.ownerDocument
-			.querySelector("base[target]")
+			?.querySelector?.("base[target]")
 			?.getAttribute("target") ?? ""
 	);
 }
 
-export function checkBrowserHandlesLinkClick(event: LinkClickFacts): boolean {
+export function checkBrowserHandlesLinkClick(
+	event: LinkClickFacts,
+	baseHref?: string,
+): boolean {
 	const anchor = event.currentTarget;
 	const target = toAsciiLowercase(readAnchorTarget(anchor));
 	const href = anchor.getAttribute("href");
+	const effectiveBaseHref =
+		baseHref ??
+		(anchor.ownerDocument?.URL !== undefined &&
+		anchor.ownerDocument.URL !== ""
+			? anchor.ownerDocument.URL
+			: undefined);
 	return (
 		event.defaultPrevented ||
 		event.metaKey ||
@@ -179,9 +164,9 @@ export function checkBrowserHandlesLinkClick(event: LinkClickFacts): boolean {
 		event.shiftKey ||
 		event.button !== 0 ||
 		(target !== "" && target !== "_self") ||
-		anchor.hasAttribute("download") ||
+		anchor.getAttribute("download") !== null ||
 		href === null ||
-		!checkNavigableHref(href)
+		!checkNavigableHref(href, effectiveBaseHref)
 	);
 }
 
@@ -245,7 +230,7 @@ export function createLinkInteraction(input: {
 				event.preventDefault();
 			}
 			callApplicationHandlerFn();
-			if (checkBrowserHandlesLinkClick(event)) {
+			if (checkBrowserHandlesLinkClick(event, host.getBaseHref())) {
 				return;
 			}
 			event.preventDefault();
@@ -258,10 +243,11 @@ export function createLinkInteraction(input: {
 			pointerActivation = "ready";
 			callApplicationHandlerFn();
 			const behavior = readBehaviorFn();
+			const baseHref = host.getBaseHref();
 			if (
 				event.pointerType === "touch" &&
 				behavior.prefetch === "intent" &&
-				checkNavigableHref(behavior.href)
+				checkNavigableHref(behavior.href, baseHref)
 			) {
 				intent.start("touch", 0);
 			}
@@ -269,7 +255,7 @@ export function createLinkInteraction(input: {
 				behavior.navigateOnPointerDown !== true ||
 				(event.pointerType !== "mouse" &&
 					event.pointerType !== "pen") ||
-				checkBrowserHandlesLinkClick(event)
+				checkBrowserHandlesLinkClick(event, baseHref)
 			) {
 				return;
 			}
@@ -285,7 +271,7 @@ export function createLinkInteraction(input: {
 			const behavior = readBehaviorFn();
 			if (
 				behavior.prefetch === "intent" &&
-				checkNavigableHref(behavior.href)
+				checkNavigableHref(behavior.href, host.getBaseHref())
 			) {
 				const validatedDelay = validatePrefetchDelayMillis(
 					behavior.prefetchDelayMillis,

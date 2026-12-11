@@ -15,6 +15,8 @@ import {
 	MAX_TIMER_MILLIS,
 	SSE_MEDIA_TYPE,
 } from "../../contract.ts";
+import { encodeUtf8 } from "../../encoding/utf8/index.ts";
+import { fetchScoped } from "../fetch/index.ts";
 import { createSseParser } from "./parser.ts";
 import type { SseEvent, SseParser } from "./parser.ts";
 
@@ -22,8 +24,8 @@ import type { SseEvent, SseParser } from "./parser.ts";
 export type SseReconnectPolicy = {
 	/** Maximum number of reconnect attempts allowed across the lifetime of the stream. */
 	readonly maxAttempts: number;
-	/** Initial reconnect delay in milliseconds before any server `retry:` override. */
-	readonly delayMillis: number;
+	/** Initial reconnect delay in milliseconds and lower bound applied to server `retry:` hints. */
+	readonly minDelayMillis: number;
 	/** Upper bound in milliseconds applied to reconnect delays, including server `retry:` hints. */
 	readonly maxDelayMillis: number;
 };
@@ -52,10 +54,10 @@ export type SseClientOptions = {
 	readonly fetchFn?: (request: Request) => Promise<Response>;
 	/** Maximum allowed input size in bytes for one SSE frame. */
 	readonly maxFrameSize: number;
-	/** Open deadline in milliseconds, or `null` to disable the open deadline. */
-	readonly openTimeoutMillis: number | null;
-	/** Pending-read idle deadline in milliseconds, or `null` to disable the idle deadline. */
-	readonly idleTimeoutMillis: number | null;
+	/** Open deadline in milliseconds, or `undefined` to disable the open deadline. */
+	readonly openTimeoutMillis: number | undefined;
+	/** Pending-read idle deadline in milliseconds, or `undefined` to disable the idle deadline. */
+	readonly idleTimeoutMillis: number | undefined;
 	/**
 	 * Total reconnect budget across the lifetime of this stream; each reconnect
 	 * attempt consumes one attempt from this budget even after an intervening
@@ -85,8 +87,8 @@ export class SseHttpStatusError extends Data.TaggedError("SseHttpStatusError")<{
 export class SseContentTypeError extends Data.TaggedError(
 	"SseContentTypeError",
 )<{
-	/** Raw `Content-Type` header value returned by the server, or `null` when absent. */
-	readonly value: string | null;
+	/** Raw `Content-Type` header value returned by the server, or `undefined` when absent. */
+	readonly value: string | undefined;
 }> {}
 
 /** Terminal error when a 200 SSE response has no readable body stream. */
@@ -111,12 +113,23 @@ export class SseTimeoutError extends Data.TaggedError("SseTimeoutError")<{
 	readonly phase: "open" | "read";
 }> {}
 
+/** Why the final connection ended when the reconnect budget was exhausted. */
+export type SseReconnectExhaustedReason =
+	/** The server closed the response stream cleanly before an HTTP 204 end-of-stream signal. */
+	| { readonly kind: "eof" }
+	/** The attempt failed with a retryable transport or timeout error. */
+	| {
+			readonly kind: "error";
+			/** Last retryable error that exhausted the reconnect budget. */
+			readonly error: SseClientError;
+	  };
+
 /** Reconnect attempts reached `reconnect.maxAttempts`. */
 export class SseReconnectExhaustedError extends Data.TaggedError(
 	"SseReconnectExhaustedError",
 )<{
-	/** Last error that triggered reconnect exhaustion, or `null` when the stream ended cleanly. */
-	readonly cause: SseClientError | null;
+	/** Whether reconnect exhaustion followed clean stream EOF or a retryable error. */
+	readonly reason: SseReconnectExhaustedReason;
 }> {}
 
 /** Terminal failure emitted by an SSE stream. */
@@ -145,7 +158,6 @@ type BufferedInput =
 
 type ActiveAttempt = {
 	readonly scope: Scope.Closeable;
-	readonly transport: AbortController;
 	readonly reader: ReadableStreamDefaultReader<Uint8Array>;
 	readonly parser: SseParser;
 	buffered: BufferedInput;
@@ -156,8 +168,6 @@ type StreamPhase =
 	| { readonly kind: "open"; readonly attempt: ActiveAttempt }
 	| { readonly kind: "reconnect-wait" };
 
-const UTF8_ENCODER = new TextEncoder();
-
 function checkDelay(value: number): boolean {
 	return (
 		Number.isSafeInteger(value) && value >= 0 && value <= MAX_TIMER_MILLIS
@@ -167,19 +177,19 @@ function checkDelay(value: number): boolean {
 function readResumeFields(
 	state: SseResumeState,
 	fields: {
-		readonly retryMillis: bigint | null;
+		readonly retryMillis: bigint | undefined;
 		readonly lastEventId: string;
 		readonly policy: SseReconnectPolicy;
 	},
 ): SseResumeState {
 	const { retryMillis, policy, lastEventId } = fields;
 	const delayMillis =
-		retryMillis === null
+		retryMillis === undefined
 			? state.delayMillis
 			: retryMillis > BigInt(policy.maxDelayMillis)
 				? policy.maxDelayMillis
-				: retryMillis < BigInt(policy.delayMillis)
-					? policy.delayMillis
+				: retryMillis < BigInt(policy.minDelayMillis)
+					? policy.minDelayMillis
 					: Number(retryMillis);
 	return delayMillis === state.delayMillis &&
 		lastEventId === state.lastEventId
@@ -205,7 +215,9 @@ function parseEventStreamBody(
 	if (
 		contentType?.split(";", 1)[0]?.trim().toLowerCase() !== SSE_MEDIA_TYPE
 	) {
-		return Result.fail(new SseContentTypeError({ value: contentType }));
+		return Result.fail(
+			new SseContentTypeError({ value: contentType ?? undefined }),
+		);
 	}
 	return response.body === null
 		? Result.fail(new SseMissingBodyError())
@@ -217,8 +229,8 @@ function validateSseOptions(input: SseClientOptions): Result.Result<
 		readonly baseRequest: Request;
 		readonly fetchFn: ((request: Request) => Promise<Response>) | undefined;
 		readonly maxFrameSize: number;
-		readonly openTimeoutMillis: number | null;
-		readonly idleTimeoutMillis: number | null;
+		readonly openTimeoutMillis: number | undefined;
+		readonly idleTimeoutMillis: number | undefined;
 		readonly reconnect: SseReconnectPolicy;
 		readonly onStateChangeFn:
 			| ((state: SseConnectionState) => void)
@@ -231,11 +243,12 @@ function validateSseOptions(input: SseClientOptions): Result.Result<
 		input.maxFrameSize < 1 ||
 		!Number.isSafeInteger(input.reconnect.maxAttempts) ||
 		input.reconnect.maxAttempts < 0 ||
-		!checkDelay(input.reconnect.delayMillis) ||
+		!checkDelay(input.reconnect.minDelayMillis) ||
 		!checkDelay(input.reconnect.maxDelayMillis) ||
-		input.reconnect.maxDelayMillis < input.reconnect.delayMillis ||
+		input.reconnect.maxDelayMillis < input.reconnect.minDelayMillis ||
 		[input.openTimeoutMillis, input.idleTimeoutMillis].some(
-			(value) => value !== null && (!checkDelay(value) || value === 0),
+			(value) =>
+				value !== undefined && (!checkDelay(value) || value === 0),
 		)
 	) {
 		return Result.fail(new SseOptionsError({}));
@@ -273,10 +286,10 @@ function validateSseOptions(input: SseClientOptions): Result.Result<
 
 function withOptionalTimeout<A, E>(
 	effect: Effect.Effect<A, E>,
-	timeoutMillis: number | null,
+	timeoutMillis: number | undefined,
 	phase: "open" | "read",
 ): Effect.Effect<A, E | SseTimeoutError> {
-	if (timeoutMillis === null) {
+	if (timeoutMillis === undefined) {
 		return effect;
 	}
 	return Effect.flatMap(
@@ -331,17 +344,17 @@ export function createSseStream(
 
 			let resume: SseResumeState = {
 				lastEventId: "",
-				delayMillis: config.reconnect.delayMillis,
+				delayMillis: config.reconnect.minDelayMillis,
 				remainingAttempts: config.reconnect.maxAttempts,
 			};
 
 			function scheduleReconnect(
-				cause: SseClientError | null,
+				reason: SseReconnectExhaustedReason,
 			): Effect.Effect<StreamPhase, SseReconnectExhaustedError> {
 				const next = takeReconnectAttempt(resume);
 				if (next === undefined) {
 					return Effect.fail(
-						new SseReconnectExhaustedError({ cause }),
+						new SseReconnectExhaustedError({ reason }),
 					);
 				}
 				resume = next;
@@ -365,44 +378,38 @@ export function createSseStream(
 						streamScope,
 						"sequential",
 					);
-					const transport = new AbortController();
-					yield* Scope.addFinalizer(
-						attemptScope,
-						Effect.sync(() => {
-							transport.abort();
-						}),
-					);
 
 					const headers = new Headers(config.baseRequest.headers);
 					headers.set(HTTP_HEADER_ACCEPT, SSE_MEDIA_TYPE);
 					if (resume.lastEventId !== "") {
+						const encoded = encodeUtf8(resume.lastEventId, {
+							invalidText: "replace",
+						});
+						const bytes = Result.isSuccess(encoded)
+							? encoded.success
+							: new Uint8Array(0);
 						let header = "";
-						for (const byte of UTF8_ENCODER.encode(
-							resume.lastEventId,
-						)) {
+						for (const byte of bytes) {
 							header += String.fromCharCode(byte);
 						}
 						headers.set(HTTP_HEADER_LAST_EVENT_ID, header);
 					}
 
-					const fetchFn = config.fetchFn;
-					const fetchEffect = Effect.tryPromise({
-						try: () => {
-							const request = new Request(config.baseRequest, {
-								headers,
-								signal: transport.signal,
-							});
-							return fetchFn !== undefined
-								? fetchFn(request)
-								: globalThis.fetch(request);
-						},
-						catch: (cause) => new SseTransportError({ cause }),
-					}).pipe(
-						Effect.onInterrupt(() => {
-							return Effect.sync(() => {
-								transport.abort();
-							});
-						}),
+					const fetchEffect = Scope.provide(
+						fetchScoped({
+							request: config.baseRequest,
+							options: { headers },
+							...(config.fetchFn === undefined
+								? {}
+								: { fetchFn: config.fetchFn }),
+						}).pipe(
+							Effect.mapError((error) => {
+								return new SseTransportError({
+									cause: error.cause,
+								});
+							}),
+						),
+						attemptScope,
 					);
 
 					const opened = yield* Effect.result(
@@ -449,20 +456,25 @@ export function createSseStream(
 					if (Result.isFailure(readerResult)) {
 						void response.body?.cancel().catch(() => undefined);
 						yield* Scope.close(attemptScope, Exit.void);
-						return yield* Effect.fail(
-							new SseTransportError({
+						return {
+							kind: "retry",
+							cause: new SseTransportError({
 								cause: readerResult.failure,
 							}),
-						);
+						};
 					}
 					const reader = readerResult.success;
 					yield* Scope.addFinalizer(
 						attemptScope,
 						Effect.sync(() => {
-							void reader.cancel().catch(() => undefined);
-							Result.try(() => {
-								reader.releaseLock();
-							});
+							void reader
+								.cancel()
+								.catch(() => undefined)
+								.finally(() => {
+									Result.try(() => {
+										reader.releaseLock();
+									});
+								});
 						}),
 					);
 
@@ -471,7 +483,6 @@ export function createSseStream(
 						kind: "opened",
 						attempt: {
 							scope: attemptScope,
-							transport,
 							reader,
 							parser: parser.success,
 							buffered: { kind: "awaiting-chunk" },
@@ -489,29 +500,26 @@ export function createSseStream(
 				return Effect.gen(function* () {
 					let phase = initialPhase;
 					while (true) {
-						if (phase.kind === "initial") {
-							const result = yield* openAttempt("initial");
-							if (result.kind === "ended") {
-								return undefined;
+						if (
+							phase.kind === "initial" ||
+							phase.kind === "reconnect-wait"
+						) {
+							if (phase.kind === "reconnect-wait") {
+								yield* Effect.sleep(
+									Duration.millis(resume.delayMillis),
+								);
 							}
-							if (result.kind === "retry") {
-								phase = yield* scheduleReconnect(result.cause);
-								continue;
-							}
-							phase = { kind: "open", attempt: result.attempt };
-							continue;
-						}
-
-						if (phase.kind === "reconnect-wait") {
-							yield* Effect.sleep(
-								Duration.millis(resume.delayMillis),
+							const result = yield* openAttempt(
+								phase.kind === "initial" ? "initial" : "retry",
 							);
-							const result = yield* openAttempt("retry");
 							if (result.kind === "ended") {
 								return undefined;
 							}
 							if (result.kind === "retry") {
-								phase = yield* scheduleReconnect(result.cause);
+								phase = yield* scheduleReconnect({
+									kind: "error",
+									error: result.cause,
+								});
 								continue;
 							}
 							phase = { kind: "open", attempt: result.attempt };
@@ -544,7 +552,7 @@ export function createSseStream(
 								lastEventId: attempt.parser.getLastEventId(),
 								policy: config.reconnect,
 							});
-							if (parsed.success.frame?.event != null) {
+							if (parsed.success.frame?.event !== undefined) {
 								return [
 									parsed.success.frame.event,
 									phase,
@@ -556,13 +564,7 @@ export function createSseStream(
 						const readChunk = Effect.tryPromise({
 							try: () => attempt.reader.read(),
 							catch: (cause) => new SseTransportError({ cause }),
-						}).pipe(
-							Effect.onInterrupt(() => {
-								return Effect.sync(() => {
-									attempt.transport.abort();
-								});
-							}),
-						);
+						});
 
 						const read = yield* Effect.result(
 							withOptionalTimeout(
@@ -575,7 +577,9 @@ export function createSseStream(
 						if (Result.isFailure(read) || read.success.done) {
 							yield* Scope.close(attempt.scope, Exit.void);
 							phase = yield* scheduleReconnect(
-								Result.isFailure(read) ? read.failure : null,
+								Result.isFailure(read)
+									? { kind: "error", error: read.failure }
+									: { kind: "eof" },
 							);
 							continue;
 						}

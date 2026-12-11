@@ -1,4 +1,4 @@
-import type { PATTERN_PROTOCOL } from "./contract.ts";
+import type { PATTERN_PROTOCOL, TRANSITION_MODE_PROTOCOL } from "./contract.ts";
 
 /*
 Type-level readers of the application's generated types. The build writes a
@@ -23,8 +23,138 @@ type IndexSegment = (typeof PATTERN_PROTOCOL)["indexSegment"];
 /** Reserved wire identity for an application's dedicated in-layout not-found view. */
 export type NotFoundViewPattern = (typeof PATTERN_PROTOCOL)["notFoundPattern"];
 
+/**
+ * Navigation transition mode declared for a route in Rust (`ViewLoader::immediate`
+ * opts into `"immediate"`; all other routes default to `"blocking"`).
+ *
+ * - `"blocking"`: waits for server loaders, `clientLoader`s, view modules, and
+ *   managed stylesheets before committing, passing ready `serverOutput` and
+ *   `clientOutput` values directly to views.
+ * - `"immediate"`: commits synchronously at `t = 0 ms` when the view module is
+ *   resident (via an enclosing `immediate_pack` on the web, a cached revisit,
+ *   or host-bundled views on desktop or mobile) and passes `LayerDataState`
+ *   props that reconcile in place while loaders run asynchronously.
+ */
+export type TransitionMode =
+	(typeof TRANSITION_MODE_PROTOCOL)[keyof typeof TRANSITION_MODE_PROTOCOL];
+
+/**
+ * A page's failure at its first failing position. A server failure carries a
+ * declared error, a rejection with its client message, or neither. A browser
+ * or transport failure carries the status and client message that the thrown
+ * value gave (an object with a numeric `status` and a string `clientMsg`), or
+ * 500 and "An unexpected error occurred.", and the thrown value as `cause`.
+ */
+export type PageError<DeclaredError = unknown> =
+	/** A server loader returned one of its declared domain errors. */
+	| {
+			readonly kind: "declared-error";
+			/** Typed declared error payload returned by the failing server loader. */
+			readonly declaredError: DeclaredError;
+			/** HTTP status code associated with the declared error. */
+			readonly status: number;
+	  }
+	/** Server middleware or a loader rejected the request with a public client message. */
+	| {
+			readonly kind: "rejection";
+			/** Public rejection message sent by the server. */
+			readonly clientMsg: string;
+			/** HTTP status code associated with the rejection. */
+			readonly status: number;
+	  }
+	/** A server loader failed without disclosing a declared error payload. */
+	| {
+			readonly kind: "undeclared-failure";
+			/** HTTP status code returned for the failure. */
+			readonly status: number;
+	  }
+	/** A view's `clientLoader` failed during page preparation or immediate reconciliation. */
+	| {
+			readonly kind: "client-loader-failure";
+			/** Route pattern of the view position where the client loader failed. */
+			readonly pattern: string;
+			/** HTTP-style status code derived from the thrown failure or defaulting to 500. */
+			readonly status: number;
+			/** Public error message derived from the thrown failure or a generic fallback. */
+			readonly clientMsg: string;
+			/** Underlying failure value raised by the client loader. */
+			readonly cause: unknown;
+	  }
+	/** Background server reconciliation for an immediate route failed due to a transport or offline error. */
+	| {
+			readonly kind: "transport-failure";
+			/** Route pattern of the view position where the background request failed, or `undefined` when unattributed. */
+			readonly pattern: string | undefined;
+			/** HTTP-style status code derived from the thrown failure or defaulting to 500. */
+			readonly status: number;
+			/** Public error message describing the transport failure. */
+			readonly clientMsg: string;
+			/** Underlying transport or network error value. */
+			readonly cause: unknown;
+	  }
+	/** A view component threw while rendering in the browser. */
+	| {
+			readonly kind: "render-failure";
+			/** Route pattern of the failing view position, or `undefined` for an unattributed root render error. */
+			readonly pattern: string | undefined;
+			/** HTTP-style status code derived from the thrown failure or defaulting to 500. */
+			readonly status: number;
+			/** Public error message derived from the thrown failure or a generic fallback. */
+			readonly clientMsg: string;
+			/** Underlying value thrown during rendering. */
+			readonly cause: unknown;
+	  }
+	/** Initial client boot failed before the initial page could mount. */
+	| {
+			readonly kind: "boot-failure";
+			/** HTTP-style status code associated with the boot failure. */
+			readonly status: number;
+			/** Public error message describing the boot failure. */
+			readonly clientMsg: string;
+			/** Underlying cause of the boot failure. */
+			readonly cause: unknown;
+	  };
+
+/**
+ * Asynchronous data state exposed to views opted into `"immediate"` transitions
+ * (for `props.serverOutput` when the route has a server loader and for
+ * `props.clientOutput` when the view defines a `clientLoader`).
+ *
+ * - `pending`: the view committed at `t = 0 ms` with no cached data yet, and
+ *   the initial load is in progress.
+ * - `ready`: data is available to render. When `revalidating` is `true`, Vorma
+ *   committed retained cached data immediately (stale-while-revalidate) or is
+ *   refreshing the route in the background; keep rendering `data` and show an
+ *   optional subtle refresh indicator.
+ * - `error`: background loading failed in place (such as a transport/offline
+ *   error or `clientLoader` failure) without unmounting the view; call
+ *   `retryFn()` to re-run reconciliation in place. Server declared errors,
+ *   rejections, and not-found responses transition into the nearest
+ *   hierarchical `childErrorComponent` or `defaultErrorComponent` boundary
+ *   instead of staying inside `LayerDataState`.
+ */
+export type LayerDataState<Value, Error = PageError> =
+	/** No data is available yet because the initial load is still in progress. */
+	| { readonly kind: "pending" }
+	/** Data is available for rendering, optionally while a background refresh is in progress. */
+	| {
+			readonly kind: "ready";
+			/** Current loaded value for this layer. */
+			readonly data: Value;
+			/** Whether a background revalidation request is refreshing this layer. */
+			readonly revalidating: boolean;
+	  }
+	/** Background loading failed in place and can be retried without leaving the view. */
+	| {
+			readonly kind: "error";
+			/** Failure produced by the background load. */
+			readonly error: Error;
+			/** Triggers a fresh background load attempt for this layer without leaving the view. */
+			readonly retryFn: () => void;
+	  };
+
 /** Augmented by the build's generated file. */
-// oxlint-disable-next-line typescript/no-empty-object-type
+// oxlint-disable-next-line typescript/no-empty-object-type, typescript/consistent-type-definitions -- TypeScript declaration merging requires interface.
 export interface VormaGeneratedTypes {}
 
 type UntypedView = {
@@ -34,6 +164,8 @@ type UntypedView = {
 	readonly clientLoader: { readonly success: any };
 	readonly error: any;
 	readonly childPatterns: string;
+	readonly transitionMode: "blocking";
+	readonly hasServerLoader: boolean;
 };
 
 type UntypedApiEndpoint = {
@@ -192,6 +324,55 @@ export type ViewClientOutputOf<Pattern extends ViewPattern> =
 		? Success
 		: undefined;
 
+/** Declared navigation transition mode of a view route (`"blocking"` by default). */
+export type ViewTransitionModeOf<Pattern extends ViewPattern> =
+	ViewContracts[Pattern] extends {
+		readonly transitionMode: infer Mode extends TransitionMode;
+	}
+		? Mode
+		: "blocking";
+
+/** Whether a view route executes a Rust server loader (`false` for `ClientOnly` routes). */
+export type ViewHasServerLoaderOf<Pattern extends ViewPattern> =
+	ViewContracts[Pattern] extends {
+		readonly hasServerLoader: infer HasServerLoader extends boolean;
+	}
+		? HasServerLoader
+		: true;
+
+/** Server output type received by a view component and `PatternMatch` for `Pattern`. */
+export type ViewServerOutputPropOf<Pattern extends ViewPattern> =
+	ViewTransitionModeOf<Pattern> extends "immediate"
+		? [ViewHasServerLoaderOf<Pattern>] extends [false]
+			? undefined
+			: LayerDataState<ViewServerOutputOf<Pattern>, PageError>
+		: ViewServerOutputOf<Pattern>;
+
+/** Client loader output type received by a view component for `Pattern` and `ClientOutput`. */
+export type ViewClientOutputPropOf<
+	Pattern extends ViewPattern,
+	ClientOutput,
+	HasClientLoader extends boolean = [ClientOutput] extends [undefined]
+		? false
+		: true,
+> =
+	ViewTransitionModeOf<Pattern> extends "immediate"
+		? HasClientLoader extends true
+			? LayerDataState<ClientOutput, PageError>
+			: undefined
+		: ClientOutput;
+
+type PatternMatchClientOutputOf<Pattern extends ViewPattern> =
+	ViewTransitionModeOf<Pattern> extends "immediate"
+		? IsAny<ViewClientOutputOf<Pattern>> extends true
+			? OrUndefined<
+					LayerDataState<ViewClientOutputOf<Pattern>, PageError>
+				>
+			: [ViewClientOutputOf<Pattern>] extends [undefined]
+				? undefined
+				: LayerDataState<ViewClientOutputOf<Pattern>, PageError>
+		: OrUndefined<ViewClientOutputOf<Pattern>>;
+
 /**
  * A value or `undefined`. Output types are `any` before the first build, and
  * a union written directly with `any` collapses to `any`, so output types that
@@ -332,10 +513,10 @@ export type PatternMatch<Pattern extends ViewPattern = ViewPattern> = {
 	readonly splatValues: ReadonlyArray<string>;
 	/** Decoded search input for this position's own loader contract, or `undefined` when none is declared. */
 	readonly input: ViewInputOf<Pattern>;
-	/** Output returned by this position's server loader, or `undefined` when the route has no server loader. */
-	readonly serverOutput: ViewServerOutputOf<Pattern>;
-	/** Undefined when the view has no client loader, or its loader failed or did not run. */
-	readonly clientOutput: OrUndefined<ViewClientOutputOf<Pattern>>;
+	/** Output returned by this position's server loader (wrapped in `LayerDataState` for `"immediate"` routes with a server loader). */
+	readonly serverOutput: ViewServerOutputPropOf<Pattern>;
+	/** Output returned by this position's client loader (wrapped in `LayerDataState` for `"immediate"` routes with a client loader). */
+	readonly clientOutput: PatternMatchClientOutputOf<Pattern>;
 };
 
 /** Discriminated union of `PatternMatch` across every route pattern declared in the application (plus the dedicated not-found view when declared). */

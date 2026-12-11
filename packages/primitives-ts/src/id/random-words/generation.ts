@@ -1,15 +1,16 @@
 import * as Result from "effect/Result";
+import { MAX_RANDOM_WORD_COUNT } from "../../contract.ts";
 import { ENGLISH_WORDS } from "../../encoding/english-words.ts";
 import type { RandomBytesError } from "../../random/secure-bytes/index.ts";
 
 /** A malformed word count or a secure-randomness failure. */
 export type RandomWordIdError =
-	/** Requested word count is not a positive integer up to 4,294,967,295. */
+	/** Requested word count is not a positive integer up to `MAX_RANDOM_WORD_COUNT`. */
 	{ readonly kind: "invalid-length" } | RandomBytesError;
 
 /** Explicit word count for a hyphen-separated English identifier. */
 export type RandomWordIdOptions = {
-	/** A positive integer at most 4,294,967,295, the JavaScript array length limit. */
+	/** A positive integer up to 29,826,161 so the joined identifier stays within JS string limits. */
 	readonly wordCount: number;
 };
 
@@ -22,7 +23,7 @@ export function generateRandomWordIdWithSource(
 	if (
 		!Number.isSafeInteger(wordCount) ||
 		wordCount <= 0 ||
-		wordCount > 0xffff_ffff
+		wordCount > MAX_RANDOM_WORD_COUNT
 	) {
 		return Result.fail({ kind: "invalid-length" });
 	}
@@ -34,7 +35,6 @@ export function generateRandomWordIdWithSource(
 		const chunk = random.subarray(0, count * 2);
 		const filled = randomFillFn(chunk);
 		if (Result.isFailure(filled)) {
-			words.fill("");
 			random.fill(0);
 			return Result.fail(filled.failure);
 		}
@@ -45,10 +45,5 @@ export function generateRandomWordIdWithSource(
 		}
 	}
 	random.fill(0);
-	return Result.try({
-		try: () => words.join("-"),
-		catch: (): RandomWordIdError => {
-			return { kind: "invalid-length" };
-		},
-	});
+	return Result.succeed(words.join("-"));
 }

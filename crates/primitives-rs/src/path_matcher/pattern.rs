@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fmt;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::language::{FlatPatternOptions, is_javascript_whitespace};
 
@@ -38,7 +38,7 @@ enum PatternKind {
 }
 
 /// One checked segment of a pattern.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(
 	tag = "kind",
 	rename_all = "camelCase",

@@ -6,39 +6,50 @@
  * Applications importing this entry must declare `effect` 4.2 or later.
  */
 
-import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import * as Schema from "effect/Schema";
 import * as Html from "effect/ui/html/Html";
-import { VormaClient } from "../../engine/coordinator.ts";
+import type { VormaClient } from "../../engine/coordinator.ts";
 import {
+	buildMemoryPageResponse,
+	createMemoryHost,
 	createVormaTestClient,
-	type VormaTestCalls,
-	type VormaTestClient,
-	type VormaTestClientHandlers,
-	type VormaTestClientOptions,
-	type VormaTestNavCall,
-	type VormaTestPageMatch,
-	type VormaTestPrefetchCall,
-	type VormaTestRenderFailure,
-	type VormaTestStateSeed,
 } from "../../testing/index.ts";
-import { VormaCommandsLayer, type VormaCommandServices } from "../commands.ts";
+import type {
+	MemoryEndpointHandler,
+	MemoryEndpointReply,
+	MemoryHost,
+	MemoryHostOptions,
+	MemoryRouteHandler,
+	MemoryRoutePayload,
+	MemoryScrollAndFocusCall,
+	MemoryStylesheetMode,
+	MemoryWireRoute,
+	VormaTestCalls,
+	VormaTestClient,
+	VormaTestClientHandlers,
+	VormaTestClientOptions,
+	VormaTestNavCall,
+	VormaTestPageMatch,
+	VormaTestPrefetchCall,
+	VormaTestRenderFailure,
+	VormaTestStateSeed,
+} from "../../testing/index.ts";
+import { VormaCommandsLayer } from "../commands.ts";
+import type { VormaCommandServices } from "../commands.ts";
 import { EFFECT_UI_CONTRACT } from "../contract.ts";
-import {
-	defaultErrorPropsSchema,
-	type DefaultErrorProps,
-	type DefaultLinkProps,
-	type EffectUiErrorComponent,
-	type EffectUiRuntimeComponent,
+import { defaultErrorPropsSchema } from "../schemas.ts";
+import type {
+	DefaultErrorProps,
+	DefaultLinkProps,
+	EffectUiErrorComponent,
+	EffectUiRuntimeComponent,
 } from "../schemas.ts";
-import {
-	effectUiAdapterCtxAtom,
-	type EffectUiAdapterCtx,
-} from "../services.ts";
+import { effectUiAdapterCtxAtom } from "../services.ts";
+import type { EffectUiAdapterCtx } from "../services.ts";
 
 const DefaultTestErrorComponent = Html.component({
 	name: EFFECT_UI_CONTRACT.componentNames.testError,
@@ -124,22 +135,25 @@ export function createVormaTestLayer(
 						}
 					});
 				});
-				return Context.add(
-					Context.add(
-						activeClient.host.getServices(),
-						VormaClient,
-						activeClient.client,
-					),
-					AtomRegistry.AtomRegistry,
-					activeClient.registry,
-				);
+				return activeClient.host.getServices();
 			}),
 		);
 	return Layer.provideMerge(VormaCommandsLayer, baseLayer);
 }
 
 export {
+	buildMemoryPageResponse,
+	createMemoryHost,
 	createVormaTestClient,
+	type MemoryEndpointHandler,
+	type MemoryEndpointReply,
+	type MemoryHost,
+	type MemoryHostOptions,
+	type MemoryRouteHandler,
+	type MemoryRoutePayload,
+	type MemoryScrollAndFocusCall,
+	type MemoryStylesheetMode,
+	type MemoryWireRoute,
 	type VormaTestCalls,
 	type VormaTestClient,
 	type VormaTestClientHandlers,

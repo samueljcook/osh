@@ -1,6 +1,6 @@
 //! Atomic file writes, build locking, and production staging promotion.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
@@ -77,10 +77,34 @@ pub(crate) fn lock_output(dist: &Path, name: &str) -> Result<ProcessLock, BuildE
 	})
 }
 
+/// Computes BLAKE3 digests for every staged public file listed in `metadata`.
+pub(crate) fn hash_staged_public_files(
+	stage: &Path,
+	metadata: &ServerBuildMetadata,
+) -> Result<BTreeMap<String, blake3::Hash>, BuildError> {
+	let assets_path = RelativePath::new(BUILD_PUBLIC_DIR_NAME).expect("literal directory name");
+	let stage_dir = Dir::open(stage).map_err(publication_error)?;
+	let source = stage_dir
+		.open_dir(&assets_path)
+		.map_err(publication_error)?;
+	let mut digests = BTreeMap::new();
+	for name in &metadata.static_public_asset_file_names {
+		let path = RelativePath::new(name).map_err(publication_error)?;
+		let mut file = source.open_file(&path).map_err(publication_error)?;
+		let hash = blake3::Hasher::new()
+			.update_reader(&mut file)
+			.map_err(publication_error)?
+			.finalize();
+		digests.insert(name.clone(), hash);
+	}
+	Ok(digests)
+}
+
 pub(crate) fn promote_staged_build(
 	stage: &Path,
 	target: &Path,
 	metadata: &ServerBuildMetadata,
+	expected_public_hashes: &BTreeMap<String, blake3::Hash>,
 ) -> Result<(), BuildError> {
 	let manifest_path = RelativePath::new(BUILD_METADATA_FILE_NAME).expect("literal file name");
 	let assets_path = RelativePath::new(BUILD_PUBLIC_DIR_NAME).expect("literal directory name");
@@ -94,7 +118,8 @@ pub(crate) fn promote_staged_build(
 		.cloned()
 		.collect();
 
-	// The verifier can inspect the staging directory. Only the verified manifest and its files may be published.
+	// The verifier can inspect the staging directory. Only the verified manifest and its exact
+	// file bytes may be published.
 	let mut staged_manifest = Vec::new();
 	stage_dir
 		.open_file(&manifest_path)
@@ -117,6 +142,29 @@ pub(crate) fn promote_staged_build(
 		return Err(publication_error(
 			"staged public files differ from the build manifest",
 		));
+	}
+	if expected_public_hashes.len() != names.len() {
+		return Err(publication_error(
+			"expected public file digest inventory differs from the build manifest",
+		));
+	}
+	for name in &names {
+		let Some(expected_hash) = expected_public_hashes.get(name) else {
+			return Err(publication_error(format!(
+				"missing expected digest for staged public file {name}"
+			)));
+		};
+		let path = RelativePath::new(name).map_err(publication_error)?;
+		let mut staged = source.open_file(&path).map_err(publication_error)?;
+		let actual_hash = blake3::Hasher::new()
+			.update_reader(&mut staged)
+			.map_err(publication_error)?
+			.finalize();
+		if actual_hash != *expected_hash {
+			return Err(publication_error(format!(
+				"staged public file {name} differs from the build output"
+			)));
+		}
 	}
 
 	match fs::symlink_metadata(target) {

@@ -406,7 +406,7 @@ impl<State, Params, Input> ApiEndpointCtx<State, Params, Input> {
 
 impl RequestFacts {
 	fn to_page_hrefs(&self) -> PageHrefs {
-		PageHrefs::new(Arc::clone(&self.target_resolver))
+		PageHrefs::new(self.target_resolver.clone())
 	}
 
 	/// What the request's response renders.

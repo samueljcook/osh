@@ -2,7 +2,7 @@ import * as Clock from "effect/Clock";
 import * as Data from "effect/Data";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as FiberHandle from "effect/FiberHandle";
+import * as Fiber from "effect/Fiber";
 import * as PubSub from "effect/PubSub";
 import * as Result from "effect/Result";
 import type * as Scope from "effect/Scope";
@@ -48,16 +48,18 @@ export type ActivityIndicator = {
 };
 
 type VisibilityState =
+	| { readonly kind: "initializing" }
 	| { readonly kind: "hidden" }
-	| { readonly kind: "showing"; readonly token: number }
+	| { readonly kind: "showing"; readonly timer: Fiber.Fiber<void, never> }
 	| { readonly kind: "show-unconfirmed" }
-	| { readonly kind: "visible"; readonly shownAtMillis: number }
+	| { readonly kind: "visible"; readonly shownAtNanos: bigint }
 	| {
 			readonly kind: "hiding";
-			readonly token: number;
-			readonly shownAtMillis: number;
+			readonly shownAtNanos: bigint;
+			readonly timer: Fiber.Fiber<void, never>;
 	  }
-	| { readonly kind: "hide-unconfirmed"; readonly shownAtMillis: number };
+	| { readonly kind: "hide-unconfirmed"; readonly shownAtNanos: bigint }
+	| { readonly kind: "disposed" };
 
 type ActivityReading =
 	| {
@@ -70,20 +72,39 @@ type ActivityReading =
 			readonly failures: ReadonlyArray<unknown>;
 	  };
 
+const SNAPSHOT_HIDDEN: ActivityIndicatorState = Object.freeze({
+	isActive: false,
+	isVisible: false,
+});
+const SNAPSHOT_SHOWING: ActivityIndicatorState = Object.freeze({
+	isActive: true,
+	isVisible: false,
+});
+const SNAPSHOT_VISIBLE: ActivityIndicatorState = Object.freeze({
+	isActive: true,
+	isVisible: true,
+});
+const SNAPSHOT_HIDING: ActivityIndicatorState = Object.freeze({
+	isActive: false,
+	isVisible: true,
+});
+
 function getIndicatorSnapshot(
 	visibility: VisibilityState,
 ): ActivityIndicatorState {
 	switch (visibility.kind) {
+		case "initializing":
 		case "hidden":
-			return Object.freeze({ isActive: false, isVisible: false });
+		case "disposed":
+			return SNAPSHOT_HIDDEN;
 		case "showing":
 		case "show-unconfirmed":
-			return Object.freeze({ isActive: true, isVisible: false });
+			return SNAPSHOT_SHOWING;
 		case "visible":
-			return Object.freeze({ isActive: true, isVisible: true });
+			return SNAPSHOT_VISIBLE;
 		case "hiding":
 		case "hide-unconfirmed":
-			return Object.freeze({ isActive: false, isVisible: true });
+			return SNAPSHOT_HIDING;
 	}
 }
 
@@ -130,6 +151,8 @@ export function createActivityIndicator(input: {
 		}
 
 		const clock = yield* Clock.Clock;
+		const context = yield* Effect.context<never>();
+		const forkTimer = Effect.runForkWith(context);
 		const sources = [...new Set(input.sources)];
 		const {
 			showDelayMillis,
@@ -139,29 +162,22 @@ export function createActivityIndicator(input: {
 			onSourceErrorFn,
 		} = input;
 
-		const timerHandle = yield* FiberHandle.make<void, never>();
-		const runTimer = yield* FiberHandle.runtime(timerHandle)<never>();
 		const pubsub = yield* Effect.acquireRelease(
 			PubSub.unbounded<ActivityIndicatorState>({ replay: 1 }),
 			(queue) => PubSub.shutdown(queue),
 		);
 
-		let disposed = false;
-		let visibility: VisibilityState = { kind: "hidden" };
-		let current = getIndicatorSnapshot(visibility);
+		let visibility: VisibilityState = { kind: "initializing" };
+		let current = SNAPSHOT_HIDDEN;
 		let activityRead:
 			| { readonly kind: "idle" }
 			| { readonly kind: "reading" } = { kind: "idle" };
-		let nextToken = 0;
 
 		PubSub.publishUnsafe(pubsub, current);
 
-		function cancelTimer(): void {
-			nextToken += 1;
-			runTimer(Effect.void);
-		}
-
-		function publishState(next: ActivityIndicatorState): void {
+		function publishState(
+			next: ActivityIndicatorState,
+		): ReadonlyArray<unknown> {
 			if (
 				current.isActive !== next.isActive ||
 				current.isVisible !== next.isVisible
@@ -173,10 +189,11 @@ export function createActivityIndicator(input: {
 						onChangeFn(next);
 					});
 					if (Result.isFailure(called)) {
-						onSourceErrorFn(called.failure);
+						return [called.failure];
 					}
 				}
 			}
+			return [];
 		}
 
 		function readActivity(): ActivityReading {
@@ -188,7 +205,10 @@ export function createActivityIndicator(input: {
 				if (Result.isFailure(count)) {
 					failures.push(count.failure);
 				}
-				if (disposed || activityRead !== reading) {
+				if (
+					visibility.kind === "disposed" ||
+					activityRead !== reading
+				) {
 					return { kind: "superseded", failures };
 				}
 				if (Result.isSuccess(count) && count.success > 0) {
@@ -200,9 +220,9 @@ export function createActivityIndicator(input: {
 			return { kind: "current", isActive: false, failures };
 		}
 
-		function reportReadFailures(reading: ActivityReading): void {
+		function reportErrors(failures: ReadonlyArray<unknown>): void {
 			const reportingErrors: Array<unknown> = [];
-			for (const failure of reading.failures) {
+			for (const failure of failures) {
 				const reported = Result.try(() => {
 					onSourceErrorFn(failure);
 				});
@@ -219,53 +239,50 @@ export function createActivityIndicator(input: {
 		}
 
 		function scheduleShow(): void {
-			nextToken += 1;
-			const token = nextToken;
-			const scheduled: VisibilityState = { kind: "showing", token };
-			visibility = scheduled;
 			const wait =
 				showDelayMillis === 0
 					? Effect.yieldNow
 					: Effect.sleep(Duration.millis(showDelayMillis));
-			runTimer(
+			let scheduled: VisibilityState | undefined;
+			const timer = forkTimer(
 				Effect.andThen(
 					wait,
 					Effect.sync(() => {
-						if (disposed || visibility !== scheduled) {
+						if (visibility !== scheduled) {
 							return;
 						}
 						visibility = { kind: "show-unconfirmed" };
 						const reading = readActivity();
 						if (reading.kind === "superseded") {
-							reportReadFailures(reading);
+							reportErrors(reading.failures);
 							return;
 						}
 						visibility = reading.isActive
 							? {
 									kind: "visible",
-									shownAtMillis:
-										clock.currentTimeMillisUnsafe(),
+									shownAtNanos:
+										clock.monotonicTimeNanosUnsafe(),
 								}
 							: { kind: "hidden" };
-						publishState(getIndicatorSnapshot(visibility));
-						reportReadFailures(reading);
+						const changeFailures = publishState(
+							getIndicatorSnapshot(visibility),
+						);
+						reportErrors([...changeFailures, ...reading.failures]);
 					}),
 				),
 			);
+			scheduled = { kind: "showing", timer };
+			visibility = scheduled;
 		}
 
-		function scheduleHide(shownAtMillis: number): void {
-			nextToken += 1;
-			const token = nextToken;
-			const scheduled: VisibilityState = {
-				kind: "hiding",
-				token,
-				shownAtMillis,
-			};
-			visibility = scheduled;
+		function scheduleHide(shownAtNanos: bigint): void {
 			const elapsedMillis = Math.max(
 				0,
-				clock.currentTimeMillisUnsafe() - shownAtMillis,
+				Duration.toMillis(
+					Duration.nanos(
+						clock.monotonicTimeNanosUnsafe() - shownAtNanos,
+					),
+				),
 			);
 			const remainingMinVisibleMillis = Math.max(
 				0,
@@ -279,39 +296,47 @@ export function createActivityIndicator(input: {
 				delayMillis === 0
 					? Effect.yieldNow
 					: Effect.sleep(Duration.millis(delayMillis));
-			runTimer(
+			let scheduled: VisibilityState | undefined;
+			const timer = forkTimer(
 				Effect.andThen(
 					wait,
 					Effect.sync(() => {
-						if (disposed || visibility !== scheduled) {
+						if (visibility !== scheduled) {
 							return;
 						}
 						visibility = {
 							kind: "hide-unconfirmed",
-							shownAtMillis,
+							shownAtNanos,
 						};
 						const reading = readActivity();
 						if (reading.kind === "superseded") {
-							reportReadFailures(reading);
+							reportErrors(reading.failures);
 							return;
 						}
 						visibility = reading.isActive
-							? { kind: "visible", shownAtMillis }
+							? { kind: "visible", shownAtNanos }
 							: { kind: "hidden" };
-						publishState(getIndicatorSnapshot(visibility));
-						reportReadFailures(reading);
+						const changeFailures = publishState(
+							getIndicatorSnapshot(visibility),
+						);
+						reportErrors([...changeFailures, ...reading.failures]);
 					}),
 				),
 			);
+			scheduled = { kind: "hiding", shownAtNanos, timer };
+			visibility = scheduled;
 		}
 
 		function reconcileActivity(): void {
-			if (disposed) {
+			if (
+				visibility.kind === "initializing" ||
+				visibility.kind === "disposed"
+			) {
 				return;
 			}
 			const reading = readActivity();
 			if (reading.kind === "superseded") {
-				reportReadFailures(reading);
+				reportErrors(reading.failures);
 				return;
 			}
 			const previous = visibility;
@@ -323,21 +348,21 @@ export function createActivityIndicator(input: {
 					break;
 				case "showing":
 					if (!reading.isActive) {
-						cancelTimer();
+						previous.timer.interruptUnsafe();
 						visibility = { kind: "hidden" };
 					}
 					break;
 				case "visible":
 					if (!reading.isActive) {
-						scheduleHide(previous.shownAtMillis);
+						scheduleHide(previous.shownAtNanos);
 					}
 					break;
 				case "hiding":
 					if (reading.isActive) {
-						cancelTimer();
+						previous.timer.interruptUnsafe();
 						visibility = {
 							kind: "visible",
-							shownAtMillis: previous.shownAtMillis,
+							shownAtNanos: previous.shownAtNanos,
 						};
 					}
 					break;
@@ -345,7 +370,7 @@ export function createActivityIndicator(input: {
 					visibility = reading.isActive
 						? {
 								kind: "visible",
-								shownAtMillis: clock.currentTimeMillisUnsafe(),
+								shownAtNanos: clock.monotonicTimeNanosUnsafe(),
 							}
 						: { kind: "hidden" };
 					break;
@@ -353,24 +378,17 @@ export function createActivityIndicator(input: {
 					visibility = reading.isActive
 						? {
 								kind: "visible",
-								shownAtMillis: previous.shownAtMillis,
+								shownAtNanos: previous.shownAtNanos,
 							}
 						: { kind: "hidden" };
 					break;
 			}
-			if (visibility !== previous) {
-				publishState(getIndicatorSnapshot(visibility));
-			}
-			reportReadFailures(reading);
+			const changeFailures =
+				visibility !== previous
+					? publishState(getIndicatorSnapshot(visibility))
+					: [];
+			reportErrors([...changeFailures, ...reading.failures]);
 		}
-
-		yield* Effect.addFinalizer(() => {
-			return Effect.sync(() => {
-				disposed = true;
-				visibility = { kind: "hidden" };
-				current = getIndicatorSnapshot(visibility);
-			});
-		});
 
 		for (const source of sources) {
 			yield* Effect.acquireRelease(
@@ -383,6 +401,21 @@ export function createActivityIndicator(input: {
 			);
 		}
 
+		// Register disposal after source subscriptions so LIFO closes mark the
+		// indicator disposed and interrupt any pending timer before unsubscribing.
+		yield* Effect.addFinalizer(() => {
+			return Effect.suspend(() => {
+				const previous = visibility;
+				visibility = { kind: "disposed" };
+				current = SNAPSHOT_HIDDEN;
+				if (previous.kind === "showing" || previous.kind === "hiding") {
+					return Fiber.interrupt(previous.timer);
+				}
+				return Effect.void;
+			});
+		});
+
+		visibility = { kind: "hidden" };
 		reconcileActivity();
 
 		return {

@@ -1,17 +1,15 @@
-import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
-import type * as Scope from "effect/Scope";
 import type { ClientCtx } from "./ctx.ts";
 import { reportFailure } from "./events.ts";
-import { holdPrefetch } from "./prefetch.ts";
+import { holdPrefetch } from "./route-cache.ts";
 import { MAX_TIMER_MILLIS } from "./runtime.ts";
 import { checkNavigableOrigin } from "./targets.ts";
 
 /*
 The intent that holds a prefetch while a pointer or focus rests on a link,
-or while a touch tap starts on a link, without depending on a renderer.
-Pointer modality lives on `ClientCtx` (never a module global) and resets on
-client disposal. Intent delay timers run through `ctx.runtime` (Effect Clock).
+or while a touch tap starts on a link, without depending on a renderer or DOM.
+Pointer modality lives on `ClientCtx` (updated by the active `NavigationHost`)
+and resets on client disposal. Intent delay timers run through `ctx.runtime`.
 */
 
 /** Per-link prefetch intent controller bound to one client instance. */
@@ -23,7 +21,7 @@ export type LinkIntent = {
 	) => void;
 	/** Records that the pointer or focus left; a pointer leaving during touch input is ignored unless touch itself ends. */
 	readonly end: (source: "pointer" | "focus" | "touch") => void;
-	/** Releases pointer and touch interest when the browser cancels its gesture or scrolls. */
+	/** Releases pointer and touch interest when the host cancels its gesture or scrolls. */
 	readonly cancelPointer: () => void;
 	/** Clears all active intent sources, cancels pending delay timers, and releases any held prefetch. */
 	readonly reset: () => void;
@@ -33,7 +31,7 @@ export const DEFAULT_INTENT_DELAY_MILLIS = 100;
 
 /**
  * Validates `LinkBehaviorProps.prefetchDelayMillis` against the supported
- * browser timer range (`0` through `MAX_TIMER_MILLIS`, finite).
+ * timer range (`0` through `MAX_TIMER_MILLIS`, finite).
  */
 export function validatePrefetchDelayMillis(
 	delayMillis: number | undefined,
@@ -53,50 +51,14 @@ export function validatePrefetchDelayMillis(
 	return Result.succeed(resolved);
 }
 
-/** Tracks whether the last pointer input was touch on `ctx`; detaches and resets when the scope closes. */
-export function attachPointerModalityTracking(
-	ctx: ClientCtx,
-): Effect.Effect<void, never, Scope.Scope> {
-	return Effect.acquireRelease(
-		Effect.sync(() => {
-			ctx.pointerModality = "other";
-			function handleTouchStart(): void {
-				ctx.pointerModality = "touch";
-			}
-			function handlePointerInput(event: PointerEvent): void {
-				if (event.pointerType === "touch") {
-					ctx.pointerModality = "touch";
-				} else if (
-					event.pointerType === "mouse" ||
-					event.pointerType === "pen"
-				) {
-					ctx.pointerModality = "other";
-				}
-			}
-			window.addEventListener("touchstart", handleTouchStart, {
-				passive: true,
-			});
-			window.addEventListener("pointerdown", handlePointerInput);
-			window.addEventListener("pointermove", handlePointerInput);
-			return { handleTouchStart, handlePointerInput };
-		}),
-		({ handleTouchStart, handlePointerInput }) => {
-			return Effect.sync(() => {
-				window.removeEventListener("touchstart", handleTouchStart);
-				window.removeEventListener("pointerdown", handlePointerInput);
-				window.removeEventListener("pointermove", handlePointerInput);
-				ctx.pointerModality = "other";
-			});
-		},
-	).pipe(Effect.asVoid);
-}
-
 /** One link's prefetch intent bound to `ctx`. `getHref` reads the link's current href at the moment that the hold starts. */
 export function createLinkIntent(input: {
 	readonly ctx: ClientCtx;
 	readonly getHref: () => string | undefined;
+	readonly holdPrefetchFn?: (url: URL) => () => void;
 }): LinkIntent {
 	const { ctx } = input;
+	const holdFn = input.holdPrefetchFn ?? ((url) => holdPrefetch(ctx, url));
 	const timer = ctx.runtime.createTimerHandle();
 	type IntentState =
 		| { readonly kind: "idle" }
@@ -126,12 +88,16 @@ export function createLinkIntent(input: {
 			state = { kind: "idle" };
 			return;
 		}
-		const url = Result.try(() => new URL(href, window.location.href));
-		if (Result.isFailure(url) || !checkNavigableOrigin(url.success)) {
+		const baseHref = ctx.host.getCurrentHref();
+		const url = Result.try(() => new URL(href, baseHref));
+		if (
+			Result.isFailure(url) ||
+			!checkNavigableOrigin(url.success, baseHref)
+		) {
 			state = { kind: "idle" };
 			return;
 		}
-		const release = holdPrefetch(ctx, url.success);
+		const release = holdFn(url.success);
 		if (state !== starting) {
 			release();
 			return;
@@ -170,23 +136,8 @@ export function createLinkIntent(input: {
 				detachTouchCleanup();
 			}
 		}
-		window.addEventListener("scroll", handleScrollOrCancel, {
-			passive: true,
-			capture: true,
-		});
-		window.addEventListener("pointercancel", handleScrollOrCancel, {
-			passive: true,
-		});
-		window.addEventListener("touchcancel", handleScrollOrCancel, {
-			passive: true,
-		});
-		detachTouchScroll = () => {
-			window.removeEventListener("scroll", handleScrollOrCancel, {
-				capture: true,
-			});
-			window.removeEventListener("pointercancel", handleScrollOrCancel);
-			window.removeEventListener("touchcancel", handleScrollOrCancel);
-		};
+		detachTouchScroll =
+			ctx.host.attachTouchCancelGuard?.(handleScrollOrCancel);
 	}
 
 	return {
@@ -222,7 +173,9 @@ export function createLinkIntent(input: {
 		},
 		end: (source) => {
 			if (source === "pointer" && ctx.pointerModality === "touch") {
-				attachTouchLeakGuard();
+				if (sources.has("pointer") || state.kind !== "idle") {
+					attachTouchLeakGuard();
+				}
 				return;
 			}
 			releaseSource(source);

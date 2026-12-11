@@ -34,7 +34,7 @@ local-env-vault-cli = [
 inquire = { version = "0.9.4", optional = true, default-features = false, features = [
 	"crossterm",
 ] }
-primitives-rs = { path = "../primitives-rs", version = "0.0.1-pre.14", optional = true, default-features = false }
+primitives-rs = { version = "0.0.1-pre.14", optional = true, default-features = false }
 serde = { version = "1.0.228", optional = true, features = ["derive"] }
 tokio = { version = "1", optional = true, default-features = false, features = [
 	"macros",

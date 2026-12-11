@@ -122,8 +122,11 @@ type AncestorLink<Payload extends object> = {
 
 type NormalizedInputPath = {
 	readonly hasTrailingSlash: boolean;
-	readonly path: string;
 	readonly segments: ReadonlyArray<string>;
+};
+
+type NormalizedFlatPath = NormalizedInputPath & {
+	readonly path: string;
 };
 
 type SearchAlternative<Payload extends object> =
@@ -287,7 +290,7 @@ function matchFlat<Payload extends object>(
 	if (exact !== null) {
 		return exact;
 	}
-	const normalized = normalizeInputPath({ inputPath, kind: "flat" });
+	const normalized = normalizeFlatPath(inputPath);
 	const normalizedExact = findExactStaticMatch(tree, normalized.path);
 	if (normalizedExact !== null) {
 		return normalizedExact;
@@ -300,11 +303,9 @@ function matchNested<Payload extends object>(
 	tree: Tree<Payload>,
 	inputPath: string,
 ): ReadonlyArray<NestedMatch & Payload> | undefined {
-	const normalized = normalizeInputPath({ inputPath, kind: "nested" });
-	const found = findTreeMatch(tree, normalized);
-	return found === null
-		? undefined
-		: buildNestedMatches(found, normalized.segments);
+	const segments = splitInputSegments(inputPath).segments;
+	const found = findTreeMatch(tree, { hasTrailingSlash: false, segments });
+	return found === null ? undefined : buildNestedMatches(found, segments);
 }
 
 function createTree<
@@ -722,55 +723,47 @@ function readSplatValues<Payload extends object>(
 		: EMPTY_STRING_ARRAY;
 }
 
-function normalizeInputPath(input: {
-	readonly inputPath: string;
-	readonly kind: MatcherKind;
-}): NormalizedInputPath {
-	let normalizedPath = input.inputPath.trim();
-	if (!normalizedPath.startsWith("/")) {
-		normalizedPath = "/" + normalizedPath;
-	}
-
+function splitInputSegments(inputPath: string): {
+	readonly trimmed: string;
+	readonly hasRepeatedSlash: boolean;
+	readonly hasTrailingSlash: boolean;
+	readonly segments: ReadonlyArray<string>;
+} {
+	const trimmed = inputPath.trim();
+	const start = trimmed.startsWith("/") ? 1 : 0;
 	const segments: Array<string> = [];
-	let segmentStart = 1;
+	let segmentStart = start;
 	let hasRepeatedSlash = false;
-	for (let index = 1; index < normalizedPath.length; index++) {
-		if (normalizedPath[index] !== "/") {
+	for (let index = start; index < trimmed.length; index++) {
+		if (trimmed[index] !== "/") {
 			continue;
 		}
 		if (index === segmentStart) {
 			hasRepeatedSlash = true;
 		} else {
-			segments.push(normalizedPath.slice(segmentStart, index));
+			segments.push(trimmed.slice(segmentStart, index));
 		}
 		segmentStart = index + 1;
 	}
-	if (segmentStart < normalizedPath.length) {
-		segments.push(normalizedPath.slice(segmentStart));
+	if (segmentStart < trimmed.length) {
+		segments.push(trimmed.slice(segmentStart));
 	}
-	const rawTrailingSlash =
-		normalizedPath.length > 1 && normalizedPath.endsWith("/");
-	if (hasRepeatedSlash) {
-		normalizedPath =
-			segments.length === 0
-				? "/"
-				: `/${segments.join("/")}${rawTrailingSlash ? "/" : ""}`;
-	}
-	if (
-		input.kind === "nested" &&
-		normalizedPath.length > 1 &&
-		normalizedPath.endsWith("/")
-	) {
-		normalizedPath = normalizedPath.slice(0, -1);
-	}
+	const hasTrailingSlash = segments.length > 0 && trimmed.endsWith("/");
+	return { trimmed, hasRepeatedSlash, hasTrailingSlash, segments };
+}
 
-	const hasTrailingSlash =
-		input.kind === "flat" &&
-		normalizedPath.length > 1 &&
-		normalizedPath.endsWith("/");
+function normalizeFlatPath(inputPath: string): NormalizedFlatPath {
+	const { trimmed, hasRepeatedSlash, hasTrailingSlash, segments } =
+		splitInputSegments(inputPath);
+	const path =
+		segments.length === 0
+			? "/"
+			: !hasRepeatedSlash && trimmed.startsWith("/")
+				? trimmed
+				: `/${segments.join("/")}${hasTrailingSlash ? "/" : ""}`;
 	return {
 		hasTrailingSlash,
-		path: normalizedPath,
+		path,
 		segments,
 	};
 }

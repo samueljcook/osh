@@ -20,7 +20,6 @@ use crate::ctx::{
 	ApiEndpointCtx, HandlerFacts, NotFoundLoaderCtx, RequestFacts, TaskMiddlewareCtx, ViewLoaderCtx,
 };
 use crate::form::{FormBody, FormInput};
-use crate::json_objects::JsonObjectPositions;
 use crate::outcome::{
 	ApiEndpointTypes, HandlerLabel, Outcome, RedirectingApiEndpoint, from_api_endpoint_result,
 	from_task_middleware_result, from_view_loader_result, invalid_input_outcome,
@@ -31,11 +30,14 @@ use crate::pattern::{
 };
 use crate::result::{ApiEndpointResult, Continue, Render, RequestRejected, TerminalOutcome};
 use crate::search::{
-	SearchShape, SearchShapeError, derive_client_only_search_shape, derive_search_shape,
+	ParsedSearch, SearchShape, SearchShapeError, derive_client_only_search_shape,
+	derive_search_shape,
 };
 use primitives_rs::http::form_data::{
 	FormContentType, FormDecodeConfig, FormDecodeError, decode_form_data,
 };
+use primitives_rs::serialization::json::JsonObjectPositions;
+use vorma_contract::contract::TransitionMode;
 
 fn map_param_decode_error<Params>(
 	result: Result<Params, ParamDecodeError>,
@@ -115,7 +117,15 @@ fn collect_client_only_search_type<Search: TsGen>(
 	Ok(type_ref)
 }
 
-fn is_search_input_valid<Input: DeserializeOwned>(value: serde_json::Value) -> bool {
+fn is_search_input_valid<Input: DeserializeOwned + TsGen>(value: serde_json::Value) -> bool {
+	if let Some(objects) = JsonObjectPositions::of::<Input>() {
+		let Ok(bytes) = serde_json::to_vec(&value) else {
+			return false;
+		};
+		if !objects.admits(&bytes) {
+			return false;
+		}
+	}
 	serde_json::from_value::<Input>(value).is_ok()
 }
 
@@ -167,7 +177,7 @@ pub(crate) struct ServerViewLoader<State> {
 	/// Whether a search value's fields decode as this loader's input.
 	pub(crate) is_search_input_valid_fn: fn(serde_json::Value) -> bool,
 	pub(crate) collect_types_fn: CollectTypes,
-	pub(crate) invoke_handler_fn: HandlerInvoker<Invocation<State, serde_json::Value>>,
+	pub(crate) invoke_handler_fn: HandlerInvoker<Invocation<State, ParsedSearch>>,
 }
 
 impl<State> Clone for ServerViewLoader<State> {
@@ -207,6 +217,23 @@ impl<State> Clone for ViewLoaderKind<State> {
 	}
 }
 
+/// Explicit declaration of a layout-scoped immediate transition pack.
+///
+/// Register packs through [`crate::AppBuilder::immediate_pack`] so that
+/// entering `shell_pattern` delivers the co-bundled JS, CSS, and closed local
+/// matcher for `route_patterns`, enabling `t = 0 ms` cold first visits on the
+/// web without a global browser route manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImmediatePackDeclaration {
+	/// Unique pack identifier used to name the co-bundled pack chunk.
+	pub id: String,
+	/// Registered shell layout pattern that must match, succeed, and commit
+	/// before the server attaches this pack to a response.
+	pub shell_pattern: String,
+	/// Registered immediate route patterns bundled into this pack.
+	pub route_patterns: Vec<String>,
+}
+
 /// A view declaration: a server loader, a client-only view, or both together.
 ///
 /// A view that defines no explicit component is a pass-through view: the
@@ -224,6 +251,9 @@ pub struct ViewLoader<State> {
 	pub(crate) location: &'static Location<'static>,
 	pub(crate) pattern: &'static str,
 	pub(crate) client_only_search: Option<ClientOnlySearchSpec>,
+	pub(crate) reject_unknown_search_params: bool,
+	pub(crate) transition_mode: TransitionMode,
+	pub(crate) visibility_scopes: Vec<String>,
 	pub(crate) kind: ViewLoaderKind<State>,
 }
 
@@ -233,6 +263,9 @@ impl<State> Clone for ViewLoader<State> {
 			location: self.location,
 			pattern: self.pattern,
 			client_only_search: self.client_only_search,
+			reject_unknown_search_params: self.reject_unknown_search_params,
+			transition_mode: self.transition_mode,
+			visibility_scopes: self.visibility_scopes.clone(),
 			kind: self.kind.clone(),
 		}
 	}
@@ -258,7 +291,7 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 	/// A string-keyed map as the input reads every key of the query, so no
 	/// other loader at or above the same page can read search keys, and
 	/// loading the app fails when one does. A map in a named field of a struct
-	/// reads only the keys below that name, so it has no such limit.
+	/// reads only its own single JSON query parameter, so it has no such limit.
 	/// The contract cannot declare a top-level field named `vorma-json`, which
 	/// belongs to Vorma's wire protocol, and loading the app fails when it
 	/// does.
@@ -289,6 +322,31 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 	/// `GET` endpoint pattern that can match one path and are equally
 	/// specific, such as the view pattern `/users/_index` and the endpoint
 	/// pattern `/users/`.
+	///
+	/// # URL search parameter rules
+	///
+	/// When `Input` is not `()`, every top-level field of `Input` owns one URL
+	/// query key and encodes using one of three value-disjoint forms:
+	///
+	/// 1. Plain single value (`?page=2&q=rust`) for non-nullable scalars and
+	///    `Option<NonNullableScalar>` (absent decodes as `None`).
+	/// 2. Repeated plain keys (`?tag=a&tag=b`) for `Vec<NonNullableScalar>`
+	///    (compatible with native `<form method="GET">` checkboxes and
+	///    multi-select inputs; absent decodes as `[]` with `#[serde(default)]`).
+	/// 3. Compact canonical JSON (`?filter={"min":10}`) for nested structs,
+	///    maps, always-object tagged enums, `Option<Object>`, and non-scalar
+	///    arrays (`Vec<Struct>`, `Vec<Vec<T>>`).
+	///
+	/// Because client link building is schema-less without a global route
+	/// manifest, startup validation rejects ambiguous top-level field types
+	/// (`Option<Vec<T>>`, `Vec<Option<Scalar>>`, `Option<Option<T>>`, required
+	/// nullable scalars, root maps with nullable or `Vec<T>` values, mixed
+	/// scalar/object enums, and top-level tuples); wrap any of those inside a
+	/// nested struct field to encode them as Form 3 JSON. Every top-level query
+	/// key across a matched route chain (server loaders and client-only search
+	/// declarations) must have exactly one owner, and the reserved key
+	/// `vorma-json` is forbidden. Unrecognized query keys are ignored by default
+	/// unless [`Self::reject_unknown_search_params`] is enabled.
 	#[track_caller]
 	pub fn new<Params, Input, Output, DeclaredError, HandlerFn, Fut>(handler: HandlerFn) -> Self
 	where
@@ -303,9 +361,14 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 	{
 		let pattern = Params::PATTERN;
 		let handler = Arc::new(handler);
+		let json_objects = (!is_unit::<Input>())
+			.then(JsonObjectPositions::of::<Input>)
+			.flatten()
+			.map(Arc::new);
 		let invoke_handler =
-			move |invocation: Invocation<State, serde_json::Value>| -> BoxFuture<'static, Outcome> {
+			move |invocation: Invocation<State, ParsedSearch>| -> BoxFuture<'static, Outcome> {
 				let handler = Arc::clone(&handler);
+				let json_objects = json_objects.clone();
 				// Decoding and the handler run inside the returned future, where
 				// execution captures a panic, including one before the first await.
 				async move {
@@ -318,8 +381,22 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 						Ok(params) => params,
 						Err(outcome) => return *outcome,
 					};
-					let Ok(input) = serde_json::from_value::<Input>(invocation.input) else {
-						return invalid_input_outcome();
+					let input = match invocation.input.raw_json {
+						Some(raw) => {
+							if let Some(objects) = json_objects.as_deref()
+								&& !objects.admits(raw.as_bytes())
+							{
+								return invalid_input_outcome();
+							}
+							match serde_json::from_slice::<Input>(raw.as_bytes()) {
+								Ok(input) => input,
+								Err(_) => return invalid_input_outcome(),
+							}
+						}
+						None => match serde_json::from_value::<Input>(invocation.input.value) {
+							Ok(input) => input,
+							Err(_) => return invalid_input_outcome(),
+						},
 					};
 					let facts = invocation.facts;
 					let ctx = facts.to_view_loader_ctx(HandlerFacts {
@@ -342,6 +419,9 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 			location: Location::caller(),
 			pattern,
 			client_only_search: None,
+			reject_unknown_search_params: false,
+			transition_mode: TransitionMode::Blocking,
+			visibility_scopes: Vec::new(),
 			kind: ViewLoaderKind::ServerLoader {
 				client_view_file: None,
 				server: ServerViewLoader {
@@ -409,17 +489,100 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 		self
 	}
 
+	/// Rejects requests matching this view (including descendant views under it)
+	/// with HTTP 400 when the URL query contains any parameter key not owned by
+	/// a view loader or client-only search declaration on the matched route
+	/// chain (excluding Vorma's transport parameter `vorma-json`).
+	///
+	/// By default, unrecognized query keys (such as UTM or OAuth parameters)
+	/// are ignored during typed search decoding.
+	pub fn reject_unknown_search_params(mut self) -> Self {
+		self.reject_unknown_search_params = true;
+		self
+	}
+
+	/// Sets the navigation [`TransitionMode`] for this view route.
+	///
+	/// Routes default to [`TransitionMode::Blocking`], which waits for server
+	/// loaders, `clientLoader`s, view modules, and managed stylesheets before
+	/// committing and passes ready `serverOutput` and `clientOutput` props to
+	/// the view. Passing [`TransitionMode::Immediate`] (equivalent to
+	/// [`Self::immediate`]) opts the route into synchronous `t = 0 ms` commits
+	/// with typed `LayerDataState` props when the view module is resident.
+	pub fn transition_mode(mut self, mode: TransitionMode) -> Self {
+		self.transition_mode = mode;
+		self
+	}
+
+	/// Opts this view route into [`TransitionMode::Immediate`] transitions.
+	///
+	/// Immediate routes change how navigation commits and how generated
+	/// TypeScript types shape the view's props:
+	///
+	/// - **Props shape:** When the route has a server loader, `props.serverOutput`
+	///   has type `LayerDataState<Output, PageError>` (`pending`, `ready` with
+	///   `revalidating`, or `error` with `retryFn`). When the view defines a
+	///   `clientLoader`, `props.clientOutput` also uses `LayerDataState`. When
+	///   the route is declared with [`Self::client_only`], `props.serverOutput`
+	///   is `undefined` and committing a resident view sends zero server
+	///   requests (working offline).
+	/// - **Cold first visits versus revisits on the web:** To transition at
+	///   `t = 0 ms` on unprepared cold first visits without a global browser
+	///   route manifest, bundle this route into an enclosing layout pack with
+	///   [`crate::AppBuilder::immediate_pack`]. Without a pack, the first visit
+	///   fetches the route from the server, while revisits that hit the client
+	///   route cache (`staleTimeMillis` or `retainTimeMillis`) commit at
+	///   `t = 0 ms`. Installed desktop or mobile hosts can supply bundled views
+	///   through `NavigationHost.residentImmediatePacks`.
+	/// - **Caching and SWR:** Set `staleTimeMillis` and `retainTimeMillis` on
+	///   the TypeScript `createView` definition to control per-layer freshness
+	///   and stale-while-revalidate revisits independently of ancestor routes.
+	pub fn immediate(mut self) -> Self {
+		self.transition_mode = TransitionMode::Immediate;
+		self
+	}
+
+	/// Declares an opt-in build-time visibility scope label on this view loader
+	/// and all descendant views in its route chain.
+	///
+	/// Visibility scopes are a defense-in-depth build boundary, not runtime
+	/// authorization: your middleware and loaders still enforce access control on
+	/// every request, and built client assets remain publicly served. When you
+	/// assign distinct scope labels to stricter tiers (for example `"member"` or
+	/// `"admin"`), `vorma-build` keeps chunks and CSS imported only by those
+	/// routes out of broader-scope shared bundles, rejects sharing one view
+	/// source file across different scope sets, and rejects `immediate_pack`
+	/// definitions that mix routes from different scope sets. Routes without any
+	/// declared scope stay in the default empty scope `{}` (runtime suppression
+	/// of rejected responses still applies). This check tracks route view files
+	/// and modules reachable only from stricter routes; it does not prevent a
+	/// broader-scope view from directly importing a barrel file that re-exports
+	/// untagged helper components unless the bundler tree-shakes them out.
+	///
+	/// Scope names must be non-empty printable identifiers (ASCII alphanumeric,
+	/// `_`, `-`, `.`, or `:`).
+	pub fn visibility_scope(mut self, name: impl Into<String>) -> Self {
+		self.visibility_scopes.push(name.into());
+		self
+	}
+
 	/// Declares a client-only view route with no Rust server loader.
 	///
 	/// The `vorma-build` crate bundles `file` for `Params::PATTERN`, and Vorma
 	/// serves the route as a client-only view position without executing a
-	/// server loader handler.
+	/// server loader handler. Combining this method with [`Self::immediate`]
+	/// and an enclosing [`crate::AppBuilder::immediate_pack`] (or host-bundled
+	/// views) creates an offline-capable immediate route that commits at
+	/// `t = 0 ms` with zero server requests.
 	#[track_caller]
 	pub fn client_only<Params: ViewPatternParams>(file: impl Into<PathBuf>) -> Self {
 		Self {
 			location: Location::caller(),
 			pattern: Params::PATTERN,
 			client_only_search: None,
+			reject_unknown_search_params: false,
+			transition_mode: TransitionMode::Blocking,
+			visibility_scopes: Vec::new(),
 			kind: ViewLoaderKind::ClientOnly(file.into()),
 		}
 	}
@@ -571,7 +734,7 @@ impl<State: Send + Sync + 'static> NotFoundView<State> {
 	}
 }
 
-pub use vorma_path_wire::contract::{ApiEndpointInputKind, ApiEndpointKind};
+pub use vorma_contract::contract::{ApiEndpointInputKind, ApiEndpointKind};
 
 /// An endpoint's raw input, read according to its input kind.
 #[doc(hidden)]
@@ -579,7 +742,12 @@ pub enum ApiEndpointInputSource {
 	/// No input.
 	None,
 	/// Search parameters, parsed with the endpoint's search shape.
-	Search(serde_json::Value),
+	Search {
+		/// Parsed JSON value.
+		value: serde_json::Value,
+		/// Assembled raw JSON bytes when the shape includes Form 3 JSON fields.
+		raw_json: Option<String>,
+	},
 	/// A collected JSON body.
 	Json(Bytes),
 	/// A form body, which is read as it is decoded.
@@ -798,9 +966,12 @@ impl<Input: DeserializeOwned + TsGen + Send + 'static> ApiEndpointInput for Inpu
 			ApiEndpointInputSource::None => {
 				serde_json::from_value(serde_json::Value::Null).map_err(|_| InputError::Invalid)
 			}
-			ApiEndpointInputSource::Search(value) => {
-				serde_json::from_value(value).map_err(|_| InputError::Invalid)
-			}
+			ApiEndpointInputSource::Search { value, raw_json } => match raw_json {
+				Some(raw) => {
+					serde_json::from_slice(raw.as_bytes()).map_err(|_| InputError::Invalid)
+				}
+				None => serde_json::from_value(value).map_err(|_| InputError::Invalid),
+			},
 			ApiEndpointInputSource::Json(bytes) => {
 				serde_json::from_slice(&bytes).map_err(|_| InputError::Invalid)
 			}
@@ -868,6 +1039,9 @@ pub struct ApiEndpoint<State> {
 	/// `false` until [`Self::allow_cross_origin`] opts a mutation out of default
 	/// same-origin protection.
 	pub(crate) allow_cross_origin: bool,
+	/// `false` until [`Self::reject_unknown_search_params`] enables strict
+	/// unknown-query-key rejection on a `GET` endpoint.
+	pub(crate) reject_unknown_search_params: bool,
 	pub(crate) types: ApiEndpointTypes,
 	pub(crate) collect_types_fn: CollectTypes,
 	pub(crate) invoke_handler_fn: HandlerInvoker<Invocation<State, ApiEndpointInputSource>>,
@@ -886,6 +1060,7 @@ impl<State> Clone for ApiEndpoint<State> {
 			max_request_body_size: self.max_request_body_size,
 			form_input_limits: self.form_input_limits.clone(),
 			allow_cross_origin: self.allow_cross_origin,
+			reject_unknown_search_params: self.reject_unknown_search_params,
 			types: self.types,
 			collect_types_fn: self.collect_types_fn,
 			invoke_handler_fn: Arc::clone(&self.invoke_handler_fn),
@@ -952,11 +1127,17 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 		});
 		let pattern = Params::PATTERN;
 		let handler = Arc::new(handler);
-		let json_objects = Arc::new(JsonObjectPositions::of::<Input>());
+		let json_objects = matches!(
+			Input::__input_kind(&method),
+			Ok(ApiEndpointInputKind::Json | ApiEndpointInputKind::Search)
+		)
+		.then(JsonObjectPositions::of::<Input>)
+		.flatten()
+		.map(Arc::new);
 		let invoke_handler = move |invocation: Invocation<State, ApiEndpointInputSource>| -> BoxFuture<'static, Outcome> {
 			let redirecting = Arc::clone(&redirecting);
 			let handler = Arc::clone(&handler);
-			let json_objects = Arc::clone(&json_objects);
+			let json_objects = json_objects.clone();
 			async move {
 				let label = invocation.label;
 				let params = match map_param_decode_error(
@@ -969,11 +1150,20 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 				};
 				// The input type's own decoding then reads the same bytes so that it keeps
 				// rejecting what it rejects, such as a repeated field.
-				if let (ApiEndpointInputSource::Json(bytes), Some(objects)) =
-					(&invocation.input, json_objects.as_ref())
-					&& !objects.admits(bytes)
-				{
-					return input_failure_outcome(&label, InputError::Invalid);
+				if let Some(objects) = json_objects.as_deref() {
+					let bytes = match &invocation.input {
+						ApiEndpointInputSource::Json(bytes) => Some(bytes.as_ref()),
+						ApiEndpointInputSource::Search {
+							raw_json: Some(raw),
+							..
+						} => Some(raw.as_bytes()),
+						_ => None,
+					};
+					if let Some(bytes) = bytes
+						&& !objects.admits(bytes)
+					{
+						return input_failure_outcome(&label, InputError::Invalid);
+					}
 				}
 				let input = match Input::__decode(invocation.input).await {
 					Ok(input) => input,
@@ -1007,6 +1197,7 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 			max_request_body_size: None,
 			form_input_limits: None,
 			allow_cross_origin: false,
+			reject_unknown_search_params: false,
 			types,
 			collect_types_fn: collect_types::<Input, Output, DeclaredError>,
 			invoke_handler_fn: Arc::new(invoke_handler),
@@ -1015,6 +1206,12 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 
 	/// Declares a `GET` query API endpoint. Rejects [`FormInput`] at compile
 	/// time because `GET` endpoints read query parameters rather than request bodies.
+	///
+	/// `Input` follows the same three value-disjoint URL query forms as
+	/// [`ViewLoader::new`] (plain scalars and `Option<Scalar>`, repeated plain
+	/// keys for `Vec<Scalar>`, and compact canonical JSON for nested structs,
+	/// maps, tagged enums, and non-scalar arrays). Unrecognized query keys are
+	/// ignored by default unless [`Self::reject_unknown_search_params`] is set.
 	#[track_caller]
 	pub fn get_query<Params, Input, Output, DeclaredError, HandlerFn, Fut>(
 		handler: HandlerFn,
@@ -1147,6 +1344,17 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 		self.allow_cross_origin = true;
 		self
 	}
+
+	/// Rejects requests to this `GET` endpoint with HTTP 400 when the URL query
+	/// contains any parameter key not owned by the endpoint's search input
+	/// (excluding Vorma's transport parameter `vorma-json`).
+	///
+	/// By default, unrecognized query keys are ignored during typed search
+	/// decoding. Calling this on a non-`GET` endpoint fails when loading the app.
+	pub fn reject_unknown_search_params(mut self) -> Self {
+		self.reject_unknown_search_params = true;
+		self
+	}
 }
 
 /// Whether Vorma enforces default `Sec-Fetch-Site` and `Origin` cross-origin
@@ -1206,6 +1414,8 @@ pub struct TaskMiddleware<State> {
 	/// When `true`, skips the startup error for patterns or methods that match
 	/// zero registered routes.
 	pub(crate) allow_unused: bool,
+	/// Visibility scopes enforced by this middleware on matching routes.
+	pub(crate) visibility_scopes: Vec<String>,
 	pub(crate) invoke_handler_fn: HandlerInvoker<Invocation<State, ()>>,
 }
 
@@ -1225,6 +1435,7 @@ impl<State> Clone for TaskMiddleware<State> {
 			patterns: self.patterns.clone(),
 			methods: self.methods.clone(),
 			allow_unused: self.allow_unused,
+			visibility_scopes: self.visibility_scopes.clone(),
 			invoke_handler_fn: Arc::clone(&self.invoke_handler_fn),
 		}
 	}
@@ -1237,6 +1448,7 @@ impl<State> fmt::Debug for TaskMiddleware<State> {
 			.field("patterns", &self.patterns)
 			.field("methods", &self.methods)
 			.field("allow_unused", &self.allow_unused)
+			.field("visibility_scopes", &self.visibility_scopes)
 			.finish()
 	}
 }
@@ -1280,6 +1492,7 @@ impl<State: Send + Sync + 'static> TaskMiddleware<State> {
 			patterns: None,
 			methods: None,
 			allow_unused: false,
+			visibility_scopes: Vec::new(),
 			invoke_handler_fn: Arc::new(invoke_handler),
 		}
 	}
@@ -1340,6 +1553,27 @@ impl<State: Send + Sync + 'static> TaskMiddleware<State> {
 	/// method that Vorma does not handle is a startup error. An empty list selects no request.
 	pub fn set_methods(mut self, methods: impl IntoIterator<Item = Method>) -> Self {
 		self.methods = Some(methods.into_iter().collect());
+		self
+	}
+
+	/// Declares an opt-in build-time visibility scope label on routes matched
+	/// by this middleware.
+	///
+	/// Visibility scopes are a defense-in-depth build boundary, not runtime
+	/// authorization: this middleware's handler still enforces access control at
+	/// runtime, and built client assets remain publicly served. When you assign
+	/// distinct scope labels to stricter tiers, `vorma-build` keeps chunks and
+	/// CSS imported only by those routes out of broader-scope shared bundles,
+	/// rejects sharing one view source file across different scope sets, and
+	/// rejects `immediate_pack` definitions that mix routes from different scope
+	/// sets. Omitting `.visibility_scope(...)` leaves matched routes in the
+	/// default empty scope `{}` while runtime suppression of rejected responses
+	/// still applies.
+	///
+	/// Scope names must be non-empty printable identifiers (ASCII alphanumeric,
+	/// `_`, `-`, `.`, or `:`).
+	pub fn visibility_scope(mut self, name: impl Into<String>) -> Self {
+		self.visibility_scopes.push(name.into());
 		self
 	}
 }

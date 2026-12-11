@@ -4,26 +4,26 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
-import * as Result from "effect/Result";
+import type * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
+import { CLIENT_SERVICE_IDS } from "../protocol/contract.ts";
 import type {
 	AnyApiEndpointCall,
 	ClientServices,
 	NavTarget,
-	RawTarget,
 	RejectUndeclaredOptions,
 } from "../protocol/generated-types.ts";
 import { applicationContextsAtom } from "./atoms.ts";
 import type { ClientCtx } from "./ctx.ts";
-import {
-	ClientUnavailableError,
+import { ClientUnavailableError } from "./errors.ts";
+import type {
+	ApiEndpointError,
 	InvalidTargetError,
-	type ApiEndpointError,
-	type NavError,
-	type PrefetchError,
-	type RevalidationError,
+	NavError,
+	PrefetchError,
+	RevalidationError,
 } from "./errors.ts";
-import { resolveTargetHref } from "./targets.ts";
+import { toTargetHref } from "./targets.ts";
 import type {
 	ApiEndpointSuccess,
 	ClientEvent,
@@ -44,13 +44,13 @@ import type {
 export class VormaClient extends Context.Service<
 	VormaClient,
 	VormaClientService
->()("@vorma/client/VormaClient") {}
+>()(CLIENT_SERVICE_IDS.vormaClient) {}
 
 /** Internal service exposing `ClientCtx` to `createQueryAtom` and adapters inside the same `AtomRegistry`. */
 export class VormaInternalCtx extends Context.Service<
 	VormaInternalCtx,
 	ClientCtx
->()("@vorma/client/internal/ClientCtx") {}
+>()(CLIENT_SERVICE_IDS.clientCtx) {}
 
 /**
  * Per-registry Effect `AtomRuntime` providing `VormaClient`, `AtomRegistry`,
@@ -200,8 +200,5 @@ export function syncUrl<E, R>(
 export function toHref(
 	target: NavTarget,
 ): Result.Result<string, InvalidTargetError> {
-	const href = resolveTargetHref(target as RawTarget);
-	return Result.isSuccess(href)
-		? Result.succeed(href.success)
-		: Result.fail(new InvalidTargetError({ msg: href.failure }));
+	return toTargetHref(target);
 }

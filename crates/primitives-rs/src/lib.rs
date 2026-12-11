@@ -25,7 +25,7 @@
 //! | `http::media_types` | Media type parsing and the media type of a file name's extension | `media-types`, `media-types-by-extension` |
 //! | `http::range_requests`, `http::file_bodies` | Byte range requests and response bodies that read a file's byte range | `range-requests`, `file-bodies` |
 //! | `http::sse` | Bounded framing, incremental decoding, and owned server streams | `sse` |
-//! | `serialization::json` | Bounded JSON encoding and decoding | `json`, `json-secret` |
+//! | `serialization::json` | Bounded JSON encoding, decoding, and type-guided object-position validation | `json`, `json-secret`, `tsgen` |
 //! | `serialization::versioned_state` | Explicit versioned codecs and JSON state documents | `versioned-state` |
 //! | `io::bounded_reads` | Bounded synchronous and async reads | `io`, `io-async` |
 //! | `io::cooperative` | Synchronous I/O cancellation and byte progress | `io` |
@@ -46,6 +46,24 @@
 #![forbid(unsafe_code)]
 
 pub(crate) mod contract;
+
+/// Reports whether a dot-separated host's final non-empty label is purely decimal
+/// or hexadecimal (`0x`/`0X`), which WHATWG URL parsing treats as an IPv4 address.
+#[cfg(any(
+	feature = "cross-origin-protection",
+	feature = "cookies",
+	feature = "email"
+))]
+pub(crate) fn has_numeric_final_label(host: &str) -> bool {
+	host.rsplit('.').next().is_some_and(|label| {
+		!label.is_empty()
+			&& (label.bytes().all(|byte| byte.is_ascii_digit())
+				|| label
+					.strip_prefix("0x")
+					.or_else(|| label.strip_prefix("0X"))
+					.is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit())))
+	})
+}
 
 #[doc(hidden)]
 #[allow(missing_docs)]

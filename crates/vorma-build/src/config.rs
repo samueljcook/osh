@@ -11,18 +11,9 @@ pub use crate::contract::DEFAULT_ASSET_URL_PREFIX;
 use crate::contract::{
 	BUILD_METADATA_FILE_NAME, BUILD_PUBLIC_DIR_NAME, DEFAULT_DEV_PORT, DEFAULT_DIST_DIR,
 	DEV_BUILD_DIR_NAME, DEV_DIST_DIR_ENV_VAR, DEV_SERVER_PORT_ENV_VAR, DeclarationContract,
-	EXPORT_CONTRACT_ARG, PROD_BUILD_DIR_NAME,
+	EXPORT_CONTRACT_ARG, PROD_BUILD_DIR_NAME, RuntimeMode,
 };
 use crate::error::BuildError;
-
-/// Which build pipeline mode is executing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BuildMode {
-	/// Minified production build written atomically to `<dist_dir>/prod`.
-	Prod,
-	/// Unminified development build written to `<dist_dir>/dev`.
-	Dev,
-}
 
 /// How `vorma-build` obtains the server application's declaration contract.
 #[derive(Clone, Debug)]
@@ -43,34 +34,37 @@ pub enum ContractSource {
 pub enum JsxMode {
 	/// Automatic JSX runtime with `react/jsx-runtime` (and `react/jsx-dev-runtime` in dev).
 	React,
-	/// Custom automatic or classic JSX configuration.
-	Custom {
-		/// `"automatic"` or `"classic"`.
-		runtime: String,
-		/// Module import source for `"automatic"` runtime.
+	/// Automatic JSX runtime with an optional custom module import source.
+	Automatic {
+		/// Module import source for the automatic JSX runtime (for example `"preact"`).
 		import_source: Option<String>,
-		/// Pragma factory for `"classic"` runtime.
+	},
+	/// Classic JSX runtime with optional custom pragma and fragment factory expressions.
+	Classic {
+		/// Pragma factory expression for the classic JSX runtime.
 		pragma: Option<String>,
-		/// Fragment factory for `"classic"` runtime.
+		/// Fragment factory expression for the classic JSX runtime.
 		pragma_frag: Option<String>,
 	},
 	/// Disable JSX compilation for plain TypeScript client modules.
 	None,
 }
 
-/// Source map emission strategy for client JavaScript bundles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+/// Production source map emission strategy for client JavaScript bundles.
+///
+/// Development builds always emit external `.js.map` files alongside chunks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum SourcemapMode {
-	/// Emit no source maps in either mode.
+pub enum ProdSourcemapMode {
+	/// Omit source maps in production (default).
+	#[default]
 	None,
-	/// Emit external `.js.map` files in development and omit them in production.
-	DevOnly,
-	/// Emit external `.js.map` files alongside chunks in both modes.
+	/// Emit external `.js.map` files alongside production chunks.
 	File,
-	/// Embed source maps inline as data URLs.
+	/// Embed source maps inline as data URLs in production chunks.
 	Inline,
-	/// Emit external `.js.map` files without `sourceMappingURL` comments.
+	/// Emit external `.js.map` files into `dist/prod/sourcemaps/` without `sourceMappingURL`
+	/// comments in production chunks.
 	Hidden,
 }
 
@@ -130,10 +124,11 @@ pub struct ClientConfig {
 	/// Explicit entries override contract entries for the same pattern, which
 	/// allows one shared Rust server to build multiple renderer clients.
 	pub client_views: BTreeMap<String, PathBuf>,
-	/// Native OXC JSX mode (`React`, `Preact`, `Custom`, or `None`).
+	/// Native OXC JSX mode (`React`, `Automatic`, `Classic`, or `None`).
 	pub jsx: JsxMode,
-	/// Source map emission mode.
-	pub sourcemap: SourcemapMode,
+	/// Production source map emission mode. Development builds always emit external `.js.map`
+	/// files regardless of this setting.
+	pub prod_sourcemap: ProdSourcemapMode,
 	/// Optional ES/browser target string for OXC lowering (for example `"es2022"`).
 	pub target: Option<String>,
 	/// Compile-time constant replacements passed to Rolldown's `define`.
@@ -316,14 +311,18 @@ impl VormaBuildConfig {
 		let jsx = match doc.client.jsx {
 			TomlJsx::Short(TomlShortJsx::React) => JsxMode::React,
 			TomlJsx::Short(TomlShortJsx::None) => JsxMode::None,
-			TomlJsx::Custom(custom) => JsxMode::Custom {
-				runtime: custom.runtime,
-				import_source: custom.import_source,
-				pragma: custom.pragma,
-				pragma_frag: custom.pragma_frag,
+			TomlJsx::Custom(TomlCustomJsx::Automatic { import_source }) => {
+				JsxMode::Automatic { import_source }
+			}
+			TomlJsx::Custom(TomlCustomJsx::Classic {
+				pragma,
+				pragma_frag,
+			}) => JsxMode::Classic {
+				pragma,
+				pragma_frag,
 			},
 		};
-		let sourcemap = doc.client.sourcemap.unwrap_or(SourcemapMode::DevOnly);
+		let prod_sourcemap = doc.client.prod_sourcemap.unwrap_or_default();
 		let dev = doc.dev.map(|dev_doc| DevConfig {
 			server: DevServerConfig {
 				cargo_manifest_file: dev_doc.server.cargo_manifest_file,
@@ -367,7 +366,7 @@ impl VormaBuildConfig {
 				critical_css_file: doc.client.critical_css_file,
 				client_views: doc.client.client_views,
 				jsx,
-				sourcemap,
+				prod_sourcemap,
 				target: doc.client.target,
 				define: doc.client.define,
 				external: doc.client.external,
@@ -387,20 +386,27 @@ impl VormaBuildConfig {
 		})
 	}
 
-	/// Resolves and validates paths for the given [`BuildMode`].
-	pub(crate) fn resolve_layout(&self, mode: BuildMode) -> Result<ResolvedLayout, BuildError> {
+	/// Resolves and validates configured paths for the given [`RuntimeMode`].
+	///
+	/// Pure path resolution does not require `entry_file` or `critical_css_file`
+	/// to exist on disk yet so `pre_build_hooks` can generate them first; callers
+	/// verify existence via [`ResolvedLayout::verify_entry_file_exists`] or
+	/// [`ResolvedLayout::verify_client_inputs_exist`] after hooks run.
+	pub(crate) fn resolve_layout(&self, mode: RuntimeMode) -> Result<ResolvedLayout, BuildError> {
 		if self.root_dir.as_os_str().is_empty() {
 			return Err(BuildError::InvalidConfig(
 				"root_dir must not be empty".to_owned(),
 			));
 		}
-		let root_dir = if self.root_dir.is_absolute() {
+		let raw_root_dir = if self.root_dir.is_absolute() {
 			self.root_dir.clone()
 		} else {
 			std::env::current_dir()
 				.map_err(|err| BuildError::io(".", err))?
 				.join(&self.root_dir)
 		};
+		let root_dir = fs::canonicalize(&raw_root_dir)
+			.unwrap_or_else(|_| normalize_lexical_path(&raw_root_dir));
 		let dist_dir = resolve_path(&root_dir, &self.dist_dir);
 		let static_src = resolve_path(&root_dir, &self.static_public_assets.src_dir);
 		let entry_file = resolve_path(&root_dir, &self.client.entry_file);
@@ -437,26 +443,14 @@ impl VormaBuildConfig {
 				static_src.display()
 			)));
 		}
-		if !entry_file.is_file() {
+		if let Some(critical) = &critical_css_file
+			&& is_path_inside_dir(critical, &static_src)
+		{
 			return Err(BuildError::InvalidConfig(format!(
-				"client.entry_file does not exist: {}",
-				entry_file.display()
+				"client.critical_css_file ({}) must not be inside static_public_assets.src_dir ({})",
+				critical.display(),
+				static_src.display()
 			)));
-		}
-		if let Some(critical) = &critical_css_file {
-			if is_path_inside_dir(critical, &static_src) {
-				return Err(BuildError::InvalidConfig(format!(
-					"client.critical_css_file ({}) must not be inside static_public_assets.src_dir ({})",
-					critical.display(),
-					static_src.display()
-				)));
-			}
-			if !critical.is_file() {
-				return Err(BuildError::InvalidConfig(format!(
-					"client.critical_css_file does not exist: {}",
-					critical.display()
-				)));
-			}
 		}
 		for hook in &self.pre_build_hooks {
 			if hook.cmd.is_empty() || hook.cmd[0].is_empty() {
@@ -508,8 +502,8 @@ impl VormaBuildConfig {
 		}
 
 		let build_dir_name = match mode {
-			BuildMode::Prod => PROD_BUILD_DIR_NAME,
-			BuildMode::Dev => DEV_BUILD_DIR_NAME,
+			RuntimeMode::Prod => PROD_BUILD_DIR_NAME,
+			RuntimeMode::Dev => DEV_BUILD_DIR_NAME,
 		};
 		let build_dir = dist_dir.join(build_dir_name);
 		let public_dir = build_dir.join(BUILD_PUBLIC_DIR_NAME);
@@ -530,6 +524,35 @@ impl VormaBuildConfig {
 	}
 }
 
+impl ResolvedLayout {
+	pub(crate) fn verify_entry_file_exists(&self) -> Result<(), BuildError> {
+		if !self.entry_file.is_file() {
+			return Err(BuildError::InvalidConfig(format!(
+				"client.entry_file does not exist: {}",
+				self.entry_file.display()
+			)));
+		}
+		Ok(())
+	}
+
+	pub(crate) fn verify_critical_css_exists(&self) -> Result<(), BuildError> {
+		if let Some(critical) = &self.critical_css_file
+			&& !critical.is_file()
+		{
+			return Err(BuildError::InvalidConfig(format!(
+				"client.critical_css_file does not exist: {}",
+				critical.display()
+			)));
+		}
+		Ok(())
+	}
+
+	pub(crate) fn verify_client_inputs_exist(&self) -> Result<(), BuildError> {
+		self.verify_entry_file_exists()?;
+		self.verify_critical_css_exists()
+	}
+}
+
 pub(crate) fn resolve_path(root: &Path, path: &Path) -> PathBuf {
 	let joined = if path.is_absolute() {
 		path.to_path_buf()
@@ -539,18 +562,22 @@ pub(crate) fn resolve_path(root: &Path, path: &Path) -> PathBuf {
 	normalize_lexical_path(&joined)
 }
 
-fn normalize_lexical_path(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
 	use std::path::Component;
 
 	let mut normalized = PathBuf::new();
 	for component in path.components() {
 		match component {
 			Component::CurDir => {}
-			Component::ParentDir => {
-				if !normalized.pop() {
+			Component::ParentDir => match normalized.components().next_back() {
+				Some(Component::Normal(_)) => {
+					normalized.pop();
+				}
+				Some(Component::RootDir | Component::Prefix(_)) => {}
+				Some(Component::ParentDir | Component::CurDir) | None => {
 					normalized.push(component.as_os_str());
 				}
-			}
+			},
 			other => normalized.push(other.as_os_str()),
 		}
 	}
@@ -602,12 +629,15 @@ enum TomlShortJsx {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TomlCustomJsx {
-	runtime: String,
-	import_source: Option<String>,
-	pragma: Option<String>,
-	pragma_frag: Option<String>,
+#[serde(tag = "runtime", rename_all = "kebab-case", deny_unknown_fields)]
+enum TomlCustomJsx {
+	Automatic {
+		import_source: Option<String>,
+	},
+	Classic {
+		pragma: Option<String>,
+		pragma_frag: Option<String>,
+	},
 }
 
 #[derive(Deserialize)]
@@ -626,7 +656,7 @@ struct TomlClient {
 	#[serde(default)]
 	client_views: BTreeMap<String, PathBuf>,
 	jsx: TomlJsx,
-	sourcemap: Option<SourcemapMode>,
+	prod_sourcemap: Option<ProdSourcemapMode>,
 	target: Option<String>,
 	#[serde(default)]
 	define: BTreeMap<String, String>,

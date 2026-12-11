@@ -7,7 +7,7 @@ import type {
 	ViewPattern,
 } from "../protocol/generated-types.ts";
 import { canonicalizeRequestPath } from "../protocol/path.ts";
-import { readDocumentBaseHref, resolveTargetHref } from "./targets.ts";
+import { DEFAULT_BASE_HREF, resolveTargetHref } from "./targets.ts";
 import type { ClientState } from "./types.ts";
 
 /** Matching rules controlling how a link computes its active and pending states. */
@@ -28,12 +28,19 @@ export type LinkState = {
 	readonly pending: { readonly exact: boolean; readonly ancestor: boolean };
 };
 
-const NO_MATCH: LinkState = {
+export const NO_LINK_MATCH: LinkState = {
 	active: { exact: false, ancestor: false },
 	pending: { exact: false, ancestor: false },
 };
 
 type ParsedHref = { readonly url: URL; readonly path: string | null };
+
+/** Pre-parsed committed and pending navigation URLs shared across all link atoms for a single navigation state. */
+export type ParsedLinkMatchFacts = {
+	readonly committed: ParsedHref;
+	readonly committedPatterns: ReadonlyArray<string>;
+	readonly pending: ParsedHref | undefined;
+};
 
 function parseHref(href: string, base: string | URL): ParsedHref {
 	const url = new URL(href, base);
@@ -76,82 +83,66 @@ function checkAncestorMatch(input: {
 	);
 }
 
-/**
- * The parts of the client state that a link's state reads: the committed
- * page's href and patterns, and the pending navigation's href.
- */
-export type LinkStateFacts = {
-	/** Full href of the committed page. */
+/** Parses committed and pending navigation hrefs once so multiple links can match without repeating URL parsing. */
+export function parseLinkMatchFacts(input: {
 	readonly committedHref: string;
-	/** Ordered route patterns matched by the committed page. */
 	readonly committedPatterns: ReadonlyArray<string>;
-	/** Full href of the in-flight navigation target, or `undefined` when idle. */
 	readonly pendingHref: string | undefined;
-};
-
-const linkStateFactsByState = new WeakMap<ClientState, LinkStateFacts>();
-
-/** Selects the link state facts of a client state; every caller receives the same object for the same state. */
-export function selectLinkStateFacts(state: ClientState): LinkStateFacts {
-	const known = linkStateFactsByState.get(state);
-	if (known !== undefined) {
-		return known;
+}): ParsedLinkMatchFacts | undefined {
+	const committed = Result.try(() =>
+		parseHref(input.committedHref, DEFAULT_BASE_HREF),
+	);
+	if (Result.isFailure(committed)) {
+		return undefined;
 	}
-	const facts: LinkStateFacts = {
-		committedHref: state.page.href,
-		committedPatterns: state.page.matches.map((match) => match.pattern),
-		pendingHref: state.nav?.href,
+	const pendingResult =
+		input.pendingHref === undefined
+			? undefined
+			: Result.try(() =>
+					parseHref(input.pendingHref!, committed.success.url),
+				);
+	return {
+		committed: committed.success,
+		committedPatterns: input.committedPatterns,
+		pending:
+			pendingResult !== undefined && Result.isSuccess(pendingResult)
+				? pendingResult.success
+				: undefined,
 	};
-	linkStateFactsByState.set(state, facts);
-	return facts;
 }
 
-/** Computes both `LinkState` and `isCurrentPage` (for `aria-current="page"`) in one pass. */
+/** Computes both `LinkState` and `isCurrentPage` (for `aria-current="page"`) against pre-parsed navigation facts. */
 export function computeLinkStateWithCurrentPage(input: {
 	readonly href: string;
 	readonly targetPattern: string | undefined;
-	readonly facts: LinkStateFacts;
+	readonly facts: ParsedLinkMatchFacts | undefined;
 	readonly rules: LinkStateRules | undefined;
 }): { readonly state: LinkState; readonly isCurrentPage: boolean } {
 	const { facts, rules } = input;
-	if (rules?.skipMatching === true) {
-		return { state: NO_MATCH, isCurrentPage: false };
+	if (rules?.skipMatching === true || facts === undefined) {
+		return { state: NO_LINK_MATCH, isCurrentPage: false };
 	}
-	const committed = Result.try(() =>
-		parseHref(facts.committedHref, readDocumentBaseHref()),
-	);
-	if (Result.isFailure(committed)) {
-		return { state: NO_MATCH, isCurrentPage: false };
-	}
-	const baseUrl = committed.success.url;
+	const baseUrl = facts.committed.url;
 	const parsed = Result.try(() => parseHref(input.href, baseUrl));
 	if (
 		Result.isFailure(parsed) ||
 		parsed.success.url.origin !== baseUrl.origin
 	) {
-		return { state: NO_MATCH, isCurrentPage: false };
+		return { state: NO_LINK_MATCH, isCurrentPage: false };
 	}
 	const appliedRules: LinkStateRules = rules ?? {};
 	const targetHref = parsed.success;
-	const pendingText = facts.pendingHref;
-	const pending =
-		pendingText === undefined
-			? undefined
-			: Result.try(() => parseHref(pendingText, baseUrl));
-	const pendingHref =
-		pending !== undefined && Result.isSuccess(pending)
-			? pending.success
-			: undefined;
+	const pendingHref = facts.pending;
 	const state: LinkState = {
 		active: {
 			exact: checkExactMatch({
 				target: targetHref,
-				compared: committed.success,
+				compared: facts.committed,
 				rules: appliedRules,
 			}),
 			ancestor: checkAncestorMatch({
 				target: targetHref,
-				compared: committed.success,
+				compared: facts.committed,
 				targetPattern: input.targetPattern,
 				comparedPatterns: facts.committedPatterns,
 			}),
@@ -176,25 +167,10 @@ export function computeLinkStateWithCurrentPage(input: {
 	};
 	const isCurrentPage = checkExactMatch({
 		target: targetHref,
-		compared: committed.success,
+		compared: facts.committed,
 		rules: { ...appliedRules, includeSearch: true, includeHash: false },
 	});
 	return { state, isCurrentPage };
-}
-
-/**
- * The active and pending facts of an href under its rules. An href on another
- * origin, an href that does not parse, and rules that skip matching are
- * neither active nor pending. `targetPattern` is the target's pattern, which
- * an ancestor match requires among the committed page's patterns.
- */
-export function computeLinkState(input: {
-	readonly href: string;
-	readonly targetPattern: string | undefined;
-	readonly facts: LinkStateFacts;
-	readonly rules: LinkStateRules | undefined;
-}): LinkState {
-	return computeLinkStateWithCurrentPage(input).state;
 }
 
 /**
@@ -210,14 +186,19 @@ export function getLinkState(
 	const runtimeTarget = target as RawTarget;
 	const resolved = resolveTargetHref(runtimeTarget);
 	if (Result.isFailure(resolved)) {
-		return NO_MATCH;
+		return NO_LINK_MATCH;
 	}
-	return computeLinkState({
+	const facts = parseLinkMatchFacts({
+		committedHref: state.page.href,
+		committedPatterns: state.page.matches.map((match) => match.pattern),
+		pendingHref: state.nav?.href,
+	});
+	return computeLinkStateWithCurrentPage({
 		href: resolved.success,
 		targetPattern: runtimeTarget.pattern,
-		facts: selectLinkStateFacts(state),
+		facts,
 		rules,
-	});
+	}).state;
 }
 
 /** The match for a pattern in the committed page, with its exact types. */

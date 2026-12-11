@@ -13,22 +13,23 @@ use std::path::Path;
 use primitives_rs::tsgen::declarations::SharedTypeNameConflict;
 use primitives_rs::tsgen::render::{render_exported_type_def, render_type_ref};
 use primitives_rs::tsgen::{ModuleError, PhaseNaming, TypeModule, TypeRef, TypeRegistry};
-use vorma_path_wire::contract::{
+use vorma_contract::contract::{
 	ApiEndpointContract, CONTRACT_FORMAT_VERSION, ClientViewContract, DeclarationContract,
-	DeclarationContractBody, DeclarationContractFile, NotFoundViewContract,
+	DeclarationContractBody, DeclarationContractFile, NotFoundViewContract, TransitionMode,
 	TypeDeclarationContract, TypeTextContract, TypesContract, ViewLoaderContract,
 };
 
 use crate::declarations::{
-	ApiEndpoint, ApiEndpointInputKind, ApiEndpointKind, HandlerTypeRefs, NotFoundView,
-	NotFoundViewKind, ViewLoader, ViewLoaderKind,
+	ApiEndpoint, ApiEndpointInputKind, ApiEndpointKind, HandlerTypeRefs, ImmediatePackDeclaration,
+	NotFoundView, NotFoundViewKind, TaskMiddleware, ViewLoader, ViewLoaderKind,
 };
+use crate::plan::resolve_visibility_and_validate_packs;
 use crate::search::SearchShape;
 
 /// The declarations as the build reads them.
 pub(crate) struct DeclarationDescription {
 	/// Typed contract document carrying the computed declarations hash.
-	pub(crate) contract_file: DeclarationContractFile<SearchShape>,
+	pub(crate) contract_file: DeclarationContractFile,
 }
 
 impl DeclarationDescription {
@@ -41,7 +42,7 @@ impl DeclarationDescription {
 	}
 
 	pub(crate) fn into_build_contract(self) -> DeclarationContract {
-		self.contract_file.into_build_contract()
+		self.contract_file
 	}
 
 	pub(crate) fn to_json_string(&self) -> String {
@@ -53,7 +54,7 @@ impl DeclarationDescription {
 /// `location` fields, which hold source locations, and with all object keys
 /// sorted lexicographically regardless of whether `serde_json/preserve_order`
 /// is unified elsewhere in the workspace.
-fn compute_declarations_hash(contract: &DeclarationContractBody<SearchShape>) -> String {
+fn compute_declarations_hash(contract: &DeclarationContractBody) -> String {
 	let mut canonical = serde_json::to_value(contract.without_locations())
 		.expect("the declaration contract serializes");
 	canonical.sort_all_objects();
@@ -260,18 +261,31 @@ fn describe_conflict(name: &str, keys: &[String], conflict: SharedTypeNameConfli
 /// the build records and the hash that `load` compares come from one
 /// computation.
 pub(crate) fn describe<State>(
+	task_middlewares: &[TaskMiddleware<State>],
 	views: &[ViewLoader<State>],
 	not_found_view: Option<&NotFoundView<State>>,
 	endpoints: &[ApiEndpoint<State>],
+	immediate_packs: &[ImmediatePackDeclaration],
 ) -> Result<DeclarationDescription, ContractError> {
 	let mut collector = TypeCollector {
 		registry: TypeRegistry::default(),
 		problems: Vec::new(),
 	};
+	let resolved_visibility = resolve_visibility_and_validate_packs(
+		task_middlewares,
+		views,
+		not_found_view.is_some(),
+		immediate_packs,
+		None,
+		None,
+		&mut collector.problems,
+	);
 	struct PendingViewLoader {
 		location: String,
 		pattern: &'static str,
 		client_view_file: Option<String>,
+		visibility_scopes: Vec<String>,
+		transition_mode: TransitionMode,
 		search_shape: Option<SearchShape>,
 		client_only_search_shape: Option<SearchShape>,
 		client_only_search_type: Option<TypeRef>,
@@ -281,6 +295,8 @@ pub(crate) fn describe<State>(
 		location: String,
 		pattern: &'static str,
 		client_view_file: String,
+		visibility_scopes: Vec<String>,
+		transition_mode: TransitionMode,
 		client_only_search_shape: Option<SearchShape>,
 		client_only_search_type: Option<TypeRef>,
 	}
@@ -300,6 +316,17 @@ pub(crate) fn describe<State>(
 	}
 
 	let describe_file = |file: &Path| file.to_string_lossy().replace('\\', "/");
+	let validate_client_view_file =
+		|problems: &mut Vec<String>, location: &str, kind_label: &str, file: &str| {
+			if file.is_empty() {
+				problems.push(format!(
+					"{location}: {kind_label} must specify a non-empty client view file"
+				));
+				false
+			} else {
+				true
+			}
+		};
 	let mut pending_loaders = Vec::with_capacity(views.len());
 	let mut pending_client_views = Vec::new();
 	for loader in views {
@@ -314,6 +341,15 @@ pub(crate) fn describe<State>(
 				client_view_file,
 			} => {
 				let client_view_file = client_view_file.as_deref().map(describe_file);
+				if let Some(file) = client_view_file.as_deref()
+					&& !validate_client_view_file(
+						&mut collector.problems,
+						&location,
+						"a view declaration with a client view",
+						file,
+					) {
+					continue;
+				}
 				let search_shape = (server.derive_search_shape_fn)().unwrap_or_else(|error| {
 					collector
 						.problems
@@ -321,10 +357,17 @@ pub(crate) fn describe<State>(
 					None
 				});
 				let types = collector.collect(&location, server.collect_types_fn);
+				let visibility_scopes = resolved_visibility
+					.view_scopes_by_pattern
+					.get(loader.pattern)
+					.cloned()
+					.unwrap_or_default();
 				pending_loaders.push(PendingViewLoader {
 					location,
 					pattern: loader.pattern,
 					client_view_file,
+					visibility_scopes,
+					transition_mode: loader.transition_mode,
 					search_shape,
 					client_only_search_shape,
 					client_only_search_type,
@@ -333,16 +376,25 @@ pub(crate) fn describe<State>(
 			}
 			ViewLoaderKind::ClientOnly(file) => {
 				let client_view_file = describe_file(file);
-				if client_view_file.is_empty() {
-					collector.problems.push(format!(
-						"{location}: a client-only view declaration must specify a non-empty client view file"
-					));
+				if !validate_client_view_file(
+					&mut collector.problems,
+					&location,
+					"a client-only view declaration",
+					&client_view_file,
+				) {
 					continue;
 				}
+				let visibility_scopes = resolved_visibility
+					.view_scopes_by_pattern
+					.get(loader.pattern)
+					.cloned()
+					.unwrap_or_default();
 				pending_client_views.push(PendingClientView {
 					location,
 					pattern: loader.pattern,
 					client_view_file,
+					visibility_scopes,
+					transition_mode: loader.transition_mode,
 					client_only_search_shape,
 					client_only_search_type,
 				});
@@ -357,10 +409,13 @@ pub(crate) fn describe<State>(
 				client_view_file,
 			} => {
 				let client_view_file = client_view_file.as_deref().map(describe_file);
-				if matches!(client_view_file.as_deref(), Some("")) {
-					collector.problems.push(format!(
-						"{location}: a not-found view declaration with a client view must specify a non-empty client view file"
-					));
+				if let Some(file) = client_view_file.as_deref()
+					&& !validate_client_view_file(
+						&mut collector.problems,
+						&location,
+						"a not-found view declaration with a client view",
+						file,
+					) {
 					return None;
 				}
 				let types = collector.collect(&location, server.collect_types_fn);
@@ -372,10 +427,12 @@ pub(crate) fn describe<State>(
 			}
 			NotFoundViewKind::ClientOnly(file) => {
 				let client_view_file = describe_file(file);
-				if client_view_file.is_empty() {
-					collector.problems.push(format!(
-						"{location}: a client-only not-found view declaration must specify a non-empty client view file"
-					));
+				if !validate_client_view_file(
+					&mut collector.problems,
+					&location,
+					"a client-only not-found view declaration",
+					&client_view_file,
+				) {
 					return None;
 				}
 				Some(PendingNotFoundView {
@@ -420,7 +477,7 @@ pub(crate) fn describe<State>(
 	}
 	let (module, type_declarations) = collector.into_module_and_declarations()?;
 	let mut render_problems = Vec::new();
-	let mut view_loaders: Vec<ViewLoaderContract<SearchShape>> = pending_loaders
+	let mut view_loaders: Vec<ViewLoaderContract> = pending_loaders
 		.into_iter()
 		.map(|pending| {
 			let types = render_pending_types(
@@ -440,6 +497,9 @@ pub(crate) fn describe<State>(
 				location: Some(pending.location),
 				pattern: pending.pattern.to_owned(),
 				client_view_file: pending.client_view_file,
+				visibility_scopes: pending.visibility_scopes,
+				transition_mode: pending.transition_mode,
+				has_server_loader: true,
 				search_shape: pending.search_shape,
 				client_only_search_shape: pending.client_only_search_shape,
 				client_only_search_type,
@@ -447,7 +507,7 @@ pub(crate) fn describe<State>(
 			}
 		})
 		.collect();
-	let mut client_views: Vec<ClientViewContract<SearchShape>> = pending_client_views
+	let mut client_views: Vec<ClientViewContract> = pending_client_views
 		.into_iter()
 		.map(|pending| {
 			let client_only_search_type = render_optional_type(
@@ -461,6 +521,9 @@ pub(crate) fn describe<State>(
 				location: Some(pending.location),
 				pattern: pending.pattern.to_owned(),
 				client_view_file: pending.client_view_file,
+				visibility_scopes: pending.visibility_scopes,
+				transition_mode: pending.transition_mode,
+				has_server_loader: false,
 				client_only_search_shape: pending.client_only_search_shape,
 				client_only_search_type,
 			}
@@ -473,10 +536,11 @@ pub(crate) fn describe<State>(
 		Box::new(NotFoundViewContract {
 			location: Some(pending.location),
 			client_view_file: pending.client_view_file,
+			visibility_scopes: resolved_visibility.not_found_scopes.clone(),
 			types,
 		})
 	});
-	let mut api_endpoints: Vec<ApiEndpointContract<SearchShape>> = pending_endpoints
+	let mut api_endpoints: Vec<ApiEndpointContract> = pending_endpoints
 		.into_iter()
 		.map(|pending| {
 			let types = render_pending_types(
@@ -513,6 +577,7 @@ pub(crate) fn describe<State>(
 		view_loaders,
 		client_views,
 		not_found_view,
+		immediate_packs: resolved_visibility.pack_contracts,
 		api_endpoints,
 	};
 	let declarations_hash = compute_declarations_hash(&contract);

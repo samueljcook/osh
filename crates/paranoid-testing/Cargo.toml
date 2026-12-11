@@ -18,7 +18,7 @@ futures-util = { version = "0.3.34", default-features = false, features = [
 	"std",
 ] }
 paranoid = { path = "../paranoid", version = "0.0.1-pre.14", default-features = false }
-primitives-rs = { path = "../primitives-rs", version = "0.0.1-pre.14", default-features = false, features = [
+primitives-rs = { version = "0.0.1-pre.14", default-features = false, features = [
 	"byte-encoding",
 	"child-process",
 	"json",

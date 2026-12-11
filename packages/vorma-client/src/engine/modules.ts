@@ -27,10 +27,35 @@ function listViews(exported: unknown): ReadonlyArray<RendererNeutralViewDef> {
 	);
 }
 
+/** Validates optional `staleTimeMillis` and `retainTimeMillis` on a loaded view definition. */
+export function validateViewTimingOptions(input: {
+	readonly view: RendererNeutralViewDef;
+	readonly pattern: string;
+}): Result.Result<RendererNeutralViewDef, string> {
+	const { staleTimeMillis, retainTimeMillis } = input.view;
+	if (
+		staleTimeMillis !== undefined &&
+		!(Number.isFinite(staleTimeMillis) && staleTimeMillis > 0)
+	) {
+		return Result.fail(
+			`The view for ${input.pattern} has a staleTimeMillis of ${String(staleTimeMillis)}, which is not a finite positive number of milliseconds`,
+		);
+	}
+	if (
+		retainTimeMillis !== undefined &&
+		!(Number.isFinite(retainTimeMillis) && retainTimeMillis > 0)
+	) {
+		return Result.fail(
+			`The view for ${input.pattern} has a retainTimeMillis of ${String(retainTimeMillis)}, which is not a finite positive number of milliseconds`,
+		);
+	}
+	return Result.succeed(input.view);
+}
+
 /**
  * Selects the view that has the pattern among a module's views. A module
- * without that view, and a view with a `staleTimeMillis` that is not a finite
- * positive number, are errors of the module.
+ * without that view, and a view with an invalid `staleTimeMillis` or
+ * `retainTimeMillis`, are errors of the module.
  */
 function selectView(input: {
 	readonly views: ReadonlyArray<RendererNeutralViewDef>;
@@ -44,16 +69,12 @@ function selectView(input: {
 			`The view module's default export has no view for ${input.pattern}`,
 		);
 	}
-	const { staleTimeMillis } = view;
-	if (
-		staleTimeMillis !== undefined &&
-		!(Number.isFinite(staleTimeMillis) && staleTimeMillis > 0)
-	) {
-		return Result.fail(
-			`The view for ${input.pattern} has a staleTimeMillis of ${String(staleTimeMillis)}, which is not a finite positive number of milliseconds`,
-		);
-	}
-	return Result.succeed(view);
+	return validateViewTimingOptions({ view, pattern: input.pattern });
+}
+
+/** Imports an ES module dynamically by URL. */
+export function importDynamicModule(url: string): Promise<unknown> {
+	return import(/* @vite-ignore */ url);
 }
 
 /** Loads a position's module and selects the view that has the position's pattern. */
@@ -62,14 +83,11 @@ export function loadView(input: {
 	readonly pattern: string;
 	readonly loadModuleFn?: (url: string) => Promise<unknown>;
 }): Effect.Effect<RendererNeutralViewDef, ModuleLoadError> {
+	const loadModule = input.loadModuleFn ?? importDynamicModule;
 	return Effect.gen(function* () {
 		const imported = yield* Effect.tryPromise({
 			try: () => {
-				return (
-					input.loadModuleFn !== undefined
-						? input.loadModuleFn(input.url)
-						: import(/* @vite-ignore */ input.url)
-				) as Promise<ModuleNamespace>;
+				return loadModule(input.url) as Promise<ModuleNamespace>;
 			},
 			catch: (cause): ModuleLoadError => {
 				return {

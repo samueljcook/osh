@@ -100,12 +100,12 @@ pub async fn execute_cmd(
 			let (_, stdout, stderr, status) = tokio::try_join!(
 				write,
 				async {
-					read_output(stdout, options.stdout, "stdout")
+					read_output(stdout, options.stdout, OutputStream::Stdout)
 						.await
 						.map_err(ExecutionFailure::IoOrLimit)
 				},
 				async {
-					read_output(stderr, options.stderr, "stderr")
+					read_output(stderr, options.stderr, OutputStream::Stderr)
 						.await
 						.map_err(ExecutionFailure::IoOrLimit)
 				},
@@ -144,7 +144,7 @@ pub async fn execute_cmd(
 async fn read_output<R: tokio::io::AsyncRead + Unpin>(
 	reader: Option<R>,
 	options: OutputHandling,
-	stream: &'static str,
+	stream: OutputStream,
 ) -> Result<Option<Vec<u8>>, ProcessError> {
 	let OutputHandling::Capture { max_size } = options else {
 		return Ok(None);

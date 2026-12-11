@@ -48,12 +48,17 @@ export function toServerPageError(failure: ServerFailure): PageError {
 	}
 }
 
-/** Converts a browser client-loader or render failure into a normalized `PageError`. */
+/** Converts a browser client-loader, transport, or render failure into a normalized `PageError`. */
 export function toBrowserPageError(
 	input:
 		| {
 				readonly kind: "client-loader-failure";
 				readonly pattern: string;
+				readonly cause: unknown;
+		  }
+		| {
+				readonly kind: "transport-failure";
+				readonly pattern: string | undefined;
 				readonly cause: unknown;
 		  }
 		| {

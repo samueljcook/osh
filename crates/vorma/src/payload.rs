@@ -1,125 +1,18 @@
-//! The two browser payloads and the initial document. A navigation receives
-//! the mutable head, the resolved document attributes, and the destination's
-//! assets. An initial document expresses those facts as HTML and embeds only
-//! page and build facts. Property names are wire spellings.
+//! Server-side conversion from prepared document state into `vorma-contract`
+//! wire payloads and rendering of the initial HTML document.
 
-use primitives_rs::encoding::binary_to_text::ByteEncoding;
 use primitives_rs::html::escaping::escape_json_text_for_html_script;
-use primitives_rs::path_matcher::Segment;
-use serde::Serialize;
-use serde::ser::{SerializeMap, Serializer};
-use serde_json::value::RawValue;
-use sha2::{Digest, Sha512};
+use vorma_contract::contract::{
+	CRITICAL_CSS_ELEMENT_ID, CSS_BUNDLE_ATTR, DATA_ELEMENT_ID, HEAD_MARKER_NAME,
+	HEAD_REGION_ASSETS, HEAD_REGION_ITEMS, ROOT_ELEMENT_ID,
+};
+use vorma_contract::wire::{DocumentAttrsWire, HeadElWire, HeadItemWire, OrderedObject};
 
 use crate::build_output::ClientModule;
 use crate::document::{
 	AttrSettings, PreparedDocument, PreparedEl, PreparedHead, PreparedHeadItem,
 	create_raw_head_html_key, render_head_item,
 };
-use crate::outcome::PublicError;
-use crate::search::SearchShape;
-use vorma_path_wire::contract::{
-	CRITICAL_CSS_ELEMENT_ID, CSS_BUNDLE_ATTR, DATA_ELEMENT_ID, HEAD_MARKER_NAME,
-	HEAD_REGION_ASSETS, HEAD_REGION_ITEMS, ROOT_ELEMENT_ID,
-};
-
-/// Ordered string pairs serialized as one JSON object.
-pub(crate) struct OrderedObject<'a>(pub(crate) Vec<(&'a str, &'a str)>);
-
-impl OrderedObject<'_> {
-	fn is_empty(&self) -> bool {
-		self.0.is_empty()
-	}
-}
-
-impl Serialize for OrderedObject<'_> {
-	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-		let mut map = serializer.serialize_map(Some(self.0.len()))?;
-		for (name, value) in &self.0 {
-			map.serialize_entry(name, value)?;
-		}
-		map.end()
-	}
-}
-
-#[derive(Serialize)]
-pub(crate) struct CompiledPatternWire<'a> {
-	/// Present when matcher encoding changed the authored spelling.
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub(crate) pattern: Option<&'a str>,
-	pub(crate) segments: &'a [Segment],
-}
-
-/// One matched position. Only successful positions have records.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct RouteRecordWire<'a> {
-	pub(crate) pattern: &'a str,
-	#[serde(skip_serializing_if = "OrderedObject::is_empty")]
-	pub(crate) params: OrderedObject<'a>,
-	#[serde(skip_serializing_if = "<[String]>::is_empty")]
-	pub(crate) splat_values: &'a [String],
-	/// Present only for views that define a `clientLoader`, so routes without
-	/// a client loader do not transmit matcher segments on the wire.
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub(crate) compiled_pattern: Option<CompiledPatternWire<'a>>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub(crate) search_shape: Option<&'a SearchShape>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub(crate) search_input: Option<&'a serde_json::Value>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub(crate) client_only_search_shape: Option<&'a SearchShape>,
-	/// The view module; null for a view without a client definition.
-	pub(crate) import_url: Option<&'a str>,
-	/// Absent for a position without a loader or with a loader that has output
-	/// type `()`. Present as `null` when the output is JSON `null`.
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub(crate) loader_output: Option<&'a RawValue>,
-}
-
-/// The HTTP status and optional public error in every failure response.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct FailureWire<'a> {
-	pub(crate) status: u16,
-	#[serde(flatten)]
-	pub(crate) public_error: Option<&'a PublicError>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct PageFailureWire<'a> {
-	pub(crate) index: usize,
-	#[serde(flatten)]
-	pub(crate) failure: FailureWire<'a>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct EndpointErrorEnvelope<'a> {
-	pub(crate) failure: FailureWire<'a>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct HeadElWire<'a> {
-	tag: &'a str,
-	#[serde(skip_serializing_if = "OrderedObject::is_empty")]
-	attrs: OrderedObject<'a>,
-	#[serde(skip_serializing_if = "str::is_empty")]
-	html: &'a str,
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-pub(crate) enum HeadItemWire<'a> {
-	El(HeadElWire<'a>),
-	#[serde(rename_all = "camelCase")]
-	RawHtml {
-		raw_html: &'a str,
-		key: String,
-	},
-}
 
 fn to_el_wire(el: &PreparedEl) -> HeadElWire<'_> {
 	HeadElWire {
@@ -147,79 +40,12 @@ pub(crate) fn to_head_wire(head: &PreparedHead) -> Vec<HeadItemWire<'_>> {
 		.collect()
 }
 
-/// The resolved attributes of `html`, `head`, and `body`.
-#[derive(Serialize)]
-pub(crate) struct DocumentAttrsWire<'a> {
-	#[serde(skip_serializing_if = "OrderedObject::is_empty")]
-	html: OrderedObject<'a>,
-	#[serde(skip_serializing_if = "OrderedObject::is_empty")]
-	head: OrderedObject<'a>,
-	#[serde(skip_serializing_if = "OrderedObject::is_empty")]
-	body: OrderedObject<'a>,
-}
-
-impl DocumentAttrsWire<'_> {
-	fn is_empty(&self) -> bool {
-		self.html.is_empty() && self.head.is_empty() && self.body.is_empty()
-	}
-}
-
 pub(crate) fn to_document_attrs_wire(document: &PreparedDocument) -> DocumentAttrsWire<'_> {
 	DocumentAttrsWire {
 		html: OrderedObject(document.html_attrs.resolve().collect()),
 		head: OrderedObject(document.head_attrs.resolve().collect()),
 		body: OrderedObject(document.body_attrs.resolve().collect()),
 	}
-}
-
-/// The matched routes and optional failure shared by both page responses.
-#[derive(Serialize)]
-pub(crate) struct PageWire<'a> {
-	pub(crate) routes: Vec<RouteRecordWire<'a>>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub(crate) failure: Option<PageFailureWire<'a>>,
-}
-
-/// A browser navigation payload.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct NavPayload<'a> {
-	#[serde(flatten)]
-	pub(crate) page: PageWire<'a>,
-	pub(crate) head: Vec<HeadItemWire<'a>>,
-	#[serde(skip_serializing_if = "DocumentAttrsWire::is_empty")]
-	pub(crate) document_attrs: DocumentAttrsWire<'a>,
-	#[serde(skip_serializing_if = "<[String]>::is_empty")]
-	pub(crate) deps: &'a [String],
-	#[serde(skip_serializing_if = "<[String]>::is_empty")]
-	pub(crate) css_bundles: &'a [String],
-}
-
-/// Computes the 128-character lowercase hexadecimal SHA-512 digest
-/// for the canonical request destination (path and query without a lone trailing `?`).
-pub fn create_destination_key(path_and_query: &str) -> String {
-	let canonical = match path_and_query.split_once('?') {
-		Some((path, "")) => path,
-		_ => path_and_query,
-	};
-	let digest = Sha512::digest(canonical.as_bytes());
-	ByteEncoding::HexLower.encode(&digest)
-}
-
-/// The initial HTML document's bootstrap payload.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct BootstrapPayload<'a> {
-	#[serde(flatten)]
-	pub(crate) page: PageWire<'a>,
-	pub(crate) client_build_id: &'a str,
-	pub(crate) contract_version: &'a str,
-	pub(crate) destination_key: &'a str,
-	#[serde(skip_serializing_if = "DocumentAttrsWire::is_empty")]
-	pub(crate) document_attrs: DocumentAttrsWire<'a>,
-	/// Present only in development.
-	#[serde(skip_serializing_if = "std::ops::Not::not")]
-	pub(crate) is_dev: bool,
 }
 
 /// Ordered, deduplicated assets for a document and for a navigation, which

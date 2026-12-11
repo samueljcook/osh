@@ -5,9 +5,10 @@ import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import type { RawTarget } from "../protocol/generated-types.ts";
+import type { PageTarget, RawTarget } from "../protocol/generated-types.ts";
 import type { ClientCtx } from "./ctx.ts";
 import { NavError } from "./errors.ts";
+import type { NavInput } from "./nav.ts";
 import { startNav } from "./nav.ts";
 import { addSyncFinalizer, closeScope, MAX_TIMER_MILLIS } from "./runtime.ts";
 import { getCoreState } from "./state.ts";
@@ -28,7 +29,7 @@ type PendingSync = {
 };
 
 /**
- * Keeps the browser URL synchronized with `options.targets` on `ctx`. Any
+ * Keeps the host URL synchronized with `options.targets` on `ctx`. Any
  * navigation from another source (including Back and Forward) cancels a pending
  * debounced target without stopping the synchronization stream, and a newer
  * emission supersedes any earlier pending target.
@@ -36,6 +37,10 @@ type PendingSync = {
 export function syncUrlOnCtx<E, R>(
 	ctx: ClientCtx,
 	options: SyncUrlOptions<E, R>,
+	dispatchNavFn: (
+		input: NavInput,
+		meta: { readonly target: PageTarget; readonly rawHref: string },
+	) => Effect.Effect<NavResult, NavError> = (input) => startNav(ctx, input),
 ): Effect.Effect<void, E | NavError, R> {
 	const rawDebounceMillis = options.debounceMillis;
 	if (
@@ -52,116 +57,149 @@ export function syncUrlOnCtx<E, R>(
 	}
 	const debounceMillis = rawDebounceMillis ?? 0;
 
-	return Effect.suspend(() => {
-		const syncScope = Scope.forkUnsafe(ctx.scope, "sequential");
-		const timer = ctx.runtime.createTimerHandle(syncScope);
-		let active: PendingSync | undefined;
-		let navigating = false;
+	return Effect.acquireUseRelease(
+		Effect.sync(() => {
+			const syncScope = Scope.forkUnsafe(ctx.scope, "sequential");
+			const timer = ctx.runtime.createTimerHandle(syncScope);
+			const failure = Deferred.makeUnsafe<never, NavError>();
+			let active: PendingSync | undefined;
+			let navigating = false;
 
-		function cancelPending(): void {
-			timer.cancel();
-			if (active !== undefined) {
-				const previous = active;
-				active = undefined;
-				previous.cancel();
-			}
-		}
-
-		function handleExternalNavStart(): void {
-			if (!navigating) {
-				cancelPending();
-			}
-		}
-
-		function dispatchNav(
-			href: string,
-		): Effect.Effect<NavResult, NavError> | undefined {
-			if (
-				getCoreState(ctx).lifecycle !== "ready" ||
-				checkEquivalentHref(ctx, href)
-			) {
-				return undefined;
-			}
-			navigating = true;
-			try {
-				return startNav(ctx, {
-					href,
-					replace: options.replace ?? true,
-					historyState: undefined,
-					scrollToTop: options.scrollToTop ?? false,
-					scrollToHash: options.scrollToHash ?? false,
-					skipWorkIndicator: options.skipWorkIndicator === true,
-					source: "navigate",
-					read: "shared",
-				});
-			} finally {
-				navigating = false;
-			}
-		}
-
-		function scheduleHref(href: string): void {
-			if (checkEquivalentHref(ctx, href)) {
-				cancelPending();
-				return;
-			}
-			if (active?.href === href) {
-				return;
-			}
-			cancelPending();
-
-			let settled = false;
-			const deferred = Deferred.makeUnsafe<
-				Exit.Exit<NavResult, NavError> | undefined
-			>();
-
-			function finish(
-				exit: Exit.Exit<NavResult, NavError> | undefined,
-			): void {
-				if (settled) {
-					return;
-				}
-				settled = true;
-				if (active === entry) {
+			function cancelPending(): void {
+				timer.cancel();
+				if (active !== undefined) {
+					const previous = active;
 					active = undefined;
+					previous.cancel();
 				}
-				Deferred.doneUnsafe(deferred, Effect.succeed(exit));
 			}
 
-			const entry: PendingSync = {
-				href,
-				settled: deferred,
-				cancel: () => finish(undefined),
+			function handleExternalNavStart(): void {
+				if (!navigating) {
+					cancelPending();
+				}
+			}
+
+			function dispatchNav(
+				href: string,
+				meta: { readonly target: PageTarget; readonly rawHref: string },
+			): Effect.Effect<NavResult, NavError> | undefined {
+				if (
+					getCoreState(ctx).lifecycle !== "ready" ||
+					checkEquivalentHref(ctx, href)
+				) {
+					return undefined;
+				}
+				navigating = true;
+				try {
+					return dispatchNavFn(
+						{
+							href,
+							replace: options.replace ?? true,
+							historyState: undefined,
+							scrollToTop: options.scrollToTop ?? false,
+							scrollToHash: options.scrollToHash ?? false,
+							skipWorkIndicator:
+								options.skipWorkIndicator === true,
+							source: "navigate",
+							read: "shared",
+						},
+						meta,
+					);
+				} finally {
+					navigating = false;
+				}
+			}
+
+			function scheduleHref(
+				href: string,
+				meta: { readonly target: PageTarget; readonly rawHref: string },
+			): void {
+				if (checkEquivalentHref(ctx, href)) {
+					cancelPending();
+					return;
+				}
+				if (active?.href === href) {
+					return;
+				}
+				cancelPending();
+
+				let settled = false;
+				const deferred = Deferred.makeUnsafe<
+					Exit.Exit<NavResult, NavError> | undefined
+				>();
+
+				function finish(
+					exit: Exit.Exit<NavResult, NavError> | undefined,
+				): void {
+					if (settled) {
+						return;
+					}
+					settled = true;
+					if (active === entry) {
+						active = undefined;
+					}
+					if (
+						exit !== undefined &&
+						Exit.isFailure(exit) &&
+						!Cause.hasInterruptsOnly(exit.cause)
+					) {
+						Deferred.doneUnsafe(
+							failure,
+							Exit.failCause(exit.cause),
+						);
+					}
+					Deferred.doneUnsafe(deferred, Effect.succeed(exit));
+				}
+
+				const entry: PendingSync = {
+					href,
+					settled: deferred,
+					cancel: () => finish(undefined),
+				};
+				active = entry;
+
+				function fire(): void {
+					if (settled || active !== entry) {
+						return;
+					}
+					const navEffect = dispatchNav(href, meta);
+					if (navEffect === undefined) {
+						finish(undefined);
+						return;
+					}
+					ctx.runtime.runCallback(navEffect, { onExit: finish });
+				}
+
+				if (debounceMillis > 0) {
+					timer.schedule(debounceMillis, fire);
+				} else {
+					fire();
+				}
+			}
+
+			ctx.navStartListeners.add(handleExternalNavStart);
+			addSyncFinalizer(syncScope, cancelPending);
+
+			return {
+				syncScope,
+				failure,
+				scheduleHref,
+				cancelPending,
+				handleExternalNavStart,
+				getActive: () => active,
 			};
-			active = entry;
-
-			function fire(): void {
-				if (settled || active !== entry) {
-					return;
-				}
-				const navEffect = dispatchNav(href);
-				if (navEffect === undefined) {
-					finish(undefined);
-					return;
-				}
-				ctx.runtime.runCallback(navEffect, { onExit: finish });
-			}
-
-			if (debounceMillis > 0) {
-				timer.schedule(debounceMillis, fire);
-			} else {
-				fire();
-			}
-		}
-
-		return Effect.acquireUseRelease(
-			Effect.sync(() => {
-				ctx.navStartListeners.add(handleExternalNavStart);
-				addSyncFinalizer(syncScope, cancelPending);
-			}),
-			() => {
-				return Stream.runForEach(options.targets, (target) => {
+		}),
+		(session) => {
+			const streamAndDrain = Stream.runForEach(
+				options.targets,
+				(target) => {
 					return Effect.suspend((): Effect.Effect<void, NavError> => {
-						const resolved = resolveTargetHref(target as RawTarget);
+						const baseHref = ctx.host.getCurrentHref();
+						const resolved = resolveTargetHref(
+							target as RawTarget,
+							baseHref,
+						);
 						if (Result.isFailure(resolved)) {
 							return Effect.fail(
 								new NavError({
@@ -172,8 +210,7 @@ export function syncUrlOnCtx<E, R>(
 							);
 						}
 						const parsed = Result.try(
-							() =>
-								new URL(resolved.success, window.location.href),
+							() => new URL(resolved.success, baseHref),
 						);
 						if (Result.isFailure(parsed)) {
 							const msg = `The href ${JSON.stringify(resolved.success)} is not a URL.`;
@@ -185,40 +222,45 @@ export function syncUrlOnCtx<E, R>(
 								}),
 							);
 						}
-						scheduleHref(parsed.success.href);
+						session.scheduleHref(parsed.success.href, {
+							target,
+							rawHref: resolved.success,
+						});
 						return Effect.void;
 					});
-				}).pipe(
-					Effect.andThen(
-						Effect.suspend((): Effect.Effect<void, NavError> => {
-							const pending = active;
-							if (pending === undefined) {
-								return Effect.void;
-							}
-							return Effect.flatMap(
-								Deferred.await(pending.settled),
-								(exit) => {
-									if (
-										exit !== undefined &&
-										Exit.isFailure(exit) &&
-										!Cause.hasInterruptsOnly(exit.cause)
-									) {
-										return Effect.failCause(exit.cause);
-									}
-									return Effect.void;
-								},
-							);
-						}),
-					),
-				);
-			},
-			() => {
-				return Effect.sync(() => {
-					cancelPending();
-					ctx.navStartListeners.delete(handleExternalNavStart);
-					closeScope(syncScope);
-				});
-			},
-		);
-	});
+				},
+			).pipe(
+				Effect.andThen(
+					Effect.suspend((): Effect.Effect<void, NavError> => {
+						const pending = session.getActive();
+						const awaitPending =
+							pending === undefined
+								? Effect.void
+								: Effect.asVoid(
+										Deferred.await(pending.settled),
+									);
+						return Effect.andThen(
+							awaitPending,
+							Effect.suspend(() => {
+								return Deferred.isDoneUnsafe(session.failure)
+									? Deferred.await(session.failure)
+									: Effect.void;
+							}),
+						);
+					}),
+				),
+			);
+			return Effect.raceFirst(
+				streamAndDrain,
+				Deferred.await(session.failure),
+			);
+		},
+		(session) => {
+			return Effect.sync(() => {
+				session.cancelPending();
+				ctx.navStartListeners.delete(session.handleExternalNavStart);
+				closeScope(session.syncScope);
+			});
+		},
+	);
 }

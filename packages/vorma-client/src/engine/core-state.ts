@@ -1,11 +1,10 @@
 import type * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
-import type { HistoryPosition } from "../dom/history.ts";
-import type { ScrollTarget } from "../dom/scroll.ts";
 import type { AnyPatternMatch } from "../protocol/generated-types.ts";
 import type { SearchObjectShape } from "../protocol/search.ts";
-import type { ClientOutputResources } from "./client-output-resources.ts";
 import type { NavError } from "./errors.ts";
+import type { HostHistoryPosition, HostScrollTarget } from "./host.ts";
+import type { LayerResources } from "./layer-resources.ts";
 import type { PreparedPage } from "./prepare.ts";
 import type {
 	ActiveApiEndpointCall,
@@ -25,21 +24,14 @@ export type Lifecycle =
 	| "boot-failed"
 	| "disposed";
 
-/** One matched position of a committed page, with the data that its view reads. */
+/** One matched position of a committed page, with the data and Effect `Scope` that its view reads. */
 export type RouteEntry = {
-	readonly pattern: string;
-	readonly params: Readonly<Record<string, string>>;
-	readonly splatValues: ReadonlyArray<string>;
-	/** The search that the server parsed for the position; undefined when the position has none. */
-	readonly input: unknown;
-	/** The view's client definition; undefined for a view without one. */
-	readonly view: RendererNeutralViewDef | undefined;
-	readonly serverOutput: unknown;
-	/** Undefined when the view has no client loader, or its loader failed or did not run. */
-	readonly clientOutput: unknown;
-	readonly clientOutputResources?: ClientOutputResources | undefined;
 	/** The public form of this entry, which keeps its identity while the entry's values are unchanged. */
 	readonly match: AnyPatternMatch;
+	/** The view's client definition; undefined for a view without one. */
+	readonly view: RendererNeutralViewDef | undefined;
+	/** Route-scoped Effect `Scope` and `retainResource` ownership for this mounted layer. */
+	readonly layerResources: LayerResources;
 };
 
 /** A page's failure and the position of the first position that cannot render. */
@@ -72,19 +64,19 @@ export type Frame = Pick<
 	/** The history entry's key; undefined when the entry predates the client. */
 	readonly entryKey: string | undefined;
 	/** The history entry's position; undefined when Vorma did not write the entry. */
-	readonly entryPosition: HistoryPosition | undefined;
-	/** The history entry's index in the Navigation API's entries; undefined where the browser has no Navigation API. */
+	readonly entryPosition: HostHistoryPosition | undefined;
+	/** The history entry's index in the host's history sequence; undefined when unavailable. */
 	readonly entryNavigationIndex: number | undefined;
 	readonly commitReason: CommitReason;
 	/** Explicitly declared client-only search parameter shapes active on this frame. */
 	readonly clientOnlySearchShapes: ReadonlyArray<SearchObjectShape>;
 	/**
-	 * The scroll that the renderer applies once, when the destination exists in
-	 * the DOM; `ClientCtx.scrollApplication` records whether it was applied.
-	 * For a frame that a navigation committed, the renderer resets focus with
-	 * it (`markFrameCommitted`).
+	 * The scroll that the renderer applies once when the destination exists;
+	 * `ClientCtx.scrollApplication` records whether it was applied.
+	 * For a frame that a navigation committed, the host resets focus with it
+	 * when commit confirmation runs (`confirmFrameCommit`).
 	 */
-	readonly scrollIntent: ScrollTarget | undefined;
+	readonly scrollIntent: HostScrollTarget | undefined;
 };
 
 /** The engine keeps the prepared read's identity when it commits the page. */

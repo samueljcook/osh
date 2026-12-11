@@ -80,3 +80,9 @@ export const SSE_FIELD_EVENT = "event";
 export const SSE_FIELD_ID = "id";
 
 export const SSE_FIELD_RETRY = "retry";
+
+/** Maximum character length accepted by `generateRandomTextId`. */
+export const MAX_RANDOM_TEXT_LENGTH = 0x0fff_ffff;
+
+/** Maximum word count accepted by `generateRandomWordId`. */
+export const MAX_RANDOM_WORD_COUNT = Math.floor(MAX_RANDOM_TEXT_LENGTH / 9);

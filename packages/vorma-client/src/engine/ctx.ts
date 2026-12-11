@@ -5,59 +5,70 @@ import type * as PubSub from "effect/PubSub";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import type * as Scope from "effect/Scope";
 import type { ActivityTracker } from "primitives-ts/async-work/activity-indicator";
-import type { HistoryPosition } from "../dom/history.ts";
-import type { ScrollPosition } from "../dom/scroll.ts";
 import type { ClientCache } from "./client-cache.ts";
 import type { ClientLoaderRegistry } from "./client-loaders.ts";
-import type { KeyedResourceRecord } from "./client-output-resources.ts";
-import type { CoreState } from "./core-state.ts";
+import type { CommittedFrame, CoreState } from "./core-state.ts";
 import type {
 	NavError,
 	QueryEndpointError,
 	RevalidationError,
 } from "./errors.ts";
-import type { PrefetchEntry } from "./prefetch.ts";
-import type { Preparation, PreparedPage } from "./prepare.ts";
-import type { ClientRuntime } from "./runtime.ts";
+import type {
+	HostHistoryEntry,
+	HostScrollPosition,
+	HostUnsettledTraversal,
+	NavigationHost,
+} from "./host.ts";
+import type { ImmediatePackRegistry } from "./immediate-packs.ts";
+import type { ActiveImmediateReconciliation } from "./immediate-reconciliation.ts";
+import type { KeyedResourceRecord } from "./layer-resources.ts";
+import type { Preparation } from "./prepare.ts";
+import type { RouteCacheStore } from "./route-cache.ts";
+import type { ClientRuntime, ClientTimerHandle } from "./runtime.ts";
 import type {
 	ClientEvent,
 	CoreOptions,
 	NavResult,
 	NavSource,
-	PendingNav,
 	QueryEndpointSuccess,
 	RevalidationResult,
-	VormaClientService,
 } from "./types.ts";
 
+/** Teardown function returned by `RendererAdapter.mountRoot`; may complete synchronously or asynchronously. */
+export type MountRootTeardown = () =>
+	| void
+	| Promise<void>
+	| Effect.Effect<void, unknown>;
+
+/** Commit confirmation returned by `RendererAdapter.awaitCommit`. */
+export type FrameCommitAck = void | Promise<void> | Effect.Effect<void>;
+
 /** What the core needs from a renderer adapter. */
-export type RendererBinding = {
-	/** Mounts the application's root with the renderer and returns the function that unmounts it. */
-	readonly mountRoot: (rootElement: HTMLElement) => () => void;
+export type RendererBinding<MountTarget = any> = {
+	/** Mounts the application's root with the renderer and returns the teardown function. */
+	readonly mountRoot: (target: MountTarget) => MountRootTeardown;
 	/**
-	 * Optional frame presentation bridge. Synchronous renderers can wrap
-	 * `apply`; asynchronous renderers (such as React or Effect UI) can
-	 * omit it and call `markFrameCommitted(revision)` after presenting.
+	 * Optional commit confirmation hook called right after `coreStateAtom`
+	 * updates. Returning `undefined` confirms synchronously; returning a
+	 * `Promise<void>` or `Effect.Effect<void>` holds departing output scopes
+	 * open until the renderer confirms presentation and unmount.
 	 */
-	readonly presentFrame?: (apply: () => void) => void;
-	/**
-	 * Declares whether the renderer notifies `markFrameCommitted(revision)`
-	 * asynchronously after `presentFrame` returns so departing output resources
-	 * remain open until unmount completes.
-	 */
-	readonly commitNotification?: "sync" | "async";
+	readonly awaitCommit?: (frame: CommittedFrame) => FrameCommitAck;
 };
 
 export type RendererOwnership =
 	| { readonly kind: "unmounted" }
 	| { readonly kind: "mounting" }
-	| { readonly kind: "mounted"; readonly unmountFn: () => void }
-	| { readonly kind: "closing"; readonly finishFn: () => void }
-	| { readonly kind: "closed" };
+	| { readonly kind: "mounted"; readonly unmountFn: MountRootTeardown }
+	| {
+			readonly kind: "closing";
+			readonly finishFn: () => Effect.Effect<void>;
+			readonly done: Deferred.Deferred<void>;
+	  }
+	| { readonly kind: "closed"; readonly done: Effect.Effect<void> };
 
 export type BootMetadata = {
 	readonly clientBuildId: string;
-	readonly devMode: boolean;
 };
 
 export type RevalidationExit = Exit.Exit<RevalidationResult, RevalidationError>;
@@ -119,38 +130,19 @@ export type NavIntent = {
 	readonly forceServerPreparation?: boolean | undefined;
 };
 
-export type EntryLocation = {
-	readonly position: HistoryPosition | undefined;
-	readonly navigationIndex: number | undefined;
-};
-
-export type DepartedEntryLocation = EntryLocation & {
-	readonly entryKey: string | undefined;
-};
-
-export type ArrivedEntryLocation = EntryLocation & {
-	readonly href: string;
-	readonly entryKey: string | undefined;
-};
-
-export type UnsettledTraversal = {
-	readonly departed: EntryLocation;
-	readonly arrived: ArrivedEntryLocation;
-};
-
 export type CandidateRole =
 	| { readonly kind: "push"; readonly source: "navigate" | "redirect" }
 	| { readonly kind: "replace"; readonly source: "navigate" | "redirect" }
 	| {
 			readonly kind: "traversal";
-			readonly departed: EntryLocation;
-			readonly arrived: ArrivedEntryLocation;
-			readonly restoreScroll: ScrollPosition | undefined;
+			readonly departed: HostHistoryEntry;
+			readonly arrived: HostHistoryEntry;
+			readonly restoreScroll: HostScrollPosition | undefined;
 	  }
 	| {
 			readonly kind: "redirected-traversal";
-			readonly departed: EntryLocation;
-			readonly arrived: ArrivedEntryLocation;
+			readonly departed: HostHistoryEntry;
+			readonly arrived: HostHistoryEntry;
 	  };
 
 type CandidateCompletion =
@@ -175,8 +167,8 @@ export type Candidate = {
 	role: CandidateRole;
 	intent: NavIntent;
 	readonly generation: number;
-	/** Preserves an uncommitted browser `popstate` traversal when a push or replace navigation supersedes it before commit. */
-	readonly unsettledTraversal: UnsettledTraversal | undefined;
+	/** Preserves an uncommitted host traversal when a push or replace navigation supersedes it before commit. */
+	readonly unsettledTraversal: HostUnsettledTraversal | undefined;
 	preparation: PreparationOwnership;
 	completion: CandidateCompletion;
 };
@@ -190,28 +182,13 @@ export type ActiveRevalidation = {
 	readonly historyState: unknown;
 };
 
+/** Platform-neutral core navigation slot state machine. */
 export type NavMachine =
 	| { readonly kind: "idle" }
 	| { readonly kind: "running"; readonly candidate: Candidate }
-	| {
-			readonly kind: "leaving-document";
-			readonly nav: PendingNav;
-			readonly unsettledTraversal: UnsettledTraversal;
-	  }
-	| {
-			readonly kind: "returning-history";
-			readonly departed: DepartedEntryLocation;
-			readonly phase: "initiating" | "awaiting-popstate";
-	  }
 	| { readonly kind: "disposed" };
 
-export type RetainedOutputs = {
-	readonly prepared: PreparedPage;
-	readonly expiresAt: number;
-};
-
 export type CachedQueryAnswer = {
-	readonly requestOptions: object;
 	readonly pattern: string;
 	readonly exit: Exit.Exit<QueryEndpointSuccess, QueryEndpointError>;
 	readonly settledAt: number;
@@ -230,11 +207,6 @@ export type SharedQueryFetch = {
 	readonly cancel: () => void;
 };
 
-export type PendingOutputRelease = {
-	readonly revision: number;
-	readonly release: () => void;
-};
-
 /** Mounted `createQueryAtom` handle registered on `ctx.activeQueries`. */
 export type ActiveQueryHandle = {
 	readonly getPattern: () => string | undefined;
@@ -243,8 +215,6 @@ export type ActiveQueryHandle = {
 };
 
 export type ClientCtx = {
-	/** The public Effect client service bound to this context. */
-	client: VormaClientService | undefined;
 	/**
 	 * Immediately starts a replace navigation triggered by a server redirect
 	 * and returns an Effect that awaits its outcome.
@@ -254,7 +224,8 @@ export type ClientCtx = {
 		readonly skipWorkIndicator: boolean;
 		readonly read: "shared" | "own";
 	}) => Effect.Effect<NavResult, NavError>;
-	readonly options: CoreOptions<any, any>;
+	readonly host: NavigationHost<any>;
+	readonly options: CoreOptions<any, any, any>;
 	readonly renderer: RendererBinding;
 	/** Effect v4 structured concurrency runtime owned by this client. */
 	readonly runtime: ClientRuntime;
@@ -265,22 +236,25 @@ export type ClientCtx = {
 	/** Long-lived keyed resources acquired via `ctx.retainResource`. */
 	readonly retainedResources: Map<string, KeyedResourceRecord>;
 	releaseFrameOutputs: () => void;
-	/** Outgoing frame outputs waiting for renderer post-commit notification before release. */
-	readonly pendingOutputReleases: Array<PendingOutputRelease>;
+	/** Highest frame revision confirmed as rendered by the active adapter. */
+	acknowledgedRevision: number;
+	/** Synchronous commit confirmation callbacks indexed by target frame revision. */
+	readonly frameCommitWaiters: Map<number, Set<() => void>>;
+	/** Departing output release closures still waiting for commit confirmation, drained on disposal after unmount. */
+	readonly unreleasedDepartingOutputs: Set<() => void>;
 	/** Per-application `AtomRegistry` holding `coreStateAtom`, projections, and app atoms. */
 	readonly registry: AtomRegistry.AtomRegistry;
 	/** Authoritative mirror of `coreStateAtom` readable even after `registry.dispose()`. */
 	coreState: CoreState;
-	/** True once `dispose()` begins tearing down the client and its `AtomRegistry`. */
-	disposed: boolean;
 	/** Unbounded PubSub backing `observeClientEvents()` streams. */
 	readonly eventsPubSub: PubSub.PubSub<ClientEvent>;
-	readonly eventListeners: Set<(event: ClientEvent) => void>;
 	/** Called whenever a navigation of any source starts so that URL synchronization can cancel a pending target. */
 	readonly navStartListeners: Set<(source: NavSource) => void>;
 	readonly loaders: ClientLoaderRegistry;
-	readonly retainedOutputs: ClientCache<RetainedOutputs>;
-	readonly prefetchEntries: Map<string, PrefetchEntry>;
+	/** Unified route cache storing in-flight prefetches, retained destinations, and per-layer freshness/SWR entries. */
+	readonly routeCache: RouteCacheStore;
+	/** Authorized immediate packs and bundled host registries for 0 ms immediate transitions. */
+	readonly immediatePacks: ImmediatePackRegistry;
 	readonly queryCache: ClientCache<CachedQueryAnswer>;
 	/** Per-endpoint cache invalidation epochs so late pre-invalidation responses never overwrite newer cache entries. */
 	readonly endpointCacheEpochs: Map<string, number>;
@@ -288,6 +262,8 @@ export type ClientCtx = {
 	readonly sharedQueryFetches: Map<string, SharedQueryFetch>;
 	/** Per-client application work tracker backed by `primitives-ts/async-work/activity-indicator`. */
 	readonly applicationActivity: ActivityTracker;
+	/** Debounce timer owned by `revalidation.ts`. */
+	readonly revalidationDebounce: ClientTimerHandle;
 	/** Per-client pointer modality. */
 	pointerModality: "touch" | "other";
 	/** Per-client deduplication of recorded revalidation exits. */
@@ -310,6 +286,8 @@ export type ClientCtx = {
 		| { readonly kind: "applied"; readonly revision: number };
 	navMachine: NavMachine;
 	activeRevalidation: ActiveRevalidation | undefined;
+	/** Background reconciliation active for the currently committed immediate frame, if any. */
+	activeImmediateReconciliation: ActiveImmediateReconciliation | undefined;
 	freshness: FreshnessFacts;
 	rendererOwnership: RendererOwnership;
 	/** Mounted `createQueryAtom` handles refreshed on revalidation or invalidation. */

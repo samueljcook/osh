@@ -149,15 +149,26 @@ pub struct Connection {
 	read_only: bool,
 }
 
+#[derive(Clone)]
+struct ResolvedDatabasePath {
+	parent: std::path::PathBuf,
+	file_name: std::ffi::OsString,
+}
+
+impl ResolvedDatabasePath {
+	fn full_path(&self) -> std::path::PathBuf {
+		self.parent.join(&self.file_name)
+	}
+}
+
 struct OpenConnection {
 	raw: rusqlite::Connection,
 	library_control: Arc<SqlAuthorization>,
 	#[cfg(feature = "sqlite-records")]
 	record_authorization: Arc<records::TableAuthorization>,
 	/// The database file path that SQLite opened, with a canonical parent dir.
-
 	#[cfg(all(feature = "sqlite-backup", any(unix, windows)))]
-	path: std::path::PathBuf,
+	path: ResolvedDatabasePath,
 }
 
 enum ConnectionOwnership {
@@ -190,44 +201,72 @@ impl Connection {
 		};
 		#[cfg(target_vendor = "apple")]
 		{
-			connection.pragma_update(None, "fullfsync", true)?;
-			let fullfsync: bool =
-				connection.pragma_query_value(None, "fullfsync", |row| row.get(0))?;
+			connection.pragma_update(None, crate::contract::SQLITE_PRAGMA_FULLFSYNC, true)?;
+			let fullfsync: bool = connection.pragma_query_value(
+				None,
+				crate::contract::SQLITE_PRAGMA_FULLFSYNC,
+				|row| row.get(0),
+			)?;
 			if !fullfsync {
 				return Err(OpenError::SettingRejected {
-					setting: "fullfsync",
+					setting: crate::contract::SQLITE_PRAGMA_FULLFSYNC,
 				});
 			}
 		}
-		connection.pragma_update(None, "synchronous", synchronization)?;
+		connection.pragma_update(
+			None,
+			crate::contract::SQLITE_PRAGMA_SYNCHRONOUS,
+			synchronization,
+		)?;
 		if let Some(requested) = options.auto_vacuum {
-			connection.pragma_update(None, "auto_vacuum", requested.as_sqlite_value())?;
+			connection.pragma_update(
+				None,
+				crate::contract::SQLITE_PRAGMA_AUTO_VACUUM,
+				requested.as_sqlite_value(),
+			)?;
 			let actual = maintenance::read_auto_vacuum_mode(&connection)?;
 			if actual != requested {
 				return Err(OpenError::AutoVacuumChangeRequiresRewrite { requested, actual });
 			}
 		}
-		connection.pragma_update(None, "journal_mode", journal_mode)?;
-		connection.pragma_update(None, "foreign_keys", options.foreign_keys)?;
-		let actual_journal: String =
-			connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
-		let actual_synchronization: i32 =
-			connection.pragma_query_value(None, "synchronous", |row| row.get(0))?;
-		let actual_foreign_keys: bool =
-			connection.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+		connection.pragma_update(
+			None,
+			crate::contract::SQLITE_PRAGMA_JOURNAL_MODE,
+			journal_mode,
+		)?;
+		connection.pragma_update(
+			None,
+			crate::contract::SQLITE_PRAGMA_FOREIGN_KEYS,
+			options.foreign_keys,
+		)?;
+		let actual_journal: String = connection.pragma_query_value(
+			None,
+			crate::contract::SQLITE_PRAGMA_JOURNAL_MODE,
+			|row| row.get(0),
+		)?;
+		let actual_synchronization: i32 = connection.pragma_query_value(
+			None,
+			crate::contract::SQLITE_PRAGMA_SYNCHRONOUS,
+			|row| row.get(0),
+		)?;
+		let actual_foreign_keys: bool = connection.pragma_query_value(
+			None,
+			crate::contract::SQLITE_PRAGMA_FOREIGN_KEYS,
+			|row| row.get(0),
+		)?;
 		if actual_journal != journal_mode {
 			return Err(OpenError::SettingRejected {
-				setting: "journal_mode",
+				setting: crate::contract::SQLITE_PRAGMA_JOURNAL_MODE,
 			});
 		}
 		if actual_synchronization != synchronization {
 			return Err(OpenError::SettingRejected {
-				setting: "synchronous",
+				setting: crate::contract::SQLITE_PRAGMA_SYNCHRONOUS,
 			});
 		}
 		if actual_foreign_keys != options.foreign_keys {
 			return Err(OpenError::SettingRejected {
-				setting: "foreign_keys",
+				setting: crate::contract::SQLITE_PRAGMA_FOREIGN_KEYS,
 			});
 		}
 		Self::with_transaction_control(connection, path, false)
@@ -271,7 +310,7 @@ impl Connection {
 
 	fn with_transaction_control(
 		mut connection: rusqlite::Connection,
-		path: std::path::PathBuf,
+		path: ResolvedDatabasePath,
 		read_only: bool,
 	) -> Result<Self, OpenError> {
 		#[cfg(not(all(feature = "sqlite-backup", any(unix, windows))))]
@@ -292,7 +331,8 @@ impl Connection {
 				// constraints through this read-only pragma. Its argument selects
 				// a table or result bound; it never changes connection settings.
 				AuthAction::Pragma { pragma_name, .. }
-					if pragma_name.eq_ignore_ascii_case("quick_check") =>
+					if pragma_name
+						.eq_ignore_ascii_case(crate::contract::SQLITE_PRAGMA_QUICK_CHECK) =>
 				{
 					Authorization::Allow
 				}
@@ -387,7 +427,7 @@ impl Connection {
 		#[cfg(feature = "sqlite-records")]
 		open.record_authorization.reset();
 		let begin = self.with_library_control(|connection| {
-			connection.pragma_update(None, "query_only", !writable)?;
+			connection.pragma_update(None, crate::contract::SQLITE_PRAGMA_QUERY_ONLY, !writable)?;
 			connection.execute_batch(if writable {
 				crate::contract::SQLITE_SQL_BEGIN_IMMEDIATE
 			} else {
@@ -512,7 +552,7 @@ fn open_database(
 	path: &Path,
 	flags: OpenFlags,
 	busy_timeout: Duration,
-) -> Result<(rusqlite::Connection, std::path::PathBuf), OpenError> {
+) -> Result<(rusqlite::Connection, ResolvedDatabasePath), OpenError> {
 	if path.as_os_str().is_empty() || path == Path::new(crate::contract::SQLITE_IN_MEMORY_PATH) {
 		return Err(OpenError::NonPersistentPath);
 	}
@@ -520,16 +560,16 @@ fn open_database(
 		return Err(OpenError::BusyTimeoutTooLong);
 	}
 	// An absolute filesystem path cannot be interpreted as a SQLite file: URI.
-	let path = resolve_database_path(path).map_err(OpenError::Path)?;
+	let resolved = resolve_database_path(path).map_err(OpenError::Path)?;
 	let connection = rusqlite::Connection::open_with_flags(
-		&path,
+		resolved.full_path(),
 		flags | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
 	)?;
 	connection.busy_timeout(busy_timeout)?;
-	Ok((connection, path))
+	Ok((connection, resolved))
 }
 
-fn resolve_database_path(path: &Path) -> std::io::Result<std::path::PathBuf> {
+fn resolve_database_path(path: &Path) -> std::io::Result<ResolvedDatabasePath> {
 	let path = std::path::absolute(path)?;
 	let parent = path.parent().ok_or_else(|| {
 		std::io::Error::new(
@@ -546,7 +586,10 @@ fn resolve_database_path(path: &Path) -> std::io::Result<std::path::PathBuf> {
 	// SQLite's NOFOLLOW rejects symlinks in every component. Resolve only the
 	// parent so ordinary paths such as macOS /var work while the final filename
 	// remains subject to SQLite's symlink rejection.
-	Ok(parent.canonicalize()?.join(name))
+	Ok(ResolvedDatabasePath {
+		parent: parent.canonicalize()?,
+		file_name: name.to_os_string(),
+	})
 }
 
 #[derive(Clone, Copy)]

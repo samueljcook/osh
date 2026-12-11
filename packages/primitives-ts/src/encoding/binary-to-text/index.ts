@@ -160,7 +160,12 @@ export function decodeBytes(
 		output.fill(0);
 		return Result.fail(result.failure);
 	}
-	return Result.succeed(output.subarray(0, result.success));
+	if (result.success === output.length) {
+		return Result.succeed(output);
+	}
+	const exact = output.slice(0, result.success);
+	output.fill(0);
+	return Result.succeed(exact);
 }
 
 /**

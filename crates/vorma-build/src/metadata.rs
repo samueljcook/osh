@@ -6,10 +6,9 @@ use std::path::Path;
 use primitives_rs::fs::WriteMode;
 use serde::Serialize;
 
-use crate::config::BuildMode;
 use crate::contract::{
 	BUILD_METADATA_FORMAT_VERSION, BuildMetadataDocument, ClientModuleMetadata, DevCspMetadata,
-	RuntimeMode, is_valid_published_file_name,
+	ImmediatePackMetadata, RuntimeMode, is_valid_published_file_name,
 };
 use crate::declaration_contract::DeclarationContractFile;
 use crate::error::BuildError;
@@ -48,6 +47,8 @@ struct BuildIdInput<'a> {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	dev: Option<&'a DevMetadataExtras>,
 	files: &'a [(&'a str, &'a str)],
+	#[serde(skip_serializing_if = "BTreeMap::is_empty")]
+	immediate_packs: &'a BTreeMap<String, ImmediatePackMetadata>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	not_found_view: Option<&'a ClientModuleMetadata>,
 	runtime_mode: RuntimeMode,
@@ -57,7 +58,7 @@ struct BuildIdInput<'a> {
 
 /// Inputs for [`assemble_metadata`].
 pub(crate) struct AssembleMetadataInput<'a> {
-	pub(crate) mode: BuildMode,
+	pub(crate) mode: RuntimeMode,
 	pub(crate) serve_url_path_prefix: &'a str,
 	pub(crate) contract: &'a DeclarationContractFile,
 	pub(crate) public_assets: &'a StaticPublicAssetProjection,
@@ -66,6 +67,7 @@ pub(crate) struct AssembleMetadataInput<'a> {
 	pub(crate) client_entry: ClientModuleMetadata,
 	pub(crate) client_views: BTreeMap<String, ClientModuleMetadata>,
 	pub(crate) not_found_view: Option<ClientModuleMetadata>,
+	pub(crate) immediate_packs: BTreeMap<String, ImmediatePackMetadata>,
 	pub(crate) dev_extras: DevMetadataExtras,
 }
 
@@ -84,6 +86,7 @@ pub(crate) fn assemble_metadata(
 		client_entry,
 		client_views,
 		not_found_view,
+		immediate_packs,
 		dev_extras,
 	} = input;
 	let mut files_by_name: BTreeMap<String, PublishedOutputFile> = BTreeMap::new();
@@ -119,10 +122,7 @@ pub(crate) fn assemble_metadata(
 		files_by_name.insert(output.file_name.clone(), output);
 	}
 
-	let runtime_mode = match mode {
-		BuildMode::Prod => RuntimeMode::Prod,
-		BuildMode::Dev => RuntimeMode::Dev,
-	};
+	let runtime_mode = mode;
 
 	let file_fingerprints: Vec<(&str, &str)> = files_by_name
 		.values()
@@ -135,8 +135,9 @@ pub(crate) fn assemble_metadata(
 		critical_css: &critical_css,
 		declarations_hash: &contract.declarations_hash,
 		// Each live dev runner has its own event listener and injects that origin into its document.
-		dev: (mode == BuildMode::Dev).then_some(&dev_extras),
+		dev: (mode == RuntimeMode::Dev).then_some(&dev_extras),
 		files: &file_fingerprints,
+		immediate_packs: &immediate_packs,
 		not_found_view: not_found_view.as_ref(),
 		runtime_mode,
 		serve_prefix: serve_url_path_prefix,
@@ -162,6 +163,7 @@ pub(crate) fn assemble_metadata(
 		client_entry,
 		client_views,
 		not_found_view,
+		immediate_packs,
 	})
 }
 
@@ -186,14 +188,15 @@ pub(crate) fn compute_css_link_replacements(
 	if before.client_entry.import_url != after.client_entry.import_url
 		|| before.client_entry.dep_urls != after.client_entry.dep_urls
 		|| before.client_views.len() != after.client_views.len()
+		|| before.immediate_packs.len() != after.immediate_packs.len()
 	{
 		return None;
 	}
-	let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
+	let mut replacements: BTreeMap<String, String> = BTreeMap::new();
 	if !collect_css_url_diff(
 		&before.client_entry.css_bundle_urls,
 		&after.client_entry.css_bundle_urls,
-		&mut pairs,
+		&mut replacements,
 	) {
 		return None;
 	}
@@ -205,7 +208,7 @@ pub(crate) fn compute_css_link_replacements(
 		if !collect_css_url_diff(
 			&old_mod.css_bundle_urls,
 			&new_mod.css_bundle_urls,
-			&mut pairs,
+			&mut replacements,
 		) {
 			return None;
 		}
@@ -219,27 +222,55 @@ pub(crate) fn compute_css_link_replacements(
 			if !collect_css_url_diff(
 				&old_mod.css_bundle_urls,
 				&new_mod.css_bundle_urls,
-				&mut pairs,
+				&mut replacements,
 			) {
 				return None;
 			}
 		}
 		(Some(_), None) | (None, Some(_)) => return None,
 	}
-	Some(pairs.into_iter().collect())
+	for (pack_id, old_pack) in &before.immediate_packs {
+		let new_pack = after.immediate_packs.get(pack_id)?;
+		if old_pack.import_url != new_pack.import_url
+			|| old_pack.dep_urls != new_pack.dep_urls
+			|| old_pack.shell_pattern != new_pack.shell_pattern
+			|| old_pack.visibility_scopes != new_pack.visibility_scopes
+			|| old_pack.routes != new_pack.routes
+			|| old_pack.shadow_patterns != new_pack.shadow_patterns
+		{
+			return None;
+		}
+		if !collect_css_url_diff(
+			&old_pack.css_bundle_urls,
+			&new_pack.css_bundle_urls,
+			&mut replacements,
+		) {
+			return None;
+		}
+	}
+	Some(
+		replacements
+			.into_iter()
+			.filter(|(old_url, new_url)| old_url != new_url)
+			.collect(),
+	)
 }
 
 fn collect_css_url_diff(
 	before: &[String],
 	after: &[String],
-	out: &mut BTreeSet<(String, String)>,
+	out: &mut BTreeMap<String, String>,
 ) -> bool {
 	if before.len() != after.len() {
 		return false;
 	}
 	for (old_url, new_url) in before.iter().zip(after.iter()) {
-		if old_url != new_url {
-			out.insert((old_url.clone(), new_url.clone()));
+		match out.get(old_url) {
+			Some(existing) if existing != new_url => return false,
+			Some(_) => {}
+			None => {
+				out.insert(old_url.clone(), new_url.clone());
+			}
 		}
 	}
 	true

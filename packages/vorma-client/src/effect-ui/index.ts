@@ -7,11 +7,11 @@
  * Applications must declare `effect` 4.2 or later.
  */
 
-import {
-	brandRendererNeutralView,
-	type ChildErrorProps,
-	type ClientLoaderFn,
-	type NotFoundClientLoaderFn,
+import { brandRendererNeutralView } from "../adapter/index.ts";
+import type {
+	ChildErrorProps,
+	ClientLoaderFn,
+	NotFoundClientLoaderFn,
 } from "../adapter/index.ts";
 import type { ViewPattern } from "../engine/public-client.ts";
 import { PATTERN_PROTOCOL } from "../protocol/contract.ts";
@@ -31,32 +31,31 @@ import {
 	navigateCommand,
 	prefetchCommand,
 	revalidateCommand,
-	type VormaCommandServices,
 } from "./commands.ts";
+import type { VormaCommandServices } from "./commands.ts";
 import { Link } from "./link.ts";
-import {
-	createVormaClient,
-	type VormaClientOptions,
-	type VormaProvidedServices,
-} from "./runtime.ts";
+import { createVormaClient } from "./runtime.ts";
+import type { VormaClientOptions, VormaProvidedServices } from "./runtime.ts";
 import {
 	childErrorPropsSchema,
 	defaultErrorPropsSchema,
 	notFoundViewPropsSchema,
 	viewPropsSchema,
-	type DefaultErrorProps,
-	type DefaultLinkProps,
-	type EffectUiErrorComponent,
-	type EffectUiViewComponent,
-	type LinkDefaultHtmlProps,
-	type LinkProps,
-	type NotFoundViewDef,
-	type NotFoundViewOptions,
-	type NotFoundViewProps,
-	type OutletSlotName,
-	type ViewDef,
-	type ViewOptions,
-	type ViewProps,
+} from "./schemas.ts";
+import type {
+	DefaultErrorProps,
+	DefaultLinkProps,
+	EffectUiErrorComponent,
+	EffectUiViewComponent,
+	LinkDefaultHtmlProps,
+	LinkProps,
+	NotFoundViewDef,
+	NotFoundViewOptions,
+	NotFoundViewProps,
+	OutletSlotName,
+	ViewDef,
+	ViewOptions,
+	ViewProps,
 } from "./schemas.ts";
 import {
 	VormaBuildSkew,
@@ -68,14 +67,14 @@ import {
 	VormaRevalidationState,
 	VormaWorkIndicatorActive,
 	VormaWorkState,
-	type LinkStateSelection,
 } from "./services.ts";
+import type { LinkStateSelection } from "./services.ts";
 import {
 	clientEventsSubscription,
 	clientStateSubscription,
 	urlSyncSubscription,
-	type UrlSyncSubscriptionOptions,
 } from "./subscriptions.ts";
+import type { UrlSyncSubscriptionOptions } from "./subscriptions.ts";
 
 export {
 	Link,
@@ -135,12 +134,24 @@ export type {
 	VormaProvidedServices,
 };
 
-/** Defines the Effect UI view for one route pattern. */
+/**
+ * Defines the Effect UI view for one route pattern.
+ *
+ * Pair this with `viewPropsSchema(pattern, clientLoader)` on the component so
+ * that generated types shape `props.serverOutput` and `props.clientOutput`
+ * automatically from the Rust route declaration: ready values on default
+ * `"blocking"` routes, `LayerDataState` (`pending`, `ready` with
+ * `revalidating`, or `error` with `retryFn`) on `.immediate()` routes, and
+ * `undefined` on client-only routes or views without a `clientLoader`. Every
+ * mounted view also receives `props.scope` and `props.retainResource`. Use
+ * `staleTimeMillis` and `retainTimeMillis` to control fresh reuse and
+ * immediate-route stale-while-revalidate retention.
+ */
 export function createView<const Pattern extends ViewPattern, ClientOutput>(
 	def: ViewOptions<Pattern> & {
 		readonly clientLoader: ClientLoaderFn<Pattern, ClientOutput>;
 		readonly component?: EffectUiViewComponent<
-			ViewProps<Pattern, ClientOutput>
+			ViewProps<Pattern, ClientOutput, true>
 		>;
 	},
 ): ViewDef<Pattern, ClientOutput>;
@@ -148,7 +159,7 @@ export function createView<const Pattern extends ViewPattern>(
 	def: ViewOptions<Pattern> & {
 		readonly clientLoader?: never;
 		readonly component?: EffectUiViewComponent<
-			ViewProps<Pattern, undefined>
+			ViewProps<Pattern, undefined, false>
 		>;
 	},
 ): ViewDef<Pattern, undefined>;

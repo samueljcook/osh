@@ -50,12 +50,19 @@ impl ContainerAttrs {
 		for attr in attrs.iter().filter(|attr| attr.path().is_ident(ATTR_SERDE)) {
 			attr.parse_nested_meta(|meta| {
 				if meta.path.is_ident(SERDE_RENAME_ALL) {
-					out.rename_all.merge(parse_rename_all(&meta)?, &meta.path)?;
+					out.rename_all.merge(
+						parse_rename_all(&meta)?,
+						"serde rename_all rule",
+						&meta.path,
+					)?;
 					return Ok(());
 				}
 				if meta.path.is_ident(SERDE_RENAME_ALL_FIELDS) {
-					out.rename_all_fields
-						.merge(parse_rename_all(&meta)?, &meta.path)?;
+					out.rename_all_fields.merge(
+						parse_rename_all(&meta)?,
+						"serde rename_all rule",
+						&meta.path,
+					)?;
 					out.rename_all_fields_span = Some(meta.path.span());
 					return Ok(());
 				}
@@ -67,7 +74,11 @@ impl ContainerAttrs {
 					return Ok(());
 				}
 				if meta.path.is_ident(SERDE_RENAME) {
-					container_rename.merge(parse_phase_names(&meta)?, &meta.path)?;
+					container_rename.merge(
+						parse_phase_names(&meta)?,
+						"serde attribute `rename`",
+						&meta.path,
+					)?;
 					return Ok(());
 				}
 				if meta.path.is_ident(SERDE_DEFAULT) {
@@ -249,7 +260,11 @@ impl FieldAttrs {
 		for attr in attrs.iter().filter(|attr| attr.path().is_ident(ATTR_SERDE)) {
 			attr.parse_nested_meta(|meta| {
 				if meta.path.is_ident(SERDE_RENAME) {
-					out.rename.merge(parse_phase_names(&meta)?, &meta.path)?;
+					out.rename.merge(
+						parse_phase_names(&meta)?,
+						"serde attribute `rename`",
+						&meta.path,
+					)?;
 					return Ok(());
 				}
 				if out.skips.parse(&meta)? {
@@ -314,11 +329,19 @@ impl VariantAttrs {
 		for attr in attrs.iter().filter(|attr| attr.path().is_ident(ATTR_SERDE)) {
 			attr.parse_nested_meta(|meta| {
 				if meta.path.is_ident(SERDE_RENAME) {
-					out.rename.merge(parse_phase_names(&meta)?, &meta.path)?;
+					out.rename.merge(
+						parse_phase_names(&meta)?,
+						"serde attribute `rename`",
+						&meta.path,
+					)?;
 					return Ok(());
 				}
 				if meta.path.is_ident(SERDE_RENAME_ALL) {
-					out.rename_all.merge(parse_rename_all(&meta)?, &meta.path)?;
+					out.rename_all.merge(
+						parse_rename_all(&meta)?,
+						"serde rename_all rule",
+						&meta.path,
+					)?;
 					return Ok(());
 				}
 				if out.skips.parse(&meta)? {
@@ -387,21 +410,34 @@ impl Skips {
 	}
 }
 
-/// The names from `#[serde(rename = "...")]` or
-/// `#[serde(rename(serialize = "...", deserialize = "..."))]`.
-#[derive(Default)]
-pub(crate) struct PhaseNames {
-	pub(crate) serialize: Option<String>,
-	pub(crate) deserialize: Option<String>,
+/// Values configured independently for the serialize and deserialize phases.
+#[derive(Clone, Copy)]
+pub(crate) struct PhasePair<T> {
+	pub(crate) serialize: Option<T>,
+	pub(crate) deserialize: Option<T>,
 }
 
-impl PhaseNames {
-	fn merge(&mut self, other: Self, spanned: &impl quote::ToTokens) -> syn::Result<()> {
+impl<T> Default for PhasePair<T> {
+	fn default() -> Self {
+		Self {
+			serialize: None,
+			deserialize: None,
+		}
+	}
+}
+
+impl<T> PhasePair<T> {
+	fn merge(
+		&mut self,
+		other: Self,
+		kind: &str,
+		spanned: &impl quote::ToTokens,
+	) -> syn::Result<()> {
 		if let Some(serialize) = other.serialize {
 			if self.serialize.is_some() {
 				return Err(syn::Error::new_spanned(
 					spanned,
-					"duplicate serde attribute `rename` for serialize",
+					format!("duplicate {kind} for serialize"),
 				));
 			}
 			self.serialize = Some(serialize);
@@ -410,7 +446,7 @@ impl PhaseNames {
 			if self.deserialize.is_some() {
 				return Err(syn::Error::new_spanned(
 					spanned,
-					"duplicate serde attribute `rename` for deserialize",
+					format!("duplicate {kind} for deserialize"),
 				));
 			}
 			self.deserialize = Some(deserialize);
@@ -418,6 +454,27 @@ impl PhaseNames {
 		Ok(())
 	}
 
+	pub(crate) fn for_phase(self, phase: Phase) -> Option<T> {
+		match phase {
+			Phase::Serialize => self.serialize,
+			Phase::Deserialize => self.deserialize,
+		}
+	}
+
+	/// Returns these values, with each unset phase taking its value from `fallback`.
+	pub(crate) fn or(self, fallback: Self) -> Self {
+		Self {
+			serialize: self.serialize.or(fallback.serialize),
+			deserialize: self.deserialize.or(fallback.deserialize),
+		}
+	}
+}
+
+/// The names from `#[serde(rename = "...")]` or
+/// `#[serde(rename(serialize = "...", deserialize = "..."))]`.
+pub(crate) type PhaseNames = PhasePair<String>;
+
+impl PhaseNames {
 	/// Returns the name for `phase`: the explicit name, or `rust_name` with
 	/// `rule` applied by `apply`.
 	pub(crate) fn resolve(
@@ -448,51 +505,7 @@ fn parse_phase_names(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<Phase
 /// The rules from `#[serde(rename_all = "...")]` or
 /// `#[serde(rename_all(serialize = "...", deserialize = "..."))]`, and the
 /// same forms of `rename_all_fields`.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct PhaseRenameRules {
-	serialize: Option<RenameRule>,
-	deserialize: Option<RenameRule>,
-}
-
-impl PhaseRenameRules {
-	fn merge(&mut self, other: Self, spanned: &impl quote::ToTokens) -> syn::Result<()> {
-		if let Some(serialize) = other.serialize {
-			if self.serialize.is_some() {
-				return Err(syn::Error::new_spanned(
-					spanned,
-					"duplicate serde rename_all rule for serialize",
-				));
-			}
-			self.serialize = Some(serialize);
-		}
-		if let Some(deserialize) = other.deserialize {
-			if self.deserialize.is_some() {
-				return Err(syn::Error::new_spanned(
-					spanned,
-					"duplicate serde rename_all rule for deserialize",
-				));
-			}
-			self.deserialize = Some(deserialize);
-		}
-		Ok(())
-	}
-
-	pub(crate) fn for_phase(self, phase: Phase) -> Option<RenameRule> {
-		match phase {
-			Phase::Serialize => self.serialize,
-			Phase::Deserialize => self.deserialize,
-		}
-	}
-
-	/// Returns these rules, with each phase that has no rule taking the rule
-	/// from `fallback`.
-	pub(crate) fn or(self, fallback: Self) -> Self {
-		Self {
-			serialize: self.serialize.or(fallback.serialize),
-			deserialize: self.deserialize.or(fallback.deserialize),
-		}
-	}
-}
+pub(crate) type PhaseRenameRules = PhasePair<RenameRule>;
 
 fn parse_rename_all(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<PhaseRenameRules> {
 	let (serialize, deserialize) = parse_phase_values(meta)?;

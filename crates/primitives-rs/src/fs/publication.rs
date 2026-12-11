@@ -55,7 +55,7 @@ impl Dir {
 			&& permissions_match(&metadata, options.permissions)
 			&& let Some(mut file) = open_existing_for_if_changed(&parent, name, options.durability)?
 			&& file_contents_match(&mut file, bytes)?
-			&& path_matches_open_file(&parent, name, &file)?
+			&& path_matches_open_file(&parent, name, &file, options.permissions)?
 		{
 			if options.durability != Durability::None {
 				file.sync_all()?;
@@ -140,25 +140,25 @@ impl Dir {
 		let mut temporary = TemporaryFile::create(&parent, policy.permissions)?;
 		copy_bounded(
 			reader,
-			temporary.file_mut(),
+			&mut temporary.file,
 			options.max_size,
 			operation.as_mut(),
 		)?;
 		check_cancellation(operation.as_ref())?;
 		if policy.mode == WriteMode::IfChanged
 			&& let Some(metadata) = inspect_destination(&parent, name)?
-			&& metadata.len() == temporary.file_mut().metadata()?.len()
+			&& metadata.len() == temporary.file.metadata()?.len()
 			&& permissions_match(&metadata, policy.permissions)
 			&& let Some(mut existing) =
 				open_existing_for_if_changed(&parent, name, policy.durability)?
 		{
-			temporary.file_mut().rewind()?;
+			temporary.file.rewind()?;
 			if stream_contents_match(
-				temporary.file_mut(),
+				&mut temporary.file,
 				&mut existing,
 				metadata.len(),
 				operation.as_ref(),
-			)? && path_matches_open_file(&parent, name, &existing)?
+			)? && path_matches_open_file(&parent, name, &existing, policy.permissions)?
 			{
 				check_cancellation(operation.as_ref())?;
 				if policy.durability != Durability::None {
@@ -233,9 +233,13 @@ impl Dir {
 					source_metadata.len(),
 					None,
 				)?
-				&& path_matches_open_file(&parent, name, &destination_file)?
-				&& path_matches_open_file(&source_parent, source_name, &file)?
-			{
+				&& path_matches_open_file(&parent, name, &destination_file, options.permissions)?
+				&& path_matches_open_file(
+					&source_parent,
+					source_name,
+					&file,
+					Permissions::PlatformDefault,
+				)? {
 				if options.durability != Durability::None {
 					destination_file.sync_all()?;
 				}
@@ -249,7 +253,7 @@ impl Dir {
 		if options.durability != Durability::None {
 			file.sync_all()?;
 		}
-		if !path_matches_open_file(&source_parent, source_name, &file)? {
+		if !path_matches_open_file(&source_parent, source_name, &file, options.permissions)? {
 			return Err(super::invalid_entry().into());
 		}
 		drop(file);
@@ -288,7 +292,7 @@ impl Dir {
 				open_existing_for_if_changed(parent, name, options.durability)?
 		{
 			if stream_contents_match(&mut existing, source, source_size, None)?
-				&& path_matches_open_file(parent, name, &existing)?
+				&& path_matches_open_file(parent, name, &existing, options.permissions)?
 			{
 				if options.durability != Durability::None {
 					existing.sync_all()?;
@@ -340,7 +344,7 @@ fn publish_file(
 	write_fn: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> Result<WriteOutcome, WriteError> {
 	let mut temporary = TemporaryFile::create(parent, options.permissions)?;
-	write_fn(temporary.file_mut())?;
+	write_fn(&mut temporary.file)?;
 	temporary.publish(name, options, None)
 }
 
@@ -418,12 +422,20 @@ fn inspect_destination(parent: &CapDir, name: &OsStr) -> io::Result<Option<cap_s
 	}
 }
 
-fn path_matches_open_file(parent: &CapDir, name: &OsStr, file: &File) -> io::Result<bool> {
+fn path_matches_open_file(
+	parent: &CapDir,
+	name: &OsStr,
+	file: &File,
+	permissions: Permissions,
+) -> io::Result<bool> {
 	let Some(current) = inspect_destination(parent, name)? else {
 		return Ok(false);
 	};
 	let opened = file.metadata()?;
-	Ok(current.dev() == opened.dev() && current.ino() == opened.ino() && opened.nlink() == 1)
+	Ok(current.dev() == opened.dev()
+		&& current.ino() == opened.ino()
+		&& opened.nlink() == 1
+		&& permissions_match(&opened, permissions))
 }
 
 fn permissions_match(metadata: &cap_std::fs::Metadata, permissions: Permissions) -> bool {
@@ -479,20 +491,36 @@ fn file_contents_match(file: &mut File, expected: &[u8]) -> io::Result<bool> {
 }
 
 struct TemporaryFile<'a> {
-	parent: &'a CapDir,
-	state: TemporaryState,
+	// Close the handle before the staged name is removed, including on Windows.
+	file: File,
+	entry: StagedEntry<'a>,
+	platform_default_permissions: Option<cap_std::fs::Permissions>,
 }
 
-enum TemporaryState {
-	Open {
-		file: File,
-		name: OsString,
-		platform_default_permissions: Option<cap_std::fs::Permissions>,
-	},
-	ClosedUnpublished {
-		name: OsString,
-	},
-	Published,
+struct StagedEntry<'a> {
+	parent: &'a CapDir,
+	name: OsString,
+	remove_on_drop: bool,
+}
+
+impl StagedEntry<'_> {
+	fn rename_into(mut self, destination: &OsStr, mode: WriteMode) -> io::Result<()> {
+		if mode == WriteMode::CreateNew {
+			rename_file_no_replace(self.parent, &self.name, self.parent, destination)?;
+		} else {
+			self.parent.rename(&self.name, self.parent, destination)?;
+		}
+		self.remove_on_drop = false;
+		Ok(())
+	}
+}
+
+impl Drop for StagedEntry<'_> {
+	fn drop(&mut self) {
+		if self.remove_on_drop {
+			let _ = self.parent.remove_file(&self.name);
+		}
+	}
 }
 
 #[cfg(unix)]
@@ -502,8 +530,8 @@ fn probe_platform_default_permissions(parent: &CapDir) -> io::Result<cap_std::fs
 	// chmod would not revoke a descriptor opened before a mode restriction.
 	let mut options = OpenOptions::new();
 	options.create_new(true).read(true).write(true);
-	let mut probe = TemporaryFile::create_with_options(parent, &options, None)?;
-	Ok(probe.file_mut().metadata()?.permissions())
+	let probe = TemporaryFile::create_with_options(parent, &options, None)?;
+	Ok(probe.file.metadata()?.permissions())
 }
 
 #[cfg(all(feature = "sqlite-backup", unix))]
@@ -513,15 +541,6 @@ pub(crate) fn probe_platform_default_mode(parent: &CapDir) -> io::Result<u32> {
 }
 
 impl<'a> TemporaryFile<'a> {
-	fn file_mut(&mut self) -> &mut File {
-		match &mut self.state {
-			TemporaryState::Open { file, .. } => file,
-			TemporaryState::ClosedUnpublished { .. } | TemporaryState::Published => {
-				unreachable!("temporary file is open until publication")
-			}
-		}
-	}
-
 	fn create(parent: &'a CapDir, permissions: Permissions) -> io::Result<Self> {
 		#[cfg(not(unix))]
 		let _ = permissions;
@@ -561,12 +580,13 @@ impl<'a> TemporaryFile<'a> {
 			match parent.open_with(&name, options) {
 				Ok(file) => {
 					return Ok(Self {
-						parent,
-						state: TemporaryState::Open {
-							file,
+						file,
+						entry: StagedEntry {
+							parent,
 							name,
-							platform_default_permissions,
+							remove_on_drop: true,
 						},
+						platform_default_permissions,
 					});
 				}
 				Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -580,82 +600,38 @@ impl<'a> TemporaryFile<'a> {
 	}
 
 	fn publish(
-		mut self,
+		self,
 		destination: &OsStr,
 		options: WriteOptions,
 		operation: Option<IoOperation<'_>>,
 	) -> Result<WriteOutcome, WriteError> {
 		check_cancellation(operation.as_ref())?;
-		let parent = self.parent;
-		let (file, staged_name, platform_default_permissions) = match &mut self.state {
-			TemporaryState::Open {
-				file,
-				name,
-				platform_default_permissions,
-			} => (file, name.as_os_str(), platform_default_permissions),
-			TemporaryState::ClosedUnpublished { .. } | TemporaryState::Published => {
-				unreachable!("temporary file is open before publication")
-			}
-		};
-		if let Some(permissions) = platform_default_permissions.take() {
-			file.set_permissions(permissions)?;
+		let parent = self.entry.parent;
+		if let Some(permissions) = self.platform_default_permissions {
+			self.file.set_permissions(permissions)?;
 		}
-		apply_cap_permissions(file, options.permissions)?;
+		apply_cap_permissions(&self.file, options.permissions)?;
 		check_cancellation(operation.as_ref())?;
 		if options.durability != Durability::None {
-			file.sync_all()?;
+			self.file.sync_all()?;
 		}
 		// Recheck names after writing so an observed link or special file cannot
 		// be treated as an ordinary replacement destination.
 		if options.mode != WriteMode::CreateNew {
 			inspect_destination(parent, destination)?;
 		}
-		if !path_matches_open_file(parent, staged_name, file)? {
+		if !path_matches_open_file(parent, &self.entry.name, &self.file, options.permissions)? {
 			return Err(super::invalid_entry().into());
 		}
 		if let Some(operation) = operation {
 			operation.finish_cancellable_work()?;
 		}
-		// Close the handle before rename so Windows does not reject renaming an open file,
-		// while retaining the staged name for cleanup if rename fails.
-		let staged_name = match std::mem::replace(&mut self.state, TemporaryState::Published) {
-			TemporaryState::Open { file, name, .. } => {
-				drop(file);
-				name
-			}
-			TemporaryState::ClosedUnpublished { .. } | TemporaryState::Published => {
-				unreachable!("temporary file was open immediately before closing")
-			}
-		};
-		self.state = TemporaryState::ClosedUnpublished { name: staged_name };
-		let TemporaryState::ClosedUnpublished { name: staged_name } = &self.state else {
-			unreachable!("temporary file state was just set to ClosedUnpublished")
-		};
-		if options.mode == WriteMode::CreateNew {
-			rename_file_no_replace(parent, staged_name, parent, destination)?;
-		} else {
-			parent.rename(staged_name, parent, destination)?;
-		}
-		self.state = TemporaryState::Published;
+		drop(self.file);
+		self.entry.rename_into(destination, options.mode)?;
 		if options.durability == Durability::FileAndDir {
 			sync_dir(parent).map_err(WriteError::PublishedButNotDurable)?;
 		}
 		Ok(WriteOutcome::Published)
-	}
-}
-
-impl Drop for TemporaryFile<'_> {
-	fn drop(&mut self) {
-		match std::mem::replace(&mut self.state, TemporaryState::Published) {
-			TemporaryState::Open { file, name, .. } => {
-				drop(file);
-				let _ = self.parent.remove_file(&name);
-			}
-			TemporaryState::ClosedUnpublished { name } => {
-				let _ = self.parent.remove_file(&name);
-			}
-			TemporaryState::Published => {}
-		}
 	}
 }
 

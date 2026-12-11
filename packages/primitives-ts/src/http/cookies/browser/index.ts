@@ -14,10 +14,48 @@ import {
 	MAX_COOKIE_ATTRIBUTE_VALUE_SIZE,
 	MAX_COOKIE_SIZE,
 } from "../../../contract.ts";
-import { encodeUtf8 } from "../../../encoding/utf8/index.ts";
-import type { CookieError } from "../headers/index.ts";
+import type { CookieHeaderParseError } from "../headers/index.ts";
 import { parseCookieValue } from "../headers/index.ts";
-import { testUnprefixedCookieName, COOKIE_VALUE_PATTERN } from "../syntax.ts";
+import { COOKIE_VALUE_PATTERN, testUnprefixedCookieName } from "../syntax.ts";
+
+/** Minimal browser document cookie surface required by browser cookie helpers. */
+export type CookieDocument = Pick<Document, "cookie">;
+
+/** Failure returned when validating a `BrowserCookieOptions` definition. */
+export type BrowserCookieDefinitionError = {
+	/** Failure category identifying which cookie definition option was rejected. */
+	readonly kind:
+		| "invalid-name"
+		| "invalid-path"
+		| "invalid-domain"
+		| "invalid-max-age"
+		| "same-site-requires-secure"
+		| "cookie-too-large";
+};
+
+/** Failure returned when reading a browser cookie value. */
+export type BrowserCookieReadError =
+	| CookieHeaderParseError
+	| {
+			/** Reading `document.cookie` threw a browser security or access error. */
+			readonly kind: "cookie-access-denied";
+	  };
+
+/** Failure returned when writing a browser cookie value. */
+export type BrowserCookieWriteError = {
+	/** Failure category identifying why the browser cookie write was rejected. */
+	readonly kind:
+		| "invalid-value"
+		| "invalid-utf8"
+		| "cookie-too-large"
+		| "cookie-access-denied";
+};
+
+/** Failure returned when deleting a browser cookie. */
+export type BrowserCookieDeleteError = {
+	/** Writing `document.cookie` threw a browser security or access error. */
+	readonly kind: "cookie-access-denied";
+};
 
 /** Browser scope, with either a managed host prefix or explicit path/domain. */
 export type CookieScope =
@@ -77,20 +115,6 @@ export type BrowserCookieDefinition = {
 
 const COOKIE_ATTRIBUTE_PATTERN = /^[\x20-\x3a\x3c-\x7e]*$/;
 
-function checkIpv4Address(domain: string): boolean {
-	const parts = domain.split(".");
-	if (parts.length !== 4) {
-		return false;
-	}
-	return parts.every((part) => {
-		if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) {
-			return false;
-		}
-		const value = Number(part);
-		return value >= 0 && value <= 255;
-	});
-}
-
 /**
  * Parses browser cookie policy and resolves its final name and scope.
  * Host-only scope uses __Host- over HTTPS and __Dev- over loopback HTTP, with
@@ -102,7 +126,7 @@ function checkIpv4Address(domain: string): boolean {
  */
 export function defineBrowserCookie(
 	options: BrowserCookieOptions,
-): Result.Result<BrowserCookieDefinition, CookieError> {
+): Result.Result<BrowserCookieDefinition, BrowserCookieDefinitionError> {
 	if (!testUnprefixedCookieName(options.name)) {
 		return Result.fail({ kind: "invalid-name" });
 	}
@@ -138,7 +162,6 @@ export function defineBrowserCookie(
 			domain !== undefined &&
 			(domain.length === 0 ||
 				domain.length > 253 ||
-				checkIpv4Address(domain) ||
 				(lastLabel !== undefined &&
 					(/^[0-9]+$/.test(lastLabel) ||
 						/^0x[0-9a-f]*$/.test(lastLabel))) ||
@@ -168,22 +191,28 @@ export function defineBrowserCookie(
 		maxAgeSeconds: options.maxAgeSeconds,
 	});
 	if (
-		serializeCookie(definition, "", false).length > MAX_COOKIE_SIZE ||
-		serializeCookie(definition, "", true).length > MAX_COOKIE_SIZE
+		serializeCookie({
+			definition,
+			value: "",
+			maxAgeSeconds: definition.maxAgeSeconds,
+		}).length > MAX_COOKIE_SIZE ||
+		serializeCookie({ definition, value: "", maxAgeSeconds: 0 }).length >
+			MAX_COOKIE_SIZE
 	) {
 		return Result.fail({ kind: "cookie-too-large" });
 	}
 	return Result.succeed(definition);
 }
 
-/** Reads a unique value from document.cookie using the selected encoding. */
+/** Reads a unique value from `options.document.cookie` using the selected encoding. */
 export function getCookieValue(options: {
+	readonly document: CookieDocument;
 	readonly name: string;
 	readonly encoding: "raw" | "percent";
-}): Result.Result<string | undefined, CookieError> {
+}): Result.Result<string | undefined, BrowserCookieReadError> {
 	const text = Result.try({
-		try: () => document.cookie,
-		catch: (): CookieError => {
+		try: () => options.document.cookie,
+		catch: (): BrowserCookieReadError => {
 			return { kind: "cookie-access-denied" };
 		},
 	});
@@ -191,72 +220,99 @@ export function getCookieValue(options: {
 }
 
 /**
- * Writes one cookie using its validated scope and selected value encoding.
- * Success reports an accepted document.cookie assignment; browser storage
- * policy can still reject the cookie without reporting an error.
+ * Writes one cookie to `options.document.cookie` using its validated scope and
+ * selected value encoding. Success reports an accepted `document.cookie`
+ * assignment; browser storage policy can still reject the cookie without
+ * reporting an error.
  */
-export function setCookieValue(
-	definition: BrowserCookieDefinition,
-	value: string,
-): Result.Result<void, CookieError> {
-	const encoded =
-		definition.encoding === "raw"
-			? Result.succeed(value)
-			: encodePercentText(value);
-	if (Result.isFailure(encoded)) {
-		return Result.fail(encoded.failure);
+export function setCookieValue(options: {
+	readonly document: CookieDocument;
+	readonly definition: BrowserCookieDefinition;
+	readonly value: string;
+}): Result.Result<void, BrowserCookieWriteError> {
+	const { definition, value } = options;
+	let encoded: string;
+	if (definition.encoding === "raw") {
+		if (!COOKIE_VALUE_PATTERN.test(value)) {
+			return Result.fail({ kind: "invalid-value" });
+		}
+		encoded = value;
+	} else {
+		const percent = encodePercentText(value);
+		if (Result.isFailure(percent)) {
+			return Result.fail(percent.failure);
+		}
+		encoded = percent.success;
 	}
-	if (!COOKIE_VALUE_PATTERN.test(encoded.success)) {
-		return Result.fail({ kind: "invalid-value" });
+	const serialized = serializeCookie({
+		definition,
+		value: encoded,
+		maxAgeSeconds: definition.maxAgeSeconds,
+	});
+	if (serialized.length > MAX_COOKIE_SIZE) {
+		return Result.fail({ kind: "cookie-too-large" });
 	}
-	return writeCookie(serializeCookie(definition, encoded.success, false));
+	return assignCookie(options.document, serialized);
 }
 
 /** Writes Max-Age=0 using the definition's exact name, path, domain, and partition policy. */
-export function deleteCookie(
-	definition: BrowserCookieDefinition,
-): Result.Result<void, CookieError> {
-	return writeCookie(serializeCookie(definition, "", true));
+export function deleteCookie(options: {
+	readonly document: CookieDocument;
+	readonly definition: BrowserCookieDefinition;
+}): Result.Result<void, BrowserCookieDeleteError> {
+	return assignCookie(
+		options.document,
+		serializeCookie({
+			definition: options.definition,
+			value: "",
+			maxAgeSeconds: 0,
+		}),
+	);
 }
 
-function serializeCookie(
-	definition: BrowserCookieDefinition,
-	value: string,
-	remove: boolean,
-): string {
-	const maxAge = remove ? 0 : definition.maxAgeSeconds;
-	return `${definition.name}=${value}${definition.attrs}${maxAge === undefined ? "" : `; ${COOKIE_ATTR_MAX_AGE}=${maxAge}`}`;
+function serializeCookie(input: {
+	readonly definition: BrowserCookieDefinition;
+	readonly value: string;
+	readonly maxAgeSeconds: number | undefined;
+}): string {
+	const { definition, value, maxAgeSeconds } = input;
+	return `${definition.name}=${value}${definition.attrs}${maxAgeSeconds === undefined ? "" : `; ${COOKIE_ATTR_MAX_AGE}=${maxAgeSeconds}`}`;
 }
-function writeCookie(text: string): Result.Result<void, CookieError> {
-	if (text.length > MAX_COOKIE_SIZE) {
-		return Result.fail({ kind: "cookie-too-large" });
-	}
+
+function assignCookie(
+	targetDocument: CookieDocument,
+	text: string,
+): Result.Result<void, BrowserCookieDeleteError> {
 	return Result.try({
 		try: () => {
-			document.cookie = text;
+			targetDocument.cookie = text;
 		},
-		catch: (): CookieError => {
+		catch: (): BrowserCookieDeleteError => {
 			return { kind: "cookie-access-denied" };
 		},
 	});
 }
-function encodePercentText(text: string): Result.Result<string, CookieError> {
+
+function encodePercentText(
+	text: string,
+): Result.Result<
+	string,
+	{ readonly kind: "invalid-utf8" | "cookie-too-large" }
+> {
 	if (text.length > MAX_COOKIE_SIZE) {
 		return Result.fail({ kind: "cookie-too-large" });
 	}
-	const bytes = encodeUtf8(text, { invalidText: "reject" });
-	if (Result.isFailure(bytes)) {
-		return Result.fail({ kind: "invalid-utf8" });
+	const encoded = Result.try({
+		try: () => encodeURIComponent(text),
+		catch: () => {
+			return { kind: "invalid-utf8" } as const;
+		},
+	});
+	if (Result.isFailure(encoded)) {
+		return encoded;
 	}
-	let encoded = "";
-	for (const byte of bytes.success) {
-		const character = String.fromCharCode(byte);
-		encoded += /^[A-Za-z0-9\-_.!~*'()]$/.test(character)
-			? character
-			: `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
-		if (encoded.length > MAX_COOKIE_SIZE) {
-			return Result.fail({ kind: "cookie-too-large" });
-		}
+	if (encoded.success.length > MAX_COOKIE_SIZE) {
+		return Result.fail({ kind: "cookie-too-large" });
 	}
-	return Result.succeed(encoded);
+	return encoded;
 }

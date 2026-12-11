@@ -27,13 +27,12 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use crate::build::{BuildPassInput, BuildPassOutput, DevMetadataReuse, run_build_into_dir};
 use crate::config::{
-	BuildMode, DevAction, DevConfig, DevOnChangeRule, ResolvedLayout, VormaBuildConfig,
-	resolve_path,
+	DevAction, DevConfig, DevOnChangeRule, ResolvedLayout, VormaBuildConfig, resolve_path,
 };
 use crate::contract::{
 	CLIENT_BUILD_ID_HEADER_NAME, CSS_FILE_SUFFIX, CSS_MODULE_FILE_SUFFIX, DEFAULT_DEV_PORT,
-	DEV_DIST_DIR_ENV_VAR, DEV_EVENTS_PATH, DEV_LOCK_FILE_NAME, DEV_OVERLAY_ELEMENT_ID,
-	DEV_READINESS_PATH, DEV_READY_STDOUT_PREFIX, DEV_SERVER_PORT_ENV_VAR, DevCspMetadata,
+	DEV_DIST_DIR_ENV_VAR, DEV_EVENTS_PATH, DEV_LOCK_FILE_NAME, DEV_READINESS_PATH,
+	DEV_READY_STDOUT_PREFIX, DEV_SERVER_PORT_ENV_VAR, DevCspMetadata, RuntimeMode,
 };
 use crate::css::bundle_critical_css;
 use crate::declaration_contract::{
@@ -84,7 +83,7 @@ enum ServerBuildState {
 	Built {
 		executable: PathBuf,
 		server_sources: BTreeSet<PathBuf>,
-		contract: DeclarationContractFile,
+		contract: Box<DeclarationContractFile>,
 		recovery_roots: BTreeSet<PathBuf>,
 	},
 }
@@ -178,7 +177,7 @@ pub async fn dev(config: &VormaBuildConfig) -> Result<(), BuildError> {
 	let dev_cfg = config.dev.as_ref().ok_or_else(|| {
 		BuildError::InvalidConfig("dev configuration is required to run vorma dev".to_owned())
 	})?;
-	let layout = config.resolve_layout(BuildMode::Dev)?;
+	let layout = config.resolve_layout(RuntimeMode::Dev)?;
 	fs::create_dir_all(&layout.dist_dir).map_err(|err| BuildError::io(&layout.dist_dir, err))?;
 
 	let _lock = lock_output(&layout.dist_dir, DEV_LOCK_FILE_NAME)?;
@@ -352,7 +351,7 @@ pub async fn dev(config: &VormaBuildConfig) -> Result<(), BuildError> {
 				if classification.restart_server {
 					pending.insert(DevBuildStep::RestartServer);
 				}
-				if classification.rebuild_client || classification.only_critical_css() {
+				if classification.needs_client_build() {
 					pending.insert(DevBuildStep::BuildClient);
 				}
 
@@ -527,7 +526,7 @@ async fn execute_pending_steps(
 						*server_state = ServerBuildState::Built {
 							executable: new_exe,
 							server_sources: new_sources,
-							contract: new_contract,
+							contract: Box::new(new_contract),
 							recovery_roots: BTreeSet::new(),
 						};
 						pending.remove(&DevBuildStep::BuildServer);
@@ -593,7 +592,7 @@ async fn execute_pending_steps(
 			config,
 			layout,
 			contract,
-			mode: BuildMode::Dev,
+			mode: RuntimeMode::Dev,
 			target_build_dir: &layout.build_dir,
 			dev_extras: dev_extras.clone(),
 			metadata_reuse,
@@ -772,7 +771,7 @@ fn select_post_build_dev_event(
 	}
 	if recovering
 		|| classification.reload_browser
-		|| classification.rebuild_client
+		|| classification.needs_client_build()
 		|| classification.rebuild_server
 		|| classification.restart_server
 	{
@@ -1176,13 +1175,9 @@ async fn handle_dev_sse_connection(
 
 fn build_dev_metadata_extras(events_origin: &str) -> DevMetadataExtras {
 	let events_url = format!("{events_origin}{DEV_EVENTS_PATH}");
-	let head_style = format!(
-		r##"<style>#{DEV_OVERLAY_ELEMENT_ID}{{position:fixed;bottom:16px;right:16px;z-index:2147483647;background:#222;color:#fff;padding:10px 16px;border-radius:4px;font:14px system-ui}}#{DEV_OVERLAY_ELEMENT_ID}[role="alert"]{{background:#700}}</style>"##
-	);
-	let script = browser::script(&events_url);
 	DevMetadataExtras {
-		dev_head_html: Some(head_style),
-		dev_body_html: Some(script),
+		dev_head_html: Some(browser::head_html()),
+		dev_body_html: Some(browser::body_html(&events_url)),
 		dev_csp: Some(DevCspMetadata {
 			events_origin: events_origin.to_owned(),
 		}),
@@ -1193,6 +1188,7 @@ fn rebuild_critical_css_only(
 	layout: &ResolvedLayout,
 	metadata: &mut ServerBuildMetadata,
 ) -> Result<BTreeSet<PathBuf>, BuildError> {
+	layout.verify_critical_css_exists()?;
 	let (css, sources) = bundle_critical_css(
 		layout.critical_css_file.as_deref(),
 		false,
@@ -1216,15 +1212,36 @@ enum DevBuildStep {
 	RestartServer,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ClientRebuildKind {
+	#[default]
+	None,
+	CriticalCssOnly,
+	PlainCssOnly,
+	Full,
+}
+
+impl ClientRebuildKind {
+	fn merge(&mut self, next: Self) {
+		*self = match (*self, next) {
+			(Self::None, other) | (other, Self::None) => other,
+			(Self::CriticalCssOnly, Self::CriticalCssOnly) => Self::CriticalCssOnly,
+			(Self::PlainCssOnly, Self::PlainCssOnly) => Self::PlainCssOnly,
+			_ => Self::Full,
+		};
+	}
+
+	fn requires_client_build(self) -> bool {
+		!matches!(self, Self::None)
+	}
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ChangeClassification {
 	run_hooks: bool,
 	rebuild_server: bool,
 	restart_server: bool,
-	rebuild_client: bool,
-	plain_css_changed: bool,
-	non_css_client_changed: bool,
-	critical_css_only: bool,
+	client_rebuild: ClientRebuildKind,
 	reload_browser: bool,
 	revalidate_client: bool,
 }
@@ -1234,30 +1251,25 @@ impl ChangeClassification {
 		self.run_hooks
 			|| self.rebuild_server
 			|| self.restart_server
-			|| self.rebuild_client
-			|| self.critical_css_only
+			|| self.client_rebuild.requires_client_build()
 			|| self.reload_browser
 			|| self.revalidate_client
 	}
 
-	fn only_critical_css(&self) -> bool {
-		self.critical_css_only
-			&& !self.run_hooks
+	fn no_other_actions(&self) -> bool {
+		!self.run_hooks
 			&& !self.rebuild_server
 			&& !self.restart_server
-			&& !self.rebuild_client
 			&& !self.reload_browser
 			&& !self.revalidate_client
 	}
 
+	fn only_critical_css(&self) -> bool {
+		self.client_rebuild == ClientRebuildKind::CriticalCssOnly && self.no_other_actions()
+	}
+
 	fn only_plain_css(&self) -> bool {
-		self.plain_css_changed
-			&& !self.non_css_client_changed
-			&& !self.run_hooks
-			&& !self.rebuild_server
-			&& !self.restart_server
-			&& !self.reload_browser
-			&& !self.revalidate_client
+		self.client_rebuild == ClientRebuildKind::PlainCssOnly && self.no_other_actions()
 	}
 
 	fn only_revalidate(&self) -> bool {
@@ -1265,9 +1277,12 @@ impl ChangeClassification {
 			&& !self.run_hooks
 			&& !self.rebuild_server
 			&& !self.restart_server
-			&& !self.rebuild_client
-			&& !self.critical_css_only
+			&& !self.client_rebuild.requires_client_build()
 			&& !self.reload_browser
+	}
+
+	fn needs_client_build(&self) -> bool {
+		self.client_rebuild.requires_client_build()
 	}
 }
 
@@ -1574,8 +1589,7 @@ fn classify_changes(
 				path == &resolved || path.starts_with(&resolved)
 			}) {
 				out.run_hooks = true;
-				out.rebuild_client = true;
-				out.non_css_client_changed = true;
+				out.client_rebuild.merge(ClientRebuildKind::Full);
 			}
 		}
 
@@ -1602,16 +1616,15 @@ fn classify_changes(
 			|| sets.client_watched.contains(path)
 			|| (client_dir_fallback && in_client_dir);
 		if (is_critical_source || is_critical_recovery_css) && !sets.client_watched.contains(path) {
-			out.critical_css_only = true;
+			out.client_rebuild.merge(ClientRebuildKind::CriticalCssOnly);
 		} else if is_client_file || is_critical_source {
-			out.rebuild_client = true;
 			if !is_critical_source
 				&& is_plain_css_file(path)
 				&& !path.starts_with(&layout.static_public_assets_src_dir)
 			{
-				out.plain_css_changed = true;
+				out.client_rebuild.merge(ClientRebuildKind::PlainCssOnly);
 			} else {
-				out.non_css_client_changed = true;
+				out.client_rebuild.merge(ClientRebuildKind::Full);
 			}
 		}
 
@@ -1626,11 +1639,6 @@ fn classify_changes(
 				}
 			}
 		}
-	}
-	if out.critical_css_only && !out.only_critical_css() {
-		out.rebuild_client = true;
-		out.non_css_client_changed = true;
-		out.critical_css_only = false;
 	}
 	out
 }

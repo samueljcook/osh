@@ -569,10 +569,9 @@ fn normalize_non_ipv6_host(raw_host: &str) -> Option<String> {
 	{
 		return None;
 	}
-	// Reject non-canonical numeric IPv4 forms such as `0177.0.0.1` or `127.1`
-	// where the final label consists solely of ASCII digits.
-	let last_label = raw_host.rsplit('.').next()?;
-	if last_label.bytes().all(|byte| byte.is_ascii_digit()) {
+	// Reject non-canonical numeric IPv4 forms such as `0177.0.0.1`, `127.1`, or
+	// `0x7f.1` where the final label is decimal or hexadecimal.
+	if crate::has_numeric_final_label(raw_host) {
 		return None;
 	}
 	for label in raw_host.split('.') {

@@ -21,7 +21,7 @@ pub use primitives_rs::html::{AttrValue, Child as HeadChild, El as HeadEl};
 pub(crate) use primitives_rs::html::{Attrs as AttrSettings, PreparedEl};
 use std::collections::HashMap;
 use std::fmt;
-use vorma_path_wire::contract::{RAW_HTML_MARKER_END, RAW_HTML_MARKER_START};
+use vorma_contract::contract::{RAW_HTML_MARKER_END, RAW_HTML_MARKER_START};
 
 /// One contribution to the head, as a result's `head_items` method returns
 /// it: what one call of `add_head_el`, `remove_head_el`, or
@@ -123,7 +123,17 @@ impl HeadDedupeRule {
 	/// value, and [`AttrMatch::Wildcard`] requires the attribute with any
 	/// value.
 	pub fn set_attr(mut self, name: impl Into<String>, matcher: impl Into<AttrMatch>) -> Self {
-		self.attrs.push((name.into(), matcher.into()));
+		let name = name.into();
+		let matcher = matcher.into();
+		if let Some((_, existing)) = self
+			.attrs
+			.iter_mut()
+			.find(|(existing_name, _)| existing_name.eq_ignore_ascii_case(&name))
+		{
+			*existing = matcher;
+		} else {
+			self.attrs.push((name, matcher));
+		}
 		self
 	}
 }

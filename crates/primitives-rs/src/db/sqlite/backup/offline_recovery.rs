@@ -15,12 +15,14 @@ use super::{
 	BackupOutcome, OfflineRecoveryError, OfflineRecoveryOptions, OfflineRecoveryPaths,
 	OfflineRecoveryProgress, StagingDir, create_private_staged_file, find_unconsumed_companion,
 	open_staged_sqlite_connection, prepare_destination, publish_staged_file,
-	split_resolved_file_path,
 };
 use crate::contract::{
 	SQLITE_CHECK_OK, SQLITE_FORMAT_HEADER, SQLITE_HOT_JOURNAL_MAGIC, SQLITE_IN_MEMORY_PATH,
-	SQLITE_JOURNAL_MODE_DELETE, SQLITE_JOURNAL_SUFFIX, SQLITE_SHM_SUFFIX,
-	SQLITE_STAGED_RECOVERED_FILE_NAME, SQLITE_WAL_MAGIC_BE, SQLITE_WAL_MAGIC_LE, SQLITE_WAL_SUFFIX,
+	SQLITE_JOURNAL_MODE_DELETE, SQLITE_JOURNAL_SUFFIX, SQLITE_PRAGMA_INTEGRITY_CHECK,
+	SQLITE_PRAGMA_JOURNAL_MODE, SQLITE_PRAGMA_PAGE_COUNT, SQLITE_PRAGMA_PAGE_SIZE,
+	SQLITE_PRAGMA_SYNCHRONOUS, SQLITE_PRAGMA_USER_VERSION, SQLITE_SHM_SUFFIX,
+	SQLITE_STAGED_RECOVERED_FILE_NAME, SQLITE_SYNCHRONOUS_EXTRA, SQLITE_WAL_MAGIC_BE,
+	SQLITE_WAL_MAGIC_LE, SQLITE_WAL_SUFFIX,
 };
 use crate::fs::{Dir, RelativePath, WriteError, WriteMode, WriteOptions};
 
@@ -96,8 +98,8 @@ pub fn recover_offline_to_file(
 	.map_err(WriteError::from)?;
 	let started = Instant::now();
 	let source_path = super::super::resolve_database_path(paths.source)?;
-	let (source_parent, source_file_name) =
-		split_resolved_file_path(&source_path, "SQLite recovery source must name a file")?;
+	let source_parent = &source_path.parent;
+	let source_file_name = source_path.file_name.as_os_str();
 
 	let source_name = RelativePath::new(source_file_name).map_err(io::Error::other)?;
 	let journal_name = companion_relative_path(source_file_name, SQLITE_JOURNAL_SUFFIX)?;
@@ -121,16 +123,11 @@ pub fn recover_offline_to_file(
 
 	let staged_journal_name = format!("{SQLITE_STAGED_RECOVERED_FILE_NAME}{SQLITE_JOURNAL_SUFFIX}");
 	let staged_wal_name = format!("{SQLITE_STAGED_RECOVERED_FILE_NAME}{SQLITE_WAL_SUFFIX}");
-	let mut main_source = open_source_file(
-		&source_dir,
-		&source_name,
-		SQLITE_STAGED_RECOVERED_FILE_NAME,
-		true,
-	)?
-	.expect("required source file returns Some");
+	let mut main_source =
+		open_required_source_file(&source_dir, &source_name, SQLITE_STAGED_RECOVERED_FILE_NAME)?;
 	let mut journal_source =
-		open_source_file(&source_dir, &journal_name, &staged_journal_name, false)?;
-	let mut wal_source = open_source_file(&source_dir, &wal_name, &staged_wal_name, false)?;
+		open_optional_source_file(&source_dir, &journal_name, &staged_journal_name)?;
+	let mut wal_source = open_optional_source_file(&source_dir, &wal_name, &staged_wal_name)?;
 
 	let journal_len = journal_source.as_ref().map_or(0, |entry| entry.stamp.len);
 	let wal_len = wal_source.as_ref().map_or(0, |entry| entry.stamp.len);
@@ -225,9 +222,9 @@ pub fn recover_offline_to_file(
 	output.progress_handler(1000, Some(move || started.elapsed() >= timeout))?;
 	let recovered = (|| -> Result<u32, OfflineRecoveryError> {
 		output.busy_timeout(Duration::ZERO)?;
-		output.pragma_update(None, "synchronous", "EXTRA")?;
+		output.pragma_update(None, SQLITE_PRAGMA_SYNCHRONOUS, SQLITE_SYNCHRONOUS_EXTRA)?;
 		#[cfg(target_vendor = "apple")]
-		output.pragma_update(None, "fullfsync", true)?;
+		output.pragma_update(None, crate::contract::SQLITE_PRAGMA_FULLFSYNC, true)?;
 
 		// Reading sqlite_schema acquires a shared lock on the staged pager, which
 		// replays a hot rollback journal or recovers the WAL before mode conversion.
@@ -239,27 +236,30 @@ pub fn recover_offline_to_file(
 		check_recovered_size(&output, options.max_size)?;
 		let mode: String = output.pragma_update_and_check(
 			None,
-			"journal_mode",
+			SQLITE_PRAGMA_JOURNAL_MODE,
 			SQLITE_JOURNAL_MODE_DELETE,
 			|row| row.get(0),
 		)?;
 		if mode != SQLITE_JOURNAL_MODE_DELETE {
 			return Err(OfflineRecoveryError::Sqlite(rusqlite::Error::InvalidQuery));
 		}
-		let initial_pages: u32 = output.pragma_query_value(None, "page_count", |row| row.get(0))?;
+		let initial_pages: u32 =
+			output.pragma_query_value(None, SQLITE_PRAGMA_PAGE_COUNT, |row| row.get(0))?;
 		if initial_pages == 0 {
-			let page_size = output.pragma_query_value(None, "page_size", |row| row.get(0))?;
+			let page_size =
+				output.pragma_query_value(None, SQLITE_PRAGMA_PAGE_SIZE, |row| row.get(0))?;
 			check_page_bound(1, page_size, options.max_size)?;
 			let user_version: i32 =
-				output.pragma_query_value(None, "user_version", |row| row.get(0))?;
-			output.pragma_update(None, "user_version", user_version)?;
+				output.pragma_query_value(None, SQLITE_PRAGMA_USER_VERSION, |row| row.get(0))?;
+			output.pragma_update(None, SQLITE_PRAGMA_USER_VERSION, user_version)?;
 		}
 		let integrity: String =
-			output.pragma_query_value(None, "integrity_check", |row| row.get(0))?;
+			output.pragma_query_value(None, SQLITE_PRAGMA_INTEGRITY_CHECK, |row| row.get(0))?;
 		if integrity != SQLITE_CHECK_OK {
 			return Err(OfflineRecoveryError::IntegrityCheckFailed { detail: integrity });
 		}
-		let pages: u32 = output.pragma_query_value(None, "page_count", |row| row.get(0))?;
+		let pages: u32 =
+			output.pragma_query_value(None, SQLITE_PRAGMA_PAGE_COUNT, |row| row.get(0))?;
 		check_recovered_size(&output, options.max_size)?;
 		Ok(pages)
 	})();
@@ -458,8 +458,8 @@ fn check_recovered_size(
 	db: &rusqlite::Connection,
 	max_size: u64,
 ) -> Result<(), OfflineRecoveryError> {
-	let pages: u32 = db.pragma_query_value(None, "page_count", |row| row.get(0))?;
-	let page_size: u32 = db.pragma_query_value(None, "page_size", |row| row.get(0))?;
+	let pages: u32 = db.pragma_query_value(None, SQLITE_PRAGMA_PAGE_COUNT, |row| row.get(0))?;
+	let page_size: u32 = db.pragma_query_value(None, SQLITE_PRAGMA_PAGE_SIZE, |row| row.get(0))?;
 	check_page_bound(pages, page_size, max_size)
 }
 
@@ -494,23 +494,41 @@ fn companion_relative_path(base_name: &OsStr, suffix: &str) -> io::Result<Relati
 	RelativePath::new(full_name).map_err(io::Error::other)
 }
 
-fn open_source_file<'a>(
+fn open_required_source_file<'a>(
 	source_dir: &Dir,
 	path: &RelativePath,
 	staged_name: &'a str,
-	required: bool,
+) -> Result<OpenSourceFile<'a>, OfflineRecoveryError> {
+	let path_metadata = source_dir.inner.symlink_metadata(path.as_path())?;
+	open_verified_source_file(source_dir, path, staged_name, path_metadata, false)
+}
+
+fn open_optional_source_file<'a>(
+	source_dir: &Dir,
+	path: &RelativePath,
+	staged_name: &'a str,
 ) -> Result<Option<OpenSourceFile<'a>>, OfflineRecoveryError> {
 	let path_metadata = match source_dir.inner.symlink_metadata(path.as_path()) {
 		Ok(metadata) => metadata,
-		Err(error) if !required && error.kind() == io::ErrorKind::NotFound => return Ok(None),
+		Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
 		Err(error) => return Err(error.into()),
 	};
+	open_verified_source_file(source_dir, path, staged_name, path_metadata, true).map(Some)
+}
+
+fn open_verified_source_file<'a>(
+	source_dir: &Dir,
+	path: &RelativePath,
+	staged_name: &'a str,
+	path_metadata: cap_std::fs::Metadata,
+	disappeared_is_modified: bool,
+) -> Result<OpenSourceFile<'a>, OfflineRecoveryError> {
 	if !path_metadata.is_file() {
 		return Err(crate::fs::invalid_entry().into());
 	}
 	let file = match source_dir.open_file(path) {
 		Ok(file) => file,
-		Err(error) if !required && error.kind() == io::ErrorKind::NotFound => {
+		Err(error) if disappeared_is_modified && error.kind() == io::ErrorKind::NotFound => {
 			return Err(OfflineRecoveryError::SourceModified);
 		}
 		Err(error) => return Err(error.into()),
@@ -520,11 +538,11 @@ fn open_source_file<'a>(
 	if stamp != SourceFileStamp::from_metadata(&handle_metadata)? {
 		return Err(OfflineRecoveryError::SourceModified);
 	}
-	Ok(Some(OpenSourceFile {
+	Ok(OpenSourceFile {
 		file,
 		stamp,
 		staged_name,
-	}))
+	})
 }
 
 fn stage_source_file(

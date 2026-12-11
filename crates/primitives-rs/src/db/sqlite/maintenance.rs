@@ -203,7 +203,10 @@ impl Transaction<'_> {
 				check_timeout()
 			};
 			report(progress)?;
-			let sql = format!("PRAGMA main.incremental_vacuum({limit})");
+			let sql = format!(
+				"PRAGMA {}.incremental_vacuum({limit})",
+				crate::contract::SQLITE_MAIN_SCHEMA
+			);
 			{
 				let permission = LibraryControlGuard::new(tx.owner.library_control());
 				let mut statement = tx.owner.raw().prepare(&sql)?;
@@ -234,7 +237,7 @@ pub(super) fn read_auto_vacuum_mode(
 ) -> rusqlite::Result<AutoVacuumMode> {
 	connection.pragma_query_value(
 		Some(crate::contract::SQLITE_MAIN_SCHEMA),
-		"auto_vacuum",
+		crate::contract::SQLITE_PRAGMA_AUTO_VACUUM,
 		|row| match row.get::<_, i64>(0)? {
 			0 => Ok(AutoVacuumMode::None),
 			1 => Ok(AutoVacuumMode::Full),
@@ -248,17 +251,17 @@ fn read_page_stats(connection: &rusqlite::Connection) -> rusqlite::Result<PageSt
 	// Reading page_count establishes the snapshot before inspecting the mode.
 	let total_pages = connection.pragma_query_value(
 		Some(crate::contract::SQLITE_MAIN_SCHEMA),
-		"page_count",
+		crate::contract::SQLITE_PRAGMA_PAGE_COUNT,
 		|row| row.get(0),
 	)?;
 	let free_pages = connection.pragma_query_value(
 		Some(crate::contract::SQLITE_MAIN_SCHEMA),
-		"freelist_count",
+		crate::contract::SQLITE_PRAGMA_FREELIST_COUNT,
 		|row| row.get(0),
 	)?;
 	let page_size = connection.pragma_query_value(
 		Some(crate::contract::SQLITE_MAIN_SCHEMA),
-		"page_size",
+		crate::contract::SQLITE_PRAGMA_PAGE_SIZE,
 		|row| row.get(0),
 	)?;
 	Ok(PageStats {

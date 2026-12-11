@@ -99,18 +99,7 @@ impl Dir {
 	pub fn verify_file_owner_only_permissions(&self, path: &RelativePath) -> io::Result<()> {
 		#[cfg(unix)]
 		{
-			use std::os::unix::fs::MetadataExt;
-			let file = self.open_file(path)?;
-			let metadata = file.metadata()?;
-			if metadata.uid() != rustix::process::geteuid().as_raw()
-				|| metadata.mode() & 0o7077 != 0
-				|| metadata.nlink() > 1
-			{
-				return Err(io::Error::new(
-					io::ErrorKind::PermissionDenied,
-					"secret file must belong to the effective user, have no additional hard links, and have only owner permissions",
-				));
-			}
+			self.open_owner_only_file(path)?;
 			Ok(())
 		}
 		#[cfg(not(unix))]
@@ -137,18 +126,7 @@ impl Dir {
 	) -> Result<SecretBytes, ReadError> {
 		#[cfg(unix)]
 		{
-			use std::os::unix::fs::MetadataExt;
-			let mut file = self.open_file(path).map_err(ReadError::Io)?;
-			let metadata = file.metadata().map_err(ReadError::Io)?;
-			if metadata.uid() != rustix::process::geteuid().as_raw()
-				|| metadata.mode() & 0o7077 != 0
-				|| metadata.nlink() > 1
-			{
-				return Err(ReadError::Io(io::Error::new(
-					io::ErrorKind::PermissionDenied,
-					"secret file must belong to the effective user, have no additional hard links, and have only owner permissions",
-				)));
-			}
+			let (mut file, metadata) = self.open_owner_only_file(path).map_err(ReadError::Io)?;
 			let size = usize::try_from(metadata.len()).map_err(|_| ReadError::LimitExceeded {
 				max: options.max_size,
 			})?;
@@ -183,6 +161,26 @@ impl Dir {
 				"owner-private file checks are unavailable on this platform",
 			)))
 		}
+	}
+
+	#[cfg(unix)]
+	fn open_owner_only_file(
+		&self,
+		path: &RelativePath,
+	) -> io::Result<(std::fs::File, std::fs::Metadata)> {
+		use std::os::unix::fs::MetadataExt;
+		let file = self.open_file(path)?;
+		let metadata = file.metadata()?;
+		if metadata.uid() != rustix::process::geteuid().as_raw()
+			|| metadata.mode() & 0o7077 != 0
+			|| metadata.nlink() > 1
+		{
+			return Err(io::Error::new(
+				io::ErrorKind::PermissionDenied,
+				"secret file must belong to the effective user, have no additional hard links, and have only owner permissions",
+			));
+		}
+		Ok((file, metadata))
 	}
 }
 

@@ -170,6 +170,24 @@ pub struct ChildProcessOptions {
 	pub termination: TerminationOptions,
 }
 
+/// Which captured output stream of a child process exceeded its limit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutputStream {
+	/// The child's standard output stream.
+	Stdout,
+	/// The child's standard error stream.
+	Stderr,
+}
+
+impl std::fmt::Display for OutputStream {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(match self {
+			Self::Stdout => "stdout",
+			Self::Stderr => "stderr",
+		})
+	}
+}
+
 /// A subprocess lifecycle failure. Captured bytes and command values are omitted.
 #[derive(Clone, Debug)]
 pub enum ProcessError {
@@ -184,7 +202,7 @@ pub enum ProcessError {
 	/// Captured output exceeded its configured size.
 	OutputLimitExceeded {
 		/// The affected output stream.
-		stream: &'static str,
+		stream: OutputStream,
 		/// The maximum accepted size in bytes.
 		max_size: usize,
 	},
@@ -403,7 +421,6 @@ impl ChildProcess {
                     None => tokio::time::timeout(options.termination.reap_timeout, backend.reap()).await,
                 };
                 let status = reaped.map_err(|_| ProcessError::ReapTimeout)??;
-                publisher.publish_exit(status);
                 Ok(status)
             }.await;
 			publisher.finish(result);

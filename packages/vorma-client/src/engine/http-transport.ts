@@ -69,6 +69,7 @@ export function sendPreparedRequest(
 		const sent = yield* Effect.exit(
 			fetchScoped({
 				request,
+				fetchFn: ctx.host.fetch,
 				...(input.redirect === undefined
 					? {}
 					: { options: { redirect: input.redirect } }),
@@ -99,28 +100,18 @@ export type ResponseTextResult =
 export function readResponseText(
 	response: Response,
 ): Effect.Effect<ResponseTextResult> {
-	return Effect.flatMap(
-		Effect.exit(
-			Effect.tryPromise({
-				try: () => response.text(),
-				catch: (cause) => cause,
-			}),
-		),
-		(exit): Effect.Effect<ResponseTextResult> => {
-			if (Exit.isSuccess(exit)) {
-				return Effect.succeed({
-					kind: "ok",
-					text: exit.value,
-				});
-			}
-			if (Cause.hasInterruptsOnly(exit.cause)) {
-				return Effect.interrupt;
-			}
-			return Effect.succeed({
-				kind: "failed",
-				cause: Cause.squash(exit.cause),
-			});
-		},
+	return Effect.tryPromise({
+		try: () => response.text(),
+		catch: (cause) => cause,
+	}).pipe(
+		Effect.match({
+			onSuccess: (text): ResponseTextResult => {
+				return { kind: "ok", text };
+			},
+			onFailure: (cause): ResponseTextResult => {
+				return { kind: "failed", cause };
+			},
+		}),
 	);
 }
 

@@ -10,13 +10,9 @@ members = [
 	"crates/primitives-rs-macros-core",
 	"crates/vorma",
 	"crates/vorma-build",
+	"crates/vorma-contract",
 	"crates/vorma-macros",
-	"crates/vorma-path-wire",
 	"examples/vorma/build",
 	"examples/vorma/server",
 ]
 resolver = "3"
-
-[patch.crates-io]
-vorma = { path = "crates/vorma" }
-vorma-build = { path = "crates/vorma-build" }

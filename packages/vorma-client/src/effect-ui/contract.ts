@@ -3,6 +3,8 @@ Canonical service, component, shared-atom, slot, mount, subscription, and child-
 names for `@vorma/client/effect-ui`.
 */
 
+import { DOCUMENT_PROTOCOL } from "../protocol/contract.ts";
+
 /** Service identifiers, component names, and runtime keys owned by `@vorma/client/effect-ui`. */
 export const EFFECT_UI_CONTRACT = {
 	serviceIds: {
@@ -63,7 +65,7 @@ export const EFFECT_UI_CONTRACT = {
 		href: "href",
 		target: "target",
 		rel: "rel",
-		ariaCurrent: "aria-current",
+		ariaCurrent: DOCUMENT_PROTOCOL.attrs.ariaCurrent,
 	},
 	css: {
 		displayProperty: "display",

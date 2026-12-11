@@ -12,7 +12,6 @@ export {
 	HTTP_PROTOCOL,
 	PACKAGE_SPECIFIERS,
 	PATTERN_PROTOCOL,
-	SEARCH_WIRE_PROTOCOL,
 } from "./contract.ts";
 export {
 	encodeRoutePattern,

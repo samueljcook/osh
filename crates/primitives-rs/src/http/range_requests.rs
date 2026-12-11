@@ -36,7 +36,10 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use http::header::{IF_RANGE, RANGE};
 use http::{HeaderMap, HeaderValue};
 
-use crate::http::entity_tag_syntax::{EntityTag, parse_entity_tag, trim_ows};
+use crate::http::entity_tag_syntax::{EntityTag, parse_entity_tag};
+use crate::http::syntax::{
+	is_http_token_byte as is_token_byte, trim_ows as trim_ows_text, trim_ows_bytes,
+};
 
 /// The representation that a range request reads.
 #[derive(Clone, Copy, Debug)]
@@ -188,6 +191,7 @@ pub fn select_byte_ranges(
 	let Ok(range) = range.to_str() else {
 		return RangeSelection::Invalid;
 	};
+	let range = trim_ows_text(range);
 	let Some((unit, range_set)) = range.split_once('=') else {
 		return RangeSelection::Invalid;
 	};
@@ -223,7 +227,7 @@ fn if_range_matches(request_headers: &HeaderMap, current_etag: Option<&HeaderVal
 
 /// The opaque tag of a field value that is one strong entity tag.
 fn read_strong_tag(value: &HeaderValue) -> Option<&[u8]> {
-	match parse_entity_tag(trim_ows(value.as_bytes())) {
+	match parse_entity_tag(trim_ows_bytes(value.as_bytes())) {
 		Some((tag @ EntityTag::Strong(_), [])) => Some(tag.opaque_tag()),
 		Some(_) | None => None,
 	}
@@ -364,5 +368,3 @@ fn parse_decimal(text: &str) -> Option<u64> {
 	}
 	text.parse().ok()
 }
-
-use crate::http::syntax::{is_http_token_byte as is_token_byte, trim_ows as trim_ows_text};

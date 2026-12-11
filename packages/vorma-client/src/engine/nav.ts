@@ -6,27 +6,12 @@ import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import { getErrorMsg } from "primitives-ts/error-msgs";
 import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
-import type { DocumentLoad } from "../dom/history.ts";
-import {
-	loadDocument,
-	readBrowserHistoryEntry,
-	recallScroll,
-	rememberScroll,
-} from "../dom/history.ts";
-import type { ScrollTarget } from "../dom/scroll.ts";
-import { applyScroll, readScrollPosition } from "../dom/scroll.ts";
-import {
-	listStylesheetBundles,
-	prepareStylesheets,
-} from "../dom/stylesheets.ts";
 import type { AnyPatternMatch } from "../protocol/generated-types.ts";
 import {
 	checkOnlyClientOnlySearchChanged,
 	mergeSearchInput,
 } from "../protocol/search.ts";
 import { getActiveCandidate, transitionNav } from "./candidate-slot.ts";
-import { retainClientOutputs } from "./client-output-resources.ts";
-import type { HistoryEntryWrite } from "./commit.ts";
 import { commitFrame } from "./commit.ts";
 import type { CommittedFrame } from "./core-state.ts";
 import type {
@@ -35,8 +20,6 @@ import type {
 	ClientCtx,
 	NavExit,
 	NavIntent,
-	NavMachine,
-	UnsettledTraversal,
 } from "./ctx.ts";
 import { NavError, RevalidationError } from "./errors.ts";
 import { markNavErrorReported, reportFailure } from "./events.ts";
@@ -49,22 +32,26 @@ import {
 	satisfyDemand,
 	transferAttempt,
 } from "./freshness.ts";
-import type { ReturnInitiation } from "./nav-history.ts";
+import type {
+	CancelTraversalResult,
+	HostDocumentLoad,
+	HostHistoryWrite,
+	HostScrollTarget,
+	HostUnsettledTraversal,
+} from "./host.ts";
+import type { ImmediateTransitionPlan } from "./immediate-packs.ts";
 import {
-	checkReturnedToDepartedEntry,
-	initiateReturnToDepartedEntry,
-} from "./nav-history.ts";
+	cancelActiveImmediateReconciliation,
+	startImmediateReconciliation,
+} from "./immediate-reconciliation.ts";
+import { retainLayerResources } from "./layer-resources.ts";
 import {
 	checkHasBeforeLeaveHooks,
+	checkHasPageCommitInterceptors,
 	previewPage,
 	runBeforeLeaveHooks,
 	runPageCommit,
 } from "./page-commit.ts";
-import {
-	holdExistingPrefetch,
-	recordBuildSkewAndRetire,
-	takePrefetchForNav,
-} from "./prefetch.ts";
 import type {
 	Preparation,
 	PreparationOutcome,
@@ -72,15 +59,18 @@ import type {
 } from "./prepare.ts";
 import { rerunClientLoaders, startPreparation } from "./prepare.ts";
 import {
-	findRetainedOutputs,
-	retainCommittedFrameOutputs,
-} from "./retained-outputs.ts";
-import {
 	applyFreshness,
 	cancelActiveRevalidation,
 	maybeStartAttempt,
 	reloadDocument,
 } from "./revalidation.ts";
+import {
+	findFreshDestinationOutputs,
+	holdExistingPrefetch,
+	recordBuildSkewAndRetire,
+	retainCommittedFrameOutputs,
+	takePrefetchForNav,
+} from "./route-cache.ts";
 import {
 	addSyncFinalizer,
 	awaitExitDeferred,
@@ -101,7 +91,8 @@ import type { BeforePageCommitCtx } from "./views.ts";
 Navigation machine: at most one navigation candidate occupies the slot, a new
 candidate replaces the occupant before the occupant is closed, and only the
 candidate that occupies the slot can commit. Revalidation runs independently in
-`revalidation.ts` and does not occupy the navigation slot.
+`revalidation.ts` and does not occupy the navigation slot. Host-specific
+rollback and document-leaving tracking live inside `ctx.host`.
 */
 
 const REDIRECT_LIMIT = 20;
@@ -114,7 +105,12 @@ export type NavInput = NavIntent & {
 };
 
 type CandidateEnd =
-	| { readonly kind: "committed"; readonly frame: CommittedFrame }
+	| {
+			readonly kind: "committed";
+			readonly frame: CommittedFrame;
+			readonly prepared: PreparedPage;
+			readonly immediatePlan: ImmediateTransitionPlan | undefined;
+	  }
 	| { readonly kind: "superseded" }
 	| { readonly kind: "cancelled" }
 	| {
@@ -156,7 +152,7 @@ function selectCommitReason(
 }
 
 /** How a commit for the role writes history. */
-function selectHistoryEntryWrite(role: CandidateRole): HistoryEntryWrite {
+function selectHistoryEntryWrite(role: CandidateRole): HostHistoryWrite {
 	switch (role.kind) {
 		case "push":
 			return { kind: "write", placement: "push" };
@@ -186,7 +182,7 @@ function selectRedirectedRole(role: CandidateRole): CandidateRole {
 
 function readUnsettledTraversal(
 	candidate: Candidate | undefined,
-): UnsettledTraversal | undefined {
+): HostUnsettledTraversal | undefined {
 	if (candidate === undefined) {
 		return undefined;
 	}
@@ -203,15 +199,12 @@ function readUnsettledTraversal(
 }
 
 function readActiveUnsettledTraversal(
-	machine: NavMachine,
-): UnsettledTraversal | undefined {
-	if (machine.kind === "running") {
-		return readUnsettledTraversal(machine.candidate);
+	ctx: ClientCtx,
+): HostUnsettledTraversal | undefined {
+	if (ctx.navMachine.kind === "running") {
+		return readUnsettledTraversal(ctx.navMachine.candidate);
 	}
-	if (machine.kind === "leaving-document") {
-		return machine.unsettledTraversal;
-	}
-	return undefined;
+	return ctx.host.getLeavingTraversal();
 }
 
 // Starting candidates
@@ -223,7 +216,7 @@ function createCandidate(
 		readonly intent: NavIntent;
 		readonly waiter: Deferred.Deferred<NavExit> | undefined;
 		readonly preparation: Preparation | undefined;
-		readonly unsettledTraversal: UnsettledTraversal | undefined;
+		readonly unsettledTraversal: HostUnsettledTraversal | undefined;
 	},
 ): Candidate {
 	const candidate: Candidate = {
@@ -259,39 +252,43 @@ function createCandidate(
 	return candidate;
 }
 
-/** Projects the public `nav` state slice from the navigation machine, keeping identity when unchanged. */
+/** Projects the public `nav` state slice from the navigation machine and host leaving state, keeping identity when unchanged. */
 function deriveNavSlice(input: {
-	readonly machine: NavMachine;
+	readonly ctx: ClientCtx;
 	readonly current: ClientState["nav"];
+	readonly fallbackLeaving?: PendingNav | undefined;
 }): ClientState["nav"] {
-	const { machine, current } = input;
-	if (machine.kind === "leaving-document") {
-		const leaving = machine.nav;
+	const { ctx, current } = input;
+	if (ctx.navMachine.kind === "running") {
+		const source = selectNavSource(ctx.navMachine.candidate.role);
+		const href = ctx.navMachine.candidate.intent.href;
+		const skipWorkIndicator =
+			ctx.navMachine.candidate.intent.skipWorkIndicator;
 		if (
 			current !== undefined &&
-			current.href === leaving.href &&
-			current.source === leaving.source &&
-			current.skipWorkIndicator === leaving.skipWorkIndicator
+			current.href === href &&
+			current.source === source &&
+			current.skipWorkIndicator === skipWorkIndicator
 		) {
 			return current;
 		}
-		return leaving;
+		return { href, source, skipWorkIndicator };
 	}
-	if (machine.kind !== "running") {
-		return undefined;
+	if (ctx.navMachine.kind === "idle") {
+		const leaving = input.fallbackLeaving ?? ctx.host.getLeavingNav();
+		if (leaving !== undefined) {
+			if (
+				current !== undefined &&
+				current.href === leaving.href &&
+				current.source === leaving.source &&
+				current.skipWorkIndicator === leaving.skipWorkIndicator
+			) {
+				return current;
+			}
+			return leaving;
+		}
 	}
-	const source = selectNavSource(machine.candidate.role);
-	const href = machine.candidate.intent.href;
-	const skipWorkIndicator = machine.candidate.intent.skipWorkIndicator;
-	if (
-		current !== undefined &&
-		current.href === href &&
-		current.source === source &&
-		current.skipWorkIndicator === skipWorkIndicator
-	) {
-		return current;
-	}
-	return { href, source, skipWorkIndicator };
+	return undefined;
 }
 
 /**
@@ -301,6 +298,7 @@ function deriveNavSlice(input: {
  */
 function activateCandidate(ctx: ClientCtx, candidate: Candidate): void {
 	const previous = getActiveCandidate(ctx);
+	ctx.host.clearPendingHostState();
 	ctx.navMachine = transitionNav(ctx.navMachine, {
 		kind: "activate",
 		candidate,
@@ -313,7 +311,7 @@ function activateCandidate(ctx: ClientCtx, candidate: Candidate): void {
 	ctx.freshness = transferAttempt(ctx.freshness, "navigation");
 	updateState(ctx, (state) => {
 		const nextNav = deriveNavSlice({
-			machine: ctx.navMachine,
+			ctx,
 			current: state.nav,
 		});
 		return nextNav === state.nav ? state : { ...state, nav: nextNav };
@@ -357,23 +355,17 @@ function acceptCandidate(candidate: Candidate, exit: NavExit): void {
 /** Closes the occupant of the navigation slot when nothing replaces it. */
 function vacateSlot(
 	ctx: ClientCtx,
-	leaving?: {
-		readonly nav: PendingNav;
-		readonly unsettledTraversal: UnsettledTraversal;
-	},
+	options?: { readonly preserveHostLeaving?: boolean },
 ): void {
 	const occupant = getActiveCandidate(ctx);
+	const preserveLeaving = options?.preserveHostLeaving === true;
 	const hadPendingNav =
-		occupant !== undefined || ctx.navMachine.kind === "leaving-document";
-	ctx.navMachine =
-		leaving !== undefined
-			? transitionNav(ctx.navMachine, {
-					kind: "leave-document",
-					nav: leaving.nav,
-					unsettledTraversal: leaving.unsettledTraversal,
-				})
-			: transitionNav(ctx.navMachine, { kind: "vacate" });
-	if (!hadPendingNav && leaving === undefined) {
+		occupant !== undefined || ctx.host.getLeavingNav() !== undefined;
+	if (!preserveLeaving) {
+		ctx.host.clearPendingHostState();
+	}
+	ctx.navMachine = transitionNav(ctx.navMachine, { kind: "vacate" });
+	if (!hadPendingNav && !preserveLeaving) {
 		return;
 	}
 	const attempt = getFreshnessAttempt(ctx.freshness);
@@ -382,7 +374,7 @@ function vacateSlot(
 	}
 	updateState(ctx, (state) => {
 		const nextNav = deriveNavSlice({
-			machine: ctx.navMachine,
+			ctx,
 			current: state.nav,
 		});
 		const nextRevalidation = deriveRevalidationSlice({
@@ -435,7 +427,7 @@ function checkLocalNavigationEligible(input: {
 function selectDocumentLoad(input: {
 	readonly role: CandidateRole;
 	readonly href: string;
-}): DocumentLoad {
+}): HostDocumentLoad {
 	switch (input.role.kind) {
 		case "push":
 			return { kind: "push", href: input.href };
@@ -450,10 +442,10 @@ function selectDocumentLoad(input: {
 function decideScrollIntent(input: {
 	readonly intent: NavIntent;
 	readonly url: URL;
-	readonly restoreScroll: ScrollTarget | undefined;
+	readonly restoreScroll: HostScrollTarget | undefined;
 	readonly isNewDestination: boolean;
 	readonly preserveScrollByDefault?: boolean;
-}): ScrollTarget | undefined {
+}): HostScrollTarget | undefined {
 	const { intent, url } = input;
 	if (input.restoreScroll !== undefined) {
 		return input.restoreScroll;
@@ -501,7 +493,8 @@ export function startNav(
 	) {
 		return Effect.interrupt;
 	}
-	const parsed = Result.try(() => new URL(input.href, window.location.href));
+	const baseHref = ctx.host.getCurrentHref();
+	const parsed = Result.try(() => new URL(input.href, baseHref));
 	if (Result.isFailure(parsed)) {
 		const msg = `The href ${JSON.stringify(input.href)} is not a URL.`;
 		return Effect.fail(
@@ -515,24 +508,28 @@ export function startNav(
 			new NavError({ stage: "target", msg, cause: new Error(msg) }),
 		);
 	}
-	if (!checkNavigableOrigin(url)) {
+	if (!checkNavigableOrigin(url, baseHref)) {
 		notifyNavStart(ctx, input.source);
-		const unsettledTraversal = readActiveUnsettledTraversal(ctx.navMachine);
-		const left = loadDocument(
-			input.replace
-				? { kind: "replace", href: url.href }
-				: { kind: "push", href: url.href },
-		);
-		if (Result.isSuccess(left)) {
-			if (unsettledTraversal !== undefined) {
-				vacateSlot(ctx, {
-					nav: {
+		cancelActiveImmediateReconciliation(ctx);
+		const unsettledTraversal = readActiveUnsettledTraversal(ctx);
+		const leavingNav: PendingNav | undefined =
+			unsettledTraversal === undefined
+				? undefined
+				: {
 						href: url.href,
 						source: input.source,
 						skipWorkIndicator: input.skipWorkIndicator,
-					},
-					unsettledTraversal,
-				});
+					};
+		const left = ctx.host.leaveDocument({
+			load: input.replace
+				? { kind: "replace", href: url.href }
+				: { kind: "push", href: url.href },
+			pendingNav: leavingNav,
+			unsettledTraversal,
+		});
+		if (Result.isSuccess(left)) {
+			if (unsettledTraversal !== undefined) {
+				vacateSlot(ctx, { preserveHostLeaving: true });
 			} else {
 				vacateSlot(ctx);
 				maybeStartAttempt(ctx);
@@ -594,6 +591,27 @@ export function startNav(
 			}),
 		);
 	}
+	if (input.source === "navigate" && !checkHasBeforeLeaveHooks(ctx)) {
+		const immediatePlan = ctx.immediatePacks.matchImmediateTransition(ctx, {
+			frame,
+			url,
+			historyState: intent.historyState,
+			forceServerPreparation: input.forceServerPreparation === true,
+		});
+		if (
+			immediatePlan !== undefined &&
+			!checkHasPageCommitInterceptors(ctx, immediatePlan.prepared)
+		) {
+			return exitToNavEffect(
+				commitImmediateTransitionNow(ctx, {
+					url,
+					intent,
+					role,
+					plan: immediatePlan,
+				}),
+			);
+		}
+	}
 	if (
 		input.read === "shared" &&
 		active !== undefined &&
@@ -611,7 +629,7 @@ export function startNav(
 				return {
 					...state,
 					nav: deriveNavSlice({
-						machine: ctx.navMachine,
+						ctx,
 						current: state.nav,
 					}),
 				};
@@ -626,6 +644,7 @@ export function startNav(
 		checkSameDestination({ left: url, right: new URL(active.intent.href) })
 			? takePreparation(active)
 			: undefined;
+	const unsettledTraversal = readActiveUnsettledTraversal(ctx);
 	activateCandidate(
 		ctx,
 		createCandidate(ctx, {
@@ -633,7 +652,7 @@ export function startNav(
 			intent,
 			waiter,
 			preparation: taken,
-			unsettledTraversal: readActiveUnsettledTraversal(ctx.navMachine),
+			unsettledTraversal,
 		}),
 	);
 	return awaitExitDeferred(waiter);
@@ -679,7 +698,7 @@ function commitToCommittedDestination(
 		return Exit.interrupt();
 	}
 	const { url, intent, role } = input;
-	const position = readBrowserHistoryEntry();
+	const position = ctx.host.readHistoryEntry();
 	const sameEntry =
 		Result.isSuccess(position) &&
 		position.success.entryKey !== undefined &&
@@ -713,7 +732,10 @@ function commitToCommittedDestination(
 			isNewDestination: false,
 		});
 		if (scrollIntent !== undefined) {
-			applyScroll(scrollIntent);
+			ctx.host.applyScrollAndFocus({
+				target: scrollIntent,
+				moveFocus: false,
+			});
 		}
 		const unchangedExit: NavExit = Exit.succeed({
 			kind: "unchanged",
@@ -724,7 +746,7 @@ function commitToCommittedDestination(
 		return unchangedExit;
 	}
 	if (role.kind !== "traversal" && frame.entryKey !== undefined) {
-		rememberScroll(frame.entryKey, readScrollPosition());
+		ctx.host.rememberScroll(frame.entryKey, ctx.host.readScrollPosition());
 	}
 	const committedExit: NavExit = Exit.succeed({
 		kind: "committed",
@@ -745,7 +767,6 @@ function commitToCommittedDestination(
 					});
 					return {
 						...entry,
-						input: nextInput,
 						match: {
 							...entry.match,
 							input: nextInput,
@@ -792,14 +813,92 @@ function commitToCommittedDestination(
 	return Exit.succeed({ kind: "committed", href: committed.success.href });
 }
 
+/**
+ * Commits an authorized immediate transition synchronously at `t = 0 ms` when
+ * no `beforeLeave`, `beforePageCommit`, or `commitPageFn` interceptor applies,
+ * then launches concurrent `clientLoader`s and background server reconciliation.
+ */
+function commitImmediateTransitionNow(
+	ctx: ClientCtx,
+	input: {
+		readonly url: URL;
+		readonly intent: NavIntent;
+		readonly role: Extract<
+			CandidateRole,
+			{ readonly kind: "push" | "replace" | "traversal" }
+		>;
+		readonly plan: ImmediateTransitionPlan;
+	},
+): NavExit {
+	const frame = getCoreState(ctx).frame;
+	if (frame === undefined) {
+		return Exit.interrupt();
+	}
+	const { url, intent, role, plan } = input;
+	vacateSlot(ctx);
+	cancelActiveRevalidation(ctx);
+	cancelActiveImmediateReconciliation(ctx);
+	if (role.kind !== "traversal" && frame.entryKey !== undefined) {
+		ctx.host.rememberScroll(frame.entryKey, ctx.host.readScrollPosition());
+	}
+	const committedExit: NavExit = Exit.succeed({
+		kind: "committed",
+		href: intent.href,
+	});
+	const committed = commitFrame(ctx, {
+		prepared: plan.prepared,
+		href: intent.href,
+		historyState: intent.historyState,
+		reason: selectCommitReason(role),
+		documentUpdate: plan.hasPackStylesheets ? "apply" : "skip",
+		historyEntry: selectHistoryEntryWrite(role),
+		scrollIntent: decideScrollIntent({
+			intent,
+			url,
+			restoreScroll:
+				role.kind === "traversal" ? role.restoreScroll : undefined,
+			isNewDestination: true,
+		}),
+		stateFields: {
+			nav: undefined,
+			lastNavResult: committedExit,
+		},
+	});
+	if (Result.isFailure(committed)) {
+		reloadDocument(ctx, committed.failure.cause);
+		return Exit.fail(
+			markNavErrorReported(
+				new NavError({
+					stage: committed.failure.stage,
+					msg:
+						getErrorMsg(committed.failure.cause) ??
+						"The navigation could not commit.",
+					cause: committed.failure.cause,
+				}),
+			),
+		);
+	}
+	startImmediateReconciliation(ctx, {
+		url,
+		historyState: intent.historyState,
+		skipWorkIndicator: intent.skipWorkIndicator,
+		plan,
+		committedFrame: committed.success,
+	});
+	if (!plan.needsServerReconciliation) {
+		maybeStartAttempt(ctx);
+	}
+	return Exit.succeed({ kind: "committed", href: committed.success.href });
+}
+
 function recordNavResult(ctx: ClientCtx, exit: NavExit): void {
 	patchState(ctx, { lastNavResult: exit });
 }
 
-// Popstate
+// Host history traversal
 
-/** Handles the browser's Back and Forward. */
-export function handlePopstate(ctx: ClientCtx): void {
+/** Handles a host history traversal (such as Back or Forward). */
+export function handleTraversal(ctx: ClientCtx): void {
 	const coreState = getCoreState(ctx);
 	const frame = coreState.frame;
 	if (
@@ -809,27 +908,12 @@ export function handlePopstate(ctx: ClientCtx): void {
 	) {
 		return;
 	}
-	const position = readBrowserHistoryEntry();
+	const position = ctx.host.readHistoryEntry();
 	if (Result.isFailure(position)) {
 		reloadDocument(ctx, position.failure);
 		return;
 	}
 	const arrived = position.success;
-	if (ctx.navMachine.kind === "returning-history") {
-		const returning = ctx.navMachine;
-		ctx.navMachine = transitionNav(ctx.navMachine, { kind: "vacate" });
-		if (
-			checkReturnedToDepartedEntry({
-				departed: returning.departed,
-				arrived,
-			})
-		) {
-			if (returning.phase === "awaiting-popstate") {
-				maybeStartAttempt(ctx);
-			}
-			return;
-		}
-	}
 	if (
 		arrived.entryKey !== undefined &&
 		arrived.entryKey === frame.entryKey &&
@@ -839,7 +923,7 @@ export function handlePopstate(ctx: ClientCtx): void {
 		if (
 			occupant?.role.kind === "traversal" ||
 			occupant?.role.kind === "redirected-traversal" ||
-			ctx.navMachine.kind === "leaving-document"
+			ctx.host.getLeavingNav() !== undefined
 		) {
 			vacateSlot(ctx);
 		}
@@ -848,7 +932,7 @@ export function handlePopstate(ctx: ClientCtx): void {
 	}
 	notifyNavStart(ctx, "popstate");
 	if (frame.entryKey !== undefined && frame.entryKey !== arrived.entryKey) {
-		rememberScroll(frame.entryKey, readScrollPosition());
+		ctx.host.rememberScroll(frame.entryKey, ctx.host.readScrollPosition());
 	}
 	const url = new URL(arrived.href);
 	const intent: NavIntent = {
@@ -861,19 +945,17 @@ export function handlePopstate(ctx: ClientCtx): void {
 	const role = {
 		kind: "traversal",
 		departed: {
+			href: frame.href,
+			userState: frame.historyState,
+			entryKey: frame.entryKey,
 			position: frame.entryPosition,
 			navigationIndex: frame.entryNavigationIndex,
 		},
-		arrived: {
-			href: arrived.href,
-			entryKey: arrived.entryKey,
-			position: arrived.position,
-			navigationIndex: arrived.navigationIndex,
-		},
+		arrived,
 		restoreScroll:
 			arrived.entryKey === undefined
 				? undefined
-				: recallScroll(arrived.entryKey),
+				: ctx.host.recallScroll(arrived.entryKey),
 	} as const;
 	if (
 		checkLocalNavigationEligible({
@@ -890,6 +972,26 @@ export function handlePopstate(ctx: ClientCtx): void {
 		});
 		return;
 	}
+	if (!checkHasBeforeLeaveHooks(ctx)) {
+		const immediatePlan = ctx.immediatePacks.matchImmediateTransition(ctx, {
+			frame,
+			url,
+			historyState: intent.historyState,
+			forceServerPreparation: false,
+		});
+		if (
+			immediatePlan !== undefined &&
+			!checkHasPageCommitInterceptors(ctx, immediatePlan.prepared)
+		) {
+			commitImmediateTransitionNow(ctx, {
+				url,
+				intent,
+				role,
+				plan: immediatePlan,
+			});
+			return;
+		}
+	}
 	activateCandidate(
 		ctx,
 		createCandidate(ctx, {
@@ -902,20 +1004,22 @@ export function handlePopstate(ctx: ClientCtx): void {
 	);
 }
 
+/** Resumes deferred freshness attempts once an asynchronous cancelled-traversal rollback returns to the departed entry. */
+export function handleTraversalReturnSettled(ctx: ClientCtx): void {
+	maybeStartAttempt(ctx);
+}
+
 /**
- * Reconciles client state when the browser restores this document from the
- * back-forward cache (`pageshow` with `event.persisted === true`). When the
- * restored entry matches the committed frame, the document stays untouched;
- * when the browser left this document during an unsettled traversal and
- * restored it at that different URL, this runs `handlePopstate` immediately.
+ * Reconciles client state when the host restores this document from a
+ * back-forward cache. When the restored entry matches the committed frame, the
+ * document stays untouched; when the host left this document during an
+ * unsettled traversal and restored it at that different URL, this runs
+ * `handleTraversal` immediately.
  */
-export function handlePageshow(
+export function handlePageShowPersisted(
 	ctx: ClientCtx,
-	event: PageTransitionEvent,
+	input: { readonly currentHref: string },
 ): void {
-	if (!event.persisted) {
-		return;
-	}
 	const coreState = getCoreState(ctx);
 	const frame = coreState.frame;
 	if (
@@ -925,11 +1029,11 @@ export function handlePageshow(
 	) {
 		return;
 	}
-	if (window.location.href !== frame.href) {
-		handlePopstate(ctx);
+	if (input.currentHref !== frame.href) {
+		handleTraversal(ctx);
 		return;
 	}
-	if (ctx.navMachine.kind === "leaving-document") {
+	if (ctx.host.getLeavingNav() !== undefined) {
 		vacateSlot(ctx);
 		maybeStartAttempt(ctx);
 	}
@@ -964,6 +1068,7 @@ export function closeActiveCandidate(ctx: ClientCtx): void {
 	const occupant = getActiveCandidate(ctx);
 	ctx.navMachine = transitionNav(ctx.navMachine, { kind: "dispose" });
 	cancelActiveRevalidation(ctx);
+	cancelActiveImmediateReconciliation(ctx);
 	if (occupant === undefined) {
 		return;
 	}
@@ -1016,7 +1121,7 @@ function obtainPreparationOutcome(
 		if (stale !== undefined) {
 			closeScope(stale.scope);
 		}
-		const retained = findRetainedOutputs(ctx, destination);
+		const retained = findFreshDestinationOutputs(ctx, destination);
 		const taken = takePrefetchForNav(ctx, destination);
 		const historyStateMatches =
 			retained !== undefined &&
@@ -1039,13 +1144,13 @@ function obtainPreparationOutcome(
 		) {
 			addSyncFinalizer(
 				candidate.scope,
-				retainClientOutputs(retained.entries),
+				retainLayerResources(retained.entries),
 			);
 			if (taken !== undefined) {
 				closeScope(taken.preparation.scope);
 			}
 			const stylesheets = yield* Scope.provide(
-				prepareStylesheets(listStylesheetBundles(retained.stylesheets)),
+				ctx.host.prepareStylesheets(retained.stylesheets.bundles),
 				candidate.scope,
 			);
 			yield* stylesheets.ready;
@@ -1084,14 +1189,29 @@ function obtainPreparationOutcome(
 	});
 }
 
-function leaveDocumentForCandidate(input: {
-	readonly role: CandidateRole;
-	readonly href: string;
-	readonly buildSkew: boolean;
-}): CandidateEnd {
-	const left = loadDocument(
-		selectDocumentLoad({ role: input.role, href: input.href }),
-	);
+function leaveDocumentForCandidate(
+	ctx: ClientCtx,
+	input: {
+		readonly candidate: Candidate;
+		readonly role: CandidateRole;
+		readonly href: string;
+		readonly buildSkew: boolean;
+	},
+): CandidateEnd {
+	const unsettledTraversal = readUnsettledTraversal(input.candidate);
+	const pendingNav: PendingNav | undefined =
+		unsettledTraversal === undefined
+			? undefined
+			: {
+					href: input.href,
+					source: selectNavSource(input.role),
+					skipWorkIndicator: input.candidate.intent.skipWorkIndicator,
+				};
+	const left = ctx.host.leaveDocument({
+		load: selectDocumentLoad({ role: input.role, href: input.href }),
+		pendingNav,
+		unsettledTraversal,
+	});
 	return Result.isSuccess(left)
 		? { kind: "document-nav", href: input.href, buildSkew: input.buildSkew }
 		: { kind: "failure", stage: "request", cause: left.failure };
@@ -1124,9 +1244,32 @@ const runCandidate = Effect.fnUntraced(function* (
 		}
 	}
 
+	cancelActiveImmediateReconciliation(ctx);
+
 	let redirects = 0;
 	for (;;) {
 		const url = new URL(candidate.intent.href);
+		if (redirects === 0 && selectNavSource(candidate.role) !== "redirect") {
+			const currentFrame = getCoreState(ctx).frame;
+			if (currentFrame !== undefined) {
+				const immediatePlan =
+					ctx.immediatePacks.matchImmediateTransition(ctx, {
+						frame: currentFrame,
+						url,
+						historyState: candidate.intent.historyState,
+						forceServerPreparation:
+							candidate.intent.forceServerPreparation === true,
+					});
+				if (immediatePlan !== undefined) {
+					return yield* acceptPrepared(
+						ctx,
+						candidate,
+						immediatePlan.prepared,
+						immediatePlan,
+					);
+				}
+			}
+		}
 		let outcome = yield* obtainPreparationOutcome(ctx, candidate, url);
 		if (checkScopeClosed(candidate.scope)) {
 			return { kind: "superseded" };
@@ -1161,7 +1304,12 @@ const runCandidate = Effect.fnUntraced(function* (
 				continue;
 			}
 			case "prepared":
-				return yield* acceptPrepared(ctx, candidate, outcome);
+				return yield* acceptPrepared(
+					ctx,
+					candidate,
+					outcome,
+					undefined,
+				);
 			case "aborted":
 				return { kind: "superseded" };
 			case "failure":
@@ -1171,14 +1319,16 @@ const runCandidate = Effect.fnUntraced(function* (
 					cause: outcome.cause,
 				};
 			case "document":
-				return leaveDocumentForCandidate({
+				return leaveDocumentForCandidate(ctx, {
+					candidate,
 					role: candidate.role,
 					href: url.href,
 					buildSkew: false,
 				});
 			case "build-skew":
 				recordBuildSkewAndRetire(ctx, outcome.skew);
-				return leaveDocumentForCandidate({
+				return leaveDocumentForCandidate(ctx, {
+					candidate,
 					role: candidate.role,
 					href: url.href,
 					buildSkew: true,
@@ -1197,8 +1347,14 @@ const runCandidate = Effect.fnUntraced(function* (
 					};
 				}
 				const role = candidate.role;
-				if (!checkNavigableOrigin(target.success)) {
-					return leaveDocumentForCandidate({
+				if (
+					!checkNavigableOrigin(
+						target.success,
+						ctx.host.getCurrentHref(),
+					)
+				) {
+					return leaveDocumentForCandidate(ctx, {
+						candidate,
 						role: selectRedirectedRole(role),
 						href: target.success.href,
 						buildSkew: false,
@@ -1225,7 +1381,7 @@ const runCandidate = Effect.fnUntraced(function* (
 				};
 				updateState(ctx, (state) => {
 					const nextNav = deriveNavSlice({
-						machine: ctx.navMachine,
+						ctx,
 						current: state.nav,
 					});
 					return nextNav === state.nav
@@ -1241,6 +1397,7 @@ function acceptPrepared(
 	ctx: ClientCtx,
 	candidate: Candidate,
 	prepared: PreparedPage,
+	immediatePlan: ImmediateTransitionPlan | undefined,
 ): Effect.Effect<CandidateEnd> {
 	return Effect.gen(function* () {
 		const reason = selectCommitReason(candidate.role);
@@ -1275,7 +1432,7 @@ function acceptPrepared(
 				const role = candidate.role;
 				const historyEntry = selectHistoryEntryWrite(role);
 				if (historyEntry.kind === "adopt") {
-					const position = readBrowserHistoryEntry();
+					const position = ctx.host.readHistoryEntry();
 					if (
 						Result.isSuccess(position) &&
 						readDestination(new URL(position.success.href)) !==
@@ -1284,7 +1441,10 @@ function acceptPrepared(
 						return undefined;
 					}
 				} else if (frame?.entryKey !== undefined) {
-					rememberScroll(frame.entryKey, readScrollPosition());
+					ctx.host.rememberScroll(
+						frame.entryKey,
+						ctx.host.readScrollPosition(),
+					);
 				}
 				const isNewDestination =
 					frame === undefined ||
@@ -1296,7 +1456,9 @@ function acceptPrepared(
 				const committed = commitFrame(ctx, {
 					prepared,
 					beforePublishFn: () => {
+						cancelActiveImmediateReconciliation(ctx);
 						if (getActiveCandidate(ctx) === candidate) {
+							ctx.host.clearPendingHostState();
 							ctx.navMachine = transitionNav(ctx.navMachine, {
 								kind: "vacate",
 							});
@@ -1305,7 +1467,11 @@ function acceptPrepared(
 					href: candidate.intent.href,
 					historyState: candidate.intent.historyState,
 					reason,
-					documentUpdate: "apply",
+					documentUpdate:
+						immediatePlan === undefined ||
+						immediatePlan.hasPackStylesheets
+							? "apply"
+							: "skip",
 					historyEntry,
 					scrollIntent: decideScrollIntent({
 						intent: candidate.intent,
@@ -1335,15 +1501,34 @@ function acceptPrepared(
 		});
 		switch (decision.kind) {
 			case "committed":
-				return { kind: "committed", frame: decision.frame };
+				return {
+					kind: "committed",
+					frame: decision.frame,
+					prepared,
+					immediatePlan,
+				};
 			case "cancelled":
 				return { kind: "cancelled" };
 			case "superseded":
 				return { kind: "superseded" };
 			case "failure":
 				if (decision.stage === "document") {
+					const unsettledTraversal =
+						readUnsettledTraversal(candidate);
+					const leaving =
+						unsettledTraversal === undefined
+							? undefined
+							: {
+									nav: {
+										href: candidate.intent.href,
+										source: selectNavSource(candidate.role),
+										skipWorkIndicator:
+											candidate.intent.skipWorkIndicator,
+									},
+									unsettledTraversal,
+								};
 					if (decision.historyWritten) {
-						reloadDocument(ctx, decision.cause);
+						reloadDocument(ctx, decision.cause, leaving);
 					} else {
 						const historyEntry = selectHistoryEntryWrite(
 							candidate.role,
@@ -1362,15 +1547,19 @@ function acceptPrepared(
 								),
 							);
 							reportFailure(ctx, "nav", decision.cause);
-							const loaded = loadDocument({
-								kind: historyEntry.placement,
-								href: candidate.intent.href,
+							const loaded = ctx.host.leaveDocument({
+								load: {
+									kind: historyEntry.placement,
+									href: candidate.intent.href,
+								},
+								pendingNav: leaving?.nav,
+								unsettledTraversal: leaving?.unsettledTraversal,
 							});
 							if (Result.isFailure(loaded)) {
-								reloadDocument(ctx, loaded.failure);
+								reloadDocument(ctx, loaded.failure, leaving);
 							}
 						} else {
-							reloadDocument(ctx, decision.cause);
+							reloadDocument(ctx, decision.cause, leaving);
 						}
 					}
 				}
@@ -1426,7 +1615,13 @@ function finishCandidate(
 	const shouldRecordResult =
 		end.kind === "cancelled" || end.kind === "failure";
 	const wasActive = getActiveCandidate(ctx) === candidate;
-	let returnOutcome: ReturnInitiation = { kind: "not-applicable" };
+	let cancelResult: CancelTraversalResult | undefined;
+	let pendingReloadLeaving:
+		| {
+				readonly nav: PendingNav;
+				readonly unsettledTraversal: HostUnsettledTraversal;
+		  }
+		| undefined;
 	if (wasActive) {
 		const returnTraversal =
 			end.kind === "cancelled"
@@ -1442,21 +1637,26 @@ function finishCandidate(
 				(end.kind === "failure" &&
 					(isTraversal || end.stage === "document")));
 		if (returnTraversal !== undefined) {
-			returnOutcome = initiateReturnToDepartedEntry(ctx, returnTraversal);
+			cancelResult = ctx.host.cancelTraversal(returnTraversal);
+			ctx.navMachine = transitionNav(ctx.navMachine, { kind: "vacate" });
 		} else if (leavingFromUnsettledTraversal) {
-			ctx.navMachine = transitionNav(ctx.navMachine, {
-				kind: "leave-document",
-				nav: {
-					href:
-						end.kind === "document-nav"
-							? end.href
-							: candidate.intent.href,
-					source: selectNavSource(candidate.role),
-					skipWorkIndicator: candidate.intent.skipWorkIndicator,
-				},
-				unsettledTraversal,
-			});
+			if (
+				end.kind === "failure" &&
+				isTraversal &&
+				end.stage !== "document"
+			) {
+				pendingReloadLeaving = {
+					nav: {
+						href: candidate.intent.href,
+						source: selectNavSource(candidate.role),
+						skipWorkIndicator: candidate.intent.skipWorkIndicator,
+					},
+					unsettledTraversal,
+				};
+			}
+			ctx.navMachine = transitionNav(ctx.navMachine, { kind: "vacate" });
 		} else {
+			ctx.host.clearPendingHostState();
 			ctx.navMachine = transitionNav(ctx.navMachine, { kind: "vacate" });
 		}
 		const attempt = getFreshnessAttempt(ctx.freshness);
@@ -1470,20 +1670,31 @@ function finishCandidate(
 			ctx.freshness = abandonAttempt(ctx.freshness).facts;
 		}
 	}
+	const currentFrame = getCoreState(ctx).frame;
+	const replacedFrame: CommittedFrame | undefined =
+		cancelResult?.kind === "replaced" && currentFrame !== undefined
+			? {
+					...currentFrame,
+					entryKey: cancelResult.entry.entryKey,
+					entryPosition: cancelResult.entry.position,
+					entryNavigationIndex: cancelResult.entry.navigationIndex,
+				}
+			: undefined;
 	if (wasActive || shouldRecordResult) {
 		updateState(ctx, (state) => {
 			const nextNav = deriveNavSlice({
-				machine: ctx.navMachine,
+				ctx,
 				current: state.nav,
+				fallbackLeaving: pendingReloadLeaving?.nav,
 			});
 			const nextLastNavResult = shouldRecordResult
 				? exit
 				: state.lastNavResult;
 			const nextFrame =
-				returnOutcome.kind === "replaced-frame" &&
+				replacedFrame !== undefined &&
 				state.lifecycle === "ready" &&
-				state.frame.revision === returnOutcome.frame.revision
-					? returnOutcome.frame
+				state.frame.revision === replacedFrame.revision
+					? replacedFrame
 					: state.frame;
 			const nextRevalidation = deriveRevalidationSlice({
 				facts: ctx.freshness,
@@ -1513,15 +1724,41 @@ function finishCandidate(
 					};
 		});
 	}
-	if (returnOutcome.kind === "failed") {
-		reloadDocument(ctx, returnOutcome.cause);
+	if (cancelResult?.kind === "failed") {
+		reloadDocument(ctx, cancelResult.cause);
 	}
 	if (end.kind === "failure" && !isTraversal && end.stage !== "document") {
 		reportFailure(ctx, "nav", end.cause);
 	}
+	if (end.kind === "committed" && end.immediatePlan !== undefined) {
+		startImmediateReconciliation(ctx, {
+			url: new URL(end.frame.href),
+			historyState: end.frame.historyState,
+			skipWorkIndicator: candidate.intent.skipWorkIndicator,
+			plan: end.immediatePlan,
+			committedFrame: end.frame,
+		});
+		if (completion.waiter !== undefined) {
+			Deferred.doneUnsafe(completion.waiter, Effect.succeed(exit));
+		}
+		if (!end.immediatePlan.needsServerReconciliation) {
+			maybeStartAttempt(ctx);
+		}
+		return;
+	}
 	settleFreshness(ctx, { candidate, end });
+	if (
+		end.kind === "committed" &&
+		end.frame.error === undefined &&
+		end.prepared.immediatePacks.length > 0
+	) {
+		ctx.immediatePacks.registerServerPacks(
+			ctx,
+			end.prepared.immediatePacks,
+		);
+	}
 	if (end.kind === "failure" && isTraversal && end.stage !== "document") {
-		reloadDocument(ctx, end.cause);
+		reloadDocument(ctx, end.cause, pendingReloadLeaving);
 	}
 	if (completion.waiter !== undefined) {
 		Deferred.doneUnsafe(completion.waiter, Effect.succeed(exit));

@@ -8,32 +8,26 @@
  */
 
 import type { ComponentType } from "react";
-import {
-	brandRendererNeutralView,
-	type ChildErrorProps,
-	type ClientLoaderFn,
-	type NotFoundClientLoaderFn,
-	type NotFoundViewDef as GenericNotFoundViewDef,
-	type NotFoundViewOptions as GenericNotFoundViewOptions,
-	type NotFoundViewProps as GenericNotFoundViewProps,
-	type ViewDef as GenericViewDef,
-	type ViewOptions as GenericViewOptions,
-	type ViewProps as GenericViewProps,
+import { brandRendererNeutralView } from "../adapter/index.ts";
+import type {
+	ChildErrorProps,
+	ClientLoaderFn,
+	NotFoundClientLoaderFn,
+	NotFoundViewDef as GenericNotFoundViewDef,
+	NotFoundViewOptions as GenericNotFoundViewOptions,
+	NotFoundViewProps as GenericNotFoundViewProps,
+	ViewDef as GenericViewDef,
+	ViewOptions as GenericViewOptions,
+	ViewProps as GenericViewProps,
 } from "../adapter/index.ts";
 import type { ViewPattern } from "../engine/public-client.ts";
 import { PATTERN_PROTOCOL } from "../protocol/contract.ts";
-import {
-	useLinkState,
-	useUrlSync,
-	useVormaClient,
-	type UseUrlSyncOptions,
-} from "./hooks.ts";
-import { Link, type LinkProps } from "./link.tsx";
-import {
-	createVormaClient,
-	type DefaultLinkProps,
-	type VormaClientOptions,
-} from "./runtime.tsx";
+import { useLinkState, useUrlSync, useVormaClient } from "./hooks.ts";
+import type { UseUrlSyncOptions } from "./hooks.ts";
+import { Link } from "./link.tsx";
+import type { LinkProps } from "./link.tsx";
+import { createVormaClient } from "./runtime.tsx";
+import type { DefaultLinkProps, VormaClientOptions } from "./runtime.tsx";
 
 export { Link, createVormaClient, useLinkState, useUrlSync, useVormaClient };
 
@@ -47,8 +41,11 @@ export type {
 /** Props passed to a React route view component for `Pattern` and its `ClientOutput`. */
 export type ViewProps<
 	Pattern extends ViewPattern,
-	ClientOutput,
-> = GenericViewProps<Pattern, ClientOutput, ComponentType>;
+	ClientOutput = undefined,
+	HasClientLoader extends boolean = [ClientOutput] extends [undefined]
+		? false
+		: true,
+> = GenericViewProps<Pattern, ClientOutput, ComponentType, HasClientLoader>;
 
 /** Options accepted by `@vorma/client/react`'s `createView`. */
 export type ViewOptions<Pattern extends ViewPattern> = GenericViewOptions<
@@ -67,19 +64,32 @@ export type ViewDef<Pattern extends ViewPattern, ClientOutput> = GenericViewDef<
 	ComponentType<never>
 >;
 
-/** Defines the view for one route pattern. */
+/**
+ * Defines the React view for one route pattern.
+ *
+ * Generated types shape `props.serverOutput` and `props.clientOutput`
+ * automatically from the Rust route declaration: ready values on default
+ * `"blocking"` routes, `LayerDataState` (`pending`, `ready` with
+ * `revalidating`, or `error` with `retryFn`) on `.immediate()` routes, and
+ * `undefined` on client-only routes or views without a `clientLoader`. Every
+ * mounted view also receives `props.scope` and `props.retainResource`. Use
+ * `staleTimeMillis` and `retainTimeMillis` to control fresh reuse and
+ * immediate-route stale-while-revalidate retention.
+ */
 export function createView<const Pattern extends ViewPattern, ClientOutput>(
 	def: ViewOptions<Pattern> & {
 		readonly clientLoader: ClientLoaderFn<Pattern, ClientOutput>;
 		readonly component?: ComponentType<
-			ViewProps<Pattern, NoInfer<ClientOutput>>
+			ViewProps<Pattern, NoInfer<ClientOutput>, true>
 		>;
 	},
 ): ViewDef<Pattern, ClientOutput>;
 export function createView<const Pattern extends ViewPattern>(
 	def: ViewOptions<Pattern> & {
 		readonly clientLoader?: never;
-		readonly component?: ComponentType<ViewProps<Pattern, undefined>>;
+		readonly component?: ComponentType<
+			ViewProps<Pattern, undefined, false>
+		>;
 	},
 ): ViewDef<Pattern, undefined>;
 export function createView(def: object): object {

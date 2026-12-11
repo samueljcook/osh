@@ -43,7 +43,11 @@ impl fmt::Display for RandomError {
 	}
 }
 
-impl StdError for RandomError {}
+impl StdError for RandomError {
+	fn source(&self) -> Option<&(dyn StdError + 'static)> {
+		Some(&self.source)
+	}
+}
 
 /// Fills the entire buffer with cryptographically secure random bytes.
 ///

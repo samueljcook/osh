@@ -1,5 +1,4 @@
 import * as PubSub from "effect/PubSub";
-import * as Result from "effect/Result";
 import type { ClientCtx } from "./ctx.ts";
 import type { NavError } from "./errors.ts";
 import { getCoreState } from "./state.ts";
@@ -15,31 +14,17 @@ const navFailureReporters = new WeakMap<
 	(error: NavError) => void
 >();
 
-/** Delivers an event to `eventsPubSub` and every listener; a throwing listener is reported and never reaches the others. */
+/** Delivers an event to `eventsPubSub` while the client is not disposed. */
 export function publishEvent(ctx: ClientCtx, event: ClientEvent): void {
 	if (getCoreState(ctx).lifecycle === "disposed") {
 		return;
 	}
 	PubSub.publishUnsafe(ctx.eventsPubSub, event);
-	for (const listener of Array.from(ctx.eventListeners)) {
-		const delivered = Result.try(() => listener(event));
-		if (Result.isSuccess(delivered)) {
-			continue;
-		}
-		if (event.kind === "failure-reported") {
-			console.error(
-				"A Vorma failure listener failed while handling a reported failure.",
-				delivered.failure,
-			);
-		} else {
-			reportFailure(ctx, "listener", delivered.failure);
-		}
-	}
 }
 
 /**
  * Reports a failure that Vorma handled itself. The report goes to
- * `console.error` and to the event subscribers, which can forward it to error
+ * `console.error` and to the event stream, which can forward it to error
  * tracking without knowing its source.
  */
 export function reportFailure(
@@ -83,14 +68,4 @@ export function reportUnhandledNavError(
 	} else {
 		console.error("Vorma reported a failure (nav).", error);
 	}
-}
-
-export function subscribeToEvents(
-	ctx: ClientCtx,
-	listener: (event: ClientEvent) => void,
-): () => void {
-	ctx.eventListeners.add(listener);
-	return () => {
-		ctx.eventListeners.delete(listener);
-	};
 }

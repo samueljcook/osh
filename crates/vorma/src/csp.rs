@@ -1,26 +1,21 @@
 //! Content-Security-Policy header assembly from Vorma's build-derived
 //! [`CspSources`].
 
+use std::borrow::Cow;
 use std::error::Error as StdError;
 use std::fmt;
+use std::sync::Arc;
 
 use http::HeaderValue;
+use vorma_contract::contract::{
+	CSP_DIRECTIVE_BASE_URI, CSP_DIRECTIVE_CONNECT_SRC, CSP_DIRECTIVE_DEFAULT_SRC,
+	CSP_DIRECTIVE_FONT_SRC, CSP_DIRECTIVE_FORM_ACTION, CSP_DIRECTIVE_FRAME_ANCESTORS,
+	CSP_DIRECTIVE_IMG_SRC, CSP_DIRECTIVE_SCRIPT_SRC, CSP_DIRECTIVE_STYLE_SRC,
+	CSP_DIRECTIVE_WORKER_SRC, CSP_SOURCE_NONE, CSP_SOURCE_SELF,
+};
 
-use crate::build_output::CspSources;
-
-pub(crate) const CSP_NONE: &str = "'none'";
-pub(crate) const CSP_SELF: &str = "'self'";
-
-const DIRECTIVE_DEFAULT_SRC: &str = "default-src";
-const DIRECTIVE_SCRIPT_SRC: &str = "script-src";
-const DIRECTIVE_STYLE_SRC: &str = "style-src";
-const DIRECTIVE_CONNECT_SRC: &str = "connect-src";
-const DIRECTIVE_IMG_SRC: &str = "img-src";
-const DIRECTIVE_FONT_SRC: &str = "font-src";
-const DIRECTIVE_WORKER_SRC: &str = "worker-src";
-const DIRECTIVE_BASE_URI: &str = "base-uri";
-const DIRECTIVE_FRAME_ANCESTORS: &str = "frame-ancestors";
-const DIRECTIVE_FORM_ACTION: &str = "form-action";
+use crate::build_output::{BuildSnapshot, CspSources, push_unique_csp_source, to_csp_hash};
+use crate::document::{PreparedHead, PreparedHeadItem};
 
 /// Validation error returned when serializing an invalid [`CspPolicy`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,7 +83,7 @@ fn is_valid_source_token(token: &str) -> bool {
 
 fn sources_or_none(sources: &[String]) -> Vec<String> {
 	if sources.is_empty() {
-		vec![CSP_NONE.to_owned()]
+		vec![CSP_SOURCE_NONE.to_owned()]
 	} else {
 		sources.to_vec()
 	}
@@ -117,22 +112,43 @@ impl CspPolicy {
 		Self::default()
 	}
 
-	/// Creates a strict default policy that admits the sources Vorma needs for
-	/// page scripts, styles, API requests, images, fonts, and development
+	/// Creates a strict default policy that admits the sources that Vorma needs
+	/// for page scripts, styles, API requests, images, fonts, and development
 	/// sessions, and denies unlisted directives (`default-src 'none'`,
-	/// `base-uri 'none'`, `frame-ancestors 'none'`, `form-action 'self'`).
+	/// `base-uri 'none'`, `frame-ancestors 'none'`, `form-action 'self'`,
+	/// `worker-src 'none'`).
+	///
+	/// Because `style-src` omits `'unsafe-inline'`, HTML `style="..."`
+	/// attributes (including `setAttribute("style", ...)`) are blocked, while
+	/// direct JavaScript CSSOM style property updates (such as React's
+	/// `style={{ ... }}`) continue to work and surviving structured `<style>`
+	/// head elements (`HeadEl`) are hashed automatically with `SHA-512`.
+	/// External image URLs, `data:` URLs, external fonts, external API or
+	/// WebSocket origins, `<video>`/`<audio>` media, embedded iframes, web
+	/// workers, and third-party scripts are blocked until you extend the policy
+	/// through [`crate::AppBuilder::csp_policy`] or a per-route
+	/// `Content-Security-Policy` header.
 	pub fn strict_defaults(sources: &CspSources) -> Self {
 		Self::new()
-			.set_directive(DIRECTIVE_DEFAULT_SRC, [CSP_NONE])
-			.set_directive(DIRECTIVE_SCRIPT_SRC, sources_or_none(&sources.script_src))
-			.set_directive(DIRECTIVE_STYLE_SRC, sources_or_none(&sources.style_src))
-			.set_directive(DIRECTIVE_CONNECT_SRC, sources_or_none(&sources.connect_src))
-			.set_directive(DIRECTIVE_IMG_SRC, sources_or_none(&sources.img_src))
-			.set_directive(DIRECTIVE_FONT_SRC, sources_or_none(&sources.font_src))
-			.set_directive(DIRECTIVE_WORKER_SRC, sources_or_none(&sources.worker_src))
-			.set_directive(DIRECTIVE_BASE_URI, [CSP_NONE])
-			.set_directive(DIRECTIVE_FRAME_ANCESTORS, [CSP_NONE])
-			.set_directive(DIRECTIVE_FORM_ACTION, [CSP_SELF])
+			.set_directive(CSP_DIRECTIVE_DEFAULT_SRC, [CSP_SOURCE_NONE])
+			.set_directive(
+				CSP_DIRECTIVE_SCRIPT_SRC,
+				sources_or_none(&sources.script_src),
+			)
+			.set_directive(CSP_DIRECTIVE_STYLE_SRC, sources_or_none(&sources.style_src))
+			.set_directive(
+				CSP_DIRECTIVE_CONNECT_SRC,
+				sources_or_none(&sources.connect_src),
+			)
+			.set_directive(CSP_DIRECTIVE_IMG_SRC, sources_or_none(&sources.img_src))
+			.set_directive(CSP_DIRECTIVE_FONT_SRC, sources_or_none(&sources.font_src))
+			.set_directive(
+				CSP_DIRECTIVE_WORKER_SRC,
+				sources_or_none(&sources.worker_src),
+			)
+			.set_directive(CSP_DIRECTIVE_BASE_URI, [CSP_SOURCE_NONE])
+			.set_directive(CSP_DIRECTIVE_FRAME_ANCESTORS, [CSP_SOURCE_NONE])
+			.set_directive(CSP_DIRECTIVE_FORM_ACTION, [CSP_SOURCE_SELF])
 	}
 
 	/// Sets or replaces the values for one value-bearing CSP directive,
@@ -187,7 +203,12 @@ impl CspPolicy {
 		sources: impl IntoIterator<Item = Value>,
 	) -> Self {
 		let directive = directive.into();
-		let additions: Vec<String> = sources.into_iter().map(Into::into).collect();
+		let mut additions = Vec::new();
+		for source in sources.into_iter().map(Into::into) {
+			if !additions.contains(&source) {
+				additions.push(source);
+			}
+		}
 		if additions.is_empty() {
 			return self;
 		}
@@ -201,7 +222,7 @@ impl CspPolicy {
 					*existing = DirectiveValue::Sources(additions);
 				}
 				DirectiveValue::Sources(values) => {
-					if values.len() == 1 && values[0].eq_ignore_ascii_case(CSP_NONE) {
+					if values.len() == 1 && values[0].eq_ignore_ascii_case(CSP_SOURCE_NONE) {
 						values.clear();
 					}
 					for source in additions {
@@ -264,5 +285,104 @@ impl CspSources {
 	/// Builds a strict default [`CspPolicy`] from these Vorma CSP sources.
 	pub fn strict_policy(&self) -> CspPolicy {
 		CspPolicy::strict_defaults(self)
+	}
+}
+
+/// Default `Content-Security-Policy` header policy for HTML document responses
+/// when no task middleware or view loader explicitly sets a
+/// `Content-Security-Policy` response header.
+///
+/// [`App::builder`](crate::App::builder) defaults to [`Self::Strict`]. Start
+/// from `sources.strict_policy()` inside [`Self::Custom`] (or
+/// [`AppBuilder::csp_policy`](crate::AppBuilder::csp_policy)) whenever your
+/// application needs additional external origins (such as CDN images, fonts,
+/// external `connect-src` APIs, iframes, or workers) instead of disabling CSP.
+#[derive(Clone, Default)]
+pub enum DefaultCsp {
+	/// Emit [`CspPolicy::strict_defaults`] computed from each HTML document
+	/// response's [`CspSources`], which combines build-derived sources with
+	/// SHA-512 hashes of surviving framework-managed structured `<style>` head
+	/// elements (`HeadEl`; `DangerousRawHtml` entries are never hashed).
+	///
+	/// Development and production emit identical `script-src` and `style-src`
+	/// policies because development browser scripts and overlay styles are
+	/// served as external same-origin modules.
+	#[default]
+	Strict,
+	/// Emit the [`CspPolicy`] returned by the callback for each HTML document
+	/// response's [`CspSources`].
+	///
+	/// Prefer extending `sources.strict_policy()` (for example with
+	/// [`CspPolicy::add_sources`]) so that Vorma's build-derived asset
+	/// origins and `<style>` hashes stay included automatically.
+	Custom(Arc<dyn Fn(&CspSources) -> CspPolicy + Send + Sync>),
+	/// Omit the default `Content-Security-Policy` header on HTML document
+	/// responses. Use this only when an upstream reverse proxy or custom
+	/// middleware manages the full policy itself.
+	DangerousDisabled,
+}
+
+impl DefaultCsp {
+	/// Creates a [`Self::Custom`] default CSP configuration from `policy_fn`.
+	pub fn custom(policy_fn: impl Fn(&CspSources) -> CspPolicy + Send + Sync + 'static) -> Self {
+		Self::Custom(Arc::new(policy_fn))
+	}
+}
+
+impl fmt::Debug for DefaultCsp {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::Strict => formatter.write_str("DefaultCsp::Strict"),
+			Self::Custom(_) => formatter.write_str("DefaultCsp::Custom(..)"),
+			Self::DangerousDisabled => formatter.write_str("DefaultCsp::DangerousDisabled"),
+		}
+	}
+}
+
+/// Extends `base` with SHA-512 hash sources for surviving framework-managed
+/// structured `<style>` elements in `head`.
+///
+/// `PreparedHeadItem::RawHtml` entries and non-`<style>` elements are never
+/// hashed. Returns `Cow::Borrowed(base)` when `head` has no structured
+/// `<style>` elements.
+pub(crate) fn csp_sources_for_head<'a>(
+	base: &'a CspSources,
+	head: &PreparedHead,
+) -> Cow<'a, CspSources> {
+	let mut extended: Option<CspSources> = None;
+	for item in &head.items {
+		if let PreparedHeadItem::El(el) = item
+			&& el.tag() == "style"
+		{
+			let hash = to_csp_hash(el.inner_html());
+			let sources = extended.get_or_insert_with(|| base.clone());
+			push_unique_csp_source(&mut sources.style_src, hash);
+		}
+	}
+	match extended {
+		Some(sources) => Cow::Owned(sources),
+		None => Cow::Borrowed(base),
+	}
+}
+
+/// Resolves the default `Content-Security-Policy` header value for an HTML
+/// document response when no handler explicitly set `Content-Security-Policy`.
+pub(crate) fn resolve_default_csp_header(
+	default_csp: &DefaultCsp,
+	snapshot: &BuildSnapshot,
+	head: &PreparedHead,
+) -> Result<Option<HeaderValue>, CspPolicyError> {
+	match default_csp {
+		DefaultCsp::DangerousDisabled => Ok(None),
+		DefaultCsp::Strict => match csp_sources_for_head(&snapshot.page_csp_sources, head) {
+			Cow::Borrowed(_) => snapshot.default_strict_csp_header.clone().map(Some),
+			Cow::Owned(sources) => {
+				HeaderValue::try_from(CspPolicy::strict_defaults(&sources)).map(Some)
+			}
+		},
+		DefaultCsp::Custom(policy_fn) => {
+			let sources = csp_sources_for_head(&snapshot.page_csp_sources, head);
+			HeaderValue::try_from(policy_fn(&sources)).map(Some)
+		}
 	}
 }

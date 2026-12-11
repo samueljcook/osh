@@ -6,8 +6,6 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import type * as Fiber from "effect/Fiber";
-import * as FiberHandle from "effect/FiberHandle";
-import * as RcRef from "effect/RcRef";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 
@@ -89,41 +87,51 @@ export function awaitExitDeferred<A, E>(
 export function createRetainedResource(input: {
 	readonly owner: Scope.Closeable;
 	readonly dispose: () => void;
-}) {
-	const lifetime = Scope.forkUnsafe(input.owner, "sequential");
-	const shared = Effect.runSync(
-		Scope.provide(
-			RcRef.make({
-				acquire: Effect.addFinalizer(() => {
-					return Effect.andThen(
-						Scope.close(lifetime, Exit.void),
-						Effect.sync(input.dispose),
-					);
-				}),
-			}),
-			lifetime,
-		),
-	);
+}): { readonly retain: () => (() => void) | undefined } {
+	let state:
+		| { readonly kind: "idle" }
+		| { readonly kind: "active"; count: number }
+		| { readonly kind: "disposed" } = { kind: "idle" };
+
+	function disposeOnce(): void {
+		if (state.kind === "disposed") {
+			return;
+		}
+		state = { kind: "disposed" };
+		input.dispose();
+	}
+
+	addSyncFinalizer(input.owner, disposeOnce);
 
 	function retain(): (() => void) | undefined {
-		if (lifetime.state._tag === "Closed") {
+		if (state.kind === "disposed") {
 			return undefined;
 		}
-		const lease = Scope.makeUnsafe("sequential");
-		Effect.runSync(Scope.provide(RcRef.get(shared), lease));
+		if (state.kind === "idle") {
+			state = { kind: "active", count: 1 };
+		} else {
+			state.count += 1;
+		}
+		let released = false;
 		return () => {
-			closeScope(lease);
+			if (released) {
+				return;
+			}
+			released = true;
+			if (state.kind !== "active") {
+				return;
+			}
+			state.count -= 1;
+			if (state.count === 0) {
+				disposeOnce();
+			}
 		};
 	}
-	return {
-		retain,
-		close: () => {
-			closeScope(lifetime);
-		},
-	};
+
+	return { retain };
 }
 
-/** A reusable single-slot Effect timer backed by `FiberHandle` and `Clock.sleep`. */
+/** A reusable single-slot Effect timer backed by `Clock.sleep`. */
 export type ClientTimerHandle = {
 	readonly schedule: (delayMillis: number, onFire: () => void) => void;
 	readonly cancel: () => void;
@@ -132,59 +140,37 @@ export type ClientTimerHandle = {
 
 /** Effect v4 structured concurrency runtime owned by one Vorma client instance. */
 export type ClientRuntime = {
-	readonly getServices: () => Context.Context<never>;
 	readonly provideServices: <A, E, R>(
 		effect: Effect.Effect<A, E, R>,
 	) => Effect.Effect<A, E>;
-	readonly runSync: <A, E>(effect: Effect.Effect<A, E, any>) => A;
-	readonly runFork: <A, E>(
-		effect: Effect.Effect<A, E, any>,
-	) => Fiber.Fiber<A, E>;
 	readonly runCallback: <A, E>(
 		effect: Effect.Effect<A, E, any>,
 		options?: { readonly onExit?: (exit: Exit.Exit<A, E>) => void },
 	) => () => void;
 	/**
 	 * Forks an Effect fiber tied to `ownerScope`. Closing `ownerScope`
-	 * interrupts the fiber synchronously.
+	 * interrupts any still-live fibers synchronously, and completed fibers
+	 * detach automatically without retaining scope finalizers.
 	 */
 	readonly forkInScope: <A, E>(
 		ownerScope: Scope.Closeable,
 		effect: Effect.Effect<A, E, any>,
 		options?: { readonly onExit?: (exit: Exit.Exit<A, E>) => void },
 	) => Fiber.Fiber<A, E> | undefined;
-	readonly currentTimeMillis: () => number;
-	readonly createTimerHandle: (ownerScope?: Scope.Scope) => ClientTimerHandle;
-	readonly scheduleRevalidationDebounce: (
-		delayMillis: number,
-		onFire: () => void,
-	) => void;
-	readonly cancelRevalidationDebounce: () => void;
-	readonly checkRevalidationDebouncePending: () => boolean;
-	readonly runRevalidationFiber: (
-		effect: Effect.Effect<void, never, any>,
-	) => void;
-	readonly cancelRevalidationFiber: () => void;
-	readonly close: () => void;
+	readonly monotonicTimeMillis: () => number;
+	readonly createTimerHandle: (
+		ownerScope?: Scope.Closeable,
+	) => ClientTimerHandle;
 };
 
 export function createClientRuntime(
 	scope: Scope.Closeable,
 	getServices: () => Context.Context<never>,
 ): ClientRuntime {
-	function runSync<A, E>(effect: Effect.Effect<A, E, any>): A {
-		return Effect.runSyncWith(getServices())(
-			effect as Effect.Effect<A, E, never>,
-		);
-	}
-
-	function runFork<A, E>(
-		effect: Effect.Effect<A, E, any>,
-	): Fiber.Fiber<A, E> {
-		return Effect.runForkWith(getServices())(
-			effect as Effect.Effect<A, E, never>,
-		);
-	}
+	const liveFibersByScope = new WeakMap<
+		Scope.Closeable,
+		Set<Fiber.Fiber<any, any>>
+	>();
 
 	function runCallback<A, E>(
 		effect: Effect.Effect<A, E, any>,
@@ -218,96 +204,96 @@ export function createClientRuntime(
 			options?.onExit?.(Exit.interrupt());
 			return undefined;
 		}
-		const fiber = runFork(effect);
-		if (options?.onExit !== undefined) {
-			fiber.addObserver(options.onExit);
+		let liveFibers = liveFibersByScope.get(ownerScope);
+		if (liveFibers === undefined) {
+			liveFibers = new Set();
+			liveFibersByScope.set(ownerScope, liveFibers);
+			const tracked = liveFibers;
+			addSyncFinalizer(ownerScope, () => {
+				const snapshot = Array.from(tracked);
+				tracked.clear();
+				for (const live of snapshot) {
+					live.interruptUnsafe();
+				}
+			});
 		}
-		addSyncFinalizer(ownerScope, () => {
-			fiber.interruptUnsafe();
+		const fiber = Effect.runForkWith(getServices())(
+			effect as Effect.Effect<A, E, never>,
+		);
+		const tracked = liveFibers;
+		tracked.add(fiber);
+		fiber.addObserver((exit) => {
+			tracked.delete(fiber);
+			options?.onExit?.(exit);
 		});
 		return fiber;
 	}
 
-	function createHandleRunner(ownerScope: Scope.Scope) {
-		const handle = Effect.runSync(
-			Scope.provide(ownerScope)(FiberHandle.make<void, never>()),
-		);
-		return {
-			handle,
-			run: (effect: Effect.Effect<void, never, any>) => {
-				const runner = runSync(FiberHandle.runtime(handle)<never>());
-				runner(provideServices(effect));
-			},
-		};
-	}
-
 	function createTimerHandle(
-		ownerScope: Scope.Scope = scope,
+		ownerScope: Scope.Closeable = scope,
 	): ClientTimerHandle {
-		const { handle, run } = createHandleRunner(ownerScope);
-		let pending = false;
-		let token = 0;
+		type TimerSlot =
+			| { readonly kind: "idle" }
+			| {
+					readonly kind: "scheduled";
+					readonly fiber: Fiber.Fiber<void, never>;
+			  };
+		let slot: TimerSlot = { kind: "idle" };
+
+		function cancel(): void {
+			if (slot.kind !== "scheduled") {
+				return;
+			}
+			const previous = slot.fiber;
+			slot = { kind: "idle" };
+			previous.interruptUnsafe();
+		}
 
 		return {
 			schedule: (delayMillis, onFire) => {
-				token += 1;
-				const currentToken = token;
-				pending = true;
-				run(
+				cancel();
+				let currentSlot: TimerSlot | undefined;
+				const fiber = forkInScope(
+					ownerScope,
 					Effect.sleep(Duration.millis(delayMillis)).pipe(
 						Effect.andThen(
 							Effect.sync(() => {
-								if (token !== currentToken) {
+								if (slot !== currentSlot) {
 									return;
 								}
-								pending = false;
+								slot = { kind: "idle" };
 								onFire();
 							}),
 						),
-						Effect.onInterrupt(() => {
-							return Effect.sync(() => {
-								if (token === currentToken) {
-									pending = false;
-								}
-							});
-						}),
 					),
+					{
+						onExit: () => {
+							if (slot === currentSlot) {
+								slot = { kind: "idle" };
+							}
+						},
+					},
 				);
+				if (fiber !== undefined) {
+					currentSlot = { kind: "scheduled", fiber };
+					slot = currentSlot;
+				}
 			},
-			cancel: () => {
-				token += 1;
-				pending = false;
-				runFork(FiberHandle.clear(handle));
-			},
-			checkPending: () => pending,
+			cancel,
+			checkPending: () => slot.kind === "scheduled",
 		};
 	}
 
-	const revalidationDebounce = createTimerHandle(scope);
-	const revalidationWork = createHandleRunner(scope);
-
 	return {
-		getServices,
 		provideServices,
-		runSync,
-		runFork,
 		runCallback,
 		forkInScope,
-		currentTimeMillis: () =>
-			Context.get(getServices(), Clock.Clock).currentTimeMillisUnsafe(),
+		monotonicTimeMillis: () => {
+			const clock = Context.get(getServices(), Clock.Clock);
+			return Duration.toMillis(
+				Duration.nanos(clock.monotonicTimeNanosUnsafe()),
+			);
+		},
 		createTimerHandle,
-		scheduleRevalidationDebounce: revalidationDebounce.schedule,
-		cancelRevalidationDebounce: revalidationDebounce.cancel,
-		checkRevalidationDebouncePending: revalidationDebounce.checkPending,
-		runRevalidationFiber: (effect) => {
-			revalidationWork.run(effect);
-		},
-		cancelRevalidationFiber: () => {
-			runFork(FiberHandle.clear(revalidationWork.handle));
-		},
-		close: () => {
-			revalidationDebounce.cancel();
-			closeScope(scope);
-		},
 	};
 }

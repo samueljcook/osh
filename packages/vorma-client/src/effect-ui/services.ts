@@ -4,12 +4,14 @@ import * as Result from "effect/Result";
 import * as UiAtom from "effect/ui/UiAtom";
 import {
 	committedFrameAtom,
-	encodeLinkAtomKey,
-	projectAdapterFrame,
+	makeLinkAtomKey,
 	selectErrorComponents,
-	type FrameError,
-	type RouteEntry,
-	type VormaAdapterHost,
+} from "../adapter/index.ts";
+import type {
+	FrameError,
+	LinkAtomKey,
+	RouteEntry,
+	VormaAdapterHost,
 } from "../adapter/index.ts";
 import {
 	linkStateAtomFamily,
@@ -25,13 +27,14 @@ import {
 	toHref,
 	workIndicatorActiveAtom,
 	workStateAtom,
-	type AnyPatternMatch,
-	type LinkState,
-	type LinkStateRules,
-	type NavTarget,
+} from "../engine/public-client.ts";
+import type {
+	AnyPatternMatch,
+	LinkState,
+	LinkStateRules,
+	NavTarget,
 } from "../engine/public-client.ts";
 import type { RawTarget } from "../protocol/generated-types.ts";
-import { checkPlainObject } from "../protocol/search.ts";
 import { EFFECT_UI_CONTRACT } from "./contract.ts";
 import type { DefaultLinkProps, EffectUiRuntimeComponent } from "./schemas.ts";
 
@@ -71,8 +74,11 @@ export type PositionSlotSnapshot = {
 	/*
 	Placed first so Effect UI's `sharedEqual` short-circuits on a changed slot
 	without structurally hashing `entry` (which holds view component metadata).
-	`equalsPositionSlot` ignores `revision`, so unchanged ancestor slots retain
-	their previous snapshot reference and short-circuit on `===`.
+	When `trackRevision` is false (healthy positions), `equalsPositionSlot`
+	ignores `revision` so unchanged ancestor slots retain their previous
+	snapshot reference and short-circuit on `===`. When `trackRevision` is true
+	(a position recovering from a render failure), `revision` is compared so
+	any subsequent committed frame wakes the outlet to retry rendering.
 	*/
 	readonly revision: number;
 	readonly entry: RouteEntry | undefined;
@@ -94,8 +100,10 @@ const EMPTY_POSITION_SLOT: PositionSlotSnapshot = {
 function equalsPositionSlot(
 	left: PositionSlotSnapshot,
 	right: PositionSlotSnapshot,
+	trackRevision: boolean,
 ): boolean {
 	return (
+		(!trackRevision || left.revision === right.revision) &&
 		Object.is(left.entry, right.entry) &&
 		Object.is(left.frameError, right.frameError) &&
 		left.errorRevision === right.errorRevision &&
@@ -104,10 +112,17 @@ function equalsPositionSlot(
 	);
 }
 
-const positionSlotAtomFamily = Atom.family((positionIndex: number) => {
+/** Structural selection key for `VormaPositionSlot`. */
+export type PositionSlotKey = {
+	readonly positionIndex: number;
+	readonly trackRevision: boolean;
+};
+
+const positionSlotAtomFamily = Atom.family((key: PositionSlotKey) => {
+	const { positionIndex, trackRevision } = key;
 	return Atom.withEquality(
 		Atom.readable((get): PositionSlotSnapshot => {
-			const frame = projectAdapterFrame(get(committedFrameAtom));
+			const frame = get(committedFrameAtom);
 			const adapterCtx = Option.getOrUndefined(
 				get(effectUiAdapterCtxAtom),
 			);
@@ -136,7 +151,7 @@ const positionSlotAtomFamily = Atom.family((positionIndex: number) => {
 				fallbackErrorComponent,
 			};
 		}),
-		equalsPositionSlot,
+		(left, right) => equalsPositionSlot(left, right, trackRevision),
 	);
 });
 
@@ -195,204 +210,6 @@ export type LinkStateSelection = NavTarget & {
 	readonly linkStateRules?: LinkStateRules;
 };
 
-/** Decoded representation of a key produced by `encodeLinkSelection`. */
-export type DecodedLinkSelection =
-	| {
-			readonly kind: "invalid";
-			readonly msg: string;
-	  }
-	| {
-			readonly kind: "target";
-			readonly target: RawTarget;
-			readonly targetPattern: string | undefined;
-			readonly rules: LinkStateRules | undefined;
-	  };
-
-function canonicalizeSelectionValue(
-	value: unknown,
-	seen: WeakSet<object>,
-): Result.Result<unknown, undefined> {
-	if (
-		value === null ||
-		value === undefined ||
-		typeof value === "string" ||
-		typeof value === "boolean"
-	) {
-		return Result.succeed(value);
-	}
-	if (typeof value === "number") {
-		return Number.isFinite(value)
-			? Result.succeed(value)
-			: Result.fail(undefined);
-	}
-	if (typeof value !== "object" || seen.has(value)) {
-		return Result.fail(undefined);
-	}
-	seen.add(value);
-	if (Array.isArray(value)) {
-		const items: Array<unknown> = [];
-		for (const item of value) {
-			if (item === undefined) {
-				seen.delete(value);
-				return Result.fail(undefined);
-			}
-			const normalized = canonicalizeSelectionValue(item, seen);
-			if (Result.isFailure(normalized)) {
-				seen.delete(value);
-				return normalized;
-			}
-			items.push(normalized.success);
-		}
-		seen.delete(value);
-		return Result.succeed(items);
-	}
-	if (!checkPlainObject(value)) {
-		seen.delete(value);
-		return Result.fail(undefined);
-	}
-	const sorted = Object.create(null) as Record<string, unknown>;
-	for (const key of Object.keys(value).sort()) {
-		const entry = (value as Record<string, unknown>)[key];
-		if (entry !== undefined) {
-			const normalized = canonicalizeSelectionValue(entry, seen);
-			if (Result.isFailure(normalized)) {
-				seen.delete(value);
-				return normalized;
-			}
-			Object.defineProperty(sorted, key, {
-				value: normalized.success,
-				enumerable: true,
-				writable: true,
-				configurable: true,
-			});
-		}
-	}
-	seen.delete(value);
-	return Result.succeed(sorted);
-}
-
-function encodeLinkRulesTuple(
-	rules: LinkStateRules | undefined,
-): [boolean, boolean, boolean] | null {
-	return rules === undefined
-		? null
-		: [
-				rules.skipMatching === true,
-				rules.includeSearch === true,
-				rules.includeHash === true,
-			];
-}
-
-function encodeFallbackSelection(
-	selection: RawTarget & { readonly linkStateRules?: LinkStateRules },
-	boxedRules: [boolean, boolean, boolean] | null,
-): string {
-	const resolved = toHref(selection as NavTarget);
-	if (Result.isFailure(resolved)) {
-		return JSON.stringify([0, resolved.failure.msg]);
-	}
-	return JSON.stringify([
-		1,
-		resolved.success,
-		selection.pattern ?? null,
-		null,
-		null,
-		null,
-		null,
-		boxedRules,
-	]);
-}
-
-/** Encodes a raw navigation target and optional matching rules into a stable string key for `Atom.family`. */
-export function encodeLinkSelection(
-	selection: RawTarget & { readonly linkStateRules?: LinkStateRules },
-): string {
-	const boxedRules = encodeLinkRulesTuple(selection.linkStateRules);
-	if (selection.href !== undefined) {
-		return JSON.stringify([
-			1,
-			selection.href,
-			null,
-			null,
-			null,
-			null,
-			null,
-			boxedRules,
-		]);
-	}
-	const canonicalParams =
-		selection.params === undefined
-			? Result.succeed<unknown>(null)
-			: canonicalizeSelectionValue(selection.params, new WeakSet());
-	const canonicalInput =
-		selection.input === undefined
-			? Result.succeed<unknown>(null)
-			: canonicalizeSelectionValue(selection.input, new WeakSet());
-	if (Result.isFailure(canonicalParams) || Result.isFailure(canonicalInput)) {
-		return encodeFallbackSelection(selection, boxedRules);
-	}
-	const encoded = Result.try(() => {
-		return JSON.stringify([
-			1,
-			null,
-			selection.pattern ?? null,
-			canonicalParams.success,
-			selection.splatValues ?? null,
-			selection.input === undefined ? null : [canonicalInput.success],
-			selection.hash ?? null,
-			boxedRules,
-		]);
-	});
-	return Result.isSuccess(encoded)
-		? encoded.success
-		: encodeFallbackSelection(selection, boxedRules);
-}
-
-/** Decodes a string key produced by `encodeLinkSelection`. */
-export function decodeLinkSelection(encoded: string): DecodedLinkSelection {
-	const parsed = JSON.parse(encoded) as
-		| [0, string]
-		| [
-				1,
-				string | null,
-				string | null,
-				Readonly<Record<string, string>> | null,
-				ReadonlyArray<string> | null,
-				[unknown] | null,
-				string | null,
-				[boolean, boolean, boolean] | null,
-		  ];
-	if (parsed[0] === 0) {
-		return { kind: "invalid", msg: parsed[1] };
-	}
-	const [, href, pattern, params, splatValues, boxedInput, hash, boxedRules] =
-		parsed;
-	const target: RawTarget =
-		href !== null
-			? { href }
-			: {
-					pattern: pattern ?? "",
-					...(params === null ? {} : { params }),
-					...(splatValues === null ? {} : { splatValues }),
-					...(boxedInput === null ? {} : { input: boxedInput[0] }),
-					...(hash === null ? {} : { hash }),
-				};
-	const rules: LinkStateRules | undefined =
-		boxedRules === null
-			? undefined
-			: {
-					skipMatching: boxedRules[0],
-					includeSearch: boxedRules[1],
-					includeHash: boxedRules[2],
-				};
-	return {
-		kind: "target",
-		target,
-		targetPattern: pattern ?? undefined,
-		rules,
-	};
-}
-
 function equalsLinkStateResult(
 	left: Result.Result<LinkState, InvalidTargetError>,
 	right: Result.Result<LinkState, InvalidTargetError>,
@@ -409,35 +226,18 @@ function equalsLinkStateResult(
 	return Result.isFailure(right) && left.failure.msg === right.failure.msg;
 }
 
-const effectUiLinkStateAtomFamily = Atom.family((encodedKey: string) => {
-	const decoded = decodeLinkSelection(encodedKey);
+const invalidLinkStateAtomFamily = Atom.family((msg: string) => {
+	const failure: Result.Result<LinkState, InvalidTargetError> = Result.fail(
+		new InvalidTargetError({ msg }),
+	);
+	return Atom.readable(() => failure);
+});
+
+const validLinkStateResultAtomFamily = Atom.family((key: LinkAtomKey) => {
+	const stateAtom = linkStateAtomFamily(key);
 	return Atom.readable(
 		(get): Result.Result<LinkState, InvalidTargetError> => {
-			if (decoded.kind === "invalid") {
-				return Result.fail(
-					new InvalidTargetError({ msg: decoded.msg }),
-				);
-			}
-			const adapterCtx = Option.getOrUndefined(
-				get(effectUiAdapterCtxAtom),
-			);
-			const resolved =
-				adapterCtx !== undefined
-					? adapterCtx.host.client.toHref(decoded.target as NavTarget)
-					: toHref(decoded.target as NavTarget);
-			if (Result.isFailure(resolved)) {
-				return Result.fail(resolved.failure);
-			}
-			const state = get(
-				linkStateAtomFamily(
-					encodeLinkAtomKey({
-						href: resolved.success,
-						targetPattern: decoded.targetPattern,
-						rules: decoded.rules,
-					}),
-				),
-			);
-			return Result.succeed(state);
+			return Result.succeed(get(stateAtom));
 		},
 	).pipe(Atom.withEquality(equalsLinkStateResult));
 });
@@ -453,12 +253,19 @@ export const VormaLinkState: UiAtom.Family<
 	Result.Result<LinkState, InvalidTargetError>
 > = UiAtom.family(
 	(selection: LinkStateSelection) => {
-		return effectUiLinkStateAtomFamily(
-			encodeLinkSelection(
-				selection as RawTarget & {
-					readonly linkStateRules?: LinkStateRules;
-				},
-			),
+		const raw = selection as RawTarget & {
+			readonly linkStateRules?: LinkStateRules;
+		};
+		const resolved = toHref(selection as NavTarget);
+		if (Result.isFailure(resolved)) {
+			return invalidLinkStateAtomFamily(resolved.failure.msg);
+		}
+		return validLinkStateResultAtomFamily(
+			makeLinkAtomKey({
+				href: resolved.success,
+				targetPattern: raw.pattern,
+				rules: raw.linkStateRules,
+			}),
 		);
 	},
 	{

@@ -99,14 +99,12 @@ pub(crate) fn collect_and_publish_static_public_assets(
 
 		let file_name = build_published_file_name(&source_key, suffix, source_path)?;
 		let dest_path = dest_public_dir.join(&file_name);
-		if !dest_path.exists() {
-			write_file_atomically(
-				&dest_path,
-				&bytes,
-				WriteMode::Always,
-				BuildError::Publication,
-			)?;
-		}
+		write_file_atomically(
+			&dest_path,
+			&bytes,
+			WriteMode::IfChanged,
+			BuildError::Publication,
+		)?;
 
 		let url = to_published_file_url(serve_url_path_prefix, &file_name);
 		projection

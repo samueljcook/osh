@@ -1,31 +1,21 @@
+import * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
-import type { DocumentAttrsPlan } from "../dom/document-attrs.ts";
-import {
-	applyDocumentAttrsPlan,
-	planDocumentAttrs,
-} from "../dom/document-attrs.ts";
-import { moveFocusAfterScroll } from "../dom/focus.ts";
-import type { HeadPlan } from "../dom/head.ts";
-import { applyHeadPlan, planHead } from "../dom/head.ts";
-import type { BrowserHistoryEntry, HistoryStateError } from "../dom/history.ts";
-import {
-	readBrowserHistoryEntry,
-	writeBrowserHistoryEntry,
-} from "../dom/history.ts";
-import type { ScrollTarget } from "../dom/scroll.ts";
-import { applyScroll } from "../dom/scroll.ts";
-import type { StylesheetsPlan } from "../dom/stylesheets.ts";
-import { applyStylesheetsPlan, planStylesheets } from "../dom/stylesheets.ts";
 import type { AnyPatternMatch } from "../protocol/generated-types.ts";
 import type { SearchObjectShape } from "../protocol/search.ts";
 import type { DocumentAttrs } from "../protocol/wire.ts";
-import { createRandomId } from "../random-id.ts";
-import { retainClientOutputs } from "./client-output-resources.ts";
 import type { CommittedFrame, CoreSlices, RouteEntry } from "./core-state.ts";
 import type { ClientCtx } from "./ctx.ts";
 import { reportFailure } from "./events.ts";
+import type {
+	HostDocumentPlan,
+	HostHistoryWrite,
+	HostScrollTarget,
+} from "./host.ts";
+import { retainLayerResources } from "./layer-resources.ts";
 import type { PreparedPage } from "./prepare.ts";
+import { addSyncFinalizer } from "./runtime.ts";
 import { getCoreState, updateState } from "./state.ts";
 import { readDestination } from "./targets.ts";
 import type { CommitReason } from "./types.ts";
@@ -37,21 +27,10 @@ export type CommitFailure =
 	  }
 	| {
 			readonly stage: "document";
-			/** False when pre-mutation document validation failed before history or DOM changed. */
+			/** False when pre-mutation document validation failed before history or presentation changed. */
 			readonly historyWritten: boolean;
 			readonly cause: unknown;
 	  };
-
-/** How a commit writes history. */
-export type HistoryEntryWrite =
-	/** Adds an entry, or replaces the current one. */
-	| { readonly kind: "write"; readonly placement: "push" | "replace" }
-	/** Takes the entry that the browser is already on, and writes Vorma's fields to it when it has none. */
-	| { readonly kind: "adopt" }
-	/** Takes the entry that the document boots on, keeps its key, and starts a new epoch for its position. */
-	| { readonly kind: "boot" }
-	/** Keeps the committed frame's entry, as a hot update does. */
-	| { readonly kind: "keep"; readonly entry: BrowserHistoryEntry };
 
 type CommitInput = {
 	readonly prepared: PreparedPage;
@@ -59,12 +38,12 @@ type CommitInput = {
 	readonly href: string;
 	readonly historyState: unknown;
 	readonly reason: CommitReason;
-	/** `skip` leaves the document alone: the server already rendered its head, attributes, and stylesheets. */
+	/** `skip` leaves the host document untouched: initial server markup already reflects it. */
 	readonly documentUpdate: "apply" | "skip";
 	/** Attributes already present on the document when applying a replacement frame before any prior frame committed. */
 	readonly previousDocumentAttrs?: DocumentAttrs;
-	readonly historyEntry: HistoryEntryWrite;
-	readonly scrollIntent: ScrollTarget | undefined;
+	readonly historyEntry: HostHistoryWrite;
+	readonly scrollIntent: HostScrollTarget | undefined;
 	/** Fields that change in the same update that sets the frame. */
 	readonly stateFields: Partial<CoreSlices> & {
 		readonly lifecycle?: "ready" | "boot-failed";
@@ -73,155 +52,126 @@ type CommitInput = {
 	readonly beforePublishFn?: () => Partial<CoreSlices> | void;
 };
 
+/** Maps Effects created by `awaitFrameCommit` back to their target revision so `confirmFrameCommit` can settle them synchronously. */
+const awaitCommitTargets = new WeakMap<
+	Effect.Effect<void>,
+	{ readonly ctx: ClientCtx; readonly revision: number }
+>();
+
 /** Keeps the previous value at a position while it equals the next value. */
 function reuseEntry(entries: {
 	readonly previous: RouteEntry;
 	readonly next: RouteEntry;
 }): RouteEntry {
 	const { previous, next } = entries;
-	if (previous.pattern !== next.pattern) {
+	const prevMatch = previous.match;
+	const nextMatch = next.match;
+	if (prevMatch.pattern !== nextMatch.pattern) {
 		return next;
 	}
 	const params = compareValuesForStructuralEquality({
-		left: previous.params,
-		right: next.params,
+		left: prevMatch.params,
+		right: nextMatch.params,
 	})
-		? previous.params
-		: next.params;
+		? prevMatch.params
+		: nextMatch.params;
 	const splatValues = compareValuesForStructuralEquality({
-		left: previous.splatValues,
-		right: next.splatValues,
+		left: prevMatch.splatValues,
+		right: nextMatch.splatValues,
 	})
-		? previous.splatValues
-		: next.splatValues;
+		? prevMatch.splatValues
+		: nextMatch.splatValues;
 	const input = compareValuesForStructuralEquality({
-		left: previous.input,
-		right: next.input,
+		left: prevMatch.input,
+		right: nextMatch.input,
 	})
-		? previous.input
-		: next.input;
+		? prevMatch.input
+		: nextMatch.input;
 	const serverOutput = compareValuesForStructuralEquality({
-		left: previous.serverOutput,
-		right: next.serverOutput,
+		left: prevMatch.serverOutput,
+		right: nextMatch.serverOutput,
 	})
-		? previous.serverOutput
-		: next.serverOutput;
+		? prevMatch.serverOutput
+		: nextMatch.serverOutput;
 	const resourceIdentityMatches =
-		previous.clientOutputResources === next.clientOutputResources;
-	const canReuseOutput =
+		previous.layerResources === next.layerResources;
+	const sameLayerAddress =
+		previous.view === next.view &&
+		params === prevMatch.params &&
+		splatValues === prevMatch.splatValues;
+	const keepPreviousResources =
 		resourceIdentityMatches ||
-		(!previous.clientOutputResources?.used &&
-			!next.clientOutputResources?.used);
+		(sameLayerAddress && !next.layerResources.used);
+	const layerResources = keepPreviousResources
+		? previous.layerResources
+		: next.layerResources;
+	const canReuseOutput =
+		keepPreviousResources ||
+		(!previous.layerResources.used && !next.layerResources.used);
 	const clientOutput =
 		canReuseOutput &&
 		compareValuesForStructuralEquality({
-			left: previous.clientOutput,
-			right: next.clientOutput,
+			left: prevMatch.clientOutput,
+			right: nextMatch.clientOutput,
 		})
-			? previous.clientOutput
-			: next.clientOutput;
+			? prevMatch.clientOutput
+			: nextMatch.clientOutput;
 	if (
 		previous.view === next.view &&
-		params === previous.params &&
-		splatValues === previous.splatValues &&
-		input === previous.input &&
-		serverOutput === previous.serverOutput &&
-		clientOutput === previous.clientOutput &&
-		canReuseOutput
+		params === prevMatch.params &&
+		splatValues === prevMatch.splatValues &&
+		input === prevMatch.input &&
+		serverOutput === prevMatch.serverOutput &&
+		clientOutput === prevMatch.clientOutput &&
+		layerResources === previous.layerResources
 	) {
 		return previous;
 	}
 	return {
-		pattern: next.pattern,
-		params,
-		splatValues,
-		input,
-		view: next.view,
-		serverOutput,
-		clientOutput,
-		clientOutputResources: next.clientOutputResources,
 		match: {
-			pattern: next.pattern,
+			pattern: nextMatch.pattern,
 			params,
 			splatValues,
 			input,
 			serverOutput,
 			clientOutput,
 		} as AnyPatternMatch,
+		view: next.view,
+		layerResources,
 	};
 }
 
-/** Writes or takes the history entry for a commit. */
-function writeHistoryEntry(input: {
-	readonly href: string;
-	readonly historyState: unknown;
-	readonly historyEntry: HistoryEntryWrite;
-}): Result.Result<BrowserHistoryEntry, HistoryStateError> {
-	const { historyEntry } = input;
-	if (historyEntry.kind === "keep") {
-		return Result.succeed(historyEntry.entry);
-	}
-	if (historyEntry.kind === "write") {
-		return writeBrowserHistoryEntry({
-			href: input.href,
-			placement: historyEntry.placement,
-			userState: input.historyState,
-			entryKey: createRandomId(),
-		});
-	}
-	const read = readBrowserHistoryEntry();
-	if (Result.isFailure(read)) {
-		return Result.fail(read.failure);
-	}
-	const entry = read.success;
-	if (historyEntry.kind === "boot") {
-		return writeBrowserHistoryEntry({
-			href: entry.href,
-			placement: "replace-in-new-epoch",
-			userState: entry.userState,
-			entryKey: entry.entryKey ?? createRandomId(),
-		});
-	}
-	return entry.entryKey === undefined
-		? writeBrowserHistoryEntry({
-				href: entry.href,
-				placement: "replace",
-				userState: entry.userState,
-				entryKey: createRandomId(),
-			})
-		: read;
-}
-
-/** Releases queued outgoing client output resources whose replacement frame has committed. */
-function drainPendingOutputReleases(
+function registerFrameCommitWaiter(
 	ctx: ClientCtx,
-	upToRevision: number,
-): void {
-	while (ctx.pendingOutputReleases.length > 0) {
-		const next = ctx.pendingOutputReleases[0];
-		if (next === undefined || next.revision > upToRevision) {
-			break;
+	revision: number,
+	callbackFn: () => void,
+): () => void {
+	if (ctx.acknowledgedRevision >= revision) {
+		callbackFn();
+		return () => undefined;
+	}
+	let waiters = ctx.frameCommitWaiters.get(revision);
+	if (waiters === undefined) {
+		waiters = new Set();
+		ctx.frameCommitWaiters.set(revision, waiters);
+	}
+	waiters.add(callbackFn);
+	return () => {
+		const bucket = ctx.frameCommitWaiters.get(revision);
+		if (bucket === undefined) {
+			return;
 		}
-		ctx.pendingOutputReleases.shift();
-		next.release();
-	}
+		bucket.delete(callbackFn);
+		if (bucket.size === 0) {
+			ctx.frameCommitWaiters.delete(revision);
+		}
+	};
 }
 
-/** Releases all queued outgoing client output resources during client teardown after unmount. */
-export function releaseAllPendingOutputs(ctx: ClientCtx): void {
-	const pending = ctx.pendingOutputReleases.splice(0);
-	for (const entry of pending) {
-		entry.release();
-	}
-}
-
-/**
- * Applies scroll and focus for `revision` once after the renderer has mounted
- * or updated the frame, and releases outgoing output resources from prior
- * frames now that departing views have unmounted.
- */
-export function markFrameCommitted(ctx: ClientCtx, revision: number): void {
-	drainPendingOutputReleases(ctx, revision);
+function applyScrollAndFocusForRevision(
+	ctx: ClientCtx,
+	revision: number,
+): void {
 	const frame = getCoreState(ctx).frame;
 	const scroll = ctx.scrollApplication;
 	if (
@@ -234,26 +184,85 @@ export function markFrameCommitted(ctx: ClientCtx, revision: number): void {
 		return;
 	}
 	ctx.scrollApplication = { kind: "applied", revision };
-	const applied = applyScroll(frame.scrollIntent);
+	const applied = ctx.host.applyScrollAndFocus({
+		target: frame.scrollIntent,
+		moveFocus:
+			frame.commitReason === "nav" || frame.commitReason === "popstate",
+	});
 	if (Result.isFailure(applied)) {
 		reportFailure(ctx, "nav", applied.failure);
-		return;
-	}
-	if (frame.commitReason === "nav" || frame.commitReason === "popstate") {
-		const focused = moveFocusAfterScroll(applied.success);
-		if (Result.isFailure(focused)) {
-			reportFailure(ctx, "nav", focused.failure);
-		}
 	}
 }
 
 /**
- * The one synchronous two-phase commit: first validate and plan head,
- * document attributes, and stylesheets with zero side effects; then write
- * history; then apply the pre-planned document changes, set the frame so the
- * renderer presents it, and publish the state. Sync renderers release outgoing
- * outputs before return; async renderers retain them until
- * `markFrameCommitted(revision)` or unmount.
+ * Returns an Effect that completes once `confirmFrameCommit` has been called
+ * for `revision` (or a newer revision). Asynchronous adapters return this from
+ * `RendererAdapter.awaitCommit`.
+ */
+export function awaitFrameCommit(
+	ctx: ClientCtx,
+	revision: number,
+): Effect.Effect<void> {
+	const effect = Effect.callback<void>((resume) => {
+		if (ctx.acknowledgedRevision >= revision) {
+			resume(Effect.void);
+			return;
+		}
+		const unregister = registerFrameCommitWaiter(ctx, revision, () => {
+			resume(Effect.void);
+		});
+		return Effect.sync(unregister);
+	});
+	awaitCommitTargets.set(effect, { ctx, revision });
+	return effect;
+}
+
+/**
+ * Releases all departing output closures that are still awaiting commit
+ * confirmation during client teardown strictly after the renderer unmounts.
+ */
+export function releaseAllUnreleasedOutputs(ctx: ClientCtx): void {
+	ctx.frameCommitWaiters.clear();
+	const pending = Array.from(ctx.unreleasedDepartingOutputs);
+	ctx.unreleasedDepartingOutputs.clear();
+	for (const release of pending) {
+		release();
+	}
+}
+
+/**
+ * Signals that the renderer has presented `revision` and unmounted departing
+ * views. Synchronously settles any pending commit confirmations up to
+ * `revision` (releasing departing output scopes) and applies scroll and focus
+ * for `revision`.
+ */
+export function confirmFrameCommit(ctx: ClientCtx, revision: number): void {
+	if (revision > ctx.acknowledgedRevision) {
+		ctx.acknowledgedRevision = revision;
+	}
+	const readyRevisions = [...ctx.frameCommitWaiters.keys()]
+		.filter((rev) => rev <= ctx.acknowledgedRevision)
+		.sort((left, right) => left - right);
+	for (const rev of readyRevisions) {
+		const waiters = ctx.frameCommitWaiters.get(rev);
+		if (waiters === undefined) {
+			continue;
+		}
+		ctx.frameCommitWaiters.delete(rev);
+		for (const notify of Array.from(waiters)) {
+			notify();
+		}
+	}
+	applyScrollAndFocusForRevision(ctx, revision);
+}
+
+/**
+ * Two-phase atomic commit: first validate and plan head, document attributes,
+ * and stylesheets with zero side effects; then write host history; then apply
+ * the pre-planned document changes and publish the frame into `coreStateAtom`.
+ * Departing output scopes are released once `RendererAdapter.awaitCommit`
+ * confirms (synchronously when omitted or returning `void`, or asynchronously
+ * after departing views unmount).
  */
 export function commitFrame(
 	ctx: ClientCtx,
@@ -261,82 +270,48 @@ export function commitFrame(
 ): Result.Result<CommittedFrame, CommitFailure> {
 	const previous = getCoreState(ctx).frame;
 	const { prepared } = input;
-	// Phase 1: validate and plan document updates with zero history or DOM mutation.
-	let documentPlan:
-		| {
-				readonly head: HeadPlan;
-				readonly attrs: DocumentAttrsPlan;
-				readonly stylesheets: StylesheetsPlan;
-		  }
-		| undefined;
+	// Phase 1: validate and plan document updates with zero history or host mutation.
+	let documentPlan: HostDocumentPlan | undefined;
 	if (input.documentUpdate === "apply") {
-		const head = planHead(prepared.head);
-		if (Result.isFailure(head)) {
-			return Result.fail({
-				stage: "document",
-				historyWritten: false,
-				cause: head.failure,
-			});
-		}
-		const attrs = planDocumentAttrs({
-			previous:
+		const planned = ctx.host.planDocumentUpdate({
+			head: prepared.head,
+			previousDocumentAttrs:
 				previous?.documentAttrs ??
 				input.previousDocumentAttrs ??
 				prepared.documentAttrs,
-			next: prepared.documentAttrs,
+			nextDocumentAttrs: prepared.documentAttrs,
+			stylesheets: prepared.stylesheets,
 		});
-		if (Result.isFailure(attrs)) {
+		if (Result.isFailure(planned)) {
 			return Result.fail({
 				stage: "document",
 				historyWritten: false,
-				cause: attrs.failure,
+				cause: planned.failure,
 			});
 		}
-		const stylesheets = planStylesheets(prepared.stylesheets);
-		if (Result.isFailure(stylesheets)) {
-			return Result.fail({
-				stage: "document",
-				historyWritten: false,
-				cause: new Error(
-					`The document has no prepared stylesheet for ${stylesheets.failure.bundles.map((bundle) => JSON.stringify(bundle)).join(", ")}.`,
-					{ cause: stylesheets.failure },
-				),
-			});
-		}
-		documentPlan = {
-			head: head.success,
-			attrs: attrs.success,
-			stylesheets: stylesheets.success,
-		};
+		documentPlan = planned.success;
 	}
-	// Phase 2: write history before applying live DOM mutations so a rejected
-	// history write leaves the document untouched and raw head scripts observe
+	// Phase 2: write history before applying live document mutations so a rejected
+	// history write leaves presentation untouched and raw head scripts observe
 	// the destination URL.
-	const written = writeHistoryEntry(input);
+	const written = ctx.host.writeHistoryEntry({
+		href: input.href,
+		historyState: input.historyState,
+		historyEntry: input.historyEntry,
+	});
 	if (Result.isFailure(written)) {
 		return Result.fail({ stage: "commit", cause: written.failure });
 	}
 	const entry = written.success;
 	if (documentPlan !== undefined) {
-		const head = applyHeadPlan(documentPlan.head);
-		if (Result.isFailure(head)) {
+		const applied = ctx.host.applyDocumentUpdate(documentPlan);
+		if (Result.isFailure(applied)) {
 			return Result.fail({
 				stage: "document",
 				historyWritten: true,
-				cause: head.failure,
+				cause: applied.failure,
 			});
 		}
-		const attrs = applyDocumentAttrsPlan(documentPlan.attrs);
-		if (Result.isFailure(attrs)) {
-			return Result.fail({
-				stage: "document",
-				historyWritten: true,
-				cause: attrs.failure,
-			});
-		}
-		// Each prepared stylesheet applies here, in the same task as the
-		// renderer's DOM change below.
-		applyStylesheetsPlan(documentPlan.stylesheets);
 	}
 	const entries = prepared.entries.map((routeEntry, index) => {
 		const earlier = previous?.entries[index];
@@ -350,16 +325,16 @@ export function commitFrame(
 			clientOnlySearchShapes.push(record.clientOnlySearchShape);
 		}
 	}
-	const takesBrowserEntry =
+	const takesHostEntry =
 		input.historyEntry.kind === "adopt" ||
 		input.historyEntry.kind === "boot";
-	const href = takesBrowserEntry ? entry.href : input.href;
+	const href = takesHostEntry ? entry.href : input.href;
 	const frame: CommittedFrame = {
 		...prepared,
 		destination: readDestination(new URL(href)),
 		revision: ++ctx.frameRevision,
 		href,
-		historyState: takesBrowserEntry ? entry.userState : input.historyState,
+		historyState: takesHostEntry ? entry.userState : input.historyState,
 		entryKey: entry.entryKey,
 		entryPosition: entry.position,
 		entryNavigationIndex: entry.navigationIndex,
@@ -368,30 +343,27 @@ export function commitFrame(
 		clientOnlySearchShapes,
 		scrollIntent: input.scrollIntent,
 	};
-	type PublicationState =
-		| { readonly kind: "pending"; readonly releaseNextOutputs: () => void }
-		| { readonly kind: "applied" }
-		| { readonly kind: "finished" };
-	let publication: PublicationState = {
-		kind: "pending",
-		releaseNextOutputs: retainClientOutputs(entries),
-	};
-	function applyFrame(): void {
-		if (publication.kind !== "pending") {
+
+	const releaseNextOutputs = retainLayerResources(entries);
+	const releasePreviousOutputs = ctx.releaseFrameOutputs;
+	ctx.releaseFrameOutputs = releaseNextOutputs;
+	ctx.scrollApplication =
+		frame.scrollIntent === undefined
+			? { kind: "unavailable" }
+			: { kind: "pending", revision: frame.revision };
+
+	let releasedDeparting = false;
+	function releaseDepartingOnce(): void {
+		if (releasedDeparting) {
 			return;
 		}
-		const pending = publication;
-		publication = { kind: "applied" };
-		const releasePreviousOutputs = ctx.releaseFrameOutputs;
-		ctx.releaseFrameOutputs = pending.releaseNextOutputs;
-		ctx.pendingOutputReleases.push({
-			revision: frame.revision,
-			release: releasePreviousOutputs,
-		});
-		ctx.scrollApplication =
-			frame.scrollIntent === undefined
-				? { kind: "unavailable" }
-				: { kind: "pending", revision: frame.revision };
+		releasedDeparting = true;
+		ctx.unreleasedDepartingOutputs.delete(releaseDepartingOnce);
+		releasePreviousOutputs();
+	}
+	ctx.unreleasedDepartingOutputs.add(releaseDepartingOnce);
+
+	const published = Result.try(() => {
 		const extraFields = input.beforePublishFn?.();
 		updateState(ctx, (state) => {
 			const lifecycle = input.stateFields.lifecycle ?? state.lifecycle;
@@ -408,35 +380,76 @@ export function commitFrame(
 				frame,
 			};
 		});
-	}
-	function finishPublication(): void {
-		const current = publication;
-		publication = { kind: "finished" };
-		if (
-			current.kind === "applied" &&
-			ctx.renderer.commitNotification !== "async"
-		) {
-			drainPendingOutputReleases(ctx, frame.revision);
-		}
-	}
-	const present = ctx.renderer.presentFrame;
-	const flushed = Result.try(() =>
-		present === undefined ? applyFrame() : present(applyFrame),
-	);
-	// History and document application precede renderer execution, so this frame
-	// must become authoritative even when the renderer fails before calling apply.
-	const applied = Result.try(applyFrame);
-	finishPublication();
-	if (Result.isFailure(flushed) || Result.isFailure(applied)) {
+	});
+	if (Result.isFailure(published)) {
+		releaseDepartingOnce();
 		return Result.fail({
 			stage: "document",
 			historyWritten: true,
-			cause: Result.isFailure(flushed)
-				? flushed.failure
-				: Result.isFailure(applied)
-					? applied.failure
-					: undefined,
+			cause: published.failure,
 		});
+	}
+
+	const ackResult = Result.try(() => ctx.renderer.awaitCommit?.(frame));
+	if (Result.isFailure(ackResult)) {
+		releaseDepartingOnce();
+		return Result.fail({
+			stage: "document",
+			historyWritten: true,
+			cause: ackResult.failure,
+		});
+	}
+	const ack = ackResult.success;
+	if (ack === undefined) {
+		releaseDepartingOnce();
+	} else if (Effect.isEffect(ack)) {
+		const target = awaitCommitTargets.get(ack);
+		if (target !== undefined && target.ctx === ctx) {
+			registerFrameCommitWaiter(ctx, target.revision, () => {
+				releaseDepartingOnce();
+			});
+		} else {
+			ctx.runtime.forkInScope(
+				ctx.scope,
+				ack.pipe(
+					Effect.matchCause({
+						onSuccess: () => {
+							releaseDepartingOnce();
+							applyScrollAndFocusForRevision(ctx, frame.revision);
+						},
+						onFailure: (cause) => {
+							if (!Cause.hasInterruptsOnly(cause)) {
+								reportFailure(
+									ctx,
+									"render",
+									Cause.squash(cause),
+								);
+								releaseDepartingOnce();
+							}
+						},
+					}),
+				),
+			);
+		}
+	} else {
+		let active = true;
+		addSyncFinalizer(ctx.scope, () => {
+			active = false;
+		});
+		void ack.then(
+			() => {
+				if (active) {
+					releaseDepartingOnce();
+					applyScrollAndFocusForRevision(ctx, frame.revision);
+				}
+			},
+			(cause) => {
+				if (active) {
+					reportFailure(ctx, "render", cause);
+					releaseDepartingOnce();
+				}
+			},
+		);
 	}
 	return Result.succeed(frame);
 }

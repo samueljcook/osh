@@ -18,10 +18,11 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 
 use crate::document::{DocumentParts, HeadRules, PreparedDocument};
+use crate::href::ResolvePageTarget;
 use crate::result::{
 	ApiEndpointRedirect, ApiEndpointResult, ApiEndpointTarget, Continue, ExtensionInserters,
-	Failure, FailureKind, HeaderChange, NotModified, PageTarget, Redirect, RedirectStatus,
-	RedirectTarget, Render, Respond, ResponseMeta, ResponseMetaState, TerminalOutcome,
+	Failure, FailureKind, HeaderChange, NotModified, Redirect, RedirectStatus, RedirectTarget,
+	Render, Respond, ResponseMeta, ResponseMetaState, TerminalOutcome,
 };
 
 /// The types that an endpoint's caller relies on. An endpoint redirect's
@@ -42,9 +43,7 @@ pub(crate) struct RedirectingApiEndpoint {
 }
 
 /// Resolves targets to hrefs with the request's plan.
-pub(crate) trait ResolveTarget: Send + Sync {
-	fn resolve_page_target(&self, target: &PageTarget) -> Result<String, String>;
-
+pub(crate) trait ResolveTarget: ResolvePageTarget {
 	fn resolve_api_endpoint_target(
 		&self,
 		redirecting: &RedirectingApiEndpoint,
@@ -160,18 +159,7 @@ fn to_contribution(meta: ResponseMeta, document: PreparedDocument) -> Result<Con
 	}
 }
 
-/// The public part of a handler failure, as the browser receives it. The
-/// variant names the failure's kind, and the field name on the wire follows
-/// the variant.
-#[derive(Debug, Serialize)]
-pub(crate) enum PublicError {
-	/// The serialized form of the handler's declared error.
-	#[serde(rename = "declaredError")]
-	Declared(Box<RawValue>),
-	/// The serialized form of a task middleware's rejection.
-	#[serde(rename = "rejection")]
-	Rejection(Box<RawValue>),
-}
+pub(crate) use vorma_contract::wire::PublicError;
 
 /// Which public kind a handler's declared error has.
 #[derive(Clone, Copy)]
@@ -239,7 +227,7 @@ pub(crate) enum HandlerKind {
 	ApiEndpoint,
 }
 
-use vorma_path_wire::contract::{SPAN_API_ENDPOINT, SPAN_TASK_MIDDLEWARE, SPAN_VIEW_LOADER};
+use vorma_contract::contract::{SPAN_API_ENDPOINT, SPAN_TASK_MIDDLEWARE, SPAN_VIEW_LOADER};
 
 impl HandlerKind {
 	pub(crate) fn span_name(self) -> &'static str {
@@ -311,6 +299,9 @@ fn nav_redirect_outcome(
 }
 
 fn validate_redirect_url(url: &str) -> Result<String, String> {
+	if url.is_empty() {
+		return Err("the redirect URL must not be empty".to_owned());
+	}
 	if !url.is_ascii() {
 		return Err(format!(
 			"the redirect URL {url:?} has characters outside ASCII; percent-encode its path and query, and write an internationalized host in its ASCII form"
@@ -340,23 +331,18 @@ fn validate_redirect_url(url: &str) -> Result<String, String> {
 }
 
 fn has_non_empty_url_authority(url: &str) -> bool {
-	let trimmed = url.trim_ascii_start();
-	let Some((_, after_colon)) = trimmed.split_once(':') else {
+	let Some((_, after_colon)) = url.split_once(':') else {
 		return false;
 	};
 	let Some(after_slashes) = after_colon.strip_prefix("//") else {
 		return false;
 	};
 	let authority = after_slashes.split(['/', '?', '#']).next().unwrap_or("");
-	!authority.is_empty() && !authority.bytes().any(|byte| byte.is_ascii_whitespace())
+	!authority.is_empty()
 }
 
 fn url_scheme_prefix(url: &str) -> Option<&str> {
-	let before_delimiter = url
-		.trim_ascii_start()
-		.split(&['/', '?', '#'][..])
-		.next()
-		.unwrap_or("");
+	let before_delimiter = url.split(['/', '?', '#']).next().unwrap_or("");
 	let (scheme, _) = before_delimiter.split_once(':')?;
 	let mut bytes = scheme.bytes();
 	let first = bytes.next()?;

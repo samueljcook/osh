@@ -1,6 +1,6 @@
 //! Build-time protocol, CLI, filename, and virtual-module constants for `vorma-build`.
 
-pub use vorma_path_wire::contract::*;
+pub use vorma_contract::contract::*;
 
 /// CLI subcommand that generates `vorma.gen.ts` and `vorma.gen.ambient.d.ts`.
 pub const CLI_GEN_SUBCOMMAND: &str = "gen";
@@ -22,7 +22,8 @@ pub const VERIFY_BUILD_DIR_ARG_PLACEHOLDER: &str = "{vorma_build_dir}";
 /// Default build output directory when `dist_dir` is omitted from `vorma.toml`.
 pub const DEFAULT_DIST_DIR: &str = "dist";
 
-/// Sibling non-public output directory storing hidden client sourcemaps (`SourcemapMode::Hidden`).
+/// Sibling non-public output directory storing hidden production client sourcemaps
+/// (`ProdSourcemapMode::Hidden`).
 pub const BUILD_SOURCEMAPS_DIR_NAME: &str = "sourcemaps";
 
 /// Maximum number of concurrent loopback dev SSE client connections.
@@ -76,14 +77,32 @@ pub const VIRTUAL_CSS_FROM_QUERY: &str = "?from=";
 /// Virtual module ID prefix for `@public/<key>` static asset imports.
 pub const VIRTUAL_PUBLIC_PREFIX: &str = "\0vorma-public:";
 
+/// Virtual module ID prefix for synthesized immediate transition pack entries.
+pub const VIRTUAL_PACK_PREFIX: &str = "\0vorma-pack:";
+
+/// Rolldown entry chunk name prefix for immediate transition pack entries.
+pub const PACK_CHUNK_NAME_PREFIX: &str = "pack-";
+
+/// Shared chunk group name prefix for visibility-scope-partitioned shared chunks.
+pub const SCOPE_CHUNK_NAME_PREFIX: &str = "scope-";
+
+/// Shared chunk group suffix for public (unscoped) shared chunks.
+pub const PUBLIC_SCOPE_CHUNK_NAME: &str = "public";
+
 /// Rolldown plugin name for Vorma's CSS compiler plugin.
 pub const CSS_PLUGIN_NAME: &str = "vorma-css";
 
 /// Rolldown plugin name for Vorma's static public asset resolver plugin.
 pub const PUBLIC_ASSETS_PLUGIN_NAME: &str = "vorma-public-assets";
 
+/// Rolldown plugin name for Vorma's immediate transition pack virtual entry plugin.
+pub const PACK_PLUGIN_NAME: &str = "vorma-immediate-packs";
+
 /// Rolldown plugin name for Vorma's view loader AST analyzer plugin.
 pub const VIEW_LOADERS_PLUGIN_NAME: &str = "vorma-view-loaders";
+
+/// Rolldown plugin name for Vorma's sourcemap chunk-hash plugin.
+pub const SOURCEMAP_HASH_PLUGIN_NAME: &str = "vorma-sourcemap-hash";
 
 /// Rolldown entry chunk name for the browser entry module.
 pub const CLIENT_ENTRY_CHUNK_NAME: &str = "entry";
@@ -112,32 +131,14 @@ pub const CLIENT_DEFINITION_SERVICES_PROP_NAME: &str = "_services";
 /// ECMAScript default export binding name.
 pub const DEFAULT_EXPORT_NAME: &str = "default";
 
+/// Module specifier imported in generated TypeScript types to infer Effect client loader outputs.
+pub const EFFECT_MODULE_SPECIFIER: &str = "effect/Effect";
+
 /// Property name identifying a view's route pattern in static view objects.
 pub const VIEW_PATTERN_PROP_NAME: &str = "pattern";
 
 /// Property name identifying a view's client loader in static view objects.
 pub const VIEW_CLIENT_LOADER_PROP_NAME: &str = "clientLoader";
-
-/// SSE event `kind` sent while `vorma dev` is rebuilding.
-pub const DEV_EVENT_REBUILDING: &str = "rebuilding";
-
-/// SSE event `kind` requesting a full browser reload.
-pub const DEV_EVENT_RELOAD: &str = "reload";
-
-/// SSE event `kind` requesting in-place client loader revalidation.
-pub const DEV_EVENT_REVALIDATE: &str = "revalidate";
-
-/// SSE event `kind` requesting an in-place critical CSS swap.
-pub const DEV_EVENT_CSS: &str = "css";
-
-/// SSE event `kind` requesting in-place stylesheet `<link>` swaps.
-pub const DEV_EVENT_CSS_LINKS: &str = "css-links";
-
-/// SSE event `kind` reporting a development build or server error.
-pub const DEV_EVENT_ERROR: &str = "error";
-
-/// SSE event `kind` reporting that the development server is ready.
-pub const DEV_EVENT_READY: &str = "ready";
 
 /// Directory names excluded from development file watching.
 pub const IGNORED_WATCH_DIR_NAMES: &[&str] = &["node_modules", "target", ".git"];

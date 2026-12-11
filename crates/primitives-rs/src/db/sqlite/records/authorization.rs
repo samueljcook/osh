@@ -68,7 +68,7 @@ impl TableAuthorization {
 		};
 		let main = context
 			.database_name
-			.is_some_and(|name| name.eq_ignore_ascii_case("main"));
+			.is_some_and(|name| name.eq_ignore_ascii_case(crate::contract::SQLITE_MAIN_SCHEMA));
 		let protected = match context.action {
 			AuthAction::Insert { table_name }
 			| AuthAction::Delete { table_name }
@@ -103,7 +103,10 @@ impl TableAuthorization {
 			AuthAction::AlterTable {
 				database_name,
 				table_name,
-			} => database_name.eq_ignore_ascii_case("main") && is_owned_name(table_name),
+			} => {
+				database_name.eq_ignore_ascii_case(crate::contract::SQLITE_MAIN_SCHEMA)
+					&& is_owned_name(table_name)
+			}
 			_ => false,
 		};
 		// Application triggers can use application tables, including during a

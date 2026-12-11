@@ -5,9 +5,6 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import type * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
-import { onWindowFocus } from "primitives-ts/browser/focus";
-import { onDocumentVisibilityChange } from "primitives-ts/browser/visibility";
-import { loadDocument, readBrowserHistoryEntry } from "../dom/history.ts";
 import { checkNavIdle, getActiveCandidate } from "./candidate-slot.ts";
 import { commitFrame } from "./commit.ts";
 import type {
@@ -32,14 +29,16 @@ import {
 	settleDemandQueries,
 	startAttempt,
 } from "./freshness.ts";
+import type { HostUnsettledTraversal } from "./host.ts";
+import { cancelActiveImmediateReconciliation } from "./immediate-reconciliation.ts";
 import { previewPage, runPageCommit } from "./page-commit.ts";
-import {
-	recordBuildSkewAndRetire,
-	retirePreparationsAndOutputs,
-} from "./prefetch.ts";
 import { startPreparation } from "./prepare.ts";
 import { bumpQueryRefreshEpochs } from "./queries.ts";
-import { retainCommittedFrameOutputs } from "./retained-outputs.ts";
+import {
+	recordBuildSkewAndRetire,
+	retainCommittedFrameOutputs,
+	retireAllRouteCache,
+} from "./route-cache.ts";
 import { addSyncFinalizer, checkScopeClosed, closeScope } from "./runtime.ts";
 import { getCoreState, updateState } from "./state.ts";
 import {
@@ -47,11 +46,12 @@ import {
 	readDestination,
 	resolveHttpRedirectUrl,
 } from "./targets.ts";
+import type { PendingNav } from "./types.ts";
 
 /*
 Revalidation: demands for fresh data and the independent Effect fiber that
 satisfies them outside `navMachine`. Manual and focus demands debounce by 8 ms
-via `ctx.runtime` (`FiberHandle` + `Effect.sleep`) so demands in one turn share
+via `ctx.revalidationDebounce` (`Effect.sleep`) so demands in one turn share
 one read; a mutation's demand starts immediately.
 */
 
@@ -102,8 +102,15 @@ export function applyFreshness(
 	}
 }
 
-/** Loads the browser's current URL as a document after client navigation cannot complete. */
-export function reloadDocument(ctx: ClientCtx, cause: unknown): void {
+/** Reloads the host's current URL as a document after client navigation cannot complete. */
+export function reloadDocument(
+	ctx: ClientCtx,
+	cause: unknown,
+	leaving?: {
+		readonly nav: PendingNav;
+		readonly unsettledTraversal: HostUnsettledTraversal;
+	},
+): void {
 	applyFreshness(
 		ctx,
 		retireDemand(
@@ -112,11 +119,19 @@ export function reloadDocument(ctx: ClientCtx, cause: unknown): void {
 		),
 	);
 	reportFailure(ctx, "nav", cause);
-	window.location.reload();
+	if (leaving !== undefined) {
+		ctx.host.leaveDocument({
+			load: { kind: "reload" },
+			pendingNav: leaving.nav,
+			unsettledTraversal: leaving.unsettledTraversal,
+		});
+		return;
+	}
+	ctx.host.reloadDocument();
 }
 
 export function cancelScheduledRevalidation(ctx: ClientCtx): void {
-	ctx.runtime.cancelRevalidationDebounce();
+	ctx.revalidationDebounce.cancel();
 }
 
 /** Cancels any running revalidation fiber without touching `navMachine`. */
@@ -129,7 +144,6 @@ export function cancelActiveRevalidation(
 		return;
 	}
 	ctx.activeRevalidation = undefined;
-	ctx.runtime.cancelRevalidationFiber();
 	closeScope(active.scope);
 	if (options?.abandonRunningAttempt === true) {
 		const attempt = getFreshnessAttempt(ctx.freshness);
@@ -204,7 +218,7 @@ export function registerRevalidationDemand(
 		getCoreState(ctx).lifecycle === "ready" &&
 		input.endpoints === undefined
 	) {
-		retirePreparationsAndOutputs(ctx);
+		retireAllRouteCache(ctx);
 	}
 	if (getCoreState(ctx).lifecycle !== "ready") {
 		input.waiter?.(Exit.interrupt());
@@ -267,7 +281,7 @@ export function registerRevalidationDemand(
 		startAttemptNow(ctx);
 		return;
 	}
-	ctx.runtime.scheduleRevalidationDebounce(REQUEST_DEBOUNCE_MILLIS, () => {
+	ctx.revalidationDebounce.schedule(REQUEST_DEBOUNCE_MILLIS, () => {
 		startAttemptNow(ctx);
 	});
 	syncRevalidationState(ctx);
@@ -277,10 +291,10 @@ export function registerRevalidationDemand(
 function startAttemptNow(ctx: ClientCtx): void {
 	const coreState = getCoreState(ctx);
 	if (
-		ctx.runtime.checkRevalidationDebouncePending() ||
+		ctx.revalidationDebounce.checkPending() ||
 		coreState.lifecycle !== "ready" ||
 		coreState.frame === undefined ||
-		ctx.navMachine.kind === "returning-history" ||
+		ctx.host.checkReturningHistory() ||
 		ctx.navMachine.kind === "disposed" ||
 		!checkStartableAttempt(ctx.freshness)
 	) {
@@ -315,7 +329,7 @@ function startIndependentRevalidation(
 	if (ctx.navMachine.kind === "disposed") {
 		return;
 	}
-	const position = readBrowserHistoryEntry();
+	const position = ctx.host.readHistoryEntry();
 	if (Result.isFailure(position)) {
 		applyFreshness(
 			ctx,
@@ -381,7 +395,8 @@ function startIndependentRevalidation(
 			});
 		}),
 	);
-	ctx.runtime.runRevalidationFiber(
+	ctx.runtime.forkInScope(
+		run.scope,
 		handled as Effect.Effect<void, never, never>,
 	);
 }
@@ -491,10 +506,17 @@ function executeRevalidationAttempt(
 							);
 						}
 						finish();
-						if (!checkNavigableOrigin(target.success)) {
-							const loaded = loadDocument({
-								kind: "replace",
-								href: target.success.href,
+						if (
+							!checkNavigableOrigin(
+								target.success,
+								ctx.host.getCurrentHref(),
+							)
+						) {
+							const loaded = ctx.host.leaveDocument({
+								load: {
+									kind: "replace",
+									href: target.success.href,
+								},
 							});
 							if (Result.isFailure(loaded)) {
 								applyFreshness(
@@ -559,7 +581,7 @@ function executeRevalidationAttempt(
 								) {
 									return undefined;
 								}
-								const position = readBrowserHistoryEntry();
+								const position = ctx.host.readHistoryEntry();
 								if (
 									Result.isSuccess(position) &&
 									readDestination(
@@ -574,6 +596,9 @@ function executeRevalidationAttempt(
 										if (ctx.activeRevalidation === run) {
 											ctx.activeRevalidation = undefined;
 										}
+										cancelActiveImmediateReconciliation(
+											ctx,
+										);
 										if (outcome.error === undefined) {
 											committedTransition = satisfyDemand(
 												ctx.freshness,
@@ -637,6 +662,15 @@ function executeRevalidationAttempt(
 								prepared: outcome,
 								generation: run.generation,
 							});
+							if (
+								outcome.error === undefined &&
+								outcome.immediatePacks.length > 0
+							) {
+								ctx.immediatePacks.registerServerPacks(
+									ctx,
+									outcome.immediatePacks,
+								);
+							}
 							return;
 						}
 						if (checkScopeClosed(run.scope)) {
@@ -689,12 +723,6 @@ export function maybeStartAttempt(ctx: ClientCtx): void {
 	}
 }
 
-function readFocusStaleMillis(
-	options: NonNullable<ClientCtx["options"]["revalidateOnWindowFocus"]>,
-): number {
-	return options.focusRevalidateStaleMillis;
-}
-
 /**
  * Checks the window-focus option before boot attaches it: its stale time must
  * be a finite number of milliseconds that is zero or more.
@@ -706,7 +734,7 @@ export function checkRevalidationOptions(
 	if (options === undefined) {
 		return Result.succeed(undefined);
 	}
-	const staleMillis = readFocusStaleMillis(options);
+	const staleMillis = options.focusRevalidateStaleMillis;
 	if (Number.isFinite(staleMillis) && staleMillis >= 0) {
 		return Result.succeed(undefined);
 	}
@@ -717,52 +745,30 @@ export function checkRevalidationOptions(
 	);
 }
 
-/** Attaches scoped window focus and document visibility revalidation triggers. */
-export function attachRevalidationTriggers(
-	ctx: ClientCtx,
-): Effect.Effect<void, never, Scope.Scope> {
+/** Handles a host focus or visibility revalidation signal when the current page is stale. */
+export function handleFocusRevalidation(ctx: ClientCtx): void {
 	const options = ctx.options.revalidateOnWindowFocus;
 	if (options === undefined) {
-		return Effect.void;
+		return;
 	}
-	const staleMillis = readFocusStaleMillis(options);
-	function handleFocus(): void {
-		const coreState = getCoreState(ctx);
-		const frame = coreState.frame;
-		if (
-			frame === undefined ||
-			coreState.lifecycle !== "ready" ||
-			!checkNavIdle(ctx) ||
-			getFreshnessAttempt(ctx.freshness).phase === "running" ||
-			getFreshnessAttempt(ctx.freshness).phase === "awaiting-queries" ||
-			coreState.apiEndpointCalls.some(
-				(call) => call.kind === "mutation",
-			) ||
-			options === undefined ||
-			ctx.runtime.currentTimeMillis() - frame.preparedAt < staleMillis
-		) {
-			return;
-		}
-		registerRevalidationDemand(ctx, {
-			immediate: false,
-			skipWorkIndicator: options.skipWorkIndicator === true,
-			waiter: undefined,
-		});
+	const staleMillis = options.focusRevalidateStaleMillis;
+	const skipWorkIndicator = options.skipWorkIndicator === true;
+	const coreState = getCoreState(ctx);
+	const frame = coreState.frame;
+	if (
+		frame === undefined ||
+		coreState.lifecycle !== "ready" ||
+		!checkNavIdle(ctx) ||
+		getFreshnessAttempt(ctx.freshness).phase === "running" ||
+		getFreshnessAttempt(ctx.freshness).phase === "awaiting-queries" ||
+		coreState.apiEndpointCalls.some((call) => call.kind === "mutation") ||
+		ctx.runtime.monotonicTimeMillis() - frame.preparedAt < staleMillis
+	) {
+		return;
 	}
-	return Effect.all([
-		onWindowFocus({
-			window,
-			onFocusFn: handleFocus,
-			onErrorFn: (cause) => reportFailure(ctx, "listener", cause),
-		}),
-		onDocumentVisibilityChange({
-			document,
-			onVisibilityChangeFn: (visibilityState) => {
-				if (visibilityState === "visible") {
-					handleFocus();
-				}
-			},
-			onErrorFn: (cause) => reportFailure(ctx, "listener", cause),
-		}),
-	]).pipe(Effect.asVoid);
+	registerRevalidationDemand(ctx, {
+		immediate: false,
+		skipWorkIndicator,
+		waiter: undefined,
+	});
 }

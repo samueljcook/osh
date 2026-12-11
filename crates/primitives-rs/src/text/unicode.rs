@@ -226,7 +226,7 @@ impl UnicodeVersion {
 				let mapper = CaseMapper::new();
 				let folded = nfd
 					.normalize_iter(input.chars())
-					.flat_map(|scalar| fold_scalar(mapper, scalar, CaseFoldMode::Default));
+					.flat_map(|scalar| fold_scalar(mapper, scalar));
 				collect_output(nfd.normalize_iter(folded), limits)
 			}
 		}
@@ -352,7 +352,6 @@ impl fmt::Write for FoldedScalar {
 fn fold_scalar(
 	mapper: icu_casemap::CaseMapperBorrowed<'_>,
 	scalar: char,
-	mode: CaseFoldMode,
 ) -> impl Iterator<Item = char> {
 	let mut utf8 = [0; 4];
 	let input = scalar.encode_utf8(&mut utf8);
@@ -360,10 +359,9 @@ fn fold_scalar(
 		scalars: ['\0'; 3],
 		len: 0,
 	};
-	match mode {
-		CaseFoldMode::Default => mapper.fold(input).write_to(&mut folded),
-		CaseFoldMode::Turkic => mapper.fold_turkic(input).write_to(&mut folded),
-	}
-	.expect("Unicode 18 full case folding exceeds its three-scalar bound");
+	mapper
+		.fold(input)
+		.write_to(&mut folded)
+		.expect("Unicode 18 full case folding exceeds its three-scalar bound");
 	folded.scalars.into_iter().take(folded.len)
 }

@@ -145,6 +145,7 @@ where
 			let mut stream = std::pin::pin!(body);
 			let mut bytes = BytesMut::new();
 			while let Some(chunk) = stream.next().await {
+				tokio::task::consume_budget().await;
 				let chunk = chunk.map_err(|error| FormDecodeError::BodyRead(error.into()))?;
 				check_limit(
 					bytes.len().saturating_add(chunk.len()),

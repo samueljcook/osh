@@ -18,7 +18,9 @@ use super::{
 	prepare_destination, publish_staged_file,
 };
 use crate::contract::{
-	SQLITE_IN_MEMORY_PATH, SQLITE_JOURNAL_MODE_DELETE, SQLITE_STAGED_BACKUP_FILE_NAME,
+	SQLITE_IN_MEMORY_PATH, SQLITE_JOURNAL_MODE_DELETE, SQLITE_PRAGMA_JOURNAL_MODE,
+	SQLITE_PRAGMA_PAGE_COUNT, SQLITE_PRAGMA_PAGE_SIZE, SQLITE_PRAGMA_SYNCHRONOUS,
+	SQLITE_STAGED_BACKUP_FILE_NAME, SQLITE_SYNCHRONOUS_EXTRA,
 };
 use crate::fs::{Dir, RelativePath, WriteError, WriteMode, WriteOptions};
 
@@ -81,16 +83,13 @@ impl Connection {
 			.into());
 		}
 		let started = Instant::now();
-		let source_dir = Dir::open(
-			source_path
-				.parent()
-				.expect("a resolved database path has a parent dir"),
+		let source_dir = Dir::open(&source_path.parent)?;
+		let destination = prepare_destination(
+			destination_input,
+			&source_dir,
+			&source_path.file_name,
+			"SQLite backup",
 		)?;
-		let source_name = source_path
-			.file_name()
-			.expect("a resolved database path names a file");
-		let destination =
-			prepare_destination(destination_input, &source_dir, source_name, "SQLite backup")?;
 		let staging = StagingDir::create_in(&destination.parent_path)?;
 		drop(create_private_staged_file(
 			&staging.dir,
@@ -105,9 +104,9 @@ impl Connection {
 		let mut output = open_staged_sqlite_connection(&staged_db_path)?;
 		output.busy_timeout(Duration::ZERO)?;
 		#[cfg(target_vendor = "apple")]
-		output.pragma_update(None, "fullfsync", true)?;
-		output.pragma_update(None, "synchronous", "EXTRA")?;
-		output.pragma_update(None, "journal_mode", SQLITE_JOURNAL_MODE_DELETE)?;
+		output.pragma_update(None, crate::contract::SQLITE_PRAGMA_FULLFSYNC, true)?;
+		output.pragma_update(None, SQLITE_PRAGMA_SYNCHRONOUS, SQLITE_SYNCHRONOUS_EXTRA)?;
+		output.pragma_update(None, SQLITE_PRAGMA_JOURNAL_MODE, SQLITE_JOURNAL_MODE_DELETE)?;
 
 		self.read(|tx| {
 			// BEGIN DEFERRED alone does not pin a snapshot. This schema read starts
@@ -120,8 +119,8 @@ impl Connection {
 				.optional()?;
 			let (page_count, page_size): (u32, u32) = tx.owner.with_library_control(|db| {
 				Ok((
-					db.pragma_query_value(None, "page_count", |row| row.get(0))?,
-					db.pragma_query_value(None, "page_size", |row| row.get(0))?,
+					db.pragma_query_value(None, SQLITE_PRAGMA_PAGE_COUNT, |row| row.get(0))?,
+					db.pragma_query_value(None, SQLITE_PRAGMA_PAGE_SIZE, |row| row.get(0))?,
 				))
 			})?;
 			// SQLite materializes one schema page when it backs up an empty database.
@@ -175,14 +174,15 @@ impl Connection {
 		// transition before closing so that the published file is self-contained.
 		let mode: String = output.pragma_update_and_check(
 			None,
-			"journal_mode",
+			SQLITE_PRAGMA_JOURNAL_MODE,
 			SQLITE_JOURNAL_MODE_DELETE,
 			|row| row.get(0),
 		)?;
 		if mode != SQLITE_JOURNAL_MODE_DELETE {
 			return Err(BackupError::Sqlite(rusqlite::Error::InvalidQuery));
 		}
-		let pages: u32 = output.pragma_query_value(None, "page_count", |row| row.get(0))?;
+		let pages: u32 =
+			output.pragma_query_value(None, SQLITE_PRAGMA_PAGE_COUNT, |row| row.get(0))?;
 		output
 			.close()
 			.map_err(|(_, error)| BackupError::Sqlite(error))?;

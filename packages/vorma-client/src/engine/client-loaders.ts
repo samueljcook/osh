@@ -11,11 +11,8 @@ import { canonicalizeRequestPath } from "../protocol/path.ts";
 import type { SearchObjectShape, SearchShape } from "../protocol/search.ts";
 import { mergeSearchInput, parseSearch } from "../protocol/search.ts";
 import type { RouteRecord } from "../protocol/wire.ts";
-import type {
-	ClientOutputResources,
-	KeyedResourceRecord,
-} from "./client-output-resources.ts";
-import { createClientOutputResources } from "./client-output-resources.ts";
+import type { KeyedResourceRecord, LayerResources } from "./layer-resources.ts";
+import { createLayerResources } from "./layer-resources.ts";
 import type {
 	createLearnedMatcher,
 	LearnedMatcher,
@@ -420,7 +417,7 @@ export type RunningLoader = {
 	readonly pattern: string;
 	readonly scope: Scope.Closeable;
 	readonly outcome: Effect.Effect<LoaderOutcome>;
-	readonly outputResources: ClientOutputResources;
+	readonly layerResources: LayerResources;
 };
 
 /**
@@ -441,6 +438,7 @@ export function startClientLoader(input: {
 	readonly parentScope: Scope.Closeable;
 	readonly outputParentScope: Scope.Closeable;
 	readonly retainedResources: Map<string, KeyedResourceRecord>;
+	readonly layerResources?: LayerResources | undefined;
 	readonly onCleanupErrorFn: (cause: unknown) => void;
 	readonly onFailureFn?: () => void;
 }): RunningLoader {
@@ -483,7 +481,7 @@ export function startClientLoader(input: {
 	return invokeClientLoader({ ...input, context });
 }
 
-/** Invokes a loader with separate preparation and output Effect `Scope` lifetimes. */
+/** Invokes a loader with separate preparation and layer Effect `Scope` lifetimes. */
 function invokeClientLoader(input: {
 	readonly runtime: ClientRuntime;
 	readonly view: RendererNeutralViewDef;
@@ -492,19 +490,28 @@ function invokeClientLoader(input: {
 	readonly parentScope: Scope.Closeable;
 	readonly outputParentScope: Scope.Closeable;
 	readonly retainedResources: Map<string, KeyedResourceRecord>;
+	readonly layerResources?: LayerResources | undefined;
 	readonly onCleanupErrorFn: (cause: unknown) => void;
 	readonly onFailureFn?: () => void;
 }): RunningLoader {
 	const scope = Scope.forkUnsafe(input.parentScope, "sequential");
-	const outputResources = createClientOutputResources({
-		preparationScope: scope,
-		documentScope: input.outputParentScope,
-		retainedResources: input.retainedResources,
-		onCleanupErrorFn: input.onCleanupErrorFn,
-	});
+	const layerResources =
+		input.layerResources ??
+		createLayerResources({
+			preparationScope: scope,
+			documentScope: input.outputParentScope,
+			retainedResources: input.retainedResources,
+			onCleanupErrorFn: input.onCleanupErrorFn,
+		});
+	if (input.layerResources !== undefined) {
+		const releasePreparation = layerResources.retain();
+		if (releasePreparation !== undefined) {
+			addSyncFinalizer(scope, releasePreparation, input.onCleanupErrorFn);
+		}
+	}
 	const clientLoaderCtx: ClientLoaderCtx = {
 		...input.context,
-		retainResource: outputResources.retainResource,
+		retainResource: layerResources.retainResource,
 	};
 	const { clientLoader } = input.view;
 	const settled = Deferred.makeUnsafe<LoaderOutcome>();
@@ -515,7 +522,7 @@ function invokeClientLoader(input: {
 		}
 	});
 	// A cancelled loader never delays the page; finalizers registered on
-	// `outputResources.outputScope` outlive preparation until departing views unmount.
+	// `layerResources.scope` outlive preparation until departing views unmount.
 	if (clientLoader === undefined) {
 		settledWithExplicitOutcome = true;
 		Deferred.doneUnsafe(settled, Effect.succeed({ kind: "no-result" }));
@@ -523,7 +530,7 @@ function invokeClientLoader(input: {
 		input.runtime.forkInScope(
 			scope,
 			Effect.suspend(() => {
-				return Scope.provide(outputResources.outputScope)(
+				return Scope.provide(layerResources.scope)(
 					clientLoader(clientLoaderCtx),
 				);
 			}),
@@ -568,6 +575,6 @@ function invokeClientLoader(input: {
 		pattern: input.context.pattern,
 		scope,
 		outcome: Deferred.await(settled),
-		outputResources,
+		layerResources,
 	};
 }

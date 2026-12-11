@@ -2,21 +2,21 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Command from "effect/ui/Command";
-import {
-	VormaClient,
-	type AnyApiEndpointCall,
-	type ApiEndpointError,
-	type ApiEndpointSuccess,
-	type InvalidateClientDataOptions,
-	type NavError,
-	type NavOptions,
-	type NavResult,
-	type NavTarget,
-	type PrefetchError,
-	type PrefetchResult,
-	type RejectUndeclaredOptions,
-	type RevalidationError,
-	type RevalidationResult,
+import { VormaClient } from "../engine/public-client.ts";
+import type {
+	AnyApiEndpointCall,
+	ApiEndpointError,
+	ApiEndpointSuccess,
+	InvalidateClientDataOptions,
+	NavError,
+	NavOptions,
+	NavResult,
+	NavTarget,
+	PrefetchError,
+	PrefetchResult,
+	RejectUndeclaredOptions,
+	RevalidationError,
+	RevalidationResult,
 } from "../engine/public-client.ts";
 import { EFFECT_UI_CONTRACT } from "./contract.ts";
 import { opaqueSchema } from "./schemas.ts";
@@ -56,15 +56,7 @@ export class VormaGo extends Command.Service<VormaGo>()(
 	static readonly layer = this.toLayer(
 		Effect.gen(function* () {
 			const client = yield* VormaClient;
-			return ({ delta }) => {
-				if (delta === -1) {
-					return client.back();
-				}
-				if (delta === 1) {
-					return client.forward();
-				}
-				return client.go(delta);
-			};
+			return ({ delta }) => client.go(delta);
 		}),
 	);
 }

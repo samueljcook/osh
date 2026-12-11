@@ -1,4 +1,5 @@
 import * as Result from "effect/Result";
+import { MAX_RANDOM_TEXT_LENGTH } from "../../contract.ts";
 import type { RandomBytesError } from "../../random/secure-bytes/index.ts";
 
 declare const RANDOM_ID_ALPHABET: unique symbol;
@@ -21,22 +22,20 @@ export type RandomTextIdAlphabetError =
 			readonly index: number;
 	  };
 
-/** A malformed identifier length or alphabet, or a secure-randomness failure. */
+/** A malformed identifier length or a secure-randomness failure. */
 export type RandomTextIdError =
-	/** Requested identifier length is not a positive safe integer. */
-	| { readonly kind: "invalid-length" }
-	| RandomTextIdAlphabetError
-	| RandomBytesError;
+	/** Requested identifier length is not a positive integer up to `MAX_RANDOM_TEXT_LENGTH`. */
+	{ readonly kind: "invalid-length" } | RandomBytesError;
 
 /** Explicit alphabet and character count for a random text identifier. */
 export type RandomTextIdOptions = {
 	/** Validated ASCII alphabet from which characters are sampled uniformly. */
 	readonly alphabet: RandomTextIdAlphabet;
-	/** A positive safe integer. ASCII character and byte counts are equal. */
+	/** A positive integer up to 268,435,455. ASCII character and byte counts are equal. */
 	readonly length: number;
 };
 
-const ASCII_DECODER = new TextDecoder();
+let asciiDecoder: TextDecoder | undefined;
 
 export function generateRandomTextIdWithSource(
 	{ alphabet, length }: RandomTextIdOptions,
@@ -44,19 +43,14 @@ export function generateRandomTextIdWithSource(
 		output: Uint8Array<ArrayBuffer>,
 	) => Result.Result<void, RandomBytesError>,
 ): Result.Result<string, RandomTextIdError> {
-	if (!Number.isSafeInteger(length) || length <= 0) {
+	if (
+		!Number.isSafeInteger(length) ||
+		length <= 0 ||
+		length > MAX_RANDOM_TEXT_LENGTH
+	) {
 		return Result.fail({ kind: "invalid-length" });
 	}
-	const allocated = Result.try({
-		try: () => new Uint8Array(length),
-		catch: (): RandomTextIdError => {
-			return { kind: "invalid-length" };
-		},
-	});
-	if (Result.isFailure(allocated)) {
-		return Result.fail(allocated.failure);
-	}
-	const output = allocated.success;
+	const output = new Uint8Array(length);
 	const random = new Uint8Array(Math.min(length, 256));
 	const acceptedValues = Math.floor(256 / alphabet.length) * alphabet.length;
 	let written = 0;
@@ -78,14 +72,10 @@ export function generateRandomTextIdWithSource(
 			}
 		}
 	}
+	asciiDecoder ??= new TextDecoder();
 	// Every byte is ASCII, so UTF-8 decoding preserves the selected characters.
-	const text = Result.try({
-		try: () => ASCII_DECODER.decode(output),
-		catch: (): RandomTextIdError => {
-			return { kind: "invalid-length" };
-		},
-	});
+	const text = asciiDecoder.decode(output);
 	output.fill(0);
 	random.fill(0);
-	return text;
+	return Result.succeed(text);
 }

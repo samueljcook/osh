@@ -1,4 +1,5 @@
 import * as Result from "effect/Result";
+import { findUnpairedSurrogate } from "primitives-ts/encoding/utf8";
 import { PATTERN_PROTOCOL } from "./contract.ts";
 
 /*
@@ -187,6 +188,10 @@ export function decodePathSegment(
 			segment,
 		});
 	}
+	const wellFormed = checkWellFormedUnicode(segment);
+	if (Result.isFailure(wellFormed)) {
+		return Result.fail(wellFormed.failure);
+	}
 	const decoded = decodePercentSegment(segment);
 	if (Result.isFailure(decoded)) {
 		return Result.fail(decoded.failure);
@@ -222,35 +227,22 @@ export function formatPathWireError(error: PathWireError): string {
 export function checkWellFormedUnicode(
 	value: string,
 ): Result.Result<void, PathWireError> {
-	for (let offset = 0; offset < value.length; offset++) {
-		const unit = value.charCodeAt(offset);
-		if (unit >= 0xd800 && unit <= 0xdbff) {
-			const next = value.charCodeAt(offset + 1);
-			if (!(next >= 0xdc00 && next <= 0xdfff)) {
-				return Result.fail({
-					kind: "malformed-unicode",
-					value,
-					offset,
-				});
-			}
-			offset += 1;
-		} else if (unit >= 0xdc00 && unit <= 0xdfff) {
-			return Result.fail({
-				kind: "malformed-unicode",
-				value,
-				offset,
-			});
-		}
-	}
-	return Result.succeed(undefined);
+	const offset = findUnpairedSurrogate(value);
+	return offset === undefined
+		? Result.succeed(undefined)
+		: Result.fail({ kind: "malformed-unicode", value, offset });
 }
 
+/** Decodes a segment after the caller checks that the string is well-formed Unicode. */
 function decodePercentSegment(
 	segment: string,
 ): Result.Result<string, PathWireError> {
-	const wellFormed = checkWellFormedUnicode(segment);
-	if (Result.isFailure(wellFormed)) {
-		return Result.fail(wellFormed.failure);
+	if (!segment.includes("%")) {
+		return Result.succeed(segment);
+	}
+	const decoded = Result.try(() => decodeURIComponent(segment));
+	if (Result.isSuccess(decoded)) {
+		return Result.succeed(decoded.success);
 	}
 	for (let offset = 0; offset < segment.length; offset++) {
 		if (segment[offset] === "%") {
@@ -266,10 +258,7 @@ function decodePercentSegment(
 			offset += 2;
 		}
 	}
-	const decoded = Result.try(() => decodeURIComponent(segment));
-	return Result.isSuccess(decoded)
-		? Result.succeed(decoded.success)
-		: Result.fail({ kind: "invalid-percent-encoded-utf8", segment });
+	return Result.fail({ kind: "invalid-percent-encoded-utf8", segment });
 }
 
 function encodeWireText(value: string): string {

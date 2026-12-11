@@ -6,7 +6,7 @@
 //! and a request that starts after a publication uses the new build from
 //! start to finish.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -14,23 +14,24 @@ use std::sync::Arc;
 
 use http::HeaderValue;
 use primitives_rs::html::escaping::escape_style_text_content;
-use primitives_rs::http::csp::{
-	csp_sha512_inline_content_hash_source, csp_sha512_inline_hash_sources,
-};
+use primitives_rs::http::csp::csp_sha512_inline_content_hash_source;
 use primitives_rs::io::bounded_reads::{ReadError, ReadOptions, read_to_end_async};
 use primitives_rs::serialization::json::{JsonError, JsonLimits, deserialize_slice};
 use serde::Deserialize;
 use tokio::sync::Mutex;
-use vorma_path_wire::contract::{
+use vorma_contract::contract::{
 	BUILD_METADATA_FILE_NAME, BUILD_METADATA_FORMAT_VERSION, BUILD_PUBLIC_DIR_NAME,
-	BuildMetadataDocument, DEFAULT_ASSET_URL_PREFIX, UNNAMED_BUILD_QUERY_VALUE,
-	VIEW_PAYLOAD_QUERY_KEY, is_valid_published_file_name,
+	BuildMetadataDocument, CSP_SOURCE_SELF, CompiledPatternMetadata, DEFAULT_ASSET_URL_PREFIX,
+	DeclarationContractBody, ImmediatePackMetadata, ImmediatePackRouteMetadata,
+	UNNAMED_BUILD_QUERY_VALUE, VIEW_PAYLOAD_QUERY_KEY, is_valid_immediate_pack_id,
+	is_valid_published_file_name, is_valid_visibility_scope,
 };
-pub(crate) use vorma_path_wire::contract::{
+pub(crate) use vorma_contract::contract::{
 	ClientModuleMetadata as ClientModule, DevCspMetadata as DevCsp, RuntimeMode,
 };
+use vorma_contract::{compile_view_pattern, compute_immediate_pack_shadow_patterns};
 
-use crate::csp::CSP_SELF;
+use crate::csp::{CspPolicy, CspPolicyError};
 
 /// Whether `text` is one or more visible ASCII characters, `!` through `~`.
 pub(crate) fn is_visible_ascii(text: &str) -> bool {
@@ -128,7 +129,7 @@ pub(crate) struct BuildMetadata {
 	/// The names of the files in the build directory's `public` directory
 	/// that the static public assets layer serves under
 	/// `static_public_assets_serve_url_path_prefix`, each with the immutable
-	/// cache policy in production.
+	/// cache policy.
 	pub(crate) static_public_asset_file_names: HashSet<String>,
 	/// Each static public asset's source key and its published URL path.
 	pub(crate) static_public_asset_urls: Arc<StaticPublicAssets>,
@@ -147,12 +148,14 @@ pub(crate) struct BuildMetadata {
 	pub(crate) client_views: BTreeMap<String, ClientModule>,
 	/// Optional module for the declared not-found view.
 	pub(crate) not_found_view: Option<ClientModule>,
+	/// Bundled immediate transition packs keyed by pack identifier.
+	pub(crate) immediate_packs: BTreeMap<String, ImmediatePackMetadata>,
 }
 
 /// Each static public asset's published URL by its source file name.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
-pub struct StaticPublicAssets(HashMap<String, String>);
+pub struct StaticPublicAssets(BTreeMap<String, String>);
 
 impl StaticPublicAssets {
 	/// Returns the published URL of a file in the static public asset source
@@ -230,6 +233,62 @@ impl TestBuild {
 		})
 	}
 
+	/// Builds placeholder immediate-pack metadata for every declared pack.
+	pub(crate) fn immediate_packs(
+		contract: &DeclarationContractBody,
+	) -> BTreeMap<String, ImmediatePackMetadata> {
+		let mut packs = BTreeMap::new();
+		for pack in &contract.immediate_packs {
+			let mut routes = Vec::with_capacity(pack.route_patterns.len());
+			for pattern in &pack.route_patterns {
+				let Ok(compiled) = compile_view_pattern(pattern) else {
+					continue;
+				};
+				let registered = compiled.as_pattern().as_str();
+				let compiled_pattern = CompiledPatternMetadata {
+					pattern: (registered != pattern).then(|| registered.to_owned()),
+					segments: compiled.as_pattern().segments().to_vec(),
+				};
+				let loader = contract
+					.view_loaders
+					.iter()
+					.find(|view| view.pattern == *pattern);
+				let client_view = contract
+					.client_views
+					.iter()
+					.find(|view| view.pattern == *pattern);
+				routes.push(ImmediatePackRouteMetadata {
+					pattern: pattern.clone(),
+					compiled_pattern,
+					has_server_loader: loader.is_some(),
+					has_client_loader: false,
+					search_shape: loader.and_then(|view| view.search_shape.clone()),
+					client_only_search_shape: loader
+						.and_then(|view| view.client_only_search_shape.clone())
+						.or_else(|| {
+							client_view.and_then(|view| view.client_only_search_shape.clone())
+						}),
+				});
+			}
+			let shadow_patterns =
+				compute_immediate_pack_shadow_patterns(contract, pack).unwrap_or_default();
+			packs.insert(
+				pack.id.clone(),
+				ImmediatePackMetadata {
+					id: pack.id.clone(),
+					shell_pattern: pack.shell_pattern.clone(),
+					import_url: format!("{DEFAULT_ASSET_URL_PREFIX}vorma-test-pack-{}.js", pack.id),
+					dep_urls: Vec::new(),
+					css_bundle_urls: Vec::new(),
+					visibility_scopes: pack.visibility_scopes.clone(),
+					routes,
+					shadow_patterns,
+				},
+			);
+		}
+		packs
+	}
+
 	/// The metadata of the stand-in build with this client build ID, built
 	/// for the declarations with this hash.
 	pub(crate) fn into_metadata(
@@ -238,6 +297,7 @@ impl TestBuild {
 		declarations_hash: DeclarationsHash,
 		client_view_patterns: impl Iterator<Item = &'static str>,
 		has_not_found_client_view: bool,
+		immediate_packs: BTreeMap<String, ImmediatePackMetadata>,
 	) -> BuildMetadata {
 		BuildMetadata {
 			client_build_id,
@@ -255,6 +315,7 @@ impl TestBuild {
 			)),
 			client_views: Self::client_views(client_view_patterns),
 			not_found_view: Self::not_found_view(has_not_found_client_view),
+			immediate_packs,
 		}
 	}
 }
@@ -274,26 +335,27 @@ fn test_module(import_url: String) -> ClientModule {
 /// directive as it is. A directive that Vorma's content does not use has an
 /// empty list.
 ///
-/// The lists are the same for every request of one build or development
-/// session.
-///
-/// In production:
+/// Build-derived sources are identical across requests of one build or
+/// development session:
 ///
 /// - `script_src` contains `'self'`, for the browser modules that pages load,
 ///   plus any external origins (`scheme://authority` or scheme-relative
-///   `authority`) of built script URLs.
+///   `authority`) of built script URLs. Development and production share
+///   identical `script_src` values because development browser controls load
+///   from an external same-origin module.
 /// - `style_src` contains `'self'`, for the stylesheets that pages load, the
-///   hash of any critical CSS that pages inline, and any external origins of
-///   built stylesheet URLs.
+///   SHA-512 hash of any critical CSS that pages inline, and any external
+///   origins of built stylesheet URLs. When Vorma assembles the default
+///   `Content-Security-Policy` header for an HTML document response, it also
+///   appends the SHA-512 hash of every surviving framework-managed structured
+///   `<style>` head element (`HeadEl`) for that response.
 /// - `connect_src` contains `'self'`, for the navigation and endpoint requests
-///   that the browser client makes.
+///   that the browser client makes, plus the loopback HTTP event stream origin
+///   under `vorma dev`.
 /// - `img_src` and `font_src` contain `'self'`, for the files that built
 ///   stylesheets reference, plus any external origins of built image and font
 ///   asset URLs.
 /// - `worker_src` is empty.
-///
-/// Under `vorma dev`, `connect_src` includes the loopback HTTP event stream
-/// origin, and inline development scripts and styles contribute their hashes.
 ///
 /// An endpoint call has no inline content, so the middleware context of an
 /// endpoint call has empty lists.
@@ -320,12 +382,15 @@ pub(crate) struct BuildSnapshot {
 	pub(crate) metadata: BuildMetadata,
 	/// The sources that a page response needs for Vorma's own content.
 	pub(crate) page_csp_sources: Arc<CspSources>,
+	/// Precomputed strict default `Content-Security-Policy` header value for
+	/// HTML document responses without extra structured `<style>` head elements.
+	pub(crate) default_strict_csp_header: Result<HeaderValue, CspPolicyError>,
 }
 
 /// The quoted hash source of the content of an inline `<style>` or `<script>`
 /// element that Vorma writes, as a browser hashes the text that it builds from
 /// that content.
-fn to_csp_hash(content: &str) -> String {
+pub(crate) fn to_csp_hash(content: &str) -> String {
 	quote_csp_source(&csp_sha512_inline_content_hash_source(content))
 }
 
@@ -337,15 +402,19 @@ impl BuildSnapshot {
 	/// HTML serialization and the page CSP hash both use the same escaped style text.
 	/// The development stylesheet response uses the original CSS bytes.
 	pub(crate) fn new(metadata: BuildMetadata) -> Self {
+		let page_csp_sources = Arc::new(read_csp_sources(&metadata));
+		let default_strict_csp_header =
+			HeaderValue::try_from(CspPolicy::strict_defaults(&page_csp_sources));
 		Self {
-			page_csp_sources: Arc::new(read_csp_sources(&metadata)),
+			page_csp_sources,
+			default_strict_csp_header,
 			metadata,
 		}
 	}
 }
 
 fn read_csp_sources(metadata: &BuildMetadata) -> CspSources {
-	let own_origin = || vec![CSP_SELF.to_owned()];
+	let own_origin = || vec![CSP_SOURCE_SELF.to_owned()];
 	let mut sources = CspSources {
 		script_src: own_origin(),
 		style_src: own_origin(),
@@ -360,26 +429,6 @@ fn read_csp_sources(metadata: &BuildMetadata) -> CspSources {
 			.push(to_csp_hash(&escape_style_text_content(
 				&metadata.critical_css,
 			)));
-	}
-	for html in [&metadata.dev_head_html, &metadata.dev_body_html]
-		.into_iter()
-		.flatten()
-	{
-		// The hashes of the inline script and style contents of the
-		// development HTML that `vorma-build` and Vorma generate.
-		let inline = csp_sha512_inline_hash_sources(html);
-		sources.script_src.extend(
-			inline
-				.script_src
-				.iter()
-				.map(|source| quote_csp_source(source)),
-		);
-		sources.style_src.extend(
-			inline
-				.style_src
-				.iter()
-				.map(|source| quote_csp_source(source)),
-		);
 	}
 	if let Some(dev_csp) = &metadata.dev_csp
 		&& !dev_csp.events_origin.is_empty()
@@ -401,20 +450,25 @@ fn read_csp_sources(metadata: &BuildMetadata) -> CspSources {
 			}
 		}
 	}
-	let mut static_asset_entries: Vec<(&str, &str)> = metadata
-		.static_public_asset_urls
-		.0
-		.iter()
-		.map(|(key, url)| (key.as_str(), url.as_str()))
-		.collect();
-	static_asset_entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
-	for (_, asset_url) in static_asset_entries {
+	for pack in metadata.immediate_packs.values() {
+		for script_url in std::iter::once(&pack.import_url).chain(pack.dep_urls.iter()) {
+			if let Some(origin) = extract_external_csp_source(script_url) {
+				push_unique_csp_source(&mut sources.script_src, origin);
+			}
+		}
+		for style_url in &pack.css_bundle_urls {
+			if let Some(origin) = extract_external_csp_source(style_url) {
+				push_unique_csp_source(&mut sources.style_src, origin);
+			}
+		}
+	}
+	for asset_url in metadata.static_public_asset_urls.0.values() {
 		record_static_public_asset_csp_source(&mut sources, asset_url);
 	}
 	sources
 }
 
-fn push_unique_csp_source(sources: &mut Vec<String>, candidate: String) {
+pub(crate) fn push_unique_csp_source(sources: &mut Vec<String>, candidate: String) {
 	if !sources.iter().any(|existing| existing == &candidate) {
 		sources.push(candidate);
 	}
@@ -814,15 +868,36 @@ fn parse_metadata(path: &Path, bytes: &[u8]) -> Result<BuildMetadata, BuildOutpu
 			source: None,
 		});
 	}
+	for (key, pack) in &doc.immediate_packs {
+		if key != &pack.id || !is_valid_immediate_pack_id(&pack.id) {
+			return Err(BuildOutputError {
+				message: format!(
+					"{} is invalid: immediatePacks entry {key:?} has invalid or mismatched id {:?}",
+					path.display(),
+					pack.id
+				),
+				source: None,
+			});
+		}
+		for scope in &pack.visibility_scopes {
+			if !is_valid_visibility_scope(scope) {
+				return Err(BuildOutputError {
+					message: format!(
+						"{} is invalid: immediatePacks entry {key:?} contains invalid visibility scope {scope:?}",
+						path.display()
+					),
+					source: None,
+				});
+			}
+		}
+	}
 	Ok(BuildMetadata {
 		client_build_id,
 		declarations_hash,
 		runtime_mode: doc.runtime_mode,
 		static_public_assets_serve_url_path_prefix: doc.static_public_assets_serve_url_path_prefix,
 		static_public_asset_file_names: doc.static_public_asset_file_names.into_iter().collect(),
-		static_public_asset_urls: Arc::new(StaticPublicAssets(
-			doc.static_public_asset_urls.into_iter().collect(),
-		)),
+		static_public_asset_urls: Arc::new(StaticPublicAssets(doc.static_public_asset_urls)),
 		critical_css: doc.critical_css,
 		dev_head_html: doc.dev_head_html,
 		dev_body_html: doc.dev_body_html,
@@ -830,5 +905,6 @@ fn parse_metadata(path: &Path, bytes: &[u8]) -> Result<BuildMetadata, BuildOutpu
 		client_entry: doc.client_entry,
 		client_views: doc.client_views,
 		not_found_view: doc.not_found_view,
+		immediate_packs: doc.immediate_packs,
 	})
 }

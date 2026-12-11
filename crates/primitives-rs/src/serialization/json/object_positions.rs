@@ -1,31 +1,31 @@
-//! The check that a JSON body has an object wherever its input type declares
-//! one.
+//! Validates that a JSON document has a JSON object wherever a `TsGen` input
+//! type declares an object.
 //!
-//! serde's derived `Deserialize` for a struct also accepts a JSON array and
-//! assigns its elements to the fields in declaration order. Vorma's generated
-//! client never sends that form, and a client that sent it would silently
-//! change meaning when the struct's field order changed, so an API endpoint
-//! rejects a JSON body that has an array where its input type declares an
-//! object.
+//! Serde's derived `Deserialize` for a struct also accepts a JSON array and
+//! assigns array elements to fields in declaration order. A caller that wants
+//! struct inputs to arrive only as JSON objects can derive
+//! [`JsonObjectPositions`] once per type and check incoming JSON slices before
+//! deserializing.
 
 use std::collections::HashMap;
 
-use primitives_rs::tsgen::{FieldPresence, TsGen, TypeGraph, TypePhase, TypeRef, TypeRegistry};
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
+use crate::tsgen::{FieldPresence, TsGen, TypeGraph, TypePhase, TypeRef, TypeRegistry};
+
 /// The positions at which an input type's JSON form is an object, derived once
-/// from the type's TypeScript declarations.
-pub(crate) struct JsonObjectPositions {
+/// from the type's [`TsGen`] declarations.
+pub struct JsonObjectPositions {
 	defs: HashMap<String, TypeRef>,
 	root: TypeRef,
 }
 
 impl JsonObjectPositions {
-	/// The object positions of `T`'s deserialized form, or `None` when `T`
-	/// declares no object so that no body of `T` needs the check. `None`
-	/// also represents a type with declarations that cannot be collected, which fails the
-	/// app's loading before any request arrives.
-	pub(crate) fn of<T: TsGen>() -> Option<Self> {
+	/// Builds the object positions for `T`'s deserialized form.
+	///
+	/// Returns `None` when `T` declares no object (so no JSON document of `T`
+	/// requires the check) or when `T`'s type declarations cannot be collected.
+	pub fn of<T: TsGen>() -> Option<Self> {
 		let mut registry = TypeRegistry::default();
 		T::collect_type_defs_for(TypePhase::Deserialize, &mut registry).ok()?;
 		let graph = TypeGraph::new(T::type_ref_for(TypePhase::Deserialize), registry).ok()?;
@@ -42,27 +42,26 @@ impl JsonObjectPositions {
 			.then_some(positions)
 	}
 
-	/// Whether `body` is JSON with no array where the type declares an object.
-	/// Every other mismatch is left to the type's own `Deserialize`.
+	/// Reports whether `body` is JSON with no array where the type declares an
+	/// object. Every other mismatch is left to the type's own `Deserialize`.
 	///
-	/// At a union, such as an enum, the check looks only at the variants that
-	/// the value has the shape of, and it admits the value
-	/// when one of them admits it or when none fits so that the type's own
+	/// At a union, such as an enum, the check inspects only the variants that
+	/// match the value's JSON shape, and it admits the value when one of those
+	/// variants admits it or when no variant fits so that the type's own
 	/// `Deserialize` reports the mismatch. A tag selects one variant of a tagged
 	/// enum. The empty object of a flattened `Option` counts only when no other
-	/// variant fits. In an untagged enum with variants that fit the same value, a
-	/// body that one variant admits is admitted, although serde decodes the
+	/// variant fits. In an untagged enum with variants that fit the same value,
+	/// a body that one variant admits is admitted, although Serde decodes the
 	/// first variant that it can, which may be another one. When a key repeats
 	/// in one object, every occurrence must be admitted, and the last
 	/// occurrence decides whether the object has a variant's shape.
 	///
-	/// The check reads the body once and builds no tree of its values. It
-	/// checks each value against every type position that applies to it at
-	/// once, and it skips a value that no type position declares with
-	/// `IgnoredAny`, as the type's own `Deserialize` skips an unknown field,
-	/// so the memory that it uses grows with the nesting depth of the type,
-	/// not with the size of the body.
-	pub(crate) fn admits(&self, body: &[u8]) -> bool {
+	/// The check reads `body` once and builds no tree of its values. It checks
+	/// each value against every type position that applies to it at once, and
+	/// it skips a value that no type position declares with `IgnoredAny`, so
+	/// memory usage grows with the nesting depth of the type rather than with
+	/// the size of `body`.
+	pub fn admits(&self, body: &[u8]) -> bool {
 		let mut deserializer = serde_json::Deserializer::from_slice(body);
 		let root = [&self.root];
 		let check = ValueCheck {
@@ -75,8 +74,8 @@ impl JsonObjectPositions {
 		}
 	}
 
-	/// Whether `type_ref` reaches an object. `named` holds the keys of the named
-	/// types that enclose the current position.
+	/// Reports whether `type_ref` reaches an object. `named` holds the keys of
+	/// the named types that enclose the current position.
 	fn declares_object<'a>(&'a self, type_ref: &'a TypeRef, named: &mut Vec<&'a str>) -> bool {
 		match type_ref {
 			TypeRef::Parameter(_) | TypeRef::Documented { .. } => {
@@ -123,7 +122,7 @@ struct Verdict {
 	/// same kind of JSON value and, for an object, every field that the
 	/// position requires, with the value of each required field with a
 	/// string-literal type, such as an enum's tag. An array also has the shape
-	/// of an object because serde decodes a struct from an array.
+	/// of an object because Serde decodes a struct from an array.
 	fits: bool,
 	/// Whether the value has no array where the position declares an object.
 	admits: bool,
@@ -152,8 +151,8 @@ struct ValueCheck<'p> {
 }
 
 impl<'p> ValueCheck<'p> {
-	/// The positions that read the value itself: the goals with their named
-	/// types, unions, intersections, and nullable types resolved, each once.
+	/// Collects the positions that read the value itself: the goals with their
+	/// named types, unions, intersections, and nullable types resolved, each once.
 	fn collect_leaves(&self) -> Vec<&'p TypeRef> {
 		let mut leaves = Vec::new();
 		let mut expanded_names = Vec::new();
@@ -192,7 +191,7 @@ impl<'p> ValueCheck<'p> {
 		}
 	}
 
-	/// The verdicts of the goals from the verdicts of the leaves.
+	/// Evaluates the verdicts of the goals from the verdicts of the leaves.
 	fn evaluate_goals(&self, value: &ValueKind<'_>, leaves: &LeafVerdicts<'p>) -> Vec<Verdict> {
 		let mut evaluation = GoalEvaluation {
 			positions: self.positions,
@@ -243,9 +242,9 @@ impl<'p> ValueCheck<'p> {
 	}
 }
 
-/// The verdict of a leaf position for a value, from the value's kind alone.
-/// For an array or an object, the caller then adds the verdicts of the nested
-/// values to the leaves that read them.
+/// Computes the verdict of a leaf position for a value from the value's kind
+/// alone. For an array or an object, the caller then adds the verdicts of the
+/// nested values to the leaves that read them.
 fn check_leaf_without_children(leaf: &TypeRef, value: &ValueKind<'_>) -> Verdict {
 	let fits = match leaf {
 		TypeRef::Object(_) => matches!(value, ValueKind::Object | ValueKind::Array),
@@ -331,7 +330,7 @@ impl<'p> GoalEvaluation<'_, 'p> {
 					.iter()
 					.filter(|(_, verdict)| verdict.fits)
 					.collect();
-				// An empty object is the form of a flattened `None`, which serde
+				// An empty object is the form of a flattened `None`, which Serde
 				// decodes only when the other variants fail.
 				if fitting.iter().any(|(variant, _)| !is_empty_object(variant)) {
 					fitting.retain(|(variant, _)| !is_empty_object(variant));

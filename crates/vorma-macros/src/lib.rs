@@ -15,7 +15,7 @@ use quote::quote;
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::{Attribute, Ident, LitStr, Token, Type, Visibility, braced, parse_macro_input};
-use vorma_path_wire::{compile_api_pattern, compile_view_pattern};
+use vorma_contract::{compile_api_pattern, compile_view_pattern};
 
 const SEARCH_OPTION_KEYWORD: &str = "search";
 const SPLAT_FIELD_NAME: &str = "splat_values";

@@ -1,3 +1,4 @@
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -10,8 +11,6 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { createActivityTracker } from "primitives-ts/async-work/activity-indicator";
 import { getErrorMsg } from "primitives-ts/error-msgs";
-import { moveHistory, rememberScroll } from "../dom/history.ts";
-import { readScrollPosition } from "../dom/scroll.ts";
 import type {
 	NavTarget,
 	RawApiEndpointCall,
@@ -22,28 +21,20 @@ import { awaitBoot, closeBootMetadata, settleBoot } from "./boot-metadata.ts";
 import { bootClient } from "./boot.ts";
 import { createClientCache } from "./client-cache.ts";
 import { createClientLoaderRegistry } from "./client-loaders.ts";
-import { releaseAllPendingOutputs } from "./commit.ts";
+import { releaseAllUnreleasedOutputs } from "./commit.ts";
 import { INITIAL_CORE_STATE } from "./core-state.ts";
 import type { ClientCtx, RendererBinding, RevalidationExit } from "./ctx.ts";
 import { callApiEndpointEffect } from "./endpoints.ts";
 import type { RevalidationError } from "./errors.ts";
-import {
-	ClientBootError,
-	InvalidTargetError,
-	NavError,
-	PrefetchError,
-} from "./errors.ts";
+import { ClientBootError, NavError, PrefetchError } from "./errors.ts";
 import { registerNavFailureReporter, reportFailure } from "./events.ts";
 import { INITIAL_FRESHNESS, retireDemand } from "./freshness.ts";
+import type { NavigationHost } from "./host.ts";
+import { createImmediatePackRegistry } from "./immediate-packs.ts";
+import { cancelActiveImmediateReconciliation } from "./immediate-reconciliation.ts";
 import { closeActiveCandidate, restartPendingNav, startNav } from "./nav.ts";
-import {
-	evictPrefetches,
-	prefetchDestinationEffect,
-	retirePreparationsAndOutputs,
-} from "./prefetch.ts";
 import { evictQueryCache } from "./queries.ts";
-import { closeRenderer } from "./renderer-ownership.ts";
-import { checkSelectedPage, evictRetainedOutputs } from "./retained-outputs.ts";
+import { closeRendererEffect } from "./renderer-ownership.ts";
 import {
 	applyFreshness,
 	awaitFreshReads,
@@ -53,13 +44,24 @@ import {
 	registerRevalidationDemand,
 } from "./revalidation.ts";
 import {
+	checkSelectedPage,
+	createRouteCacheStore,
+	evictRouteCacheSelection,
+	prefetchDestinationEffect,
+	retireAllRouteCache,
+} from "./route-cache.ts";
+import {
 	awaitExitDeferred,
 	closeScope,
 	createClientRuntime,
 	unwrapExitEffect,
 } from "./runtime.ts";
 import { getCoreState, updateState, writeCoreState } from "./state.ts";
-import { checkNavigableOrigin, resolveTargetHref } from "./targets.ts";
+import {
+	checkNavigableOrigin,
+	resolveTargetHref,
+	toTargetHref,
+} from "./targets.ts";
 import type {
 	ClientEvent,
 	CoreOptions,
@@ -74,17 +76,18 @@ import { syncUrlOnCtx } from "./url-sync.ts";
 import { trackWorkOnCtx } from "./work-indicator.ts";
 
 /*
-Creating a client context starts nothing and touches no document. Each client
+Creating a client context starts nothing and touches no host APIs. Each client
 instance owns an Effect v4 runtime (`ClientRuntime`), a scoped `AtomRegistry`,
 an unbounded `PubSub` for client events, and per-instance caches with zero
 document singletons or module-level mutable globals.
 */
 
 export function createClientCtx(input: {
+	readonly host: NavigationHost<any>;
 	readonly registry: AtomRegistry.AtomRegistry;
 	readonly services?: Context.Context<never>;
 	readonly getServices?: () => Context.Context<never>;
-	readonly options: CoreOptions<any, any>;
+	readonly options: CoreOptions<any, any, any>;
 	readonly renderer: RendererBinding;
 	readonly clock?: Clock.Clock;
 }): ClientCtx {
@@ -104,7 +107,6 @@ export function createClientCtx(input: {
 	input.registry.set(coreStateAtom, INITIAL_CORE_STATE);
 
 	const ctx: ClientCtx = {
-		client: undefined,
 		startRedirectNav: (redirectInput) => {
 			return startNav(ctx, {
 				href: redirectInput.href,
@@ -117,6 +119,7 @@ export function createClientCtx(input: {
 				read: redirectInput.read,
 			});
 		},
+		host: input.host,
 		options: input.options,
 		renderer: input.renderer,
 		runtime,
@@ -124,24 +127,26 @@ export function createClientCtx(input: {
 		outputResourceScope,
 		retainedResources: new Map(),
 		releaseFrameOutputs: () => undefined,
-		pendingOutputReleases: [],
+		acknowledgedRevision: 0,
+		frameCommitWaiters: new Map(),
+		unreleasedDepartingOutputs: new Set(),
 		registry: input.registry,
 		coreState: INITIAL_CORE_STATE,
-		disposed: false,
 		eventsPubSub,
-		eventListeners: new Set(),
 		navStartListeners: new Set(),
 		loaders: createClientLoaderRegistry((cause) => {
 			reportFailure(ctx, "pattern-matching", cause);
 		}),
-		retainedOutputs: createClientCache(scope),
-		prefetchEntries: new Map(),
-		queryCache: createClientCache(scope),
+		routeCache: createRouteCacheStore(scope),
+		immediatePacks: createImmediatePackRegistry(),
+		activeImmediateReconciliation: undefined,
+		queryCache: createClientCache({ owner: scope }),
 		endpointCacheEpochs: new Map(),
 		sharedQueryFetches: new Map(),
 		applicationActivity: createActivityTracker({
 			onListenerErrorFn: (cause) => reportFailure(ctx, "listener", cause),
 		}),
+		revalidationDebounce: runtime.createTimerHandle(),
 		pointerModality: "other",
 		recordedRevalidationExits: new WeakSet(),
 		bootMetadata: {
@@ -175,7 +180,9 @@ function advanceGeneration(ctx: ClientCtx): void {
 	ctx.queryCache.clear();
 	ctx.sharedQueryFetches.clear();
 	ctx.loaders.clearConfirmedPaths();
-	retirePreparationsAndOutputs(ctx);
+	cancelActiveImmediateReconciliation(ctx);
+	ctx.immediatePacks.clear();
+	retireAllRouteCache(ctx);
 	for (const run of Array.from(ctx.endpointRuns)) {
 		if (run.endsWithGeneration) {
 			run.interrupt("generation-retired");
@@ -188,6 +195,7 @@ export type ManagedClient = {
 	readonly client: VormaClientService;
 	readonly boot: () => Effect.Effect<void, ClientBootError>;
 	readonly dispose: () => void;
+	readonly disposeEffect: () => Effect.Effect<void>;
 };
 
 /** Creates a `VormaClientService` and its lifecycle controls bound directly to `ctx`. */
@@ -196,41 +204,63 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 		reportFailure(ctx, "client-output-cleanup", cause);
 	}
 
-	/** Stops everything that the client owns. A failed boot keeps its failure screen mounted. */
-	function closeClient(options: { readonly unmount: boolean }): void {
-		const frame = getCoreState(ctx).frame;
-		if (frame?.entryKey !== undefined) {
-			rememberScroll(frame.entryKey, readScrollPosition());
-		}
-		closeActiveCandidate(ctx);
-		cancelActiveRevalidation(ctx);
-		cancelScheduledRevalidation(ctx);
-		for (const query of Array.from(ctx.activeQueries)) {
-			query.stop();
-		}
-		applyFreshness(ctx, retireDemand(ctx.freshness, Exit.interrupt()));
-		retirePreparationsAndOutputs(ctx);
-		ctx.queryCache.clear();
-		ctx.sharedQueryFetches.clear();
-		for (const run of Array.from(ctx.endpointRuns)) {
-			run.interrupt("disposed");
-		}
-		closeBootMetadata(ctx);
-		settleBoot(ctx, false);
-		Effect.runFork(PubSub.shutdown(ctx.eventsPubSub));
-		closeScope(ctx.scope);
-		ctx.runtime.close();
-		function finishOutputs(): void {
-			releaseAllPendingOutputs(ctx);
+	function finishOutputsEffect(): Effect.Effect<void> {
+		return Effect.suspend(() => {
+			releaseAllUnreleasedOutputs(ctx);
 			ctx.releaseFrameOutputs();
-			closeScope(ctx.outputResourceScope, reportOutputCleanupError);
-			ctx.retainedResources.clear();
-		}
-		if (options.unmount) {
-			closeRenderer(ctx, finishOutputs);
-		} else {
-			finishOutputs();
-		}
+			return Scope.close(ctx.outputResourceScope, Exit.void).pipe(
+				Effect.catchCause((cause) => {
+					if (!Cause.hasInterruptsOnly(cause)) {
+						reportOutputCleanupError(Cause.squash(cause));
+					}
+					return Effect.void;
+				}),
+				Effect.ensuring(
+					Effect.sync(() => {
+						ctx.retainedResources.clear();
+					}),
+				),
+			);
+		});
+	}
+
+	/** Stops everything that the client owns. A failed boot keeps its failure screen mounted. */
+	function closeClientEffect(options: {
+		readonly unmount: boolean;
+	}): Effect.Effect<void> {
+		return Effect.suspend(() => {
+			const frame = getCoreState(ctx).frame;
+			if (frame?.entryKey !== undefined) {
+				ctx.host.rememberScroll(
+					frame.entryKey,
+					ctx.host.readScrollPosition(),
+				);
+			}
+			closeActiveCandidate(ctx);
+			ctx.host.clearPendingHostState();
+			cancelActiveImmediateReconciliation(ctx);
+			ctx.immediatePacks.clear();
+			cancelActiveRevalidation(ctx);
+			cancelScheduledRevalidation(ctx);
+			for (const query of Array.from(ctx.activeQueries)) {
+				query.stop();
+			}
+			applyFreshness(ctx, retireDemand(ctx.freshness, Exit.interrupt()));
+			retireAllRouteCache(ctx);
+			ctx.queryCache.clear();
+			ctx.sharedQueryFetches.clear();
+			for (const run of Array.from(ctx.endpointRuns)) {
+				run.interrupt("disposed");
+			}
+			closeBootMetadata(ctx);
+			settleBoot(ctx, false);
+			Effect.runFork(PubSub.shutdown(ctx.eventsPubSub));
+			closeScope(ctx.scope);
+			if (options.unmount) {
+				return closeRendererEffect(ctx, finishOutputsEffect);
+			}
+			return finishOutputsEffect();
+		});
 	}
 
 	function navigate(
@@ -238,7 +268,10 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 	): Effect.Effect<NavResult, NavError> {
 		return Effect.suspend(() => {
 			const runtimeTarget = target as RawTarget & NavOptions;
-			const href = resolveTargetHref(runtimeTarget);
+			const href = resolveTargetHref(
+				runtimeTarget,
+				ctx.host.getCurrentHref(),
+			);
 			if (Result.isFailure(href)) {
 				return Effect.fail(
 					new NavError({
@@ -277,7 +310,8 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 	): Effect.Effect<PrefetchResult, PrefetchError> {
 		return Effect.suspend(() => {
 			const runtimeTarget = target as RawTarget;
-			const href = resolveTargetHref(runtimeTarget);
+			const baseHref = ctx.host.getCurrentHref();
+			const href = resolveTargetHref(runtimeTarget, baseHref);
 			if (Result.isFailure(href)) {
 				return Effect.fail(
 					new PrefetchError({
@@ -287,10 +321,11 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 					}),
 				);
 			}
-			const url = Result.try(
-				() => new URL(href.success, window.location.href),
-			);
-			if (Result.isFailure(url) || !checkNavigableOrigin(url.success)) {
+			const url = Result.try(() => new URL(href.success, baseHref));
+			if (
+				Result.isFailure(url) ||
+				!checkNavigableOrigin(url.success, baseHref)
+			) {
 				const msg = "A prefetch needs a page on this origin.";
 				return Effect.fail(
 					new PrefetchError({
@@ -318,15 +353,6 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 				});
 			});
 		});
-	}
-
-	function toHref(
-		target: NavTarget,
-	): Result.Result<string, InvalidTargetError> {
-		const href = resolveTargetHref(target as RawTarget);
-		return Result.isSuccess(href)
-			? Result.succeed(href.success)
-			: Result.fail(new InvalidTargetError({ msg: href.failure }));
 	}
 
 	function requestRevalidation(
@@ -393,8 +419,7 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 					selection.destinations.size > 0 ||
 					selection.patterns.size > 0
 				) {
-					evictPrefetches(ctx, selection);
-					evictRetainedOutputs(ctx, selection);
+					evictRouteCacheSelection(ctx, selection);
 				}
 				if (options.endpoints !== undefined) {
 					evictQueryCache(ctx, options.endpoints);
@@ -466,11 +491,11 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 				if (delta === 0) {
 					return;
 				}
-				const moved = moveHistory(delta);
+				const moved = ctx.host.moveHistory(delta);
 				if (Result.isFailure(moved)) {
 					const msg =
 						getErrorMsg(moved.failure) ??
-						"The browser history traversal failed.";
+						"The host history traversal failed.";
 					return yield* Effect.fail(
 						new NavError({
 							stage: "commit",
@@ -498,7 +523,7 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 		back,
 		forward,
 		prefetch,
-		toHref,
+		toHref: toTargetHref,
 		callApiEndpoint: (call) => {
 			return callApiEndpointEffect(ctx, call as RawApiEndpointCall, {
 				endsWithGeneration: true,
@@ -511,7 +536,6 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 		syncUrl: (options) => syncUrlOnCtx(ctx, options),
 		getState: Effect.sync(() => ctx.registry.get(clientStateAtom)),
 	};
-	ctx.client = client;
 	registerNavFailureReporter(client, (error) => {
 		reportFailure(ctx, "nav", error);
 	});
@@ -536,20 +560,29 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 				};
 			});
 			return ctx.runtime.provideServices(
-				bootClient(ctx, { teardownFn: closeClient }),
+				bootClient(ctx, { teardownFn: closeClientEffect }),
 			);
 		});
 	}
 
-	function dispose(): void {
-		const coreState = getCoreState(ctx);
-		if (coreState.lifecycle === "disposed") {
-			return;
-		}
-		writeCoreState(ctx, { ...coreState, lifecycle: "disposed" });
-		ctx.disposed = true;
-		closeClient({ unmount: true });
+	let disposeStarted: Effect.Effect<void> | undefined;
+
+	function disposeEffect(): Effect.Effect<void> {
+		return Effect.suspend(() => {
+			const coreState = getCoreState(ctx);
+			if (coreState.lifecycle === "disposed") {
+				return disposeStarted ?? Effect.void;
+			}
+			writeCoreState(ctx, { ...coreState, lifecycle: "disposed" });
+			const closing = closeClientEffect({ unmount: true });
+			disposeStarted = closing;
+			return closing;
+		});
 	}
 
-	return { client, boot, dispose };
+	function dispose(): void {
+		Effect.runCallback(disposeEffect());
+	}
+
+	return { client, boot, dispose, disposeEffect };
 }

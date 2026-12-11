@@ -1,77 +1,97 @@
-import * as Cause from "effect/Cause";
-import * as Context from "effect/Context";
-import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
-import * as Option from "effect/Option";
-import * as Scope from "effect/Scope";
-import * as ScopedCache from "effect/ScopedCache";
+import type * as Scope from "effect/Scope";
+import { addSyncFinalizer } from "./runtime.ts";
 
-type AcquireEntry<Value> = Effect.Effect<Value, never, Scope.Scope>;
+/** Bounded synchronous LRU cache bound to a client `Scope`. */
+export type ClientCache<Value> = {
+	readonly get: (key: string) => Value | undefined;
+	readonly put: (key: string, value: Value) => void;
+	/** Replaces an existing key's value in place without firing `onEvictFn` (for in-place state transitions). */
+	readonly replaceInPlace: (key: string, value: Value) => void;
+	readonly remove: (key: string) => void;
+	readonly clear: () => void;
+	readonly entries: () => Array<[string, Value]>;
+};
 
-/** A client publishes completed reads here. Each cached read owns its resources until eviction. */
-export function createClientCache<Value>(owner: Scope.Closeable) {
-	const acquireEntry = Context.Service<AcquireEntry<Value>>(
-		"vorma/AcquireCacheEntry",
-	);
-	const cache = Effect.runSync(
-		Scope.provide(
-			ScopedCache.make({
-				capacity: 64,
-				lookup: (_key: string) => Effect.flatten(acquireEntry),
-				requireServicesAt: "lookup",
-			}),
-			owner,
-		),
-	);
+const DEFAULT_CACHE_CAPACITY = 64;
+
+/** Creates a bounded synchronous LRU cache that evicts all entries when `owner` closes. */
+export function createClientCache<Value>(input: {
+	readonly owner: Scope.Closeable;
+	readonly capacity?: number;
+	readonly onEvictFn?: (value: Value) => void;
+}): ClientCache<Value> {
+	const capacity = input.capacity ?? DEFAULT_CACHE_CAPACITY;
+	const entries = new Map<string, Value>();
+	let closed = false;
+
+	function clear(): void {
+		if (entries.size === 0) {
+			return;
+		}
+		const values = Array.from(entries.values());
+		entries.clear();
+		if (input.onEvictFn !== undefined) {
+			for (const value of values) {
+				input.onEvictFn(value);
+			}
+		}
+	}
+
+	addSyncFinalizer(input.owner, () => {
+		closed = true;
+		clear();
+	});
+
 	return {
-		get: (key: string): Value | undefined => {
-			return cache.state._tag === "Closed"
-				? undefined
-				: Option.getOrUndefined(
-						Effect.runSync(ScopedCache.getSuccess(cache, key)),
-					);
+		get: (key) => {
+			if (closed || !entries.has(key)) {
+				return undefined;
+			}
+			const value = entries.get(key)!;
+			entries.delete(key);
+			entries.set(key, value);
+			return value;
 		},
-		put: (key: string, acquire: AcquireEntry<Value>): void => {
-			if (cache.state._tag === "Closed") {
+		put: (key, value) => {
+			if (closed) {
+				input.onEvictFn?.(value);
 				return;
 			}
-			const written = Effect.runSyncExit(
-				Effect.provideService(
-					ScopedCache.refresh(cache, key),
-					acquireEntry,
-					acquire,
-				),
-			);
-			if (Exit.isFailure(written)) {
-				// An evicted page can dispose the entire client during its cleanup.
-				if (
-					owner.state._tag === "Closed" &&
-					Cause.hasInterruptsOnly(written.cause)
-				) {
-					return;
+			const hasPrevious = entries.has(key);
+			const previous = hasPrevious ? entries.get(key) : undefined;
+			if (hasPrevious) {
+				entries.delete(key);
+			}
+			entries.set(key, value);
+			if (hasPrevious) {
+				input.onEvictFn?.(previous as Value);
+			}
+			while (entries.size > capacity) {
+				const oldest = entries.entries().next();
+				if (oldest.done) {
+					break;
 				}
-				Effect.runSync(written);
-			}
-			if (owner.state._tag !== "Closed") {
-				Effect.runSync(ScopedCache.getSuccess(cache, key));
+				entries.delete(oldest.value[0]);
+				input.onEvictFn?.(oldest.value[1]);
 			}
 		},
-		remove: (key: string): void => {
-			if (cache.state._tag === "Open") {
-				Effect.runSync(ScopedCache.invalidate(cache, key));
+		replaceInPlace: (key, value) => {
+			if (closed || !entries.has(key)) {
+				return;
 			}
+			entries.set(key, value);
 		},
-		clear: (): void => {
-			if (cache.state._tag === "Open") {
-				Effect.runSync(ScopedCache.invalidateAll(cache));
+		remove: (key) => {
+			if (!entries.has(key)) {
+				return;
 			}
+			const value = entries.get(key)!;
+			entries.delete(key);
+			input.onEvictFn?.(value);
 		},
-		entries: (): Array<[string, Value]> => {
-			return cache.state._tag === "Closed"
-				? []
-				: Effect.runSync(ScopedCache.entries(cache));
+		clear,
+		entries: () => {
+			return closed ? [] : Array.from(entries.entries());
 		},
 	};
 }
-
-export type ClientCache<Value> = ReturnType<typeof createClientCache<Value>>;

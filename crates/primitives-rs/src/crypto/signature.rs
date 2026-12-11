@@ -130,11 +130,11 @@ impl SigningKey {
 			context: ML_DOMAIN,
 			msg: digest.as_bytes(),
 		})?;
-		let mut bytes = Vec::with_capacity(SIGNATURE_LEN);
-		bytes.extend_from_slice(SIGNATURE_HEADER);
-		bytes.extend_from_slice(&slh.to_bytes());
-		bytes.extend_from_slice(&ml.to_bytes());
-		Ok(Signature(bytes))
+		let mut encoded = Vec::with_capacity(SIGNATURE_LEN);
+		encoded.extend_from_slice(SIGNATURE_HEADER);
+		encoded.extend_from_slice(&slh.to_bytes());
+		encoded.extend_from_slice(&ml.to_bytes());
+		Ok(Signature { encoded, slh, ml })
 	}
 }
 /// An exact-version combined public key; parsing does not establish its owner.
@@ -175,22 +175,19 @@ impl VerifyingKey {
 		let digest = hash_transcript(self, input);
 		// Verify ML-DSA-87 first because it is much faster than SLH-DSA-SHA2-256f.
 		// Both components must succeed; there is no algorithm negotiation.
-		let ml_signature = ml_dsa_87::Signature::parse(&signature.0[ML_SIGNATURE_OFFSET..])?;
 		self.ml.verify(
 			SignatureMsg {
 				context: ML_DOMAIN,
 				msg: digest.as_bytes(),
 			},
-			&ml_signature,
+			&signature.ml,
 		)?;
-		let slh_signature =
-			slh_dsa_sha2_256f::Signature::parse(&signature.0[5..ML_SIGNATURE_OFFSET])?;
 		self.slh.verify(
 			SignatureMsg {
 				context: SLH_DOMAIN,
 				msg: digest.as_bytes(),
 			},
-			&slh_signature,
+			&signature.slh,
 		)
 	}
 }
@@ -202,25 +199,39 @@ impl std::fmt::Debug for VerifyingKey {
 	}
 }
 /// A structurally parsed signature containing both required components.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Signature(Vec<u8>);
+#[derive(Clone)]
+pub struct Signature {
+	encoded: Vec<u8>,
+	slh: slh_dsa_sha2_256f::Signature,
+	ml: ml_dsa_87::Signature,
+}
+impl PartialEq for Signature {
+	fn eq(&self, other: &Self) -> bool {
+		self.encoded == other.encoded
+	}
+}
+impl Eq for Signature {}
 impl Signature {
 	/// Parses the exact version and length and both component encodings.
 	pub fn parse(bytes: &[u8]) -> Result<Self, SignatureError> {
 		if bytes.len() != SIGNATURE_LEN || &bytes[..5] != SIGNATURE_HEADER {
 			return Err(SignatureError::InvalidInput);
 		}
-		slh_dsa_sha2_256f::Signature::parse(&bytes[5..ML_SIGNATURE_OFFSET])?;
-		ml_dsa_87::Signature::parse(&bytes[ML_SIGNATURE_OFFSET..])?;
-		Ok(Self(bytes.to_vec()))
+		let slh = slh_dsa_sha2_256f::Signature::parse(&bytes[5..ML_SIGNATURE_OFFSET])?;
+		let ml = ml_dsa_87::Signature::parse(&bytes[ML_SIGNATURE_OFFSET..])?;
+		Ok(Self {
+			encoded: bytes.to_vec(),
+			slh,
+			ml,
+		})
 	}
 	/// Returns the complete versioned signature encoding.
 	pub fn as_bytes(&self) -> &[u8] {
-		&self.0
+		&self.encoded
 	}
 	/// Transfers the encoded signature without copying its buffer.
 	pub fn into_bytes(self) -> Vec<u8> {
-		self.0
+		self.encoded
 	}
 }
 impl std::fmt::Debug for Signature {

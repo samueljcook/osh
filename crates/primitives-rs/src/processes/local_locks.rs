@@ -193,12 +193,22 @@ impl ProcessLock {
 	) -> Result<Self, LockError> {
 		ensure_supported_platform()?;
 		options.permissions.check_supported()?;
-		if options.existing_permissions == ExistingLockPermissions::RequireOwnerOnly && !cfg!(unix)
-		{
+		if options.existing_permissions == ExistingLockPermissions::RequireOwnerOnly {
+			#[cfg(not(unix))]
 			return Err(LockError::Io(io::Error::new(
 				io::ErrorKind::Unsupported,
 				"owner-private lock checks are unavailable on this platform",
 			)));
+			#[cfg(unix)]
+			match options.permissions {
+				Permissions::Unix(mode) if mode.bits() & 0o7077 == 0 => {}
+				Permissions::PlatformDefault | Permissions::Unix(_) => {
+					return Err(LockError::Io(io::Error::new(
+						io::ErrorKind::InvalidInput,
+						"RequireOwnerOnly requires explicit owner-only Unix creation permissions",
+					)));
+				}
+			}
 		}
 		let (parent, name) = dir.open_parent_dir(path)?;
 		let mut file = open_lock_file(&parent, name, options)?;
